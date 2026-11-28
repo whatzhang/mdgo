@@ -395,7 +395,7 @@
             <div class="vpn-status-group">
                 <button class="vpn-power ${m.powerOn ? 'is-on' : ''} ${m.powerBusy ? 'is-busy' : ''}" id="vpn-power" ${vpnState.busy ? 'disabled' : ''} aria-label="${vpnEsc(m.powerTitle)}">
                     <span class="vpn-switch ${m.powerOn ? 'on' : ''}"></span>
-                    <span class="vpn-power-label">代理</span>
+                    <span class="vpn-power-label">代理开关</span>
                     <span class="vpn-power-state">${vpnEsc(m.stateText)}</span>
                 </button>
                 <span class="vpn-vsep"></span>
@@ -798,7 +798,7 @@
             </label>
             <div class="vpn-spacer"></div>
             <button class="btn btn-primary btn-sm" data-vpn-act="logs-pause">${vpnState.logsPaused ? '继续' : '暂停'}</button>
-            <button class="btn btn-primary btn-sm" data-vpn-act="logs-copy">${vpnIcon('M9 9h11v11H9z M5 15H4V4h11v1', 12)}复制</button>
+            <button class="btn btn-primary btn-sm" data-vpn-act="logs-copy">复制</button>
             <button class="btn btn-primary btn-sm" data-vpn-act="logs-clear">清空</button>
         </div>
         <div class="vpn-card vpn-log-card">
@@ -1073,7 +1073,7 @@
         const rows = (data.versions || []).length
             ? data.versions.map((version) => `<div class="vpn-version-row">
                     <div class="vpn-version-main"><b>${vpnFmtTime(version.ts)}</b><div class="vpn-hint">${version.nodes} 节点 · ${version.groups} 策略组 · ${version.rules} 规则</div></div>
-                    <button class="btn btn-primary btn-sm" data-vpn-act="rollback" data-vpn-ts="${version.ts}">回滚</button>
+                    <button class="btn btn-danger btn-sm" data-vpn-act="rollback" data-vpn-ts="${version.ts}">回滚</button>
                 </div>`).join('')
             : '<div class="vpn-muted">还没有历史版本（更新一次后会生成）</div>';
         return `<div class="setting-modal-overlay" data-vpn-close="1">
@@ -1506,6 +1506,7 @@
             case 'versions': vpnOpenVersions(id); break;
             case 'rollback': vpnRollback(element.getAttribute('data-vpn-ts')); break;
             case 'kill': vpnInvoke('vpn_kill_connection', { id }, 15000).then(() => vpnLoadConnections()).catch((e) => vpnToast(String(e.message || e), 'error')); break;
+            case 'kill-all': vpnOpenModal('killall'); break;
             case 'killall': vpnInvoke('vpn_kill_all', {}, 20000).then(() => { vpnCloseLayer(); return vpnLoadConnections(); }).catch((e) => vpnToast(String(e.message || e), 'error')); break;
             case 'restore-sysproxy':
                 vpnInvoke('vpn_sysproxy_set', { on: false }, 60000).then(() => vpnRefreshSettingsView()).then(() => vpnToast('已恢复系统代理')).catch((e) => vpnToast(String(e.message || e), 'error'));

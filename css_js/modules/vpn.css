@@ -91,31 +91,29 @@
     position: relative;
     z-index: 5;
     flex: none;
-    height: 56px;
+    height: 42px;
     display: flex;
     align-items: center;
     gap: 14px;
     padding: 0 10px;
     background: var(--color-bg);
-    /* border-bottom: 1px solid var(--color-border-light); */
 }
 
 .vpn-status-group {
     position: relative;
-    height: 36px;
+    height: 30px;
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 3px;
-    background: var(--color-bg);
-    border: 1px solid var(--color-border-light);
+    padding: 1px 3px;
+    background: #eaf3ff;
     border-radius: 10px;
-    box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
+    transition: all 0.2s ease;
     white-space: nowrap;
 }
 
 .vpn-power {
-    height: 28px;
+    height: 26px;
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -138,12 +136,12 @@
 
 .vpn-power-label {
     font-size: 12.5px;
-    font-weight: 650;
-    color: var(--color-text);
+    font-weight: 700;
+    color: var(--todo-event-purple-text);
 }
 
 .vpn-power-state {
-    font-size: 11.5px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--color-text-tertiary);
 }
@@ -559,18 +557,19 @@
 /* ───────── Tab ───────── */
 .vpn-tabs {
     flex: none;
-    height: 46px;
+    height: 34px;
     display: flex;
     align-items: center;
     gap: 2px;
     padding: 0 10px;
+    padding-bottom: 4px;
     background: var(--color-bg);
     border-bottom: 1px solid var(--color-border-light);
     box-shadow: 0 4px 6px -6px rgba(0, 0, 0, 0.15);
 }
 
 .vpn-tab {
-    height: 32px;
+    height: 30px;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -585,8 +584,8 @@
 }
 
 .vpn-tab svg {
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
 }
 
 .vpn-tab:hover {
@@ -609,7 +608,7 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
-    padding: 10px;
+    padding: 8px;
 }
 
 /* ───────── 标签 ───────── */
@@ -682,7 +681,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-bottom: 10px;
+    margin-bottom: 8px;
     flex-wrap: wrap;
 }
 
@@ -753,7 +752,7 @@
 .vpn-proxy-layout {
     display: grid;
     grid-template-columns: 216px minmax(0, 1fr);
-    gap: 10px;
+    gap: 8px;
     align-items: start;
 }
 
@@ -1210,7 +1209,7 @@
 .vpn-settings-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    gap: 8px;
     align-items: start;
 }
 
