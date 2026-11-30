@@ -19,12 +19,12 @@
     // ─────────────────────────── 常量 ───────────────────────────
     const VPN_VERSION = '1.0.0';
     const VPN_TABS = [
-        ['proxies', '代理', 'M4 7h16M4 12h10M4 17h7'],
-        ['profiles', '订阅', 'M12 3v12m0 0l4-4m-4 4l-4-4M4 17v3h16v-3'],
-        ['rules', '规则', 'M5 6h14M5 12h14M5 18h9'],
-        ['connections', '连接', 'M8 12a4 4 0 014-4h4a4 4 0 010 8h-1M16 12a4 4 0 01-4 4H8a4 4 0 010-8h1'],
-        ['logs', '日志', 'M6 4h12v16H6zM9 9h6M9 13h6M9 17h4'],
-        ['settings', '设置', 'M12 15a3 3 0 100-6 3 3 0 000 6zM19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z'],
+        ['proxies', '代理'],
+        ['profiles', '订阅'],
+        ['rules', '规则'],
+        ['connections', '连接'],
+        ['logs', '日志'],
+        ['settings', '设置'],
     ];
     const VPN_EVENTS = [
         'vpn://state', 'vpn://progress', 'vpn://traffic', 'vpn://log', 'vpn://logs',
@@ -436,9 +436,9 @@
         const tabs = vpnEl('vpn-tabs');
         if (!tabs) return;
         const empty = !vpnState.profiles.length;
-        tabs.innerHTML = VPN_TABS.map(([id, name, iconPath]) => {
+        tabs.innerHTML = VPN_TABS.map(([id, name]) => {
             const disabled = empty && id !== 'profiles' && id !== 'settings';
-            return `<button class="vpn-tab ${vpnState.tab === id ? 'is-active' : ''}" data-vpn-tab="${id}" ${disabled ? 'disabled' : ''}>${vpnIcon(iconPath, 15)}<span>${name}</span></button>`;
+            return `<button class="vpn-tab ${vpnState.tab === id ? 'is-active' : ''}" data-vpn-tab="${id}" ${disabled ? 'disabled' : ''}><span>${name}</span></button>`;
         }).join('');
     }
 

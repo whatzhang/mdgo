@@ -159,7 +159,7 @@ body.dark .ftd-page {
 
 .ftd-kpi {
     background: var(--color-bg, #fff);
-    border: 1px solid var(--ftd-border);
+    /* border: 1px solid var(--ftd-border); */
     border-radius: 0.75rem;
     padding: 0.75rem 0.875rem;
     box-shadow: var(--ftd-shadow);
@@ -199,13 +199,13 @@ body.dark .ftd-page {
 .ftd-main {
     display: grid;
     grid-template-columns: minmax(0, 1.9fr) minmax(17rem, 1fr);
-    gap: 0.5rem;
+    gap: 10px;
     align-items: start;
 }
 
 .ftd-card {
     background: var(--color-bg, #fff);
-    border: 1px solid var(--ftd-border);
+    /* border: 1px solid var(--ftd-border); */
     border-radius: 0.75rem;
     padding: 0.875rem 1rem;
     box-shadow: var(--ftd-shadow);

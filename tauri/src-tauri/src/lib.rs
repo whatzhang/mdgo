@@ -860,6 +860,16 @@ pub fn run() {
             commands::vpn::vpn_network_state,
             commands::vpn::vpn_open_data_dir,
             commands::vpn::vpn_pick_yaml,
+            commands::sync::sync_get_state,
+            commands::sync::sync_create_task,
+            commands::sync::sync_reconfigure_task,
+            commands::sync::sync_update_task,
+            commands::sync::sync_rebind_task,
+            commands::sync::sync_remove_task,
+            commands::sync::sync_start,
+            commands::sync::sync_cancel,
+            commands::sync::sync_google_auth,
+            commands::sync::sync_resolve_conflict,
         ]);
 
     // Windows/Linux：拦截主窗口关闭请求，点击右上角关闭按钮 → 隐藏到系统托盘。

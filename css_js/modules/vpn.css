@@ -21,13 +21,6 @@
 }
 
 /* 按钮统一使用系统 .btn / .btn-primary / .btn-success / .btn-danger，不再覆盖颜色与尺寸 */
-/* 仅修正系统按钮的文本垂直居中：系统 .btn 固定高度 + 上下 padding，长文本会溢出基线 */
-.vpn-view .btn {
-    line-height: 1;
-    padding-top: 0;
-    padding-bottom: 0;
-}
-
 .vpn-view .setting-text,
 .vpn-view .setting-number {
     height: 30px;
@@ -108,6 +101,8 @@
     padding: 1px 3px;
     background: #eaf3ff;
     border-radius: 10px;
+    font-size: 12px;
+    line-height: 1;
     transition: all 0.2s ease;
     white-space: nowrap;
 }
@@ -121,6 +116,7 @@
     border: 0;
     border-radius: 7px;
     background: transparent;
+    line-height: 1;
     cursor: pointer;
     transition: background .15s;
 }
@@ -135,14 +131,16 @@
 }
 
 .vpn-power-label {
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 700;
+    line-height: 1;
     color: var(--todo-event-purple-text);
 }
 
 .vpn-power-state {
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
+    line-height: 1;
     color: var(--color-text-tertiary);
 }
 
@@ -228,14 +226,18 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11.5px;
+    font-size: 12px;
+    line-height: 1;
     color: var(--color-text-tertiary);
 }
 
 .vpn-meta-item b {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--color-text);
+    display: inline-flex;
+    align-items: center;
+    height: 12px;
+    font-size: 12px;
+    line-height: 1;
+    color: var(--color-text-tertiary);
 }
 
 .vpn-meta-item.is-ok b {
@@ -557,46 +559,40 @@
 /* ───────── Tab ───────── */
 .vpn-tabs {
     flex: none;
-    height: 34px;
+    height: 38px;
     display: flex;
     align-items: center;
     gap: 2px;
     padding: 0 10px;
-    padding-bottom: 4px;
     background: var(--color-bg);
-    border-bottom: 1px solid var(--color-border-light);
-    box-shadow: 0 4px 6px -6px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 4px 6px -6px rgba(0, 0, 0, 0.25);
 }
 
 .vpn-tab {
-    height: 30px;
+    height: 38px;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 0 12px;
+    padding: 0 13px;
     border: 0;
-    border-radius: 8px;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
     background: transparent;
-    color: var(--color-text-secondary);
-    font-size: 13px;
+    color: #697386;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
 }
 
-.vpn-tab svg {
-    width: 14px;
-    height: 14px;
-}
-
 .vpn-tab:hover {
-    background: #f5f7fa;
-    color: var(--color-text);
+    background: transparent;
+    color: #1d1d1f;
 }
 
 .vpn-tab.is-active {
-    background: #eaf3ff;
-    color: #0969da;
-    font-weight: 650;
+    background: transparent;
+    color: #165bfa;
+    border-bottom-color: #165bfa;
+    font-weight: 600;
 }
 
 .vpn-tab:disabled {

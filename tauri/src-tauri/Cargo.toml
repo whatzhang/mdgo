@@ -67,8 +67,8 @@ serde_yaml = "0.9"
 roxmltree = "0.20"
 
 # LLM 客户端 + 异步工具
-reqwest = { version = "0.12", features = ["stream", "json", "blocking"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+reqwest = { version = "0.12", features = ["stream", "json", "blocking", "multipart"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 futures = "0.3"
 bytes = "1"
 # HTTP 状态码类型（LLM 重试判定使用）
@@ -139,6 +139,8 @@ zip = { version = "8.6", default-features = false, features = ["deflate"] }
 # 不用 FNV——后者仅保留给既有 embedding 缓存的文本身份契约）
 sha2 = "0.11"
 async-trait = "0.1"
+percent-encoding = "2"
+keyring = { version = "3", features = ["windows-native"] }
 # JSON Schema 结构化输出（CompletionRequest.output_schema 类型）
 schemars = "1"
 anyhow = "1.0.104"

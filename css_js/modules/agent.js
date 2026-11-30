@@ -1074,7 +1074,11 @@ async function sendRagQuery(text) {
                 delete window.__chatTraceMap[requestId];
                 // 内存态（当前会话立即可见，不依赖落库结果）
                 if (fullContent) {
+                    const assistantMessageIndex = chatMessages.length;
                     chatMessages.push({ role: 'assistant', content: fullContent, sources: sources, toolCalls: toolCallsSnapshot, created_at: Date.now() });
+                    if (streamingDiv) streamingDiv.dataset.messageIndex = String(assistantMessageIndex);
+                    // 与普通聊天一致：内存保留完整上下文，DOM 只收敛到最近 N 轮。
+                    if (typeof trimChatRenderWindow === 'function') trimChatRenderWindow();
                     updateTurnCounter();
                 }
                 // ===== 落库与 UI 后处理并行（互不依赖；各自异常隔离，不互相阻断） =====

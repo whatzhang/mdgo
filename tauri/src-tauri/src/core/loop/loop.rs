@@ -501,7 +501,7 @@ impl LoopAgent {
                                     )
                                 {
                                     logged_ttft = true;
-                                    log::info!(
+                                    log::debug!(
                                         "[loop] ttft turn={} step={} ms={} request_id={}",
                                         turn, steps, step_started.elapsed().as_millis(), request_id
                                     );

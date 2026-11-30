@@ -150,17 +150,50 @@ body {
 
 select {
     appearance: auto;
+    line-height: normal !important;
 }
-
 select:focus {
     outline: none;
     border-color: none;
 }
-
 select option {
     background: var(--todo-bg);
     color: var(--t1);
     font-weight: normal;
+}
+select.btn {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-top: 0;
+    padding-bottom: 0;
+    padding-right: 1.45rem;
+    line-height: 1.75rem !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right .55rem center;
+    background-size: 10px 6px;
+}
+select.btn-sm { line-height: 1.65rem !important; }
+select.btn-ss { line-height: 1.5rem !important; }
+select.btn.json-btn {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23475467' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+select.btn.json-btn.btn-primary {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+/* .json-btn:hover 的 background 简写会重置箭头平铺参数，这里显式恢复 */
+select.btn,
+select.btn:hover,
+select.btn:focus,
+select.btn:active {
+    background-repeat: no-repeat !important;
+    background-position: right .55rem center !important;
+    background-size: 10px 6px !important;
+}
+button {
+    font-family: inherit;
+    border: none;
 }
 
 #app-header {
@@ -1450,16 +1483,18 @@ iframe {
 .btn {
     display: inline-flex;
     align-items: center;
-    justify-items: center;
-    align-content: center;
     justify-content: center;
     vertical-align: middle;
     height: 1.75rem;
     padding: 0.313rem 0.625rem;
     border: none;
     border-radius: var(--radius-md);
+    font-family: inherit;
     font-weight: bold;
     font-size: 0.813rem;
+    line-height: 1;
+    text-align: center;
+    white-space: nowrap;
     cursor: pointer;
     box-shadow: var(--shadow-sm);
     transition: background-color var(--transition-normal), transform var(--transition-normal), box-shadow var(--transition-normal);
@@ -1546,6 +1581,22 @@ iframe {
 
 .btn-danger:active {
     background-color: var(--color-danger-active);
+}
+
+.btn-purple {
+    background-color: var(--purple, #7c5cfc);
+    border-color: var(--purple, #7c5cfc);
+    color: var(--color-text-white);
+}
+
+.btn-purple:hover {
+    background-color: #6a48f5;
+    border-color: #6a48f5;
+}
+
+.btn-purple:active {
+    background-color: #5c3ce0;
+    border-color: #5c3ce0;
 }
 
 .btn-sm {
@@ -4275,35 +4326,35 @@ summary:hover .file-item-more-btn {
 }
 
 .graphql-container p,
-a,
-h1,
-h2,
-h3,
-h4,
-ul,
-pre,
-code {
+.graphql-container a,
+.graphql-container h1,
+.graphql-container h2,
+.graphql-container h3,
+.graphql-container h4,
+.graphql-container ul,
+.graphql-container pre,
+.graphql-container code {
     margin: 0;
     padding: 0;
     color: inherit;
 }
 
 .graphql-container a:active,
-a:focus,
-button:focus,
-input:focus {
+.graphql-container a:focus,
+.graphql-container button:focus,
+.graphql-container input:focus {
     outline: none;
 }
 
 .graphql-container input,
-button,
-submit {
+.graphql-container button,
+.graphql-container submit {
     border: none;
 }
 
 .graphql-container input,
-button,
-pre {
+.graphql-container button,
+.graphql-container pre {
     font-family: var(--font-mono);
 }
 
@@ -4860,6 +4911,46 @@ pre {
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
+}
+
+.chat-load-earlier {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 2px 0 6px;
+}
+
+.chat-load-earlier-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 7px;
+    background-color: var(--color-primary, #2563eb);
+    color: var(--color-text-white, #fff);
+    font-family: inherit;
+    font-size: 10px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.chat-load-earlier-btn:hover {
+    background: var(--color-primary-hover);
+    border: none;
+}
+
+.chat-load-earlier-btn:disabled {
+    opacity: .55;
+    cursor: default;
+}
+
+.chat-load-earlier-hint {
+    color: var(--color-text-tertiary, #98a2b3);
+    font-size: 10px;
 }
 
 .chat-message {
@@ -7247,10 +7338,10 @@ button[aria-label="Open short keys dialog"] {
     background: #e5e7eb;
     border: none;
     border-radius: 4px;
-    padding: 2px 8px;
+    padding: 0 8px;
     cursor: pointer;
     font-size: 0.82rem;
-    line-height: 1.4;
+    line-height: 1;
     color: #374151;
     transition: background 0.15s;
 }
@@ -11899,6 +11990,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .git-diff-nav-btn {
     padding: 3px 6px;
     background: var(--color-primary);
+    border: none;
     border-radius: 4px;
     font-size: 10px;
     font-weight: 600;

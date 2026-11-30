@@ -25,4 +25,5 @@ pub mod stats;
 pub mod system;
 pub mod usage;
 pub mod vpn;
+pub mod sync;
 pub mod web_search;

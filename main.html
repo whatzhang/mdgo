@@ -102,6 +102,7 @@
     <link rel="stylesheet" href="./css_js/modules/ai-summay.css" />
     <link rel="stylesheet" href="./css_js/modules/global-search.css" />
     <link rel="stylesheet" href="./css_js/modules/vpn.css" />
+    <link rel="stylesheet" href="./css_js/modules/sync.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
 </head>
@@ -1069,6 +1070,8 @@
             </div>
             <!-- VPN（mihomo 内核 · 无 TUN）：原生视图容器，由 css_js/modules/vpn.js 挂载 -->
             <div id="vpn-container" class="vpn-view" style="display: none; width: 100%; height: 100%;"></div>
+            <!-- 云同步：原生视图容器，由 css_js/modules/sync.js 挂载 -->
+            <div id="sync-container" class="sync-view" style="display: none; width: 100%; height: 100%;"></div>
             <!-- Mermaid 图表编辑器 -->
             <div id="mermaid-app-container" class="mermaid-app-container" style="display: none;">
                 <div class="mermaid-app">
@@ -3350,6 +3353,7 @@
             { key: 'MCP', value: 'toggleFile("mcp")', display: true, type: 'D' },
             { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'D' },
             { key: 'VPN', value: 'toggleFile("vpn")', display: true, type: 'D' },
+            { key: '云同步', value: 'toggleFile("sync")', display: true, type: 'D' },
         ]
         // 高亮字体颜色（深色系，确保可读性）
         const HIGHLIGHT_FONT_COLORS = [
@@ -3967,6 +3971,8 @@
         const iframeCommonContainer = document.getElementById('iframe-common-container');
         // VPN 视图容器（原生模块，css_js/modules/vpn.js 通过 window.vpnApp.mount 挂载）
         const vpnContainer = document.getElementById('vpn-container');
+        // 云同步视图容器（原生模块，css_js/modules/sync.js 通过 window.syncApp.mount 挂载）
+        const syncContainer = document.getElementById('sync-container');
         const mermaidAppContainer = document.getElementById('mermaid-app-container');
         const timelineAppContainer = document.getElementById('timeline-app-container');
         const selectionToolbar = document.getElementById('markdown-selection-toolbar');
@@ -4000,7 +4006,8 @@
             graphqlPlaygroundContainer, regexTestContainer, calendarContainer,
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
-            mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer
+            mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer,
+            syncContainer
         ];
 
         const AUX_CONTROLS = [
@@ -4178,6 +4185,8 @@
                 newFile(data.newFileName);
             } else if (type === 'vpn') {
                 await openVpnPage(); openHistory.addItem('vpn');
+            } else if (type === 'sync') {
+                await openSyncPage(); openHistory.addItem('sync');
             } else if (type === 'fileGraph') {
                 await openFileGraph(); openHistory.addItem('fileGraph');
             } else if (type === 'noteGraph') {
@@ -5413,7 +5422,7 @@
             for (let i = 0; i < AUX_CONTROLS.length; i++) {
                 AUX_CONTROLS[i].style.display = 'none';
             }
-            await destroyEverything(targetContainer === vpnContainer);
+            await destroyEverything(targetContainer === vpnContainer, targetContainer === syncContainer);
             // 视图切换完成后重算悬浮按钮（TOC / 小助手）的显隐与贴边：
             // 小助手按钮只在文档阅读/编辑视图出现，切换后要立刻跟着更新
             scheduleSideTogglePositions();
@@ -5441,7 +5450,7 @@
             mmModel = '';
         }
 
-        async function destroyEverything(skipVpn) {
+        async function destroyEverything(skipVpn, skipSync) {
             cleanupObjectUrls();
             destroyLazyImages();
             showTocToggleBtn(false);
@@ -5463,6 +5472,7 @@
                 Promise.resolve(destroySwaggerEditor()),
                 Promise.resolve(cleanupCommonIframe()),
                 skipVpn ? Promise.resolve() : Promise.resolve(destroyVpnPage()),
+                skipSync ? Promise.resolve() : Promise.resolve(destroySyncPage()),
                 Promise.resolve(destroyRegesTest()),
                 Promise.resolve(destroyJSONPage()),
                 Promise.resolve(closeSystemMonitor()),
@@ -7877,7 +7887,7 @@
             const div = document.createElement('div');
             div.className = 'jsmind-container';
             div.id = 'jsmind_container';
-            html += `<button id="jsmind-help" style="position: absolute;top: 9px;left: 10px;display: flex; z-index: 1000;background: transparent;" onclick="handleHelpClick(event)">
+            html += `<button id="jsmind-help" style="border: none; position: absolute;top: 9px;left: 10px;display: block; z-index: 1000;background: transparent;" onclick="handleHelpClick(event)">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
                         <path d="M9.2 9.2C9.2 7.7 10.4 6.5 12 6.5C13.6 6.5 14.8 7.7 14.8 9.2C14.8 10.8 12 11 12 12.8V13.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -12641,9 +12651,11 @@ kanban-plugin: basic
         }
 
         function updateActiveButton(level) {
+            const targetLevel = Number(level);
             [1, 2, 3, 4, 5, 6].forEach(l => {
                 const btn = document.getElementById('btn-l' + l);
-                if (l === level) {
+                if (!btn) return;
+                if (l === targetLevel) {
                     btn.classList.add('btn-active');
                 } else {
                     btn.classList.remove('btn-active');
@@ -19383,6 +19395,29 @@ kanban-plugin: basic
                 window.vpnApp.destroy();
             }
             if (vpnContainer) vpnContainer.innerHTML = '';
+        }
+
+        /** 打开云同步视图（原生模块视图，非 iframe）。 */
+        async function openSyncPage() {
+            await switchToView(syncContainer);
+            if (window.syncApp && typeof window.syncApp.mount === 'function') {
+                await window.syncApp.mount(syncContainer, {
+                    rootPath: currentRootPath || '',
+                    // 新建同步任务时，忽略文件夹默认带入设置中的目录黑名单
+                    ignoreDirs: Array.isArray(DIR_BLACKLIST) ? DIR_BLACKLIST.slice() : [],
+                    ignoreFiles: Array.isArray(FILE_BLACKLIST) ? FILE_BLACKLIST.slice() : [],
+                });
+            } else {
+                showNotification('云同步模块未加载，请刷新后重试', 'error');
+            }
+        }
+
+        /** 销毁云同步视图：解绑事件、清理定时器并清空容器。 */
+        function destroySyncPage() {
+            if (window.syncApp && typeof window.syncApp.destroy === 'function') {
+                window.syncApp.destroy();
+            }
+            if (syncContainer) syncContainer.innerHTML = '';
         }
 
         function initOpenRestyEditor(content, filePath) {
@@ -33637,6 +33672,15 @@ kanban-plugin: basic
         // ====== AI 聊天核心逻辑 ======
         let chatMode = 'normal'; // normal | rag | agent
         let chatMessages = [];
+        // 聊天历史懒加载：chatMessages 始终保存完整上下文，DOM 只渲染最近 N 轮；
+        // 更早的消息由顶部控件按需 prepend。round = 以 user 消息为起点的消息分组。
+        const CHAT_RENDER_ROUNDS = 10;
+        let chatRenderStart = 0;          // 当前 DOM 第一条消息在 chatMessages 中的下标
+        let chatRenderRoundStart = 0;     // 当前 DOM 起始 round 下标
+        let chatRenderLoading = false;    // 防止重复触发懒加载
+        let chatRenderEpoch = 0;          // 切换会话/重渲染时使旧异步任务失效
+        let chatSessionLoading = false;   // 切换会话期间禁止发送，避免旧请求覆盖新消息
+        let chatSessionLoadSeq = 0;       // 会话加载令牌：旧请求不得清除新请求的 loading 状态
         let chatAbortController = null;
         let chatStreaming = false;
         let _chatStreamingDiv = null;       // 当前正在生成的 assistant 消息 DOM
@@ -34453,13 +34497,20 @@ kanban-plugin: basic
                     }
                 }
                 // 将部分消息推入 chatMessages，保证内存状态与数据库一致
+                const partialAssistantIndex = chatMessages.length;
                 chatMessages.push({
+                    id: savedMsg?.id || null,
                     role: 'assistant',
                     content: partialContent,
                     sources: _chatStreamingSources || [],
                     toolCalls: _streamingToolCalls.slice(),
                     created_at: Date.now(),
                 });
+                if (_chatStreamingDiv) {
+                    _chatStreamingDiv.dataset.messageIndex = String(partialAssistantIndex);
+                    if (savedMsg?.id) _chatStreamingDiv.dataset.messageId = savedMsg.id;
+                }
+                trimChatRenderWindow();
                 // 保存成功才置位（失败不置位，允许 query 兜底路径重试）
                 _partialAutoSaved = true;
                 // 保留流式消息 DOM（中断/断联场景用户仍可见半截内容）；
@@ -34591,6 +34642,10 @@ kanban-plugin: basic
             } finally {
                 // 3. 清空 DOM 和内存消息
                 chatMessages = [];
+                resetChatRenderState();
+                chatSessionLoading = false;
+                chatSessionLoadSeq++;
+                updateChatSendButton();
                 chatSessions = [];
                 currentSessionId = null;
                 chatAbortController = null;
@@ -34682,8 +34737,7 @@ kanban-plugin: basic
                         renderCacheRate(); // 渲染 Agent（rag）模式的缓存命中率
                         syncModeButtonUI('rag');
                         chatMessages = [];
-                        const emptyMsgContainer = document.getElementById('chat-messages');
-                        if (emptyMsgContainer) emptyMsgContainer.innerHTML = '';
+                        resetChatRenderState();
                         chatAttachedSkills = [];
                         await renderSkillChips();
                         updateTurnCounter();
@@ -34711,11 +34765,19 @@ kanban-plugin: basic
                             // 1. 恢复用户消息（DOM + 内存态；后端快照存了 query 原文）
                             if (snap.user_message && String(snap.user_message).trim()) {
                                 const um = String(snap.user_message);
-                                if (!chatMessages.some(m => m.role === 'user' && m.content === um)) {
+                                let restoreIndex = chatMessages.findIndex(m => m.role === 'user' && m.content === um);
+                                if (restoreIndex < 0) {
+                                    restoreIndex = chatMessages.length;
                                     chatMessages.push({ role: 'user', content: um, created_at: Date.now() });
                                 }
                                 if (typeof addChatMessage === 'function') {
-                                    addChatMessage('user', um, null, 'rag', undefined, Date.now());
+                                    const alreadyRendered = container
+                                        && container.querySelector(`.chat-message[data-message-index="${restoreIndex}"]`);
+                                    if (!alreadyRendered) {
+                                        addChatMessage('user', um, null, 'rag', undefined, Date.now(), '', null,
+                                            { messageIndex: restoreIndex });
+                                        trimChatRenderWindow();
+                                    }
                                 }
                             }
                             const partial = snap.content ? String(snap.content) : '';
@@ -34844,8 +34906,7 @@ kanban-plugin: basic
                 // 清空当前消息区，等用户输入第一条消息时自动创建
                 chatMessages = [];
                 currentSessionId = null;
-                const container = document.getElementById('chat-messages');
-                if (container) container.innerHTML = '';
+                resetChatRenderState();
                 updateTurnCounter();
                 // 重置上下文使用率，避免残留上个模式（如 Agent/RAG）的用量显示
                 updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || 10000);
@@ -35170,6 +35231,12 @@ kanban-plugin: basic
             const icon = document.getElementById('chat-send-icon');
             const input = document.getElementById('chat-input');
             if (!btn || !icon || !input) return;
+            if (chatSessionLoading && !chatStreaming) {
+                btn.disabled = true;
+                btn.title = '正在加载会话…';
+                icon.innerHTML = '<path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>';
+                return;
+            }
             // v2：流式生成中禁用模型/think 切换（防配置与请求不一致）
             const modelBtn = document.getElementById('chat-model-select-btn');
             const thinkBtn = document.getElementById('chat-think-toggle-btn');
@@ -35239,8 +35306,7 @@ kanban-plugin: basic
             // 先收尾当前会话（中断流 + 保存部分消息）
             await finalizeCurrentSession();
             chatMessages = [];
-            const container = document.getElementById('chat-messages');
-            if (container) container.innerHTML = '';
+            resetChatRenderState();
             updateTurnCounter();
             // 清空后端数据库消息（await 完成后再刷新会话列表，避免竞态导致 message_count 不一致）
             if (isTauriVisit() && currentSessionId) {
@@ -35333,14 +35399,10 @@ kanban-plugin: basic
                 showNotification('无法分支：缺少会话上下文', 'warning');
                 return;
             }
-            // 用 DOM 顺序定位分支点（chatMessages 与 .chat-message 一一对应；
-            // 过滤非消息元素，避免 typing 等临时节点错位）
-            const container = document.getElementById('chat-messages');
-            const idx = container
-                ? Array.from(container.querySelectorAll('.chat-message')).indexOf(messageEl)
-                : -1;
+            // 用 chatMessages 全局下标定位分支点（懒加载后 DOM 序号只代表窗口内位置）
+            const idx = resolveChatMessageIndex(messageEl);
             if (idx < 0) {
-                showNotification('无法分支：未找到消息位置', 'warning');
+                showNotification('无法分支：消息索引不可用，请重新打开会话', 'warning');
                 return;
             }
             try {
@@ -35372,6 +35434,7 @@ kanban-plugin: basic
             }
             const container = document.getElementById('chat-messages');
             if (!container || !messageEl || !container.contains(messageEl)) return;
+            const deleteSessionId = currentSessionId;
             const isUser = messageEl.classList.contains('user');
             const isAssistant = messageEl.classList.contains('assistant');
             if (!isUser && !isAssistant) return;
@@ -35401,22 +35464,41 @@ kanban-plugin: basic
                     return;
                 }
             }
+            // 删除请求期间可能已切换会话，不能把过滤/重渲染作用到新会话。
+            if (currentSessionId !== deleteSessionId) return;
 
-            // 3. 内存态移除（优先按 id 精确匹配；无 id 的按 role+content 匹配首条）
+            // 3. 内存态移除：优先按 message_id / 全局下标精确匹配；
+            //    无 id 且无下标的旧数据才按 role+content 兜底。
             const idSet = new Set(ids);
+            const targetIndexes = new Set(
+                targets
+                    .map(d => resolveChatMessageIndex(d))
+                    .filter(idx => Number.isFinite(idx) && idx >= 0)
+            );
             const contentMatch = targets.map(d => ({
                 role: d.classList.contains('user') ? 'user' : 'assistant',
                 content: d._rawContent || (d._body ? d._body.textContent : ''),
             }));
-            chatMessages = chatMessages.filter(m => {
+            // 已被 id / 全局下标精确命中的目标不再参与 content 兜底，避免误删一条
+            // 内容相同的隐藏历史消息。
+            targets.forEach((d, i) => {
+                const did = d.dataset ? (d.dataset.messageId || '') : '';
+                if ((did && idSet.has(did)) || targetIndexes.has(resolveChatMessageIndex(d))) {
+                    contentMatch[i]._used = true;
+                }
+            });
+            chatMessages = chatMessages.filter((m, idx) => {
                 if (m.id && idSet.has(m.id)) return false;
-                const idx = contentMatch.findIndex(c => !c._used && c.role === m.role && c.content === m.content);
-                if (idx >= 0) { contentMatch[idx]._used = true; return false; }
+                if (targetIndexes.has(idx)) return false;
+                const hit = contentMatch.findIndex(c => !c._used && c.role === m.role && c.content === m.content);
+                if (hit >= 0) { contentMatch[hit]._used = true; return false; }
                 return true;
             });
 
-            // 4. DOM 移除
-            targets.forEach(d => d.remove());
+            // 4. DOM 重渲染：删除会改变全局 messageIndex，不能只 sync 首条下标，
+            //    否则后续节点的 dataset.messageIndex 会整体错位。
+            const prevTop = container.scrollTop;
+            renderChatHistoryWindow({ scrollToBottom: false, scrollTop: prevTop });
 
             // 5. 收尾：轮次/用量/会话列表刷新
             updateTurnCounter();
@@ -35979,11 +36061,236 @@ kanban-plugin: basic
             return false;
         }
 
-        async function addChatMessage(role, content, sources, mode, toolCalls, timestamp, messageId, thinking) {
+        // ── 聊天历史懒加载（DOM 窗口）──────────────────────────────────────────
+        // 完整 chatMessages 仍用于上下文、fork/delete、token 估算；只限制 DOM 中
+        // 渲染的 round 数量，避免长会话一次性渲染大量消息。
+        function buildChatRounds(messages = chatMessages) {
+            const rounds = [];
+            if (!messages.length) return rounds;
+            rounds.push(0);
+            for (let i = 1; i < messages.length; i++) {
+                if (messages[i].role === 'user') rounds.push(i);
+            }
+            return rounds;
+        }
+
+        function chatWindowStartFor(messages) {
+            const rounds = buildChatRounds(messages);
+            if (!rounds.length) return 0;
+            const startRound = Math.max(0, rounds.length - CHAT_RENDER_ROUNDS);
+            return rounds[startRound] || 0;
+        }
+
+        function resetChatRenderState(clearContainer = true) {
+            chatRenderEpoch++;
+            chatRenderStart = 0;
+            chatRenderRoundStart = 0;
+            chatRenderLoading = false;
+            if (clearContainer) {
+                const container = document.getElementById('chat-messages');
+                if (container) container.innerHTML = '';
+            }
+        }
+
+        function createChatLoadEarlierControl() {
+            let el = document.getElementById('chat-load-earlier');
+            if (el) return el;
+            const container = document.getElementById('chat-messages');
+            if (!container) return null;
+            el = document.createElement('div');
+            el.id = 'chat-load-earlier';
+            el.className = 'chat-load-earlier';
+            el.style.display = 'none';
+            el.innerHTML = '<button type="button" class="chat-load-earlier-btn">加载更早的对话</button>'
+                + '<span class="chat-load-earlier-hint"></span>';
+            const btn = el.querySelector('.chat-load-earlier-btn');
+            if (btn) btn.addEventListener('click', () => loadEarlierChatMessages());
+            if (container.firstChild) {
+                container.insertBefore(el, container.firstChild);
+            } else {
+                container.appendChild(el);
+            }
+            return el;
+        }
+
+        function ensureChatLoadEarlierControl() {
+            const container = document.getElementById('chat-messages');
+            if (!container) return null;
+            return document.getElementById('chat-load-earlier') || createChatLoadEarlierControl();
+        }
+
+        function updateChatLoadEarlierControl() {
+            const el = document.getElementById('chat-load-earlier');
+            if (!el) return;
+            const hasEarlier = chatRenderStart > 0;
+            el.style.display = hasEarlier ? '' : 'none';
+            const btn = el.querySelector('.chat-load-earlier-btn');
+            const hint = el.querySelector('.chat-load-earlier-hint');
+            if (btn) {
+                btn.disabled = chatRenderLoading;
+                btn.textContent = chatRenderLoading ? '正在加载…' : '加载更早的对话';
+            }
+            if (hint) {
+                hint.textContent = hasEarlier
+                    ? `还有 ${Math.max(0, chatRenderRoundStart)} 轮`
+                    : '';
+            }
+        }
+
+        /**
+         * 重新渲染最近 N 轮。用于切换会话/清空/异常恢复。
+         * @param {{scrollToBottom?: boolean, scrollTop?: number}} options
+         */
+        function renderChatHistoryWindow(options = {}) {
+            const container = document.getElementById('chat-messages');
+            if (!container) return;
+            chatRenderEpoch++;
+            chatRenderLoading = false;
+            container.innerHTML = '';
+            const rounds = buildChatRounds();
+            const startRound = Math.max(0, rounds.length - CHAT_RENDER_ROUNDS);
+            const startMsg = rounds.length ? rounds[startRound] : 0;
+            chatRenderStart = startMsg;
+            chatRenderRoundStart = startRound;
+            // 控件必须在消息之前；prepend 插入消息时也会停在控件之后。
+            container.appendChild(createChatLoadEarlierControl());
+            for (let i = startMsg; i < chatMessages.length; i++) {
+                const m = chatMessages[i];
+                addChatMessage(m.role, m.content, m.sources, chatMode, m.toolCalls, m.created_at, m.id, m.thinking,
+                    { skipScroll: true, messageIndex: i });
+            }
+            updateChatLoadEarlierControl();
+            if (options.scrollToBottom !== false) {
+                container.scrollTop = container.scrollHeight;
+            } else if (Number.isFinite(options.scrollTop)) {
+                container.scrollTop = options.scrollTop;
+            }
+        }
+
+        /** 加载当前窗口之前的 N 轮；先按需取来源，再 prepend 并保持视口位置。 */
+        async function loadEarlierChatMessages() {
+            if (chatRenderLoading || chatRenderStart <= 0) return;
+            const container = document.getElementById('chat-messages');
+            if (!container) return;
+            const epoch = chatRenderEpoch;
+            const rounds = buildChatRounds();
+            const targetRound = Math.max(0, chatRenderRoundStart - CHAT_RENDER_ROUNDS);
+            const targetMsg = rounds.length ? rounds[targetRound] : 0;
+            if (targetMsg >= chatRenderStart) {
+                updateChatLoadEarlierControl();
+                return;
+            }
+            chatRenderLoading = true;
+            updateChatLoadEarlierControl();
+            const endMsg = chatRenderStart;
+            const historyLength = chatMessages.length;
+            try {
+                const older = chatMessages.slice(targetMsg, endMsg);
+                const ids = older.map(m => m.id).filter(Boolean);
+                if (ids.length > 0) {
+                    try {
+                        const sourcesMap = await window.__TAURI__.core.invoke('chat_messages_sources', {
+                            dirPath: currentRootPath,
+                            messageIds: ids,
+                        });
+                        if (epoch !== chatRenderEpoch || chatMessages.length !== historyLength) return;
+                        older.forEach(m => {
+                            if (m.id) m.sources = (sourcesMap && sourcesMap[m.id]) || [];
+                        });
+                    } catch (e) {
+                        console.warn('加载更早消息来源失败:', e);
+                    }
+                }
+                if (epoch !== chatRenderEpoch || chatMessages.length !== historyLength) return;
+                const prevHeight = container.scrollHeight;
+                const prevTop = container.scrollTop;
+                // 反向插入：每次都插到当前第一条消息之前，最终顺序才是 targetMsg → endMsg-1。
+                for (let i = endMsg - 1; i >= targetMsg; i--) {
+                    const m = chatMessages[i];
+                    addChatMessage(m.role, m.content, m.sources, chatMode, m.toolCalls, m.created_at, m.id, m.thinking,
+                        { prepend: true, skipScroll: true, messageIndex: i });
+                }
+                if (epoch !== chatRenderEpoch) return;
+                chatRenderStart = targetMsg;
+                chatRenderRoundStart = targetRound;
+                // 保持用户当前阅读位置：新增内容在视口上方，补偿 scrollHeight 差。
+                container.scrollTop = prevTop + (container.scrollHeight - prevHeight);
+            } catch (e) {
+                console.error('加载更早对话失败:', e);
+                // 回滚已插入的节点，避免半渲染窗口
+                container.querySelectorAll('.chat-message').forEach(node => {
+                    const idx = Number(node.dataset.messageIndex);
+                    if (Number.isFinite(idx) && idx >= targetMsg && idx < endMsg) node.remove();
+                });
+                showNotification('加载更早对话失败', 'error');
+            } finally {
+                if (epoch === chatRenderEpoch) {
+                    chatRenderLoading = false;
+                    updateChatLoadEarlierControl();
+                }
+            }
+        }
+
+        /** 新消息追加后把 DOM 收敛到最近 N 轮，避免窗口无限增长。 */
+        function trimChatRenderWindow() {
+            const container = document.getElementById('chat-messages');
+            if (!container) return;
+            ensureChatLoadEarlierControl();
+            const rounds = buildChatRounds();
+            const targetRound = Math.max(0, rounds.length - CHAT_RENDER_ROUNDS);
+            const targetMsg = rounds.length ? rounds[targetRound] : chatMessages.length;
+            if (chatRenderStart >= targetMsg) {
+                updateChatLoadEarlierControl();
+                return;
+            }
+            const removeCount = targetMsg - chatRenderStart;
+            const nodes = Array.from(container.querySelectorAll('.chat-message'));
+            if (nodes.length < removeCount) {
+                // DOM 与内存窗口失配（例如异常恢复），直接重渲染最近 N 轮兜底。
+                renderChatHistoryWindow({ scrollToBottom: window._chatAutoScroll !== false });
+                return;
+            }
+            const prevHeight = container.scrollHeight;
+            const prevTop = container.scrollTop;
+            nodes.slice(0, removeCount).forEach(node => node.remove());
+            chatRenderStart = targetMsg;
+            chatRenderRoundStart = targetRound;
+            updateChatLoadEarlierControl();
+            if (window._chatAutoScroll !== false) {
+                container.scrollTop = container.scrollHeight;
+            } else {
+                container.scrollTop = Math.max(0, prevTop - (prevHeight - container.scrollHeight));
+            }
+        }
+
+        /** DOM 消息 → chatMessages 全局下标；懒加载后不可再用 DOM 序号。 */
+        function resolveChatMessageIndex(messageEl) {
+            if (!messageEl) return -1;
+            const raw = messageEl.dataset ? messageEl.dataset.messageIndex : '';
+            if (raw !== undefined && raw !== '' && Number.isFinite(Number(raw))) {
+                return Number(raw);
+            }
+            const id = messageEl.dataset ? (messageEl.dataset.messageId || '') : '';
+            if (id) {
+                const byId = chatMessages.findIndex(m => m.id === id);
+                if (byId >= 0) return byId;
+            }
+            const container = document.getElementById('chat-messages');
+            if (container && chatRenderStart === 0
+                && container.querySelectorAll('.chat-message').length === chatMessages.length) {
+                return Array.from(container.querySelectorAll('.chat-message')).indexOf(messageEl);
+            }
+            return -1;
+        }
+
+        async function addChatMessage(role, content, sources, mode, toolCalls, timestamp, messageId, thinking, options = {}) {
             const container = document.getElementById('chat-messages');
             const div = document.createElement('div');
             div.className = 'chat-message ' + role;
             div.dataset.messageId = messageId || '';
+            if (options && options.messageIndex !== undefined && options.messageIndex !== null) {
+                div.dataset.messageIndex = String(options.messageIndex);
+            }
 
             div._rawContent = content;
             if (role === 'assistant') {
@@ -36036,14 +36343,24 @@ kanban-plugin: basic
             } else {
                 div.appendChild(createMessageFooter('user', timestamp));
             }
-            container.appendChild(div);
-            if (window._chatAutoScroll !== false) {
+            if (options && options.prepend) {
+                const first = container.querySelector('.chat-message');
+                if (first) {
+                    container.insertBefore(div, first);
+                } else {
+                    container.appendChild(div);
+                }
+            } else {
+                container.appendChild(div);
+            }
+            if (!(options && options.skipScroll) && window._chatAutoScroll !== false) {
                 container.scrollTop = container.scrollHeight;
             }
             // assistant 消息：挂载到 DOM 后再执行代码高亮和图表渲染（确保完整文档上下文）
             if (role === 'assistant' && div._body) {
                 highlightChatCodeBlocks(div._body);
             }
+            return div;
         }
 
         /** 在流式消息的 header 中更新搜索状态文本 */
@@ -36174,6 +36491,10 @@ kanban-plugin: basic
         }
 
         async function sendChatMessage() {
+            if (chatSessionLoading) {
+                showNotification('正在加载会话，请稍候…', 'info', 1200);
+                return;
+            }
             const input = document.getElementById('chat-input');
             const text = input.value.trim();
             if (!text || chatStreaming) return;
@@ -36199,8 +36520,11 @@ kanban-plugin: basic
             }
             input.value = '';
             updateChatSendButton();
-            addChatMessage('user', text, null, chatMode, undefined, Date.now());
+            const userMessageIndex = chatMessages.length;
+            const userDiv = await addChatMessage('user', text, null, chatMode, undefined, Date.now(), '', null,
+                { messageIndex: userMessageIndex });
             chatMessages.push({ role: 'user', content: text, created_at: Date.now() });
+            trimChatRenderWindow();
             updateTurnCounter();
             // 保存用户消息（token 记 0：真实输入消耗已含在对应 assistant 回复的
             // prompt_tokens 中；若在此记估算值，会与 assistant 的 prompt 部分重复累计，
@@ -36218,10 +36542,7 @@ kanban-plugin: basic
                     if (savedUserMsg && savedUserMsg.id) {
                         const lastMsg = chatMessages[chatMessages.length - 1];
                         if (lastMsg && lastMsg.role === 'user') lastMsg.id = savedUserMsg.id;
-                        const lastDiv = document.getElementById('chat-messages')?.lastElementChild;
-                        if (lastDiv && lastDiv.classList && lastDiv.classList.contains('user')) {
-                            lastDiv.dataset.messageId = savedUserMsg.id;
-                        }
+                        if (userDiv) userDiv.dataset.messageId = savedUserMsg.id;
                     }
                     // 刷新会话列表（更新时间）
                     const sessions = await window.__TAURI__.core.invoke('chat_session_list', { dirPath: currentRootPath });
@@ -36394,7 +36715,10 @@ kanban-plugin: basic
                         const doneSessionId = currentSessionId;
                         // 内存态（当前会话立即可见，不依赖落库结果）
                         if (fullContent) {
+                            const assistantMessageIndex = chatMessages.length;
                             chatMessages.push({ role: 'assistant', content: fullContent, toolCalls: toolCallsSnapshot, created_at: Date.now() });
+                            if (streamingDiv) streamingDiv.dataset.messageIndex = String(assistantMessageIndex);
+                            trimChatRenderWindow();
                             updateTurnCounter();
                         }
                         // ===== 落库与 UI 后处理并行（互不依赖；各自异常隔离，不互相阻断） =====
@@ -36682,8 +37006,7 @@ kanban-plugin: basic
             // 2. 没有 currentSessionId 时清空界面，让 sendChatMessage 自动创建
             if (!currentSessionId) {
                 chatMessages = [];
-                const container = document.getElementById('chat-messages');
-                if (container) container.innerHTML = '';
+                resetChatRenderState();
                 updateTurnCounter();
                 document.getElementById('chat-input')?.focus();
                 return;
@@ -36694,8 +37017,7 @@ kanban-plugin: basic
                 chatSessions.unshift(session);
                 currentSessionId = session.id;
                 chatMessages = [];
-                const container = document.getElementById('chat-messages');
-                if (container) container.innerHTML = '';
+                resetChatRenderState();
                 renderChatSessionList();
                 await rememberLastChatSession();
                 document.getElementById('chat-input')?.focus();
@@ -36720,14 +37042,19 @@ kanban-plugin: basic
                 updateChatSendButton();
             }
             chatMessages = [];
-            const container = document.getElementById('chat-messages');
-            if (container) container.innerHTML = '';
+            resetChatRenderState();
             currentSessionId = sessionId;
+            const loadEpoch = chatRenderEpoch;
+            const loadToken = ++chatSessionLoadSeq;
+            chatSessionLoading = true;
+            updateChatSendButton();
             try {
                 const messages = await window.__TAURI__.core.invoke('chat_session_messages', { dirPath: currentRootPath, sessionId });
-                // 3. 批量加载引用来源
+                if (loadEpoch !== chatRenderEpoch || currentSessionId !== sessionId) return;
+                // 3. 只加载首屏窗口内消息的引用来源；更早的来源在懒加载时再取。
                 let sourcesMap = {};
-                const msgIds = messages.map(m => m.id).filter(Boolean);
+                const initialStart = chatWindowStartFor(messages);
+                const msgIds = messages.slice(initialStart).map(m => m.id).filter(Boolean);
                 if (msgIds.length > 0) {
                     try {
                         sourcesMap = await window.__TAURI__.core.invoke('chat_messages_sources', {
@@ -36738,6 +37065,8 @@ kanban-plugin: basic
                         console.warn('加载引用来源失败:', e);
                     }
                 }
+                // 会话可能在 await 期间被再次切换；旧请求不得覆盖新会话 DOM。
+                if (loadEpoch !== chatRenderEpoch || currentSessionId !== sessionId) return;
                 const session = chatSessions.find(s => s.id === sessionId);
                 if (session) {
                     const newMode = session.type === 'rag' ? 'rag' : 'normal';
@@ -36762,14 +37091,13 @@ kanban-plugin: basic
                         id: m.id || null,
                         role: m.role,
                         content: m.content,
-                        sources: sourcesMap[m.id] || [],
+                        sources: (sourcesMap && sourcesMap[m.id]) || [],
                         toolCalls,
                         thinking: m.thinking || null,
                         created_at: m.created_at || Date.now(),
                     };
                 });
-                container.innerHTML = '';
-                chatMessages.forEach(m => addChatMessage(m.role, m.content, m.sources, chatMode, m.toolCalls, m.created_at, m.id, m.thinking));
+                renderChatHistoryWindow({ scrollToBottom: true });
                 updateTurnCounter();
                 // 加载后立即显示上下文使用率（token_usage 已持久化在 chat_sessions 中）
                 const sessionTokenUsage = session ? session.token_usage || 0 : 0;
@@ -36789,6 +37117,11 @@ kanban-plugin: basic
                 await renderSkillChips();
             } catch (e) {
                 console.error('加载会话消息失败:', e);
+            } finally {
+                if (loadToken === chatSessionLoadSeq) {
+                    chatSessionLoading = false;
+                    updateChatSendButton();
+                }
             }
         }
 
@@ -36805,8 +37138,7 @@ kanban-plugin: basic
                 if (currentSessionId === sessionId) {
                     currentSessionId = null;
                     chatMessages = [];
-                    const container = document.getElementById('chat-messages');
-                    if (container) container.innerHTML = '';
+                    resetChatRenderState();
                     // 删除后自动切换到最近的会话
                     if (chatSessions.length > 0) {
                         await switchChatSession(chatSessions[0].id, true);
@@ -39460,5 +39792,7 @@ kanban-plugin: basic
     <script src="./css_js/modules/behavior-analysis.js"></script>
     <!-- VPN 原生视图（挂载到 #vpn-container，直接调用 Tauri 命令） -->
     <script src="./css_js/modules/vpn.js"></script>
+    <!-- 云同步原生视图（挂载到 #sync-container） -->
+    <script src="./css_js/modules/sync.js"></script>
 </body>
 
