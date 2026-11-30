@@ -105,3 +105,16 @@
 .jsontree_node_empty > .jsontree_label-wrapper > .jsontree_label {
     cursor: default !important;
 }
+/* 懒加载分页：超长子列表的「加载更多」占位行 */
+.jsontree_load-more {
+    list-style: none;
+    cursor: pointer;
+    opacity: 0.7;
+    font-size: 12px;
+    padding: 1px 0 1px 22px;
+    user-select: none;
+}
+.jsontree_load-more:hover {
+    opacity: 1;
+    text-decoration: underline;
+}
