@@ -52,6 +52,7 @@ window.__tauriInitPromise = (async () => {
             import('./prompt.js').then(() => console.log('[TauriAdapter] Prompt 适配器已加载')),
             import('./mcp.js').then(() => console.log('[TauriAdapter] MCP 适配器已加载')),
             import('./bookmark.js').then(() => console.log('[TauriAdapter] 书签适配器已加载')),
+            import('./githubstars.js').then(() => console.log('[TauriAdapter] GitHub Stars 适配器已加载')),
         ]);
     } catch (e) {
         console.error('[TauriAdapter] 加载核心适配器失败:', e);

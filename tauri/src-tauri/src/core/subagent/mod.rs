@@ -45,6 +45,8 @@ pub fn read_only_tool_set() -> HashSet<String> {
         "web_search", "search_memory",
         // 大文档结构读：只读，无副作用
         "md_outline", "read_section", "read_relevant", "read_document",
+        // 知识资产查询：只读，无副作用（书签/GitHub 星标）
+        "search_github_stars", "get_github_star",
     ]
     .iter()
     .map(|s| s.to_string())

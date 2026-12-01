@@ -144,6 +144,8 @@ keyring = { version = "3", features = ["windows-native"] }
 # JSON Schema 结构化输出（CompletionRequest.output_schema 类型）
 schemars = "1"
 anyhow = "1.0.104"
+# 类型化错误（PRD §5.2：错误类型化 thiserror）；依赖树已有 2.x，零新增 crate 版本
+thiserror = "2"
 
 # ─── ONNX Runtime / 推理引擎 按平台选择 ───
 # Windows：原生 ONNX Runtime + DirectML GPU

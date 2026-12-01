@@ -790,6 +790,9 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(ScheduleTool::new(cfg.clone())));
     reg.register(Arc::new(SearchBookmarksTool::new(cfg.clone())));
     reg.register(Arc::new(GetBookmarkTool::new(cfg.clone())));
+    // GitHub 星标知识资产（只读可并行；token/keyring 信息不出现在输出）
+    reg.register(Arc::new(SearchGithubStarsTool::new(cfg.clone())));
+    reg.register(Arc::new(GetGithubStarTool::new(cfg.clone())));
     // 前端桥接工具（pomodoro/raw-parse/open-ui，技能声明门控）+ 外部 HTTP 工具（配置驱动）
     register_bridge_tools(&mut reg, cfg.clone());
     register_external_tools(&mut reg, cfg.clone());
@@ -4404,6 +4407,244 @@ let cfg = self.cfg.clone();
 }
 }
 
+// ─────────────────────────── GitHub 星标知识资产（只读） ───────────────────────────
+
+/// `search_github_stars` 的模型可见契约（纯函数，便于无 AppHandle 单测）。
+fn githubstars_search_spec() -> ToolSpec {
+    let mut spec = ToolSpec::new(
+        "search_github_stars",
+        "检索用户 GitHub 星标知识库（star 的仓库卡片及其 AI 摘要/标签/分类）。当用户问「我 star 过哪些仓库/有没有相关开源项目/我的 GitHub 收藏/星标」时调用。只读；返回 JSON（items 含 id/full_name/html_url/摘要/分类/标签/语言/星数/状态），不返回 token 等凭据信息。",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string", "description": "检索关键词（匹配仓库名/摘要/分类/标签）" },
+                "category": { "type": "string", "description": "按 AI 分类过滤（如 计算机与AI/工具软件），可选" },
+                "language": { "type": "string", "description": "按编程语言过滤（如 Rust/Python），可选" },
+                "status": { "type": "string", "description": "按知识化状态过滤（pending/ready/failed），可选" },
+                "limit": { "type": "integer", "description": "最多返回条数（默认 5，最大 20）" }
+            },
+            "required": ["query"]
+        }),
+    );
+    spec.concurrency_safe = true;
+    spec.timeout_ms = Some(25_000);
+    spec
+}
+
+/// `get_github_star` 的模型可见契约（纯函数，便于无 AppHandle 单测）。
+fn githubstar_get_spec() -> ToolSpec {
+    let mut spec = ToolSpec::new(
+        "get_github_star",
+        "按 id 或 full_name（owner/name）获取某个 GitHub 星标仓库的完整详情（元数据、AI 摘要/分类/标签、知识化状态、README 留存信息）。在 search_github_stars 定位到具体仓库后需要深入了解时调用。只读；返回 JSON，不返回 token 等凭据信息。",
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "id": { "type": "string", "description": "星标 id（search_github_stars 返回）；含 / 时也接受 owner/name" },
+                "full_name": { "type": "string", "description": "仓库全名 owner/name（与 id 二选一）" }
+            },
+            "required": []
+        }),
+    );
+    spec.concurrency_safe = true;
+    spec.timeout_ms = Some(25_000);
+    spec
+}
+
+/// search_github_stars：检索用户 GitHub 星标知识库（star 的仓库卡片 + AI 摘要/标签/分类）。
+/// 只读（concurrency_safe=true，25s 超时）；输出不含 token/keyring 信息。
+pub struct SearchGithubStarsTool {
+    cfg: KbSearchConfig,
+    spec: ToolSpec,
+}
+
+impl SearchGithubStarsTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self {
+            cfg,
+            spec: githubstars_search_spec(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SearchGithubStarsTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let query = args
+            .get("query")
+            .and_then(|q| q.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let limit = args
+            .get("limit")
+            .and_then(|l| l.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(5)
+            .clamp(1, 20);
+        let category = args.get("category").and_then(|c| c.as_str()).map(|s| s.to_string());
+        let language = args.get("language").and_then(|c| c.as_str()).map(|s| s.to_string());
+        let status = args.get("status").and_then(|c| c.as_str()).map(|s| s.to_string());
+        ctx.sink.on_call(
+            ctx.call_id,
+            "search_github_stars",
+            &format!("query={} limit={}", query, limit),
+            &args,
+        );
+        if query.is_empty() {
+            let e = "检索关键词不能为空".to_string();
+            ctx.sink.on_result(ctx.call_id, "search_github_stars", false, &e, Some(&e));
+            return Err(ToolError::Failed(e));
+        }
+        let store = match crate::core::knowledge::githubstars::store_for_dir(&self.cfg.dir_path) {
+            Ok(s) => s,
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "search_github_stars", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        };
+        let hits = match crate::core::knowledge::githubstars::search::search_with_vectors(
+            &*store,
+            &self.cfg.dir_path,
+            &query,
+            category.as_deref(),
+            language.as_deref(),
+            status.as_deref(),
+            limit,
+            0,
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "search_github_stars", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        };
+        let count = hits.len();
+        let out = json!({ "count": count, "items": hits });
+        ctx.sink.on_result(
+            ctx.call_id,
+            "search_github_stars",
+            true,
+            &format!("{} 条", count),
+            Some(&out.to_string()),
+        );
+        Ok(out)
+    }
+}
+
+/// get_github_star：按 id 或 full_name 获取某个星标仓库的完整详情。
+/// 只读（concurrency_safe=true，25s 超时）；输出不含 token/keyring 信息。
+pub struct GetGithubStarTool {
+    cfg: KbSearchConfig,
+    spec: ToolSpec,
+}
+
+impl GetGithubStarTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self {
+            cfg,
+            spec: githubstar_get_spec(),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for GetGithubStarTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.spec
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let id = args
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let full_name = args
+            .get("full_name")
+            .and_then(|i| i.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        ctx.sink.on_call(
+            ctx.call_id,
+            "get_github_star",
+            &format!("id={} full_name={}", id, full_name),
+            &args,
+        );
+        if id.is_empty() && full_name.is_empty() {
+            let e = "需要 id 或 full_name 参数".to_string();
+            ctx.sink.on_result(ctx.call_id, "get_github_star", false, &e, Some(&e));
+            return Err(ToolError::Failed(e));
+        }
+        let store = match crate::core::knowledge::githubstars::store_for_dir(&self.cfg.dir_path) {
+            Ok(s) => s,
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "get_github_star", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        };
+        let lookup = {
+            let guard = match store.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    let e = e.to_string();
+                    ctx.sink.on_result(ctx.call_id, "get_github_star", false, &e, Some(&e));
+                    return Err(ToolError::Failed(e));
+                }
+            };
+            let by_id = if id.is_empty() { Ok(None) } else { guard.get(&id) };
+            match by_id {
+                Ok(Some(star)) => Ok(Some(star)),
+                Ok(None) => {
+                    // id 含 `/` 时按 owner/name 兜底；否则尝试 full_name 参数
+                    let key = if !full_name.is_empty() { &full_name } else { &id };
+                    guard.get_by_full_name(key)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match lookup {
+            Ok(Some(star)) => {
+                let out = match serde_json::to_value(&star) {
+                    Ok(v) => json!({ "found": true, "star": v }),
+                    Err(e) => {
+                        let e = format!("序列化星标详情失败: {}", e);
+                        ctx.sink.on_result(ctx.call_id, "get_github_star", false, &e, Some(&e));
+                        return Err(ToolError::Failed(e));
+                    }
+                };
+                ctx.sink.on_result(ctx.call_id, "get_github_star", true, "ok", Some(&out.to_string()));
+                Ok(out)
+            }
+            Ok(None) => {
+                let key = if !full_name.is_empty() { &full_name } else { &id };
+                let out = json!({ "found": false, "message": format!("未找到星标仓库: {}", key) });
+                ctx.sink.on_result(
+                    ctx.call_id,
+                    "get_github_star",
+                    true,
+                    "未找到",
+                    Some(&out.to_string()),
+                );
+                Ok(out)
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "get_github_star", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4517,6 +4758,58 @@ mod tests {
         let (single, multi, _) = parse_read_args(&json!({}));
         assert!(single.is_none());
         assert!(multi.is_empty());
+    }
+
+    /// `search_github_stars` / `get_github_star` 的**模型可见契约**与注册面同步：
+    /// 只读、25s 超时、参数白名单（过滤参数不外溢）、四张清单同登。
+    #[test]
+    fn githubstars_tools_spec_and_registration() {
+        let s = githubstars_search_spec();
+        assert_eq!(s.name, "search_github_stars");
+        assert!(s.concurrency_safe, "只读工具应允许并行");
+        assert_eq!(s.timeout_ms, Some(25_000), "对齐 git_* 工具 25s 超时");
+        assert_eq!(s.parameters["required"], json!(["query"]), "query 必填");
+        assert_eq!(s.parameters["additionalProperties"], json!(false), "参数白名单外拒绝");
+        // 过滤参数白名单：仅 query/category/language/status/limit
+        let props: std::collections::HashSet<&str> = s.parameters["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        let expected: std::collections::HashSet<&str> =
+            ["query", "category", "language", "status", "limit"].into_iter().collect();
+        assert_eq!(props, expected, "过滤参数白名单");
+
+        let g = githubstar_get_spec();
+        assert_eq!(g.name, "get_github_star");
+        assert!(g.concurrency_safe);
+        assert_eq!(g.timeout_ms, Some(25_000));
+        assert_eq!(g.parameters["additionalProperties"], json!(false));
+        let gprops: std::collections::HashSet<&str> = g.parameters["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        let gexpected: std::collections::HashSet<&str> = ["id", "full_name"].into_iter().collect();
+        assert_eq!(gprops, gexpected, "取详情仅 id/full_name 二选一");
+
+        // 注册面同步（漏一处 = 模型看不到 / 技能无法声明 / 子代理拿到 UnknownTool）
+        for t in ["search_github_stars", "get_github_star"] {
+            assert!(
+                crate::core::agent::SKILL_GATED_VISIBLE_TOOLS.contains(&t),
+                "{t} 必须在 SKILL_GATED_VISIBLE_TOOLS（技能披露可见）"
+            );
+            assert!(
+                crate::core::skill::ALLOWED_TOOLS.contains(&t),
+                "{t} 必须在 ALLOWED_TOOLS（技能表单可声明）"
+            );
+            assert!(
+                crate::core::subagent::read_only_tool_set().contains(t),
+                "{t} 必须在子代理只读工具集"
+            );
+        }
     }
 
     #[test]

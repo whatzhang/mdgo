@@ -37,6 +37,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "md_outline", "read_section", "replace_section", "insert_after_heading", "read_relevant", "apply_patch",
     "activate_skill", "deactivate_skill", "pomodoro", "raw-parse", "schedule", "open-ui",
     "search_bookmarks", "get_bookmark",
+    "search_github_stars", "get_github_star",
     "deep_research", "read_subagent_result", "spawn_subagent", "parallel_research", "self_review",
     "remember", "forget", "search_memory", "todo_write", "ask_user_question",
 ];
@@ -75,6 +76,8 @@ fn tool_label(key: &str) -> String {
         "open-ui" => "打开文件/页面".into(),
         "search_bookmarks" => "搜索书签收藏".into(),
         "get_bookmark" => "获取书签详情".into(),
+        "search_github_stars" => "搜索 GitHub 星标".into(),
+        "get_github_star" => "获取 GitHub 星标详情".into(),
         "deep_research" => "深度调研".into(),
         "read_subagent_result" => "读取子代理结果".into(),
         "spawn_subagent" => "派生子代理".into(),

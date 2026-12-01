@@ -7,3 +7,4 @@
 //! Agent 只负责理解和查询（search/get），导入与管理由 UI 完成。
 
 pub mod bookmark;
+pub mod githubstars;

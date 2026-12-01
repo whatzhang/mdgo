@@ -106,6 +106,7 @@
     <link rel="stylesheet" href="./css_js/modules/global-search.css" />
     <link rel="stylesheet" href="./css_js/modules/vpn.css" />
     <link rel="stylesheet" href="./css_js/modules/sync.css" />
+    <link rel="stylesheet" href="./css_js/modules/githubstars.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
 </head>
@@ -1075,6 +1076,8 @@
             <div id="vpn-container" class="vpn-view" style="display: none; width: 100%; height: 100%;"></div>
             <!-- 云同步：原生视图容器，由 css_js/modules/sync.js 挂载 -->
             <div id="sync-container" class="sync-view" style="display: none; width: 100%; height: 100%;"></div>
+            <!-- GitHub 星标：原生视图容器，由 css_js/modules/githubstars.js 挂载（内层 #githubstars-page 为模块根） -->
+            <div id="githubstars-container" style="display: none; width: 100%; height: 100%;"></div>
             <!-- Mermaid 图表编辑器 -->
             <div id="mermaid-app-container" class="mermaid-app-container" style="display: none;">
                 <div class="mermaid-app">
@@ -2805,6 +2808,19 @@
                                     </div>
                                     <div class="kb-dist-body" id="kb-mcp-body"></div>
                                 </div>
+
+                                <!-- GitHub Stars：环形进度（已入库率）+ 状态构成数字 -->
+                                <div class="chart-card">
+                                    <div class="chart-title kb-card-title">
+                                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                            stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                                        </svg>GitHub Stars
+                                        <span class="kb-chart-total" id="kb-ghs-total"></span>
+                                    </div>
+                                    <div class="kb-dist-body" id="kb-ghs-body"></div>
+                                </div>
                             </div>
 
                             <div class="activity-section">
@@ -3357,6 +3373,7 @@
             { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'D' },
             { key: 'VPN', value: 'toggleFile("vpn")', display: true, type: 'D' },
             { key: '云同步', value: 'toggleFile("sync")', display: true, type: 'D' },
+            { key: 'GitHub Star', value: 'toggleFile("githubStars")', display: true, type: 'D', tauriDisplay: true },
         ]
         // 高亮字体颜色（深色系，确保可读性）
         const HIGHLIGHT_FONT_COLORS = [
@@ -3976,6 +3993,8 @@
         const vpnContainer = document.getElementById('vpn-container');
         // 云同步视图容器（原生模块，css_js/modules/sync.js 通过 window.syncApp.mount 挂载）
         const syncContainer = document.getElementById('sync-container');
+        // GitHub 星标视图容器（原生模块，css_js/modules/githubstars.js 通过 window.githubStarsApp.mount 挂载）
+        const githubstarsContainer = document.getElementById('githubstars-container');
         const mermaidAppContainer = document.getElementById('mermaid-app-container');
         const timelineAppContainer = document.getElementById('timeline-app-container');
         const selectionToolbar = document.getElementById('markdown-selection-toolbar');
@@ -4010,7 +4029,7 @@
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
             mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer,
-            syncContainer
+            syncContainer, githubstarsContainer
         ];
 
         const AUX_CONTROLS = [
@@ -4190,6 +4209,8 @@
                 await openVpnPage(); openHistory.addItem('vpn');
             } else if (type === 'sync') {
                 await openSyncPage(); openHistory.addItem('sync');
+            } else if (type === 'githubStars') {
+                await openGithubStarsPage(); openHistory.addItem('githubStars');
             } else if (type === 'fileGraph') {
                 await openFileGraph(); openHistory.addItem('fileGraph');
             } else if (type === 'noteGraph') {
@@ -5556,6 +5577,7 @@
                 Promise.resolve(cleanupCommonIframe()),
                 skipVpn ? Promise.resolve() : Promise.resolve(destroyVpnPage()),
                 skipSync ? Promise.resolve() : Promise.resolve(destroySyncPage()),
+                Promise.resolve(destroyGithubStarsPage()),
                 Promise.resolve(destroyRegesTest()),
                 Promise.resolve(destroyJSONPage()),
                 Promise.resolve(closeSystemMonitor()),
@@ -19466,6 +19488,49 @@ kanban-plugin: basic
                 window.syncApp.destroy();
             }
             if (syncContainer) syncContainer.innerHTML = '';
+        }
+
+        /** 打开 GitHub 星标仓库视图（原生模块视图，非 iframe）。 */
+        async function openGithubStarsPage() {
+            await switchToView(githubstarsContainer, 'flex');
+            if (window.githubStarsApp && typeof window.githubStarsApp.mount === 'function') {
+                // 页面模块独占内层容器：模块 render() 整体重建 innerHTML，
+                // 小助手停靠栏必须挂在内层容器之外（兄弟节点），否则重渲染会连带销毁 doc-qa DOM
+                let page = document.getElementById('githubstars-page');
+                if (!page || !githubstarsContainer.contains(page)) {
+                    page = document.createElement('div');
+                    page.id = 'githubstars-page';
+                    githubstarsContainer.appendChild(page);
+                }
+                page.style.flex = '1 1 0';
+                page.style.minWidth = '0';
+                await window.githubStarsApp.mount(page, { rootPath: currentRootPath || '' });
+            } else {
+                showNotification('GitHub Star 模块未加载，请刷新后重试', 'error');
+            }
+        }
+
+        // 说明：GitHub 星标页不再提供页内 Agent 对话（已移除「Agent 小助手」与
+        // 「问答历史」入口）。Agent 侧统一走主 Agent：GitHub 星标知识通过
+        // search_github_stars / get_github_star 两个 function tool 被检索，
+        // 本页只负责同步、整理与知识化。
+
+        /** 销毁 GitHub 星标视图：解绑事件并清空容器。 */
+        function destroyGithubStarsPage() {
+            // 小助手停靠栏若被挂到星标页内：先关闭再归位到 TOC 后，
+            // 避免随容器 innerHTML 清空而连带销毁 doc-qa DOM（三处硬假设改造的一部分）
+            const ov = document.getElementById('doc-qa-overlay');
+            if (ov && githubstarsContainer && githubstarsContainer.contains(ov)) {
+                if (typeof docQaCloseIfDockedOpen === 'function') docQaCloseIfDockedOpen();
+                const toc = document.getElementById('toc-container');
+                if (toc && toc.parentNode) toc.insertAdjacentElement('afterend', ov);
+                else document.body.appendChild(ov);
+            }
+            if (window.githubStarsApp) {
+                const unmount = window.githubStarsApp.unmount || window.githubStarsApp.destroy;
+                if (typeof unmount === 'function') unmount.call(window.githubStarsApp);
+            }
+            if (githubstarsContainer) githubstarsContainer.innerHTML = '';
         }
 
         function initOpenRestyEditor(content, filePath) {
@@ -37443,7 +37508,7 @@ kanban-plugin: basic
                 return;
             }
             try {
-                const [kbStatus, chatStats, aiStats, scanData, embInfo, skillMetrics, bmStats, skill, mcp] = await Promise.all([
+                const [kbStatus, chatStats, aiStats, scanData, embInfo, skillMetrics, bmStats, skill, mcp, ghsStats] = await Promise.all([
                     window.__TAURI__.core.invoke('kb_status', { dirPath: path }),
                     window.__TAURI__.core.invoke('kb_chat_stats', { dirPath: path }).catch(() => null),
                     window.__TAURI__.core.invoke('ai_history_stats', { dirPath: path }).catch(() => null),
@@ -37453,6 +37518,7 @@ kanban-plugin: basic
                     window.__mdgoBookmark.bookmarkStat(path).catch(() => null),
                     window.__TAURI__.core.invoke('kb_skill', { dirPath: path }).catch(() => null),
                     window.__TAURI__.core.invoke('kb_mcp', { dirPath: path }).catch(() => null),
+                    window.__TAURI__.core.invoke('githubstars_stat', { dirPath: path }).catch(() => null),
                 ]);
                 if (kbStatus && kbStatus.vector_count > 0) {
                     statusDot.className = 'kb-status-dot ready';
@@ -37493,7 +37559,7 @@ kanban-plugin: basic
                     document.getElementById('kb-stat-unindexed').textContent = unindexed;
 
                     // 书签 / skill / MCP：混合图形（环形进度 + 分段条 + 状态条），见 renderDistributionCards
-                    renderDistributionCards(bmStats, skill, mcp);
+                    renderDistributionCards(bmStats, skill, mcp, ghsStats);
 
                     renderTypeDistribution(scanData?.type_distribution);
                     renderHealthDetails(kbStatus, scanData);
@@ -37534,10 +37600,49 @@ kanban-plugin: basic
          * 三者都用 DOM/CSS（不建 ECharts 实例）：小尺寸下更清晰，也不受"隐藏容器
          * 初始化尺寸为 0"的影响；颜色用语义色（绿=正常、橙=待处理、红=失败、灰=断开）。
          */
-        function renderDistributionCards(bmStats, skill, mcp) {
+        function renderDistributionCards(bmStats, skill, mcp, ghsStats) {
             renderBookmarkRing(bmStats);
             renderSkillScopeBars(skill);
             renderMcpStatusBar(mcp);
+            renderGithubStarsRing(ghsStats);
+        }
+
+        /** GitHub Stars：环形进度（已入库率）+ 状态构成数字（镜像书签卡） */
+        function renderGithubStarsRing(ghs) {
+            const body = document.getElementById('kb-ghs-body');
+            if (!body) return;
+            const total = Number(ghs?.total || 0);
+            const ready = Number(ghs?.ready || 0);
+            const pending = Number(ghs?.pending || 0);
+            const failed = Number(ghs?.failed || 0);
+            const archived = Number(ghs?.archived || 0);
+
+            const totalEl = document.getElementById('kb-ghs-total');
+            if (totalEl) totalEl.textContent = total ? `共 ${total} 个` : '';
+
+            if (!total) {
+                body.innerHTML = '<div class="kb-dist-empty">暂无星标仓库</div>';
+                return;
+            }
+
+            const pct = Math.max(0, Math.min(100, Math.round((ready / total) * 100)));
+            const facts = [
+                ['#16a34a', '已入库', ready],
+                ['#ea580c', '待整理', pending],
+                ['#dc2626', '富化失败', failed],
+                ['#94a3b8', '已归档', archived],
+            ].map(([color, label, n]) =>
+                `<div><i class="kb-dot" style="background:${color}"></i>${label}<b>${n}</b></div>`
+            ).join('');
+
+            body.innerHTML = `
+                <div class="kb-dist">
+                    <div class="kb-ring" title="已入库 ${ready} / 共 ${total}（${pct}%）"
+                        style="background: conic-gradient(#16a34a 0% ${pct}%, #e8ecf1 ${pct}% 100%);">
+                        <div class="kb-ring-hole"><b>${pct}%</b><em>已入库</em></div>
+                    </div>
+                    <div class="kb-dist-facts">${facts}</div>
+                </div>`;
         }
 
         /** 书签：环形进度（已解析率）+ 状态构成数字 */
@@ -39853,5 +39958,7 @@ kanban-plugin: basic
     <script src="./css_js/modules/vpn.js"></script>
     <!-- 云同步原生视图（挂载到 #sync-container） -->
     <script src="./css_js/modules/sync.js"></script>
+    <!-- GitHub 星标原生视图（挂载到 #githubstars-container） -->
+    <script src="./css_js/modules/githubstars.js"></script>
 </body>
 

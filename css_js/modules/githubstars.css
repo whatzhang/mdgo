@@ -1,0 +1,794 @@
+/* ============================================================
+ * GitHub 星标知识库 · 页面样式（UI 重做版）
+ *
+ * 目标：清爽、层级分明的「浏览 → 整理 → 同步设置」动线。
+ * 约定：
+ *  - 全部样式收在 .gs-view 作用域内，不覆盖主程序全局 token；
+ *  - 颜色统一走 var(--color-*, fallback)，兼容主程序主题；
+ *  - 命名空间 gs- 前缀，仅本模块使用。
+ * ============================================================ */
+
+.gs-view {
+    display: flex;
+    flex-direction: column;
+    font-family: var(--font-family, system-ui, -apple-system, "Segoe UI", sans-serif);
+    font-size: 13px;
+    color: var(--color-text, #1d1d1f);
+    background: var(--color-bg, #fff);
+    height: 100%;
+    /* 主页面自身不滚动：纵向滚动交给卡片列表（见 .gs-cards） */
+    overflow: hidden;
+    box-sizing: border-box;
+}
+.gs-view *,
+.gs-view *::before,
+.gs-view *::after { box-sizing: border-box; }
+
+.gs-page {
+    /* 平铺：不设最大宽度，整页 10px 内边距（避免窗口放大后两侧大留白） */
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 10px;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+}
+
+/* 布局约束：页面不滚动，内容区高度固定；卡片列表内部滚动 */
+.gs-hero, .gs-page-tabs { flex: none; }
+.gs-tab-body {
+    flex: 1 1 auto; min-height: 0;
+    display: flex; flex-direction: column;
+    overflow: hidden;
+}
+.gs-repos {
+    flex: 1 1 auto; min-height: 0;
+    display: flex; flex-direction: column;
+}
+.gs-repos > .gs-toolbar,
+.gs-repos > .gs-quick-row,
+.gs-repos > .gs-cat-row,
+.gs-repos > .gs-active-bar,
+.gs-repos > .gs-list-meta,
+.gs-repos > .gs-pager { flex: none; }
+.gs-cards {
+    flex: 1 1 auto; min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+#gs-settings-body {
+    flex: 1 1 auto; min-height: 0;
+    overflow-y: auto;
+}
+
+/* ---------- Hero ---------- */
+.gs-hero {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-lg, 8px);
+    background: linear-gradient(135deg, rgba(22, 91, 250, 0.06), rgba(22, 91, 250, 0.01) 60%, transparent);
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+}
+.gs-hero-main { min-width: 280px; flex: 1 1 420px; }
+.gs-hero-title { font-size: 18px; font-weight: 700; letter-spacing: .2px; }
+.gs-hero-sub { margin-top: 4px; color: var(--color-text-secondary, #8b949e); font-size: 12px; }
+.gs-hero-flow {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    margin-top: 12px; font-size: 12px; color: var(--color-text-secondary, #8b949e);
+}
+.gs-hero-flow span {
+    padding: 3px 10px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: 999px;
+    background: var(--color-bg, #fff);
+    white-space: nowrap;
+}
+.gs-hero-flow i { font-style: normal; opacity: .55; }
+.gs-hero-stats { display: flex; gap: 10px; flex-wrap: wrap; align-items: stretch; }
+.gs-stat {
+    min-width: 96px;
+    padding: 10px 14px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg, #fff);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+}
+.gs-stat-v { font-size: 20px; font-weight: 700; line-height: 1.15; }
+.gs-stat-l { margin-top: 2px; font-size: 12px; color: var(--color-text, #1d1d1f); }
+.gs-stat-h { margin-top: 2px; font-size: 11px; color: var(--color-text-tertiary, #8c959f); }
+
+/* ---------- Tabs ---------- */
+.gs-page-tabs {
+    display: flex; align-items: center; gap: 14px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+    margin-bottom: 14px;
+}
+.gs-page-tab {
+    position: relative;
+    height: 40px; padding: 0 4px;
+    border: 0; background: transparent;
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 13px; font-weight: 600; cursor: pointer;
+    font-family: inherit;
+}
+.gs-page-tab:hover { color: var(--color-text, #1d1d1f); }
+.gs-page-tab.active { color: var(--color-primary, #165bfa); }
+.gs-page-tab.active::after {
+    content: ''; position: absolute; left: 0; right: 0; bottom: -1px;
+    height: 2px; background: var(--color-primary, #165bfa); border-radius: 2px;
+}
+
+/* ---------- 通用小工具（设置页按钮仍用主程序 .btn，此处仅工具条自定义控件） ---------- */
+.gs-view .gs-w-full { width: 100%; }
+.gs-view .gs-muted { color: var(--color-text-secondary, #8b949e); }
+
+/* 工具条控件：统一 30px 高（筛选 / 排序下拉 / 升降序 / 视图 / 刷新） */
+.gs-view .gs-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 30px; padding: 0 12px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg, #fff);
+    color: var(--color-text, #1d1d1f);
+    font-size: 12px; font-family: inherit; cursor: pointer;
+    white-space: nowrap;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.gs-view .gs-btn:hover {
+    background: var(--color-hover-subtle, #eef1f5);
+    border-color: rgba(22, 91, 250, .35);
+    color: var(--color-primary, #165bfa);
+}
+.gs-view .gs-btn:disabled { opacity: .55; cursor: not-allowed; }
+.gs-view .gs-btn-icon { width: 30px; padding: 0; }
+
+.gs-view .gs-select {
+    height: 30px; padding: 0 26px 0 10px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg, #fff) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%238b949e'/></svg>") no-repeat right 9px center;
+    appearance: none; -webkit-appearance: none;
+    font-size: 12px; font-family: inherit;
+    color: var(--color-text, #1d1d1f); cursor: pointer;
+}
+.gs-view .gs-select:focus { outline: none; border-color: var(--color-primary, #165bfa); }
+
+.gs-view .gs-seg {
+    display: inline-flex; align-items: stretch;
+    height: 30px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 6px);
+    overflow: hidden;
+    background: var(--color-bg, #fff);
+}
+.gs-view .gs-seg button {
+    width: 30px; height: 100%;
+    border: 0; background: transparent;
+    color: var(--color-text-secondary, #8b949e);
+    cursor: pointer; font-size: 13px;
+}
+.gs-view .gs-seg button:hover { background: var(--color-hover-subtle, #eef1f5); }
+.gs-view .gs-seg button.on { background: rgba(22, 91, 250, .10); color: var(--color-primary, #165bfa); }
+/* ---------- 提示条 ---------- */
+.gs-notice {
+    margin: 0 0 12px;
+    padding: 9px 12px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg-panel, #f8f9fa);
+    font-size: 12px;
+}
+.gs-notice-error {
+    border-color: rgba(207, 34, 46, .35);
+    background: var(--color-danger-light, #ffebe9);
+    color: var(--color-danger, #cf222e);
+}
+
+/* ---------- 工具条 ---------- */
+.gs-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 搜索框：自定义外观，高度与右侧按钮一致（30px） */
+.gs-search {
+    position: relative; display: flex; align-items: center;
+    flex: 1 1 380px; min-width: 240px;
+    height: 30px;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg, #fff);
+    transition: border-color .15s, box-shadow .15s;
+}
+.gs-search:focus-within {
+    border-color: var(--color-primary, #165bfa);
+    box-shadow: 0 0 0 2px rgba(22, 91, 250, .10);
+}
+.gs-search-icon { padding: 0 6px 0 10px; font-size: 12px; opacity: .6; line-height: 1; }
+.gs-search input {
+    flex: 1; height: 100%; min-width: 0;
+    border: 0; outline: none; background: transparent;
+    font-size: 12px; font-family: inherit; color: var(--color-text, #1d1d1f);
+}
+.gs-search-clear {
+    display: none; align-items: center; justify-content: center;
+    width: 20px; height: 20px; margin-right: 5px; flex: none;
+    border: 0; border-radius: 50%;
+    background: transparent; color: var(--color-text-secondary, #8b949e);
+    font-size: 11px; cursor: pointer;
+}
+.gs-search-clear:hover { background: var(--color-hover-subtle, #eef1f5); color: var(--color-text, #1d1d1f); }
+.gs-toolbar-right { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.gs-filter-count {
+    display: none;
+    min-width: 16px; height: 16px; padding: 0 4px; margin-left: 4px;
+    border-radius: 999px;
+    background: var(--color-primary, #165bfa); color: #fff;
+    font-size: 10px; line-height: 16px; text-align: center;
+}
+.gs-filter-count:not(:empty) { display: inline-block; }
+/* ---------- 范围 / 分类 / 已选筛选（胶囊 chip，视觉还原） ---------- */
+.gs-quick-row, .gs-cat-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    margin-top: 12px;
+}
+.gs-quick-label {
+    font-size: 12px; color: var(--color-text-tertiary, #8c959f);
+    margin-right: 2px; white-space: nowrap;
+}
+.gs-quick {
+    height: 26px; padding: 0 11px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: 999px;
+    background: var(--color-bg, #fff);
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 12px; font-family: inherit; cursor: pointer;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.gs-quick:hover { background: var(--color-hover-subtle, #eef1f5); color: var(--color-text, #1d1d1f); }
+.gs-quick.on {
+    border-color: rgba(22, 91, 250, .45);
+    background: rgba(22, 91, 250, .08);
+    color: var(--color-primary, #165bfa);
+    font-weight: 600;
+}
+.gs-cat-chip {
+    height: 26px; padding: 0 10px;
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: 999px;
+    background: var(--color-bg, #fff);
+    color: var(--color-text, #1d1d1f);
+    font-size: 11px; font-family: inherit; cursor: pointer;
+    max-width: 220px;
+    transition: background .15s, border-color .15s, color .15s;
+}
+.gs-cat-chip:hover { background: var(--color-hover-subtle, #eef1f5); }
+.gs-cat-chip.on {
+    border-color: rgba(22, 91, 250, .45);
+    background: rgba(22, 91, 250, .08);
+    color: var(--color-primary, #165bfa);
+    font-weight: 600;
+}
+.gs-cat-n {
+    min-width: 18px; padding: 0 5px;
+    border-radius: 999px;
+    background: var(--color-bg-panel, #f8f9fa);
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 10px; line-height: 16px; text-align: center;
+}
+.gs-cat-empty { font-size: 12px; color: var(--color-text-tertiary, #8c959f); }
+
+/* ---------- 已选筛选条 ---------- */
+.gs-active-bar { display: none; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.gs-active-bar.show { display: flex; }
+.gs-active-label { font-size: 11px; color: var(--color-text-tertiary, #8c959f); }
+.gs-x-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 24px; padding: 0 9px;
+    border: 1px solid rgba(22, 91, 250, .3);
+    border-radius: 999px;
+    background: rgba(22, 91, 250, .07);
+    color: var(--color-primary, #165bfa);
+    font-size: 11px; font-family: inherit; cursor: pointer;
+}
+.gs-x-chip b { font-weight: 400; opacity: .7; }
+.gs-x-chip:hover b { opacity: 1; }
+.gs-x-clear {
+    border: 0; background: transparent;
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 11px; text-decoration: underline; cursor: pointer;
+}
+/* ---------- 列表元信息 / 分页 ---------- */
+.gs-list-meta {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin: 14px 0 10px;
+    color: var(--color-text-secondary, #8b949e); font-size: 12px;
+}
+.gs-list-meta b { color: var(--color-text, #1d1d1f); }
+.gs-sep-dot { opacity: .5; }
+.gs-meta-loading { color: var(--color-primary, #165bfa); }
+
+.gs-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 16px 0 6px; }
+.gs-pager-info { font-size: 12px; color: var(--color-text-secondary, #8b949e); }
+.gs-pager-info b { color: var(--color-text, #1d1d1f); margin: 0 2px; }
+
+/* ---------- 卡片 ---------- */
+.gs-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+    align-items: start;   /* 卡片高度随内容，避免被同排最高卡片拉出大片空白中部 */
+    gap: 12px;
+}
+.gs-cards-list { grid-template-columns: 1fr; gap: 8px; }
+.gs-card {
+    position: relative;
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 12px 13px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-lg, 8px);
+    background: var(--color-bg, #fff);
+    cursor: pointer;
+    transition: border-color .15s, box-shadow .15s, transform .12s;
+    outline: none;
+}
+.gs-card:hover { border-color: rgba(22, 91, 250, .35); box-shadow: 0 4px 14px rgba(22, 91, 250, .08); }
+.gs-card:focus-visible { border-color: var(--color-primary, #165bfa); box-shadow: 0 0 0 3px rgba(22, 91, 250, .15); }
+.gs-cards-list .gs-card {
+    /* 列表视图：三列网格（身份 / 摘要+标签 / 元信息+操作） */
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr) auto;
+    grid-template-areas:
+        "head desc meta"
+        "head tags foot";
+    column-gap: 16px;
+    row-gap: 6px;
+    align-items: center;
+    padding: 10px 14px;
+}
+.gs-cards-list .gs-card-head {
+    grid-area: head; min-width: 0;
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr);
+    column-gap: 10px;
+    align-items: center;
+}
+.gs-cards-list .gs-card-head .gs-avatar { grid-row: 1 / span 2; }
+.gs-cards-list .gs-card-head .gs-card-id { grid-column: 2; }
+.gs-cards-list .gs-card-head .gs-card-cat {
+    grid-column: 2;
+    justify-self: start;
+    max-width: 100%;
+    margin-top: 2px;
+}
+.gs-cards-list .gs-card-desc {
+    grid-area: desc;
+    height: auto;
+    -webkit-line-clamp: 2;
+    margin: 0;
+    align-self: end;
+}
+.gs-cards-list .gs-card-tags { grid-area: tags; align-self: start; }
+.gs-cards-list .gs-card-meta { grid-area: meta; justify-content: flex-end; }
+.gs-cards-list .gs-card-foot {
+    grid-area: foot;
+    justify-content: flex-end;
+    padding-top: 0;
+    border-top: 0;
+}
+.gs-cards-list .gs-card-foot .gs-card-link:first-of-type { margin-left: 8px; }
+
+.gs-card-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.gs-avatar {
+    flex: none;
+    width: 34px; height: 34px;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 9px;
+    background: var(--color-bg-panel, #f8f9fa);
+    color: #fff; font-weight: 700; font-size: 14px;
+    overflow: hidden;
+}
+.gs-card-id { min-width: 0; flex: 1; }
+.gs-card-name {
+    font-size: 13px; font-weight: 700;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gs-card-owner { font-size: 11px; color: var(--color-text-secondary, #8b949e); }
+.gs-card-cat {
+    flex: none; max-width: 40%;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--color-bg-panel, #f8f9fa);
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gs-card-desc {
+    /* 中部：固定 4 行高度（短摘要也占满四行，保证卡片节奏一致） */
+    flex: none;
+    height: calc(1.55em * 4);
+    margin: 0; font-size: 12px; line-height: 1.55;
+    color: var(--color-text, #1d1d1f);
+    display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.gs-cards-list .gs-card-desc { height: auto; -webkit-line-clamp: 2; }
+.gs-card-desc.gs-muted { color: var(--color-text-tertiary, #8c959f); }
+/* 后三行（标签 / 元信息 / 底部操作）贴卡片底部；描述区高度自适应 */
+.gs-card-bottom {
+    flex: none;
+    display: flex; flex-direction: column; gap: 8px;
+}
+.gs-cards-list .gs-card-bottom { display: contents; }
+.gs-card-tags { display: flex; gap: 5px; flex-wrap: wrap; }
+.gs-tag {
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 1px 7px; border-radius: 4px;
+    background: rgba(22, 91, 250, .07);
+    color: var(--color-primary, #165bfa);
+    font-size: 11px; line-height: 17px;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gs-tag-sm { padding: 0 6px; font-size: 11px; }
+.gs-tag-more {
+    display: inline-flex; align-items: center;
+    padding: 0 2px;
+    color: var(--color-text-tertiary, #8c959f);
+    font-size: 12px; line-height: 17px;
+    cursor: default;
+}
+.gs-card-meta {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 11px; line-height: 1; color: var(--color-text-secondary, #8b949e);
+}
+/* 每段「图标 + 文字」用 inline-flex 居中，避免圆点与文字基线错位 */
+.gs-card-meta > span { display: inline-flex; align-items: center; gap: 4px; line-height: 1; }
+.gs-card-meta .gs-lang-dot {
+    display: block; width: 7px; height: 7px; border-radius: 50%;
+}
+.gs-card-pushed { margin-left: auto; }
+.gs-card-foot {
+    display: flex; align-items: center; gap: 2px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--color-border-light, #eee);
+}
+.gs-badge {
+    padding: 1px 7px; border-radius: 999px;
+    font-size: 10px; line-height: 17px; white-space: nowrap;
+}
+.gs-badge-pending { background: #fff4d6; color: #8a5b00; }
+.gs-badge-failed { background: var(--color-danger-light, #ffebe9); color: var(--color-danger, #cf222e); }
+.gs-badge-ok { background: #ddf5e3; color: #1a7f37; }
+.gs-badge-l3 { background: rgba(110, 64, 201, .10); color: #6e40c9; }
+.gs-card-link {
+    display: inline-flex; align-items: center; justify-content: center;
+    height: 22px; padding: 0 4px;
+    border-radius: 4px;
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 11px; line-height: 1;
+    cursor: pointer;
+}
+.gs-card-link:hover { background: rgba(22, 91, 250, .08); }
+
+/* ---------- 空态 / 加载 / 错误 ---------- */
+.gs-state-box {
+    grid-column: 1 / -1;
+    padding: 48px 20px;
+    border: 1px dashed var(--color-border, #d0d7de);
+    border-radius: var(--radius-lg, 8px);
+    text-align: center;
+    color: var(--color-text-secondary, #8b949e);
+    font-size: 13px; line-height: 1.8;
+    background: var(--color-bg-secondary, #fafafa);
+}
+.gs-state-box.gs-error { border-color: rgba(207, 34, 46, .35); color: var(--color-danger, #cf222e); background: var(--color-danger-light, #ffebe9); }
+.gs-state-actions { margin-top: 14px; display: flex; gap: 8px; justify-content: center; }
+.gs-empty-hint { font-size: 12px; color: var(--color-text-tertiary, #8c959f); }
+
+/* ---------- 筛选面板 ---------- */
+.gs-filter-panel {
+    position: fixed; z-index: 2000;
+    display: none;
+    width: 340px; max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 100px);
+    flex-direction: column;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-lg, 8px);
+    background: var(--color-bg, #fff);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, .16);
+    overflow: hidden;
+    font-family: var(--font-family, system-ui, sans-serif);
+    font-size: 12px;
+}
+.gs-filter-panel.show { display: flex; }
+.gs-fp-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+    font-weight: 700; font-size: 12px;
+}
+.gs-fp-close { flex: none; }
+.gs-fp-body { padding: 6px 14px 10px; overflow-y: auto; }
+.gs-fp-body .setting-text { width: 100%; }
+.gs-fp-section { padding: 8px 0; border-bottom: 1px dashed var(--color-border-light, #eee); }
+.gs-fp-section:last-child { border-bottom: 0; }
+.gs-fp-title { font-size: 11px; font-weight: 700; color: var(--color-text-secondary, #8b949e); margin-bottom: 6px; }
+.gs-fp-opts { display: flex; flex-wrap: wrap; gap: 4px 12px; max-height: 132px; overflow-y: auto; }
+.gs-fp-opts.gs-fp-radios { flex-direction: row; gap: 4px 14px; }
+.gs-view .gs-check {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; color: var(--color-text, #1d1d1f);
+    cursor: pointer; user-select: none;
+}
+.gs-view .gs-check input { accent-color: var(--color-primary, #165bfa); }
+.gs-fp-foot {
+    display: flex; justify-content: flex-end; gap: 8px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--color-border-light, #eee);
+    background: var(--color-bg-panel, #f8f9fa);
+}
+.gs-fp-radios label { white-space: nowrap; }
+
+/* ---------- 抽屉 ---------- */
+.gs-overlay {
+    position: fixed; inset: 0; z-index: 3000;
+    display: none;
+    background: rgba(0, 0, 0, .28);
+}
+.gs-overlay.gs-show { display: block; }
+.gs-drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 3010;
+    width: 460px; max-width: 92vw;
+    display: flex; flex-direction: column;
+    background: var(--color-bg, #fff);
+    border-left: 1px solid var(--color-border, #d0d7de);
+    transform: translateX(100%);
+    transition: transform .22s ease;
+    font-family: var(--font-family, system-ui, sans-serif);
+    font-size: 13px;
+}
+.gs-drawer.gs-open { transform: translateX(0); }
+.gs-drawer-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 16px 18px 12px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+}
+.gs-drawer-id { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+.gs-drawer-name-box { min-width: 0; flex: 1; }
+.gs-drawer-name-box h2 {
+    margin: 0; font-size: 16px; font-weight: 700;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gs-drawer-owner { font-size: 12px; color: var(--color-text-secondary, #8b949e); margin-top: 2px; }
+.gs-drawer-close { flex: none; }
+.gs-drawer-body { flex: 1; overflow-y: auto; padding: 2px 18px 28px; }
+.gs-d-section { padding: 10px 0; border-bottom: 1px dashed var(--color-border-light, #eee); }
+.gs-d-section:last-child { border-bottom: 0; }
+.gs-d-title {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 12px; font-weight: 700; margin-bottom: 8px;
+}
+.gs-d-hint { font-size: 11px; font-weight: 400; color: var(--color-text-tertiary, #8c959f); }
+.gs-d-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* 分类：标签与下拉同一行 */
+.gs-d-field { display: flex; align-items: center; gap: 10px; }
+.gs-d-field-k { flex: none; font-size: 12px; font-weight: 700; }
+.gs-d-field .setting-text { flex: 1; min-width: 0; }
+
+/* L1/L2/L3 阶梯 */
+.gs-ladder { display: flex; flex-direction: column; gap: 6px; }
+.gs-ladder-step {
+    display: flex; align-items: center; gap: 10px;
+    padding: 6px 6px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg-secondary, #fafafa);
+    opacity: .72;
+}
+.gs-ladder-step.on {
+    opacity: 1;
+    border-color: rgba(26, 127, 55, .28);
+    background: rgba(26, 127, 55, .06);
+}
+.gs-ladder-code {
+    flex: none;
+    width: 30px; height: 22px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 5px;
+    background: var(--color-bg, #fff);
+    border: 1px solid var(--color-border, #d0d7de);
+    font-size: 11px; font-weight: 700;
+}
+.gs-ladder-step.on .gs-ladder-code { border-color: rgba(26, 127, 55, .35); color: #1a7f37; }
+.gs-ladder-label { flex: 1; font-size: 12px; }
+.gs-ladder-state { font-size: 11px; color: var(--color-text-tertiary, #8c959f); }
+.gs-ladder-step.on .gs-ladder-state { color: #1a7f37; font-weight: 600; }
+
+.gs-confirm {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid rgba(110, 64, 201, .3);
+    border-radius: var(--radius-md, 6px);
+    background: rgba(110, 64, 201, .06);
+}
+.gs-confirm-text { font-size: 12px; line-height: 1.6; }
+.gs-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.gs-drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.gs-drawer-hint { margin-top: 8px; font-size: 11px; line-height: 1.6; color: var(--color-text-tertiary, #8c959f); }
+
+.gs-tag-edit { display: flex; gap: 6px; flex-wrap: wrap; }
+.gs-tag-x {
+    border: 0; background: transparent; padding: 0 0 0 2px;
+    color: inherit; opacity: .6; cursor: pointer; font-size: 10px;
+}
+.gs-tag-x:hover { opacity: 1; }
+.gs-tag-add {
+    padding: 1px 8px; border-radius: 4px;
+    border: 1px dashed var(--color-border, #d0d7de);
+    background: transparent; color: var(--color-text-secondary, #8b949e);
+    font-size: 11px; font-family: inherit; cursor: pointer;
+}
+.gs-tag-add:hover { border-color: var(--color-primary, #165bfa); color: var(--color-primary, #165bfa); }
+.gs-readme-box {
+    padding: 10px 12px;
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg-secondary, #fafafa);
+    font-size: 12px; line-height: 1.7;
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 220px; overflow-y: auto;
+}
+.gs-error-box {
+    padding: 8px 10px;
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-danger-light, #ffebe9);
+    color: var(--color-danger, #cf222e);
+    font-size: 11px; word-break: break-word;
+}
+.gs-meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; }
+.gs-meta-kv { display: flex; gap: 8px; font-size: 11px; min-width: 0; }
+.gs-meta-k { color: var(--color-text-tertiary, #8c959f); flex: none; }
+.gs-meta-v { color: var(--color-text, #1d1d1f); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 设置页 ---------- */
+.gs-set-card {
+    margin-bottom: 16px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-lg, 8px);
+    background: var(--color-bg, #fff);
+    overflow: hidden;
+}
+.gs-sec-head {
+    display: flex; gap: 12px; align-items: flex-start;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+    background: var(--color-bg-secondary, #fafafa);
+}
+.gs-sec-no {
+    flex: none;
+    width: 24px; height: 24px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 50%;
+    background: var(--color-primary, #165bfa); color: #fff;
+    font-size: 12px; font-weight: 700;
+}
+.gs-sec-title { font-size: 13px; font-weight: 700; }
+.gs-sec-desc { margin-top: 2px; font-size: 11px; line-height: 1.6; color: var(--color-text-secondary, #8b949e); }
+.gs-rows { padding: 4px 16px 12px; }
+.gs-row {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 0;
+    border-bottom: 1px dashed var(--color-border-light, #eee);
+}
+.gs-row:last-child { border-bottom: 0; }
+.gs-row-k { flex: none; width: 96px; font-size: 12px; color: var(--color-text-secondary, #8b949e); }
+.gs-row-v { flex: 1; min-width: 0; font-size: 12px; }
+.gs-row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.gs-row-input { gap: 8px; }
+.gs-row-input .setting-text { flex: 1; min-width: 220px; }
+.gs-row-col { align-items: flex-start; flex-direction: column; gap: 8px; }
+.gs-row-col .gs-row-v { width: 100%; }
+.gs-hint { padding: 10px 16px 14px; font-size: 11px; line-height: 1.6; color: var(--color-text-tertiary, #8c959f); }
+
+/* 开关 */
+.gs-switch { position: relative; display: inline-flex; width: 36px; height: 20px; flex: none; margin-left: auto; }
+.gs-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.gs-switch span {
+    position: absolute; inset: 0;
+    border-radius: 999px;
+    background: var(--color-border, #d0d7de);
+    transition: background .18s;
+    pointer-events: none;
+}
+.gs-switch span::after {
+    content: '';
+    position: absolute; top: 2px; left: 2px;
+    width: 16px; height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .25);
+    transition: transform .18s;
+}
+.gs-switch input:checked + span { background: var(--color-primary, #165bfa); }
+.gs-switch input:checked + span::after { transform: translateX(16px); }
+
+/* 知识化分级 */
+.gs-levels { padding: 12px 16px 4px; display: flex; flex-direction: column; gap: 8px; }
+.gs-level-row {
+    padding: 10px 12px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg-secondary, #fafafa);
+}
+.gs-level-row.on { background: var(--color-bg, #fff); border-color: rgba(22, 91, 250, .28); }
+.gs-level-head { display: flex; align-items: center; gap: 10px; }
+.gs-level-code {
+    padding: 1px 8px; border-radius: 4px;
+    background: rgba(22, 91, 250, .08); color: var(--color-primary, #165bfa);
+    font-size: 11px; font-weight: 700;
+}
+.gs-level-title { font-size: 12px; font-weight: 700; flex: 1; }
+.gs-level-fixed { font-size: 11px; color: var(--color-text-tertiary, #8c959f); }
+.gs-level-desc { margin-top: 6px; font-size: 11px; line-height: 1.6; color: var(--color-text, #1d1d1f); }
+.gs-level-cost { margin-top: 3px; font-size: 11px; color: var(--color-orange, #d2691e); }
+.gs-level-stats {
+    display: flex; gap: 16px; flex-wrap: wrap;
+    padding: 12px 16px 4px;
+    font-size: 12px; color: var(--color-text-secondary, #8b949e);
+}
+.gs-level-stats b { color: var(--color-text, #1d1d1f); margin-left: 3px; }
+
+/* 同步结果 */
+.gs-sync-result {
+    display: flex; gap: 8px; flex-wrap: wrap;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: var(--radius-md, 6px);
+    background: var(--color-bg-secondary, #fafafa);
+}
+.gs-sync-cell {
+    min-width: 76px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: var(--color-bg, #fff);
+    border: 1px solid var(--color-border-light, #eee);
+    display: flex; flex-direction: column; gap: 2px;
+    text-align: center;
+}
+.gs-sync-k { font-size: 10px; color: var(--color-text-tertiary, #8c959f); }
+.gs-sync-v { font-size: 14px; font-weight: 700; }
+.gs-sync-cell.ok .gs-sync-v { color: #1a7f37; }
+.gs-sync-cell.warn .gs-sync-v { color: var(--color-orange, #d2691e); }
+.gs-sync-cell.muted .gs-sync-v { color: var(--color-text-secondary, #8b949e); }
+
+/* ---------- Toast ---------- */
+.gs-toasts {
+    position: fixed; right: 20px; bottom: 22px; z-index: 4000;
+    display: flex; flex-direction: column; gap: 8px;
+    pointer-events: none;
+}
+.gs-toast {
+    max-width: 340px;
+    padding: 9px 14px;
+    border-radius: var(--radius-md, 6px);
+    background: rgba(28, 32, 38, .94);
+    color: #fff; font-size: 12px; line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .22);
+    opacity: 0; transform: translateY(8px);
+    transition: opacity .2s, transform .2s;
+}
+.gs-toast.gs-show { opacity: 1; transform: translateY(0); }
+.gs-toast-success { background: #1a7f37; }
+.gs-toast-error { background: var(--color-danger, #cf222e); }
+.gs-toast-warning { background: var(--color-orange, #d2691e); }
+
+/* ---------- 响应式（保持平铺，不产生两侧留白） ---------- */
+@media (max-width: 900px) {
+    .gs-page { padding: 10px; }
+    .gs-hero { flex-direction: column; }
+    .gs-toolbar-right { margin-left: 0; width: 100%; justify-content: flex-end; }
+    .gs-row-k { width: 100%; }
+    .gs-drawer { width: 100%; max-width: 100vw; }
+    .gs-meta-grid { grid-template-columns: 1fr; }
+}

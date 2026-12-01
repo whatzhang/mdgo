@@ -6004,6 +6004,7 @@ dependencies = [
  "tauri-plugin-fs",
  "tauri-plugin-store",
  "tempfile",
+ "thiserror 2.0.18",
  "tokenizers",
  "tokio",
  "tokio-tungstenite",
