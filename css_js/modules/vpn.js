@@ -692,7 +692,7 @@
         const list = query
             ? vpnState.rules.filter((r) => (r.payload + ' ' + r.proxy + ' ' + r.type).toLowerCase().includes(query))
             : vpnState.rules;
-        if (!list.length) return '<tr><td colspan="5" class="vpn-muted" style="padding:16px">没有匹配的规则</td></tr>';
+        if (!list.length) return '<tr><td colspan="5" class="vpn-muted" style="padding:16px;color: var(--color-text-tertiary);"></td></tr>';
         return list.map((rule) => `<tr class="${rule.is_final ? 'is-final' : ''}">
             <td class="vpn-col-idx">${rule.index}</td>
             <td>${vpnTag(rule.type, rule.is_final ? 'warn' : 'info')}</td>
@@ -745,7 +745,7 @@
             ? list.filter((c) => (c.host + ' ' + (c.process || '') + ' ' + (c.chains || []).join(' ')).toLowerCase().includes(query))
             : list;
         const colspan = showProcess ? 7 : 6;
-        if (!filtered.length) return `<tr><td colspan="${colspan}" class="vpn-muted" style="padding:13px;text-align:center">暂无连接</td></tr>`;
+        if (!filtered.length) return `<tr><td colspan="${colspan}" class="vpn-muted" style="padding:13px;text-align:center;color: var(--color-text-tertiary);align-items:center"></td></tr>`;
         return filtered.map((c) => `<tr>
             <td>${vpnEsc(c.host)}</td><td>${vpnTag(c.protocol)}</td>
             <td class="vpn-chain">${vpnEsc((c.chains || []).join(' → ') || '—')}</td>
@@ -774,7 +774,7 @@
         const query = vpnState.logsQuery.trim().toLowerCase();
         const list = vpnState.logs.filter((entry) => (vpnState.logsLevel === 'all' || entry.level === vpnState.logsLevel)
             && (!query || String(entry.message).toLowerCase().includes(query)));
-        return list.slice(-400).map(vpnLogRowHtml).join('') || '<div class="vpn-muted" style="display:flex;text-align:center;justify-content:center;width:100%;height:100%;padding-top:60px">暂无日志</div>';
+        return list.slice(-400).map(vpnLogRowHtml).join('') || '<div class="vpn-muted" style="display:flex;text-align:center;justify-content:center;width:100%;height:100%;padding-top:60px"></div>';
     }
 
     function vpnLogFootText() {

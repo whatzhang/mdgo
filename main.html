@@ -22,6 +22,9 @@
     <link rel="stylesheet" href="./css_js/cdn/katex.min.css" media="print" onload="this.media='all'" />
     <!-- 核心 JS 库（同步加载，体积小） -->
     <script src="./css_js/cdn/marked.min.js"></script>
+    <!-- Markdown 语法层 + 块级增量渲染管线（P0/P1，见 docs/Markdown 编辑渲染一体化方案.md）；
+         提供全局 parseObsidianToHTML / parseWiki / markedMd 与 MdSyntax/MdBlocks/MdScrollSync/MdIme -->
+    <script src="./css_js/modules/markdown-pipeline.js"></script>
     <script src="./css_js/cdn/katex.min.js"></script>
     <script src="./css_js/cdn/auto-render.min.js"></script>
     <script src="./css_js/cdn/purify.min.js"></script>
@@ -4619,6 +4622,13 @@
                 return;
             }
             await destroyEditor(false, true);
+            // destroyEditor 在“确认保存”路径只保存不销毁编辑器（供 toggleFile 中止切换后继续使用）；
+            // 此处即将整体重建编辑预览视图，残留的旧实例必须显式销毁并置空，
+            // 否则下方 updateLivePreviewContent 会把滚动同步绑到已分离的过期编辑器上
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
             await switchToView(contentEdit, 'flex');
             contentEdit.innerHTML = '';
             const editorInnerDiv = document.createElement('div');
@@ -4655,10 +4665,14 @@
                 });
                 currentEditor.onDidChangeModelContent(() => {
                     TimerManager.setTimeout('livePreview', async () => {
+                        // IME 组合输入中：冻结预览更新，compositionend 后由 ImeGate 补一次
+                        if (livePreviewCtl && livePreviewCtl.ime && livePreviewCtl.ime.composing) return;
                         const content = currentEditor.getValue();
                         await updateLivePreviewContent(content, previewContent);
-                    }, 1000);
+                    }, 150);
                 });
+                // 双向滚动同步（编辑器 ⇄ 预览）+ IME 门闩（P1）
+                ensureLivePreviewSync();
                 updateStatus(currentEditor, editorInnerDiv, '', false);
                 currentEditor.focus();
             });
@@ -5329,11 +5343,73 @@
             return result.trim();
         }
 
+        // ====== 编辑预览：块级增量渲染控制器（P1）======
+        // 渲染管线：css_js/modules/markdown-pipeline.js 的 BlockRenderer（块缓存 + 局部 DOM 替换），
+        // 未变更块零重渲染；后处理仍复用 postProcessMarkdown（mathRoots 限定 KaTeX 只扫新块）。
+        let livePreviewCtl = null; // { container, renderer, sync, ime, resizeObs }
+
+        function disposeLivePreviewCtl() {
+            if (!livePreviewCtl) return;
+            try { livePreviewCtl.sync && livePreviewCtl.sync.dispose(); } catch (e) { }
+            try { livePreviewCtl.ime && livePreviewCtl.ime.dispose(); } catch (e) { }
+            try { livePreviewCtl.resizeObs && livePreviewCtl.resizeObs.disconnect(); } catch (e) { }
+            livePreviewCtl = null;
+        }
+
+        /** 挂载滚动同步 + IME 门闩（控制器创建可能晚于编辑器，如空文件首次输入） */
+        function ensureLivePreviewSync() {
+            if (!livePreviewCtl || !currentEditor) return;
+            // 已挂在当前编辑器实例上 → 跳过；挂在过期实例上（如“确认保存”路径残留的旧编辑器）→ 拆掉重建，
+            // 否则用户滚动可见编辑器时右侧预览完全不跟随（同步绑死在已分离的旧实例上）
+            if (livePreviewCtl.sync && livePreviewCtl.sync.editor === currentEditor) return;
+            try { livePreviewCtl.sync && livePreviewCtl.sync.dispose(); } catch (e) { }
+            try { livePreviewCtl.ime && livePreviewCtl.ime.dispose(); } catch (e) { }
+            livePreviewCtl.sync = null;
+            livePreviewCtl.ime = null;
+            if (typeof MdScrollSync === 'undefined' || typeof MdIme === 'undefined') return;
+            const previewContent = livePreviewCtl.container;
+            livePreviewCtl.sync = new MdScrollSync.ScrollSync({
+                editor: currentEditor,
+                previewEl: livePreviewCtl.scrollEls,
+                renderer: livePreviewCtl.renderer,
+            });
+            livePreviewCtl.ime = new MdIme.ImeGate(
+                currentEditor.getDomNode ? currentEditor.getDomNode() : null,
+                () => {
+                    // 组合输入结束后补一次渲染
+                    TimerManager.setTimeout('livePreview', async () => {
+                        const content = currentEditor.getValue();
+                        await updateLivePreviewContent(content, previewContent);
+                    }, 150);
+                }
+            );
+        }
+
         async function updateLivePreviewContent(content, container) {
             if (!container || !content) return;
-            const htmlContent = await markedParse(parseObsidianToHTML(content));
-            container.innerHTML = htmlContent;
-            postProcessMarkdown(container);
+            if (!livePreviewCtl || livePreviewCtl.container !== container) {
+                disposeLivePreviewCtl();
+                const scrollEls = [container.closest('.live-preview-render'), container.closest('.content-live-preview')].filter(Boolean);
+                const renderer = new MdBlocks.BlockRenderer({
+                    container,
+                    scrollEl: scrollEls[0] || container,
+                    renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
+                    postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
+                });
+                livePreviewCtl = { container, renderer, sync: null, ime: null, resizeObs: null, scrollEls };
+                // 异步出图（Mermaid/图片）改变块高后，按锚块恢复阅读位置，滚动不跳
+                if (typeof ResizeObserver !== 'undefined') {
+                    livePreviewCtl.resizeObs = new ResizeObserver(() => {
+                        TimerManager.clear('livePreviewRealign');
+                        TimerManager.setTimeout('livePreviewRealign', () => {
+                            if (livePreviewCtl && livePreviewCtl.renderer) livePreviewCtl.renderer.realignToSnapshot();
+                        }, 120);
+                    });
+                    livePreviewCtl.resizeObs.observe(container);
+                }
+            }
+            await livePreviewCtl.renderer.update(content);
+            ensureLivePreviewSync(); // 覆盖空文件首次输入等控制器延迟创建场景
         }
         async function initPageNone() {
             await switchToView(contentMain);
@@ -13122,93 +13198,8 @@ kanban-plugin: basic
             }, 200);
         }
 
-        function parseWiki(html) {
-            return html.replace(/\[\[([^\|#\]]+)(?:\|([^\]]+))?\]\]([\r\n]*)/g, (match, link, alias, newlines) => {
-                const displayText = alias || link;
-                return `<a href="${link}" target="_blank" class="ob-internal-link">${displayText}</a>${newlines}`;
-            });
-        }
-
-        function parseObsidianToHTML(text) {
-            // 先移除代码块内容，避免在代码块内错误处理
-            const codeBlocks = [];
-            let html = text.replace(/```[\s\S]*?```/g, (match) => {
-                codeBlocks.push(match);
-                return `__CODE_BLOCK_${codeBlocks.length - 1}__`;
-            });
-            // 也移除行内代码 `...`
-            const inlineCodes = [];
-            html = html.replace(/`[^`]+`/g, (match) => {
-                inlineCodes.push(match);
-                return `__INLINE_CODE_${inlineCodes.length - 1}__`;
-            });
-
-            // 处理行内注释 (Comments) - 优先级最高,先移除
-            html = html.replace(/%%(.+?)%%/gs, '');
-            // 处理高亮 (Highlight)
-            html = html.replace(/==(.+?)==/g, '<span class="ob-highlight">$1</span>');
-            // 3. 处理嵌入资源 (Embeds) - 如图片、PDF、其他笔记,匹配 ![[文件名|宽度]] - 支持文件名包含 /
-            html = html.replace(/\!\[\[([^\|#\]]+)(?:\|([^\]]+))?\]\]/g, (match, fileName, width) => {
-                const style = width ? `style="width: ${width}px;"` : '';
-                if (/\.(jpg|jpeg|png|gif|svg|webp)$/i.test(fileName)) {
-                    return `<img src="${fileName}" alt="${fileName}" ${style} />`;
-                }
-                return `<div class="ob-embedded-note" data-source="${fileName}">[Embedded: ${fileName}]</div>`;
-            });
-            // 处理双链 (WikiLinks)  匹配 [[文件名|显示文本]] 或 [[文件名]],捕获末尾换行保证不丢失
-            html = parseWiki(html);
-            // 处理标注 (Callouts)
-            const calloutClasses = {
-                note: 'ob-callout-note',
-                info: 'ob-callout-info',
-                tip: 'ob-callout-tip',
-                warning: 'ob-callout-warning',
-                danger: 'ob-callout-danger',
-                error: 'ob-callout-error',
-                success: 'ob-callout-success',
-                question: 'ob-callout-question',
-                abstract: 'ob-callout-abstract',
-                quote: 'ob-callout-quote'
-            };
-            html = html.replace(/^>\s*\[!(\w+)\]\s*([^\n]*)((?:\n>.*)*)/gm, (match, type, title, contentBlock) => {
-                const lowerType = type.toLowerCase();
-                const className = calloutClasses[lowerType] || calloutClasses.note;
-                const processedContent = contentBlock ? contentBlock.replace(/^>\s*/gm, '') : '';
-                return `<div class="ob-callout ${className}"><div class="ob-callout-title">${title || type}</div>\n<div class="ob-callout-content">${processedContent}\n</div></div>`;
-            });
-            // 处理块 ID (Block identifiers)
-            html = html.replace(/\s\^([a-zA-Z0-9\-]+)$/gm, ' <a target="_blank" name="$1" id="$1" class="ob-block-ref"></a>');
-            // 处理脚注 [^1]
-            let footnoteRefId = 0;
-            html = html.replace(/\[\^([^\]]+)\]/g, (match, id) => {
-                footnoteRefId++;
-                return `<sup class="ob-footnote-ref"><a target="_blank" href="#fn:${id}" class="ob-internal-link">${footnoteRefId}</a></sup>`;
-            });
-            html = html.replace(/^\s*\[\^([^\]]+)\]:\s*(.*)$/gm, (match, id, text) => {
-                return `<div class="ob-footnote" id="fn:${id}">${id}: ${text} <a target="_blank" href="#fnref:${id}" class="ob-internal-link">↩</a></div>`;
-            });
-            // 处理数学公式 $...$ 和 $$...$$
-            html = html.replace(/\$\$([\s\S]*?)\$\$/g, '<div class="ob-math-block">\\[$1\\]</div>');
-            html = html.replace(/\$([^\$]+)\$/g, '\\($1\\)');
-            // 实现对tags的处理,有逗号分隔时拆分多个标签,不换行
-            const parseTags = (tags) => tags.split(',').map(tag => tag.trim()).filter(tag => tag.length > 0).map(tag => `<span class="ob-tag">${tag}</span>`).join(' ');
-            html = html.replace(/tags:\s*\[([^\]]+)\]/g, (match, tags) => parseTags(tags));
-            html = html.replace(/tags:\s*(#\S+(?:\s*,\s*#\S+)*)/g, (match, tags) => parseTags(tags));
-            //处理标签 (Tags) - 支持 #tag #tag/subtag #my-tag
-            html = html.replace(/(<[^>]+>)|(^|\s)#([\w\/\-]+)/g, (match, htmlTag, prefix, tag) => {
-                if (htmlTag) return htmlTag;
-                return `${prefix}<span class="ob-tag">#${tag}</span>`;
-            });
-            // 还原行内代码
-            html = html.replace(/__INLINE_CODE_(\d+)__/g, (match, index) => {
-                return inlineCodes[parseInt(index)] || match;
-            });
-            // 还原代码块
-            html = html.replace(/__CODE_BLOCK_(\d+)__/g, (match, index) => {
-                return codeBlocks[parseInt(index)] || match;
-            });
-            return html;
-        }
+        // parseWiki / parseObsidianToHTML 已迁移至 css_js/modules/markdown-pipeline.js（P0 单一实现源），
+        // 由该模块提供同名全局函数；回归测试见 tests/render-regression.mjs。
 
         function analyzeSelectionMarkdownDOM(fragment) {
             const result = {
@@ -14207,9 +14198,9 @@ kanban-plugin: basic
             }
         }
 
-        async function postProcessMarkdown(dom = document) {
+        async function postProcessMarkdown(dom = document, opts = {}) {
             const runPostProcessing = () => {
-                postProcessCodeAndDiagrams(dom);
+                postProcessCodeAndDiagrams(dom, opts);
                 bindImagePreview(dom);
                 dealWithTippy(dom);
                 bindInternalLinks(dom);
@@ -14345,7 +14336,7 @@ kanban-plugin: basic
          * - Sequence Diagram 时序图（seq 语法）
          * - Draw.io / Excalidraw / 代码高亮
          */
-        async function postProcessCodeAndDiagrams(dom = document) {
+        async function postProcessCodeAndDiagrams(dom = document, opts = {}) {
             if (!dom) return;
             // 先从自身开始匹配，再查子元素
             let containers = [];
@@ -14356,16 +14347,16 @@ kanban-plugin: basic
             }
             for (const container of containers) {
                 try {
-                    await postSubProcessCodeAndDiagrams(container);
+                    await postSubProcessCodeAndDiagrams(container, opts);
                 } catch (error) {
                     console.error('md 渲染失败:', error);
                 }
             }
         }
-        async function postSubProcessCodeAndDiagrams(container) {
+        async function postSubProcessCodeAndDiagrams(container, opts = {}) {
             const preElements = container.querySelectorAll('pre');
             if (!preElements.length) {
-                renderMath(container);
+                renderMathScope(container, opts);
                 return;
             }
             const BATCH_SIZE = 5;
@@ -14575,7 +14566,21 @@ kanban-plugin: basic
             }
 
             // ── 渲染 KaTeX 行内公式（auto-render 兜底） ──
-            renderMath(container);
+            renderMathScope(container, opts);
+        }
+
+        /**
+         * KaTeX 渲染入口：
+         * - 整文档渲染（阅读模式/初始渲染）：扫描整个容器；
+         * - 块级增量渲染（编辑预览）：opts.mathRoots 限定只扫新块，避免每键全量重扫。
+         * auto-render 会消耗定界符，重复扫描幂等；新块由 BlockRenderer 收集传入。
+         */
+        function renderMathScope(container, opts = {}) {
+            if (opts.mathRoots && opts.mathRoots.length) {
+                for (const root of opts.mathRoots) renderMath(root);
+            } else {
+                renderMath(container);
+            }
         }
 
         function renderMath(container) {
@@ -15427,15 +15432,7 @@ kanban-plugin: basic
             }
         }
 
-        function markedMd(str) {
-            if (!str) return '';
-            try {
-                return marked.parse(str);
-            } catch (error) {
-                console.error('Markdown 解析错误:', error);
-                return str;
-            }
-        }
+        // markedMd 已迁移至 css_js/modules/markdown-pipeline.js（P0 单一实现源）。
 
         function renderChatMarkdown(text) {
             if (!text) return '';
@@ -19572,8 +19569,10 @@ kanban-plugin: basic
             } catch (error) {
                 console.error('销毁编辑器失败:', error);
             }
-            // 清理实时预览定时器
+            // 清理实时预览定时器与增量渲染控制器（滚动同步/IME/ResizeObserver）
             TimerManager.clear('livePreview');
+            TimerManager.clear('livePreviewRealign');
+            disposeLivePreviewCtl();
         }
 
         function destroyNodeEditor() {

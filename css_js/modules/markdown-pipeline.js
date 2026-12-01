@@ -1,0 +1,740 @@
+/**
+ * markdown-pipeline.js —— Markdown 语法层 + 块级增量渲染管线（P0/P1）
+ *
+ * 对应方案：docs/Markdown 编辑渲染一体化方案.md
+ *   P0：语法层从 main.html 内联正则迁出为独立可测试模块（保真实现，
+ *       仅修复“占位符可与用户文本冲突”的缺陷，其余输出与旧实现回归等价；
+ *       tests/legacy-fns.js 为冻结基线）；
+ *   P1：块级增量渲染（BlockRenderer）、双向滚动同步（ScrollSync）、
+ *       IME 组合输入门闩（ImeGate）。
+ *
+ * 【全局出口（兼容旧调用方，链路闭合）】
+ *   parseObsidianToHTML(text)  —— 语法层（原 main.html 内联实现）
+ *   parseWiki(text)            —— [[双链]]（AI 聊天链路使用）
+ *   markedMd(str)              —— marked.parse 包装
+ *   window.MdSyntax / MdBlocks / MdScrollSync / MdIme —— 模块 API
+ *
+ * 【设计约定】
+ *   - 本模块不依赖 main.html 的任何全局；渲染与后处理通过回调注入，
+ *     Node 环境可加载纯函数部分（MdSyntax / MdBlocks.splitBlocks）做回归测试。
+ *   - 块划分以 marked.lexer 顶层 token 为准（token.raw 拼接必须还原原文，
+ *     否则整体降级为单块——宁可放弃增量性，不产生错误渲染）；
+ *     %%注释%% / $$数学$$ / $行内数学$ / [[双链]] / ![[嵌入]] / `反引号串`
+ *     等可跨行的语法区间标记为“不可分割”，落在其内部的块边界会被合并，
+ *     保证逐块渲染 ≡ 整体渲染。
+ *   - 脚注编号是全文累计计数：按块渲染时由外部传入 refIdStart 累计偏移，
+ *     保证与整体渲染逐字一致。
+ */
+(function (global, factory) {
+    'use strict';
+    var api = factory(global);
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = api;
+    }
+    if (global) {
+        global.MdSyntax = api.MdSyntax;
+        global.MdBlocks = api.MdBlocks;
+        global.MdScrollSync = api.MdScrollSync;
+        global.MdIme = api.MdIme;
+        // 兼容旧全局入口：外部模块（canvas.js / slides.js / export.js / doc-qa.js 等）
+        // 通过 window.parseObsidianToHTML / window.parseWiki / window.markedMd 调用。
+        global.parseObsidianToHTML = api.MdSyntax.transform;
+        global.parseWiki = api.MdSyntax.parseWiki;
+        global.markedMd = api.MdSyntax.markedMd;
+    }
+    return api;
+})(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this), function (global) {
+    'use strict';
+
+    /* ================================================================
+     * MdSyntax —— 语法层（P0）
+     * 与旧实现（tests/legacy-fns.js 冻结基线）逐行对应：
+     *   1) 代码块/行内代码遮蔽（哨兵含 \u0000，杜绝与用户文本冲突）
+     *   2) 依次转换：注释 / 高亮 / 嵌入 / 双链 / callout / 块ID /
+     *      脚注 / 数学 / 标签
+     *   3) 还原行内代码、代码块
+     * 转换顺序与正则与旧实现严格一致（含旧实现的已知怪癖，
+     * 例如脚注定义行会被先行的脚注引用正则消费——保持行为等价）。
+     * ================================================================ */
+    var _marked = null;
+    function setMarked(m) { _marked = m; }
+    function getMarked() {
+        if (_marked && _marked.parse) return _marked;
+        if (global && global.marked && global.marked.parse) return global.marked;
+        if (typeof marked !== 'undefined' && marked && marked.parse) return marked;
+        return null;
+    }
+
+    var SB_INLINE = '\u0000MDGO-INLINECODE-';
+    var SB_BLOCK = '\u0000MDGO-CODEBLOCK-';
+    var SB_END = '\u0000';
+
+    /** [[双链]]（供 transform 与 AI 聊天链路共用） */
+    function parseWiki(html) {
+        return String(html == null ? '' : html).replace(/\[\[([^\|#\]]+)(?:\|([^\]]+))?\]\]([\r\n]*)/g, function (match, link, alias, newlines) {
+            var displayText = alias || link;
+            return '<a href="' + link + '" target="_blank" class="ob-internal-link">' + displayText + '</a>' + newlines;
+        });
+    }
+
+    /** 步骤 1：遮蔽代码块与行内代码（与旧实现同正则；哨兵升级为 \u0000 包裹） */
+    function maskCode(text, codeBlocks, inlineCodes) {
+        var html = String(text).replace(/```[\s\S]*?```/g, function (match) {
+            codeBlocks.push(match);
+            return SB_BLOCK + (codeBlocks.length - 1) + SB_END;
+        });
+        html = html.replace(/`[^`]+`/g, function (match) {
+            inlineCodes.push(match);
+            return SB_INLINE + (inlineCodes.length - 1) + SB_END;
+        });
+        return html;
+    }
+
+    /**
+     * 脚注引用计数：与 transform 第 8 步的正则命中集合一致
+     * （先遮蔽代码、再删注释——引用正则运行时这些区域已不可见）。
+     * 按块渲染时用于计算全文累计偏移 refIdStart。
+     */
+    function countFootnoteRefs(text) {
+        var masked = maskCode(String(text == null ? '' : text), [], []);
+        masked = masked.replace(/%%(.+?)%%/gs, '');
+        var m = masked.match(/\[\^([^\]]+)\]/g);
+        return m ? m.length : 0;
+    }
+
+    /**
+     * 语法层主入口：Obsidian 方言 → HTML 片段（交给 marked 之前）。
+     * @param opts.refIdStart 脚注编号起始值（按块渲染的累计偏移；默认 0）
+     */
+    function transform(text, opts) {
+        if (text == null) return '';
+        var refIdStart = (opts && opts.refIdStart) || 0;
+        // —— 1. 保护代码块与行内代码 ——
+        var codeBlocks = [];
+        var inlineCodes = [];
+        var html = maskCode(text, codeBlocks, inlineCodes);
+
+        // —— 2. 行内注释 (Comments) ——
+        html = html.replace(/%%(.+?)%%/gs, '');
+        // —— 3. 高亮 (Highlight) ——
+        html = html.replace(/==(.+?)==/g, '<span class="ob-highlight">$1</span>');
+        // —— 4. 嵌入资源 (Embeds)：![[文件名|宽度]] ——
+        html = html.replace(/\!\[\[([^\|#\]]+)(?:\|([^\]]+))?\]\]/g, function (match, fileName, width) {
+            var style = width ? 'style="width: ' + width + 'px;"' : '';
+            if (/\.(jpg|jpeg|png|gif|svg|webp)$/i.test(fileName)) {
+                return '<img src="' + fileName + '" alt="' + fileName + '" ' + style + ' />';
+            }
+            return '<div class="ob-embedded-note" data-source="' + fileName + '">[Embedded: ' + fileName + ']</div>';
+        });
+        // —— 5. 双链 (WikiLinks) ——
+        html = parseWiki(html);
+        // —— 6. 标注 (Callouts) ——
+        var calloutClasses = {
+            note: 'ob-callout-note',
+            info: 'ob-callout-info',
+            tip: 'ob-callout-tip',
+            warning: 'ob-callout-warning',
+            danger: 'ob-callout-danger',
+            error: 'ob-callout-error',
+            success: 'ob-callout-success',
+            question: 'ob-callout-question',
+            abstract: 'ob-callout-abstract',
+            quote: 'ob-callout-quote'
+        };
+        html = html.replace(/^>\s*\[!(\w+)\]\s*([^\n]*)((?:\n>.*)*)/gm, function (match, type, title, contentBlock) {
+            var lowerType = type.toLowerCase();
+            var className = calloutClasses[lowerType] || calloutClasses.note;
+            var processedContent = contentBlock ? contentBlock.replace(/^>\s*/gm, '') : '';
+            return '<div class="ob-callout ' + className + '"><div class="ob-callout-title">' + (title || type) + '</div>\n<div class="ob-callout-content">' + processedContent + '\n</div></div>';
+        });
+        // —— 7. 块 ID (Block identifiers) ——
+        html = html.replace(/\s\^([a-zA-Z0-9\-]+)$/gm, ' <a target="_blank" name="$1" id="$1" class="ob-block-ref"></a>');
+        // —— 8. 脚注 (Footnotes)：引用正则先行（与旧实现同序，行为等价）；
+        //      编号为全文累计（按块渲染时由 refIdStart 续接）——
+        var footnoteRefId = refIdStart;
+        html = html.replace(/\[\^([^\]]+)\]/g, function (match, id) {
+            footnoteRefId++;
+            return '<sup class="ob-footnote-ref"><a target="_blank" href="#fn:' + id + '" class="ob-internal-link">' + footnoteRefId + '</a></sup>';
+        });
+        html = html.replace(/^\s*\[\^([^\]]+)\]:\s*(.*)$/gm, function (match, id, text) {
+            return '<div class="ob-footnote" id="fn:' + id + '">' + id + ': ' + text + ' <a target="_blank" href="#fnref:' + id + '" class="ob-internal-link">↩</a></div>';
+        });
+        // —— 9. 数学公式 ——
+        html = html.replace(/\$\$([\s\S]*?)\$\$/g, '<div class="ob-math-block">\\[$1\\]</div>');
+        html = html.replace(/\$([^\$]+)\$/g, '\\($1\\)');
+        // —— 10. 标签 (Tags) ——
+        var parseTags = function (tags) {
+            return tags.split(',').map(function (tag) { return tag.trim(); })
+                .filter(function (tag) { return tag.length > 0; })
+                .map(function (tag) { return '<span class="ob-tag">' + tag + '</span>'; }).join(' ');
+        };
+        html = html.replace(/tags:\s*\[([^\]]+)\]/g, function (match, tags) { return parseTags(tags); });
+        html = html.replace(/tags:\s*(#\S+(?:\s*,\s*#\S+)*)/g, function (match, tags) { return parseTags(tags); });
+        html = html.replace(/(<[^>]+>)|(^|\s)#([\w\/\-]+)/g, function (match, htmlTag, prefix, tag) {
+            if (htmlTag) return htmlTag;
+            return prefix + '<span class="ob-tag">#' + tag + '</span>';
+        });
+
+        // —— 11. 还原行内代码、代码块（顺序与旧实现一致）——
+        html = html.replace(/\u0000MDGO-INLINECODE-(\d+)\u0000/g, function (match, index) {
+            return inlineCodes[parseInt(index)] || match;
+        });
+        html = html.replace(/\u0000MDGO-CODEBLOCK-(\d+)\u0000/g, function (match, index) {
+            return codeBlocks[parseInt(index)] || match;
+        });
+        return html;
+    }
+
+    /** marked.parse 包装（与旧实现一致：出错回退原文） */
+    function markedMd(str) {
+        if (!str) return '';
+        var m = getMarked();
+        if (!m) return str;
+        try {
+            return m.parse(str);
+        } catch (error) {
+            console.error('Markdown 解析错误:', error);
+            return str;
+        }
+    }
+
+    /* ================================================================
+     * MdBlocks —— 块划分与增量渲染（P1）
+     * ================================================================ */
+
+    /**
+     * 可跨行、吞并块边界语法的“不可分割区间”。
+     * 与 transform 中可跨行的正则一一对应（过近似安全：只会少切，不会错切）：
+     *   %%注释%%（/gs）、$$数学$$、$行内数学$（[^$]+ 可跨行）、
+     *   ![[嵌入]] / [[双链]]（[^] 可跨行）、`反引号串`（[^`] 可跨行——
+     *   奇数反引号的病态输入会被遮蔽正则跨段配对，必须保持同块）。
+     */
+    function findUnbreakableSpans(src) {
+        var spans = [];
+        function collect(re) {
+            var m;
+            re.lastIndex = 0;
+            while ((m = re.exec(src)) !== null) {
+                spans.push([m.index, m.index + m[0].length]);
+                if (m[0].length === 0) re.lastIndex++;
+            }
+        }
+        collect(/%%[\s\S]*?%%/g);          // %%注释%%
+        collect(/\$\$[\s\S]*?\$\$/g);      // $$块级数学$$
+        collect(/\$[^$]+\$/g);             // $行内数学$
+        collect(/\!\[\[[\s\S]*?\]\]/g);    // ![[嵌入]]
+        collect(/\[\[[\s\S]*?\]\]/g);      // [[双链]]
+        collect(/`[^`]+`/g);               // `行内代码`（与遮蔽正则一致，可跨段）
+        return spans;
+    }
+
+    /** 行数占用语义：以 \n 结尾 → 占用换行数；否则占用换行数 + 1 */
+    function linesOccupied(raw) {
+        var n = 1;
+        for (var i = 0; i < raw.length; i++) if (raw.charCodeAt(i) === 10) n++;
+        return raw.length > 0 && raw.charCodeAt(raw.length - 1) === 10 ? n - 1 : n;
+    }
+
+    /**
+     * 文本 → 块列表（每块携带 1 基闭区间行号 [startLine, endLine]）。
+     * 失败或原文无法由 token.raw 还原时，降级为单块（保正确性）。
+     * 返回：[{ raw, startLine, endLine }]
+     */
+    function splitBlocks(text) {
+        var src = String(text == null ? '' : text);
+        if (!src) return [];
+        var m = getMarked();
+        var blocks = [];
+        var offset = 0;
+        if (m && typeof m.lexer === 'function') {
+            try {
+                var tokens = m.lexer(src);
+                for (var i = 0; i < tokens.length; i++) {
+                    var raw = tokens[i].raw != null ? String(tokens[i].raw) : '';
+                    // 空白 token（块间空行）并入前一块，避免产生空块
+                    if (tokens[i].type === 'space' && blocks.length > 0 && !blocks[blocks.length - 1].forcedOwn) {
+                        blocks[blocks.length - 1].raw += raw;
+                        offset += raw.length;
+                        continue;
+                    }
+                    blocks.push({ raw: raw, start: offset, end: offset + raw.length });
+                    offset += raw.length;
+                }
+            } catch (e) {
+                blocks = [];
+            }
+        }
+        if (offset !== src.length || blocks.length === 0) {
+            return [{ raw: src, startLine: 1, endLine: countLinesTotal(src) }];
+        }
+
+        // 不可分割区间内的块边界 → 合并相邻块
+        var spans = findUnbreakableSpans(src);
+        var merged = [blocks[0]];
+        for (var b = 1; b < blocks.length; b++) {
+            var boundary = blocks[b].start;
+            var inside = false;
+            for (var s = 0; s < spans.length; s++) {
+                if (boundary > spans[s][0] && boundary < spans[s][1]) { inside = true; break; }
+            }
+            if (inside) {
+                var last = merged[merged.length - 1];
+                last.raw += blocks[b].raw;
+                last.end = blocks[b].end;
+            } else {
+                merged.push(blocks[b]);
+            }
+        }
+
+        // 行号累计（1 基闭区间，连续覆盖全文）
+        var line = 1;
+        for (var k = 0; k < merged.length; k++) {
+            var occ = linesOccupied(merged[k].raw);
+            merged[k].startLine = line;
+            merged[k].endLine = line + occ - 1;
+            line += occ;
+            delete merged[k].start;
+            delete merged[k].end;
+        }
+        return merged;
+    }
+
+    function countLinesTotal(s) {
+        var n = 1;
+        for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
+        return s.length > 0 && s.charCodeAt(s.length - 1) === 10 ? n - 1 : n;
+    }
+
+    /**
+     * 块级增量渲染器（DOM）。
+     * @param opts {
+     *   container: Element           —— 渲染根（.markdown-body）
+     *   scrollEl: Element            —— 滚动容器（锚点校正用）
+     *   renderHtml: async (md, refIdStart)=>html —— 单块渲染
+     *                （注入 markedParse(parseObsidianToHTML(md, {refIdStart})))
+     *   postProcess: async (container, {mathRoots}) —— 后处理（注入 postProcessMarkdown）
+     * }
+     */
+    function BlockRenderer(opts) {
+        this.container = opts.container;
+        this.scrollEl = opts.scrollEl || opts.container;
+        this.renderHtml = opts.renderHtml;
+        this.postProcess = opts.postProcess || function () { };
+        this.blocks = [];          // [{raw,startLine,endLine}]
+        this.blockNodes = [];      // [[Node,...]] 内容节点（不含哨兵），与 blocks 对齐
+        this.blockSentinels = [];  // [Comment] 每块一个哨兵注释节点，定位/替换用
+        this.htmlCache = new Map(); // raw + refIdStart → html（LRU）
+        this.cacheCap = opts.cacheCap || 400;
+        this._seq = 0;
+    }
+
+    BlockRenderer.prototype.reset = function () {
+        this.blocks = [];
+        this.blockNodes = [];
+        this.blockSentinels = [];
+        if (this.container) this.container.textContent = '';
+    };
+
+    /** 渲染入口：增量更新到与 text 一致 */
+    BlockRenderer.prototype.update = async function (text) {
+        if (!this.container) return;
+        var seq = ++this._seq;
+        var newBlocks = splitBlocks(text);
+        // —— 最长公共前缀 / 后缀裁剪 ——
+        var old = this.blocks;
+        var lo = 0;
+        var maxLo = Math.min(old.length, newBlocks.length);
+        while (lo < maxLo && old[lo].raw === newBlocks[lo].raw) lo++;
+        var hiOld = old.length, hiNew = newBlocks.length;
+        while (hiOld > lo && hiNew > lo && old[hiOld - 1].raw === newBlocks[hiNew - 1].raw) { hiOld--; hiNew--; }
+
+        // 全同：无 DOM 操作
+        if (lo === old.length && lo === newBlocks.length) return;
+
+        // —— 脚注编号累计偏移（与整体渲染逐字一致的关键）——
+        var refStarts = this._computeRefStarts(newBlocks);
+
+        // —— 渲染变更区间的新块 HTML ——
+        var renderFns = [];
+        for (var i = lo; i < hiNew; i++) {
+            renderFns.push(this._renderBlockHtml(newBlocks[i].raw, refStarts[i]));
+        }
+        var htmls = await Promise.all(renderFns);
+        if (seq !== this._seq) return; // 已被更新的更新覆盖，放弃落盘
+
+        // —— 锚点捕获：渲染完成、DOM 替换前（异步渲染期间的用户滚动不丢失）——
+        var anchor = this._captureAnchor(lo, hiOld);
+
+        // —— 构建节点（每块：哨兵注释 + 内容节点）——
+        var doc = this.container.ownerDocument || document;
+        var newNodesByBlock = [];
+        var newSentinels = [];
+        var newRoots = [];
+        for (var j = 0; j < htmls.length; j++) {
+            var tpl = doc.createElement('template');
+            tpl.innerHTML = htmls[j];
+            var nodes = Array.prototype.slice.call(tpl.content.childNodes);
+            newNodesByBlock.push(nodes);
+            newSentinels.push(doc.createComment('mdgo-blk:' + (lo + j)));
+            for (var n = 0; n < nodes.length; n++) {
+                if (nodes[n].nodeType === 1) newRoots.push(nodes[n]);
+            }
+        }
+
+        // —— DOM 局部替换 ——
+        this._replaceRange(lo, hiOld, newNodesByBlock, newSentinels);
+
+        // —— 维护块表 ——
+        Array.prototype.splice.apply(this.blocks, [lo, hiOld - lo].concat(newBlocks.slice(lo, hiNew)));
+        Array.prototype.splice.apply(this.blockNodes, [lo, hiOld - lo].concat(newNodesByBlock));
+        Array.prototype.splice.apply(this.blockSentinels, [lo, hiOld - lo].concat(newSentinels));
+
+        this._restoreAnchor(anchor, lo, hiOld, hiNew);
+        this.snapshotLayouts();
+
+        // —— 后处理（一次调用；mathRoots 限定 KaTeX 仅扫描新块，其余绑定幂等）——
+        if (newRoots.length && this.postProcess) {
+            try {
+                await this.postProcess(this.container, { mathRoots: newRoots });
+            } catch (e) {
+                console.error('块后处理失败:', e);
+            }
+        }
+    };
+
+    /** 全文脚注编号累计：refStarts[i] = 第 i 块之前的引用总数（Map 缓存计数） */
+    BlockRenderer.prototype._computeRefStarts = function (blocks) {
+        if (!this._refCountCache) this._refCountCache = new Map();
+        var cache = this._refCountCache;
+        var starts = [];
+        var acc = 0;
+        for (var i = 0; i < blocks.length; i++) {
+            var raw = blocks[i].raw;
+            var c = cache.get(raw);
+            if (c === undefined) {
+                c = countFootnoteRefs(raw);
+                cache.set(raw, c);
+                if (cache.size > this.cacheCap * 2) {
+                    cache.clear();
+                }
+            }
+            starts.push(acc);
+            acc += c;
+        }
+        return starts;
+    };
+
+    BlockRenderer.prototype._renderBlockHtml = function (raw, refIdStart) {
+        var key = raw + '\u0000R' + refIdStart;
+        var cached = this.htmlCache.get(key);
+        if (cached !== undefined) {
+            this.htmlCache.delete(key);
+            this.htmlCache.set(key, cached); // LRU：命中后重插
+            return Promise.resolve(cached);
+        }
+        var self = this;
+        return Promise.resolve(this.renderHtml(raw, refIdStart)).then(function (html) {
+            self.htmlCache.set(key, html);
+            if (self.htmlCache.size > self.cacheCap) {
+                var firstKey = self.htmlCache.keys().next().value;
+                self.htmlCache.delete(firstKey);
+            }
+            return html;
+        });
+    };
+
+    /** 哨兵定位的区间替换：旧 [lo,hiOld) 的哨兵+内容节点 → 新节点 */
+    BlockRenderer.prototype._replaceRange = function (lo, hiOld, newNodesByBlock, newSentinels) {
+        var doc = this.container.ownerDocument || document;
+        var frag = doc.createDocumentFragment();
+        for (var i = 0; i < newNodesByBlock.length; i++) {
+            frag.appendChild(newSentinels[i]);
+            for (var j = 0; j < newNodesByBlock[i].length; j++) {
+                frag.appendChild(newNodesByBlock[i][j]);
+            }
+        }
+        // 插入锚点：旧区间之后的第一个哨兵；不存在则追加
+        var endAnchor = (hiOld < this.blockSentinels.length && this.blockSentinels[hiOld])
+            ? this.blockSentinels[hiOld]
+            : (hiOld < this.blockNodes.length ? findFirstNode(this.blockNodes[hiOld]) : null);
+        if (endAnchor && endAnchor.parentNode === this.container) {
+            this.container.insertBefore(frag, endAnchor);
+        } else {
+            this.container.appendChild(frag);
+        }
+        // 移除旧节点（哨兵 + 内容；顺带销毁 tippy 实例，防止长会话泄漏）
+        for (var k = lo; k < hiOld; k++) {
+            var nodes = (this.blockNodes[k] || []).slice();
+            if (this.blockSentinels[k]) nodes.unshift(this.blockSentinels[k]);
+            for (var o = 0; o < nodes.length; o++) {
+                var node = nodes[o];
+                try {
+                    if (node.nodeType === 1) {
+                        if (node._tippy && node._tippy.destroy) node._tippy.destroy();
+                        var all = node.querySelectorAll ? node.querySelectorAll('*') : [];
+                        for (var q = 0; q < all.length; q++) {
+                            if (all[q]._tippy && all[q]._tippy.destroy) all[q]._tippy.destroy();
+                        }
+                    }
+                    if (node.parentNode) node.parentNode.removeChild(node);
+                } catch (e) { /* 清理容错 */ }
+            }
+        }
+    };
+
+    function findFirstNode(nodes) {
+        if (!nodes) return null;
+        for (var i = 0; i < nodes.length; i++) if (nodes[i].nodeType === 1) return nodes[i];
+        return nodes.length ? nodes[0] : null;
+    }
+
+    /** 块布局（相对滚动内容）：[{startLine,endLine,top,height}] */
+    BlockRenderer.prototype.getBlockLayouts = function () {
+        var out = [];
+        if (!this.scrollEl) return out;
+        var scrollRect = this.scrollEl.getBoundingClientRect();
+        var base = scrollRect.top - this.scrollEl.scrollTop;
+        for (var i = 0; i < this.blocks.length; i++) {
+            var nodes = this.blockNodes[i];
+            if (!nodes || !nodes.length) continue;
+            var first = null, last = null;
+            for (var j = 0; j < nodes.length; j++) {
+                if (nodes[j].nodeType !== 1) continue;
+                if (!first) first = nodes[j];
+                last = nodes[j];
+            }
+            if (!first) continue;
+            var r1 = first.getBoundingClientRect();
+            var r2 = last.getBoundingClientRect();
+            var top = r1.top - base;
+            var bottom = r2.bottom - base;
+            out.push({
+                startLine: this.blocks[i].startLine,
+                endLine: this.blocks[i].endLine,
+                top: top,
+                height: Math.max(1, bottom - top)
+            });
+        }
+        return out;
+    };
+
+    /** 布局快照：记录当前块布局，供异步高度变化（Mermaid 出图等）后的锚定校正 */
+    BlockRenderer.prototype.snapshotLayouts = function () {
+        this._lastLayouts = this.getBlockLayouts();
+    };
+
+    /**
+     * 异步高度变化后的滚动锚定校正：
+     * 以快照（变化前）的锚块 + 块内偏移为准，在新布局中恢复阅读位置。
+     * 锚块自身长高时其 top 不变 → 无跳动。
+     */
+    BlockRenderer.prototype.realignToSnapshot = function () {
+        if (!this.scrollEl || !this._lastLayouts || !this._lastLayouts.length) return;
+        var oldLayouts = this._lastLayouts;
+        var scrollTop = this.scrollEl.scrollTop;
+        var idx = -1;
+        for (var i = 0; i < oldLayouts.length; i++) {
+            if (oldLayouts[i].top + oldLayouts[i].height > scrollTop) { idx = i; break; }
+        }
+        if (idx < 0) idx = oldLayouts.length - 1;
+        var offset = scrollTop - oldLayouts[idx].top;
+        var newLayouts = this.getBlockLayouts();
+        if (!newLayouts.length) return;
+        if (idx >= newLayouts.length) idx = newLayouts.length - 1;
+        var target = Math.max(0, newLayouts[idx].top + offset);
+        if (Math.abs(scrollTop - target) > 1) {
+            this.scrollEl.scrollTop = target;
+        }
+        this._lastLayouts = newLayouts;
+    };
+
+    BlockRenderer.prototype._captureAnchor = function (lo, hiOld) {
+        if (!this.scrollEl) return null;
+        var scrollTop = this.scrollEl.scrollTop;
+        var layouts = this.getBlockLayouts();
+        var idx = -1;
+        for (var i = 0; i < layouts.length; i++) {
+            if (layouts[i].top + layouts[i].height > scrollTop) { idx = i; break; }
+        }
+        if (idx < 0) return null;
+        return {
+            index: idx,
+            offset: scrollTop - layouts[idx].top,
+            lo: lo,
+            hiOld: hiOld
+        };
+    };
+
+    BlockRenderer.prototype._restoreAnchor = function (anchor, lo, hiOld, hiNew) {
+        if (!anchor || !this.scrollEl) return;
+        // 旧索引 → 新索引（变更区间内退到区间起点）
+        var idx = anchor.index;
+        if (idx >= hiOld) idx = idx + (hiNew - hiOld);
+        else if (idx >= lo) idx = lo;
+        var layouts = this.getBlockLayouts();
+        if (!layouts.length) return;
+        idx = Math.min(idx, layouts.length - 1);
+        var target = Math.max(0, layouts[idx].top + anchor.offset);
+        if (Math.abs(this.scrollEl.scrollTop - target) > 1) {
+            this.scrollEl.scrollTop = target;
+        }
+    };
+
+    /* ================================================================
+     * MdScrollSync —— 双向滚动同步（P1）
+     * 编辑器→预览：首个可见行 → 所属块 → 块内比例；
+     * 预览→编辑器：滚动位置 → 所属块 → 行号（getScrolledVisiblePosition 换算）。
+     * 双向互锁 + 微小抖动阈值，防止反馈振荡。
+     * ================================================================ */
+    function ScrollSync(opts) {
+        this.editor = opts.editor;
+        // previewEl 支持单个元素或数组（防御：多层容器都可能承载滚动）
+        this.previewEls = Array.isArray(opts.previewEl) ? opts.previewEl.filter(Boolean) : [opts.previewEl].filter(Boolean);
+        this.previewEl = this.previewEls[0] || null;
+        this.renderer = opts.renderer;
+        this.offset = opts.offset || 0;
+        this._lock = false;
+        this._disposed = false;
+        this._disposables = [];
+        this._lastPreviewTop = this.previewEl ? this.previewEl.scrollTop : 0;
+        var self = this;
+
+        if (this.editor && typeof this.editor.onDidScrollChange === 'function') {
+            this._disposables.push(this.editor.onDidScrollChange(function () {
+                if (self._disposed || self._lock) return;
+                self._fromEditor();
+            }));
+        }
+        for (var e = 0; e < this.previewEls.length; e++) {
+            (function (el) {
+                if (!el.addEventListener) return;
+                var handler = function () {
+                    if (self._disposed || self._lock) return;
+                    var delta = Math.abs(el.scrollTop - self._lastPreviewTop);
+                    if (delta < 2) return;
+                    self._fromPreview(el);
+                };
+                el.addEventListener('scroll', handler, { passive: true });
+                self._disposables.push({ dispose: function () { el.removeEventListener('scroll', handler); } });
+            })(this.previewEls[e]);
+        }
+    }
+
+    ScrollSync.prototype._lockBriefly = function () {
+        var self = this;
+        this._lock = true;
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(function () { self._lock = false; });
+        } else {
+            setTimeout(function () { self._lock = false; }, 16);
+        }
+    };
+
+    ScrollSync.prototype._fromEditor = function () {
+        if (!this.previewEls.length || !this.renderer) return;
+        var ranges = this.editor.getVisibleRanges ? this.editor.getVisibleRanges() : null;
+        if (!ranges || !ranges.length) return;
+        var line = ranges[0].startLineNumber;
+        var layouts = this.renderer.getBlockLayouts();
+        if (!layouts.length) return;
+        var block = null;
+        for (var i = 0; i < layouts.length; i++) {
+            if (layouts[i].endLine >= line) { block = layouts[i]; break; }
+        }
+        if (!block) block = layouts[layouts.length - 1];
+        var lineCount = Math.max(1, block.endLine - block.startLine + 1);
+        var frac = Math.min(1, Math.max(0, (line - block.startLine) / lineCount));
+        var target = Math.max(0, block.top + frac * block.height + this.offset);
+        this._lockBriefly();
+        for (var e = 0; e < this.previewEls.length; e++) {
+            this.previewEls[e].scrollTop = target;
+        }
+        this._lastPreviewTop = target;
+    };
+
+    ScrollSync.prototype._fromPreview = function (srcEl) {
+        if (!this.editor || !this.renderer) return;
+        var y = (srcEl || this.previewEl).scrollTop;
+        this._lastPreviewTop = y;
+        var layouts = this.renderer.getBlockLayouts();
+        if (!layouts.length) return;
+        var block = null;
+        for (var i = 0; i < layouts.length; i++) {
+            if (layouts[i].top + layouts[i].height > y) { block = layouts[i]; break; }
+        }
+        if (!block) block = layouts[layouts.length - 1];
+        var h = Math.max(1, block.height);
+        var frac = Math.min(1, Math.max(0, (y - block.top) / h));
+        var lineCount = Math.max(1, block.endLine - block.startLine + 1);
+        var lineF = block.startLine + frac * (lineCount - 1);
+        var lineNo = Math.max(1, Math.round(lineF));
+        this._lockBriefly();
+        if (typeof this.editor.getScrolledVisiblePosition === 'function' && typeof this.editor.setScrollTop === 'function') {
+            try {
+                var pos = this.editor.getScrolledVisiblePosition({ lineNumber: lineNo, column: 1 });
+                if (pos && typeof pos.top === 'number') {
+                    this.editor.setScrollTop(Math.max(0, pos.top + this.offset));
+                    return;
+                }
+            } catch (e) { /* 回退 */ }
+        }
+        if (typeof this.editor.revealLine === 'function') {
+            this.editor.revealLine(lineNo);
+        }
+    };
+
+    ScrollSync.prototype.dispose = function () {
+        this._disposed = true;
+        for (var i = 0; i < this._disposables.length; i++) {
+            try { this._disposables[i].dispose(); } catch (e) { }
+        }
+        this._disposables = [];
+    };
+
+    /* ================================================================
+     * MdIme —— IME 组合输入门闩（P1）
+     * 组合输入期间冻结预览更新（compositionend 后补一次），
+     * 避免拼音/假名输入过程中反复渲染与无谓重排。
+     * ================================================================ */
+    function ImeGate(domNode, onCompositionEnd) {
+        this.composing = false;
+        this._onEnd = onCompositionEnd || null;
+        this._node = domNode || null;
+        if (!domNode || typeof domNode.addEventListener !== 'function') return;
+        var self = this;
+        this._start = function () { self.composing = true; };
+        this._end = function () {
+            self.composing = false;
+            if (self._onEnd) self._onEnd();
+        };
+        domNode.addEventListener('compositionstart', this._start, true);
+        domNode.addEventListener('compositionend', this._end, true);
+    }
+
+    ImeGate.prototype.dispose = function () {
+        if (!this._node || !this._start) return;
+        try {
+            this._node.removeEventListener('compositionstart', this._start, true);
+            this._node.removeEventListener('compositionend', this._end, true);
+        } catch (e) { }
+        this._node = null;
+    };
+
+    return {
+        MdSyntax: {
+            transform: transform,
+            parseWiki: parseWiki,
+            markedMd: markedMd,
+            setMarked: setMarked,
+            maskCode: maskCode,
+            countFootnoteRefs: countFootnoteRefs
+        },
+        MdBlocks: {
+            splitBlocks: splitBlocks,
+            findUnbreakableSpans: findUnbreakableSpans,
+            BlockRenderer: BlockRenderer
+        },
+        MdScrollSync: { ScrollSync: ScrollSync },
+        MdIme: { ImeGate: ImeGate }
+    };
+});

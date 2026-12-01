@@ -59,6 +59,7 @@
 
 .vpn-muted {
     color: var(--color-text-tertiary);
+    font-size: 11px;
 }
 
 .vpn-small {
