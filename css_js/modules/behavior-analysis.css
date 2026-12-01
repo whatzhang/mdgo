@@ -110,12 +110,11 @@ body.dark .ba-page {
 .ba-kpi {
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 0.4rem;
+    gap: 8px;
 }
 
 .ba-kpi-card {
     background: var(--color-bg, #fff);
-    border: 1px solid var(--ba-border);
     border-radius: 0.75rem;
     padding: 0.8125rem 0.9375rem 0.75rem;
     min-width: 0;
@@ -178,12 +177,11 @@ body.dark .ba-page {
 .ba-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.4rem;
+    gap: 8px;
 }
 
 .ba-card {
     background: var(--color-bg, #fff);
-    border: 1px solid var(--ba-border);
     border-radius: 0.75rem;
     padding: 0.875rem 1rem 0.75rem;
     min-width: 0;
@@ -275,7 +273,6 @@ body.dark .ba-page {
 /* ── AI 分析区 ── */
 .ba-ai {
     background: var(--color-bg, #fff);
-    border: 1px solid var(--ba-border);
     border-radius: 0.75rem;
     padding: 1rem;
     display: flex;

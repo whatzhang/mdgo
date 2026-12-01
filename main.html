@@ -32716,11 +32716,11 @@ kanban-plugin: basic
                             <div class="setting-section-body">
                                 <div class="setting-row">
                                     <label>GraphQL 地址</label>
-                                    <input class="setting-text" id="${inputId('graphql')}" value="${escapeHtml(GRAPHQL_ENDPOINT)}" autocomplete="off">
+                                    <input class="setting-text" id="${inputId('graphql')}" value="${escapeHtml(GRAPHQL_ENDPOINT || '')}" autocomplete="off">
                                 </div>
                                 <div class="setting-row" ${nginxDisplay ? '' : 'style="display: none;"'}>
                                     <label>Nginx 路径</label>
-                                    <input class="setting-text" id="${inputId('nginx')}" value="${escapeHtml(NGINX_CONF_PATH)}" autocomplete="off">
+                                    <input class="setting-text" id="${inputId('nginx')}" value="${escapeHtml(NGINX_CONF_PATH || '')}" autocomplete="off">
                                 </div>
                             </div>
                         </div>
@@ -32932,14 +32932,23 @@ kanban-plugin: basic
         async function loadSetting() {
             try {
                 const setting = await loadAppSettings();
-                //赋值设置
-                GRAPHQL_ENDPOINT = setting.graphqlEndpoint;
-                NGINX_CONF_PATH = setting.nginxConfPath;
+                GRAPHQL_ENDPOINT = (typeof setting.graphqlEndpoint === 'string')
+                    ? setting.graphqlEndpoint.trim()
+                    : GRAPHQL_ENDPOINT;
+                NGINX_CONF_PATH = (typeof setting.nginxConfPath === 'string')
+                    ? setting.nginxConfPath
+                    : NGINX_CONF_PATH;
                 LOCAL_LLM_ENDPOINT = normalizeLlmEndpoint(setting.localLlmEndpoint);
-                LOCAL_LLM_TOKEN = setting.localLlmToken;
-                LOCAL_LLM_MODEL = setting.localLlmModel;
+                LOCAL_LLM_TOKEN = (typeof setting.localLlmToken === 'string')
+                    ? setting.localLlmToken
+                    : LOCAL_LLM_TOKEN;
+                LOCAL_LLM_MODEL = (typeof setting.localLlmModel === 'string')
+                    ? setting.localLlmModel
+                    : LOCAL_LLM_MODEL;
                 LOCAL_LLM_REASONING_EFFORT = setting.localLlmReasoningEffort || '';
-                LOCAL_LLM_CONTEXT_LENGTH = setting.localLlmContextLength;
+                LOCAL_LLM_CONTEXT_LENGTH = (typeof setting.localLlmContextLength === 'number')
+                    ? setting.localLlmContextLength
+                    : LOCAL_LLM_CONTEXT_LENGTH;
                 LOCAL_LLM_MAX_TOKENS = setting.localLlmMaxTokens || AGENT_LIMITS.maxTokens;
                 // 黑名单：缺失/非数组时保留内置默认（防 openSetting 展开 undefined 崩溃）
                 DIR_BLACKLIST = Array.isArray(setting.dirBlacklist) ? setting.dirBlacklist : DIR_BLACKLIST;

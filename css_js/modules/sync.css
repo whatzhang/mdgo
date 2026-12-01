@@ -146,20 +146,20 @@
 .sync-view .sync-overview {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
 }
 
 .sync-view .sync-columns {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 300px;
-    gap: 10px;
+    gap: 8px;
     align-items: start;
 }
 
 .sync-view .sync-col {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
 }
 
@@ -678,20 +678,20 @@
 .sync-view .sync-settings-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 310px;
-    gap: 10px;
+    gap: 8px;
     align-items: start;
 }
 .sync-view .sync-settings-main,
 .sync-view .sync-settings-side {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
 }
 .sync-view .sync-provider-row {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
 }
 .sync-view .sync-provider-name {
     color: #263445;
