@@ -185,6 +185,13 @@ pub struct AppState {
     pub schedule_scheduler: std::sync::Arc<crate::core::schedule::scheduler::ScheduleScheduler>,
     /// Agent 后台任务状态中心（Phase 1：任务快照，切出页面任务继续、切回恢复视图）
     pub agent_tasks: std::sync::Arc<crate::core::agent::task_store::AgentTaskStore>,
+    /// Markdown 内联续写（Ghost Text）：在途请求注册表 + 遥测计数
+    pub inline_completion:
+        std::sync::Arc<crate::commands::inline_completion::InlineCompletionState>,
+    /// 内联建议交互统计存储（按知识库目录惰性创建，`{dir}/.mdgo/mdgo.db` 的
+    /// `inline_suggest_events` 表；供知识库大屏面板查询）
+    pub inline_suggest_stores:
+        std::sync::Mutex<HashMap<String, std::sync::Arc<services::inline_suggest::InlineSuggestStore>>>,
 }
 
 /// 基于 AppState LLM 配置的「书签摘要提供者」，注入 Enrichment Worker 使用。
@@ -438,6 +445,26 @@ impl AppState {
         stores.insert(key_str, Arc::clone(&store));
         Ok(store)
     }
+
+    /// 获取或创建指定知识库的内联建议交互统计存储（`{dir}/.mdgo/mdgo.db` 的
+    /// `inline_suggest_events` 表；按规范化目录缓存实例）。
+    pub fn get_inline_suggest_store(
+        &self,
+        dir_path: &str,
+    ) -> Result<Arc<services::inline_suggest::InlineSuggestStore>, String> {
+        let key = crate::core::db::global::sanitize_kb_dir(dir_path)?;
+        let key_str = key.to_string_lossy().to_string();
+        let mut stores = self.inline_suggest_stores.lock().map_err(|e| e.to_string())?;
+        if let Some(store) = stores.get(&key_str) {
+            return Ok(Arc::clone(store));
+        }
+        let db_dir = std::path::Path::new(&key_str).join(".mdgo");
+        let store = Arc::new(services::inline_suggest::InlineSuggestStore::new(
+            &db_dir.to_string_lossy(),
+        )?);
+        stores.insert(key_str, Arc::clone(&store));
+        Ok(store)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -551,6 +578,8 @@ pub fn run() {
                 usage_stores: Mutex::new(HashMap::new()),
                 llm_config: RwLock::new(LlmConfig::default()),
                 llm_client_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                inline_completion: Default::default(),
+                inline_suggest_stores: std::sync::Mutex::new(HashMap::new()),
                 skill_registry,
                 skill_metrics,
                 approval_gate: Some(approval_gate),
@@ -883,7 +912,12 @@ pub fn run() {
             commands::sync::sync_start,
             commands::sync::sync_cancel,
             commands::sync::sync_google_auth,
-            commands::sync::sync_resolve_conflict,
+            // ── Markdown 内联续写（Ghost Text）──
+            commands::inline_completion::complete_markdown_inline,
+            commands::inline_completion::cancel_markdown_completion,
+            commands::inline_completion::markdown_completion_event,
+            commands::inline_completion::markdown_completion_stats,
+            commands::inline_completion::inline_suggest_stats,
         ]);
 
     // Windows/Linux：拦截主窗口关闭请求，点击右上角关闭按钮 → 隐藏到系统托盘。

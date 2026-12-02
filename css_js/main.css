@@ -3339,6 +3339,146 @@ summary:hover .file-item-more-btn {
     margin-bottom: 0.25rem;
 }
 
+/* AI 内联建议统计面板（知识库大屏）：接受率环 + KPI + 构成条 + 近 7 天趋势 */
+.kb-inline-panel {
+    display: grid;
+    grid-template-columns: auto minmax(12rem, 1fr) minmax(14rem, 1.2fr);
+    grid-template-areas:
+        "ring kpis trend"
+        "ring comp trend";
+    gap: 0.5rem 0.75rem;
+    padding: 0.5rem 0.25rem 0.25rem;
+    align-items: center;
+}
+
+.kb-inline-ring-wrap {
+    grid-area: ring;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 0.25rem;
+}
+
+.kb-inline-ring {
+    --kb-inline-rate: 0;
+    width: 6.5rem;
+    height: 6.5rem;
+    border-radius: 50%;
+    background: conic-gradient(var(--color-primary) calc(var(--kb-inline-rate) * 1%), var(--color-border) 0);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+}
+
+.kb-inline-ring-inner {
+    width: 5rem;
+    height: 5rem;
+    border-radius: 50%;
+    background: var(--color-bg);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.05rem;
+}
+
+.kb-inline-ring-inner span {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--color-text);
+}
+
+.kb-inline-ring-inner small {
+    font-size: 0.625rem;
+    color: var(--color-text-tertiary);
+}
+
+.kb-inline-kpis {
+    grid-area: kpis;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.35rem 0.5rem;
+}
+
+.kb-inline-kpi {
+    display: flex;
+    flex-direction: column;
+    gap: 0.05rem;
+    min-width: 0;
+}
+
+.kb-inline-kpi-value {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--color-text);
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.kb-inline-kpi-label {
+    font-size: 0.625rem;
+    color: var(--color-text-tertiary);
+}
+
+.kb-inline-comp-wrap {
+    grid-area: comp;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.kb-inline-comp {
+    display: flex;
+    height: 0.5rem;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--color-border);
+}
+
+.kb-inline-comp-seg {
+    height: 100%;
+}
+
+.kb-inline-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.75rem;
+    font-size: 0.625rem;
+    color: var(--color-text-secondary);
+}
+
+.kb-inline-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.kb-inline-legend-item i {
+    width: 0.4rem;
+    height: 0.4rem;
+    border-radius: 50%;
+    display: inline-block;
+}
+
+.kb-inline-trend {
+    grid-area: trend;
+    height: 7.5rem;
+    min-width: 0;
+}
+
+@media (max-width: 900px) {
+    .kb-inline-panel {
+        grid-template-columns: auto minmax(0, 1fr);
+        grid-template-areas:
+            "ring kpis"
+            "comp comp"
+            "trend trend";
+    }
+}
+
 .heatmap-section {
     display: flex;
     flex-direction: column;
@@ -3499,10 +3639,66 @@ summary:hover .file-item-more-btn {
 
 .activity-section-three {
     display: grid;
-    grid-template-columns: 1fr 1fr 1fr;
+    /* 书签分布 / 技能分布 / MCP 分布 / GitHub Stars 同一行 4 列 */
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 0.625rem;
     width: 100%;
     box-sizing: border-box;
+}
+
+/* 4 列卡片更窄：环图与事实列收紧，避免横向溢出（内容仍完整可见） */
+.activity-section-three .kb-dist {
+    gap: 0.75rem;
+    padding: 0.25rem 0;
+}
+
+.activity-section-three .kb-ring {
+    width: 4.75rem;
+    height: 4.75rem;
+}
+
+.activity-section-three .kb-ring-hole {
+    width: 3.5rem;
+    height: 3.5rem;
+}
+
+.activity-section-three .kb-dist-facts {
+    font-size: 0.65rem;
+}
+
+.activity-section-three .kb-dist-facts>div {
+    gap: 0.25rem;
+}
+
+.activity-section-three .kb-dist-facts b {
+    padding-left: 0.25rem;
+}
+
+/* 窄窗口降级：优先保证图表可读性（4 列 → 2 列 → 1 列） */
+@media (max-width: 1100px) {
+    .activity-section-three {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .activity-section-three .kb-ring {
+        width: 5.5rem;
+        height: 5.5rem;
+    }
+
+    .activity-section-three .kb-ring-hole {
+        width: 4rem;
+        height: 4rem;
+    }
+
+    .activity-section-three .kb-dist-facts {
+        font-size: 0.6875rem;
+    }
+}
+
+@media (max-width: 640px) {
+    .activity-section-three {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
 
 .activity-section-three .chart-card {
@@ -13354,16 +13550,40 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     gap: 0.375rem;
 }
 
+/* 帮助图标：做成定宽定高的 flex 盒子，图标字形在盒内垂直居中；
+   标题行（setting-section-title / chart-title）本身是 flex + align-items:center，
+   这样左右两侧文字与图标共用同一条垂直中线（不再因 line-height 差异偏移） */
 .setting-help {
     cursor: help;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 1.125rem;
+    height: 1.125rem;
     font-size: 0.875rem;
-    color: var(--color-text-tertiary);
     line-height: 1;
+    color: var(--color-text-tertiary);
     transition: color 0.15s;
 }
 
 .setting-help:hover {
     color: var(--color-primary);
+}
+
+/* 多行帮助浮层（AI 内联建议）：保留换行与分段，避免长文案挤成一段 */
+.tippy-box[data-theme~='mdgo-inline-help'] .tippy-content {
+    white-space: pre-line;
+    line-height: 1.7;
+    font-size: 0.75rem;
+}
+
+/* 设置项开关旁的状态说明（配合 vpn-switch） */
+.setting-switch-state {
+    font-size: 0.6875rem;
+    color: var(--color-text-tertiary);
+    margin-left: 0.375rem;
+    white-space: nowrap;
 }
 
 .setting-section-body {

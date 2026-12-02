@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 use crate::core::sync::engine::EngineResult;
-use crate::core::sync::remote::{GoogleClient, RemoteClient, RemoteProvider, WebDavClient};
+use crate::core::sync::remote::{GoogleClient, RemoteClient, WebDavClient};
 use crate::core::sync::types::*;
 
 pub mod engine;
@@ -28,7 +28,6 @@ struct Inner {
     status: String,
     message: String,
     progress: SyncProgress,
-    conflicts: Vec<SyncConflict>,
     history: Vec<SyncRun>,
     last_sync_at: i64,
 }
@@ -50,10 +49,17 @@ impl SyncManager {
             .join("mdgo")
             .join("sync");
         let _ = std::fs::create_dir_all(&dir);
-        let task = read_json::<SyncTask>(&dir.join("task.json"));
+        let mut task = read_json::<SyncTask>(&dir.join("task.json"));
+        // 历史配置迁移：旧版本 mode 为 merge（双向同步）等值 → 统一迁移为 local（单向同步）
+        if let Some(t) = task.as_mut() {
+            let normalized = engine::normalize_mode(Some(t.mode.as_str()));
+            if normalized != t.mode {
+                t.mode = normalized;
+                let _ = write_json(&dir.join("task.json"), t);
+            }
+        }
         let index = read_json::<SyncIndex>(&dir.join("index.json")).unwrap_or_default();
         let history = read_json::<Vec<SyncRun>>(&dir.join("history.json")).unwrap_or_default();
-        let conflicts = read_json::<Vec<SyncConflict>>(&dir.join("conflicts.json")).unwrap_or_default();
         Self {
             app,
             dir,
@@ -62,7 +68,6 @@ impl SyncManager {
                 status: "idle".into(),
                 message: String::new(),
                 progress: SyncProgress::default(),
-                conflicts,
                 history,
                 last_sync_at: 0,
             }),
@@ -74,14 +79,13 @@ impl SyncManager {
     }
 
     fn snapshot(&self) -> SyncSnapshot {
-        let (task, g_status, g_message, g_progress, g_conflicts, g_history, g_last) = {
+        let (task, g_status, g_message, g_progress, g_history, g_last) = {
             let g = self.inner.lock().unwrap();
             (
                 g.task.clone(),
                 g.status.clone(),
                 g.message.clone(),
                 g.progress.clone(),
-                g.conflicts.clone(),
                 g.history.clone(),
                 g.last_sync_at,
             )
@@ -101,7 +105,6 @@ impl SyncManager {
             status: g_status,
             message: g_message,
             progress: g_progress,
-            conflicts: g_conflicts,
             history: g_history,
             last_sync_at: g_last,
             files_synced: self.index.lock().map(|i| i.entries.len()).unwrap_or(0),
@@ -140,11 +143,6 @@ impl SyncManager {
     fn save_index(&self) -> Result<(), String> {
         let index = self.index.lock().map_err(|e| e.to_string())?.clone();
         write_json(&self.dir.join("index.json"), &index)
-    }
-
-    fn save_conflicts(&self) -> Result<(), String> {
-        let conflicts = self.inner.lock().map_err(|e| e.to_string())?.conflicts.clone();
-        write_json(&self.dir.join("conflicts.json"), &conflicts)
     }
 
     fn save_history(&self) -> Result<(), String> {
@@ -196,7 +194,7 @@ impl SyncManager {
             google_client_id: input.google_client_id.unwrap_or_default(),
             ignore_dirs: uniq(input.ignore_dirs),
             ignore_files: uniq(input.ignore_files),
-            mode: input.mode.unwrap_or_else(|| "merge".into()),
+            mode: engine::normalize_mode(input.mode.as_deref()),
             paused: false,
             created_at: chrono::Utc::now().timestamp(),
         };
@@ -224,7 +222,6 @@ impl SyncManager {
             g.task = Some(task);
             g.status = "idle".into();
             g.message = "同步任务已创建，等待首次同步".into();
-            g.conflicts.clear();
             g.progress = SyncProgress::default();
         }
         *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
@@ -233,7 +230,6 @@ impl SyncManager {
         };
         self.save_task()?;
         self.save_index()?;
-        let _ = self.save_conflicts();
         self.publish();
         Ok(self.snapshot())
     }
@@ -298,12 +294,11 @@ impl SyncManager {
             task.google_client_id = input.google_client_id.unwrap_or_default();
             task.ignore_dirs = uniq(input.ignore_dirs);
             task.ignore_files = uniq(input.ignore_files);
-            task.mode = input.mode.unwrap_or_else(|| "merge".into());
+            task.mode = engine::normalize_mode(input.mode.as_deref());
             task.paused = false;
             g.status = "idle".into();
             g.message = "同步设置已保存，等待手动同步".into();
             g.progress = SyncProgress::default();
-            g.conflicts.clear();
         }
         *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
             root_path: root,
@@ -311,7 +306,6 @@ impl SyncManager {
         };
         self.save_task()?;
         self.save_index()?;
-        let _ = self.save_conflicts();
         self.publish();
         Ok(self.snapshot())
     }
@@ -329,7 +323,6 @@ impl SyncManager {
             task.root_path = root.clone();
             g.status = "idle".into();
             g.message = "同步任务已重新绑定，等待首次同步".into();
-            g.conflicts.clear();
             g.progress = SyncProgress::default();
         }
         *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
@@ -338,12 +331,13 @@ impl SyncManager {
         };
         self.save_task()?;
         self.save_index()?;
-        let _ = self.save_conflicts();
         self.publish();
         Ok(self.snapshot())
     }
 
-    pub async fn update_task(&self, input: UpdateTaskInput) -> Result<SyncSnapshot, String> {        {
+    pub async fn update_task(&self, input: UpdateTaskInput) -> Result<SyncSnapshot, String> {
+        let mut mode_changed_root: Option<String> = None;
+        {
             let mut g = self.inner.lock().map_err(|e| e.to_string())?;
             let Some(task) = g.task.as_mut() else {
                 return Err("尚未创建同步任务".into());
@@ -358,8 +352,22 @@ impl SyncManager {
                 task.paused = v;
             }
             if let Some(v) = input.mode {
-                task.mode = v;
+                let normalized = engine::normalize_mode(Some(v.as_str()));
+                if normalized != task.mode {
+                    task.mode = normalized;
+                    mode_changed_root = Some(task.root_path.clone());
+                    g.message = "同步方向已切换：已重置同步索引，下次同步只复制不删除".into();
+                    g.progress = SyncProgress::default();
+                }
             }
+        }
+        // 切换同步方向：重置索引，避免沿用旧方向的历史记录触发误删除
+        if let Some(root) = mode_changed_root {
+            *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
+                root_path: root,
+                entries: Default::default(),
+            };
+            self.save_index()?;
         }
         self.save_task()?;
         self.publish();
@@ -381,7 +389,6 @@ impl SyncManager {
             g.status = "idle".into();
             g.message = String::new();
             g.progress = SyncProgress::default();
-            g.conflicts.clear();
             g.history.clear();
         }
         let _ = std::fs::remove_file(self.dir.join("task.json"));
@@ -465,11 +472,10 @@ impl SyncManager {
         match result {
             Ok(result) => {
                 log::info!(
-                    "[云同步] 同步完成：上传={} 下载={} 删除={} 冲突={} 失败={}",
+                    "[云同步] 同步完成：上传={} 下载={} 删除={} 失败={}",
                     result.uploaded,
                     result.downloaded,
                     result.deleted,
-                    result.conflicts,
                     result.errors.len()
                 );
                 *self.index.lock().map_err(|e| e.to_string())? = index;
@@ -521,19 +527,16 @@ impl SyncManager {
         run.uploaded = result.uploaded;
         run.downloaded = result.downloaded;
         run.deleted = result.deleted;
-        run.conflicts = result.conflicts;
         run.skipped = result.skipped;
         run.uploaded_files = result.uploaded_files.clone();
         run.downloaded_files = result.downloaded_files.clone();
         run.deleted_files = result.deleted_files.clone();
-        run.conflict_files = result.conflict_files.clone();
         run.errors = result.errors.clone();
         run.message = format!(
-            "上传 {} · 下载 {} · 删除 {} · 冲突 {} · 失败 {}",
+            "上传 {} · 下载 {} · 删除 {} · 失败 {}",
             result.uploaded,
             result.downloaded,
             result.deleted,
-            result.conflicts,
             result.errors.len()
         );
         let message = run.message.clone();
@@ -552,19 +555,13 @@ impl SyncManager {
                 phase: "done".into(),
                 uploaded: result.uploaded,
                 downloaded: result.downloaded,
-                conflicts: result.conflicts,
                 deleted: result.deleted,
                 ..Default::default()
             };
-            for conflict in &result.conflict_items {
-                g.conflicts.retain(|c| c.rel_path != conflict.rel_path);
-            }
-            g.conflicts.extend(result.conflict_items.clone());
             g.history.insert(0, run);
             g.history.truncate(50);
         }
         let _ = self.save_history();
-        let _ = self.save_conflicts();
         self.running.store(false, Ordering::SeqCst);
         self.publish();
     }
@@ -581,74 +578,8 @@ impl SyncManager {
             g.history.truncate(50);
         }
         let _ = self.save_history();
-        let _ = self.save_conflicts();
         self.running.store(false, Ordering::SeqCst);
         self.publish();
-    }
-
-    pub async fn resolve_conflict(&self, conflict_id: &str, resolution: &str) -> Result<SyncSnapshot, String> {
-        let task = self
-            .inner
-            .lock()
-            .map_err(|e| e.to_string())?
-            .task
-            .clone()
-            .ok_or_else(|| "尚未创建同步任务".to_string())?;
-        let conflict = {
-            let g = self.inner.lock().map_err(|e| e.to_string())?;
-            g.conflicts
-                .iter()
-                .find(|c| c.id == conflict_id)
-                .cloned()
-                .ok_or_else(|| "冲突记录不存在".to_string())?
-        };
-        if resolution == "remote" {
-            let target = Path::new(&task.root_path).join(&conflict.rel_path);
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
-            }
-            tokio::fs::copy(&conflict.local_copy, &target)
-                .await
-                .map_err(|e| format!("恢复远端版本失败: {e}"))?;
-            let provider = self.build_provider(&task).await?;
-            let uploaded = provider.upload(&conflict.rel_path, &target).await?;
-            let bytes = tokio::fs::read(&target).await.map_err(|e| e.to_string())?;
-            let hash = {
-                use sha2::Digest;
-                let mut h = Sha256::new();
-                h.update(&bytes);
-                let digest = h.finalize();
-                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            };
-            {
-                let mut index = self.index.lock().map_err(|e| e.to_string())?;
-                index.entries.insert(
-                    conflict.rel_path.clone(),
-                    IndexEntry {
-                        kind: "file".into(),
-                        local_hash: hash,
-                        local_size: bytes.len() as u64,
-                        local_mtime: 0,
-                        local_mtime_ns: 0,
-                        remote_rev: uploaded.rev,
-                        remote_id: uploaded.id,
-                        remote_size: uploaded.size,
-                    },
-                );
-            }
-            self.save_index()?;
-        }
-        if let Ok(mut g) = self.inner.lock() {
-            g.conflicts.retain(|c| c.id != conflict_id);
-            g.message = if resolution == "remote" {
-                "已恢复云端版本并解除冲突".into()
-            } else {
-                "已保留本地版本并解除冲突".into()
-            };
-        }
-        let _ = self.save_conflicts();
-        self.publish();
-        Ok(self.snapshot())
     }
 
     pub async fn google_auth(&self, task_id: &str) -> Result<(), String> {        let task = self

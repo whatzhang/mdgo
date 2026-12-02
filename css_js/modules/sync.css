@@ -521,7 +521,6 @@
 .sync-view .sync-recent-type.downloaded { background: #eefaf2; color: #16803c; }
 .sync-view .sync-recent-type.deleted,
 .sync-view .sync-recent-type.error { background: #fff1f0; color: #cf222e; }
-.sync-view .sync-recent-type.conflict { background: #fff8e8; color: #9a6700; }
 .sync-view .sync-recent-file { flex: 1; min-width: 0; }
 .sync-view .sync-recent-path {
     color: #344054;
@@ -816,43 +815,82 @@
     font-size: 12px;
 }
 
-/* ── 冲突 ─────────────────────────────────────────────────── */
-.sync-view .sync-conflict-row {
+/* ── 同步方向选择（单向同步 / 反向同步） ─────────────────── */
+.sync-view .sync-mode-block {
+    margin: 12px 0 4px;
+}
+.sync-view .sync-mode-label {
+    margin-bottom: 7px;
+    color: #344054;
+    font-size: 12px;
+    font-weight: 600;
+}
+.sync-view .sync-mode-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+.sync-view .sync-mode-card {
+    position: relative;
+    padding: 10px 12px;
+    border: 1px solid #e6eaf0;
+    border-radius: 10px;
+    background: #fff;
+    cursor: pointer;
+    transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.sync-view .sync-mode-card:hover {
+    border-color: #c9d6ee;
+    background: #fbfcff;
+}
+.sync-view .sync-mode-card.selected {
+    border-color: #4f7df3;
+    background: #f5f8ff;
+    box-shadow: 0 0 0 2px rgba(79, 125, 243, .12);
+}
+.sync-view .sync-mode-card .check {
+    position: absolute;
+    top: 8px;
+    right: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #4f7df3;
+    color: #fff;
+    font-size: 11px;
+    line-height: 1;
+}
+.sync-view .sync-mode-title {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 6px 0;
-    border-top: 1px solid #f2f4f7;
+    gap: 6px;
+    padding-right: 20px;
+    color: #1f2a37;
+    font-size: 12.5px;
+    font-weight: 650;
 }
-.sync-view .sync-conflict-row:first-child {
-    padding-top: 0;
-    border-top: 0;
-}
-.sync-view .sync-conflict-main {
-    flex: 1;
-    min-width: 0;
-}
-.sync-view .sync-conflict-main b {
-    display: block;
-    overflow: hidden;
-    color: #36475a;
-    font-size: 12px;
-    text-overflow: ellipsis;
+.sync-view .sync-mode-dir {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #eef3ff;
+    color: #3b5bdb;
+    font-size: 10.5px;
+    font-weight: 500;
     white-space: nowrap;
 }
-.sync-view .sync-conflict-main span {
-    display: block;
-    margin-top: 3px;
-    overflow: hidden;
-    color: #8b949e;
-    font-size: 12px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+.sync-view .sync-mode-desc {
+    margin-top: 5px;
+    color: #667085;
+    font-size: 11.5px;
+    line-height: 1.55;
 }
-.sync-view .sync-conflict-actions {
-    display: flex;
-    flex: none;
-    gap: 5px;
+@media (max-width: 720px) {
+    .sync-view .sync-mode-grid {
+        grid-template-columns: 1fr;
+    }
 }
 
 /* ── 空状态 / 未打开文档库 / 文档库不一致 ─────────────────── */

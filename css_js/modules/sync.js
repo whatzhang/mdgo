@@ -13,12 +13,32 @@
     const STORE_KEY = 'mdgo.sync.ui.v2';
     const PAGE_TABS = [
         ['overview', '概览'],
-        ['conflicts', '冲突'],
         ['history', '历史'],
         ['settings', '同步设置'],
     ];
     const FALLBACK_IGNORE_DIRS = [];
     const FALLBACK_IGNORE_FILES = [];
+    // 同步方向：local = 单向同步（本地→云端）；remote = 反向同步（云端→本地）
+    const MODE_META = {
+        local: {
+            label: '单向同步',
+            dir: '本地 → 云端',
+            short: '单向同步（本地 → 云端）',
+            desc: '以本地为准：本地新增/修改上传到云端；本地删除的文件会从云端删除；不会下载云端文件。',
+        },
+        remote: {
+            label: '反向同步',
+            dir: '云端 → 本地',
+            short: '反向同步（云端 → 本地）',
+            desc: '以云端为准：云端新增/修改下载到本地；云端删除的文件会在本地移入应用回收站；不会上传本地文件。',
+        },
+    };
+    function normalizeMode(mode) {
+        return mode === 'remote' ? 'remote' : 'local';
+    }
+    function modeShort(mode) {
+        return MODE_META[normalizeMode(mode)].short;
+    }
     const PROVIDERS = {
         google: {
             name: 'Google Drive',
@@ -73,7 +93,7 @@
             googleClientSecret: '',
             name: '',
             remote: '',
-            mode: 'merge',
+            mode: 'local',
             ignoreDirs: [],
             ignoreFiles: [],
         },
@@ -100,7 +120,7 @@
             googleClientId: task.google_client_id || '',
             ignoreDirs: Array.isArray(task.ignore_dirs) ? task.ignore_dirs : [],
             ignoreFiles: Array.isArray(task.ignore_files) ? task.ignore_files : [],
-            mode: task.mode || 'merge',
+            mode: normalizeMode(task.mode),
             paused: !!task.paused,
         };
     }
@@ -114,13 +134,6 @@
         state.backendAuthorized = !!snap.authorized;
         state.progress = snap.progress || state.progress;
         state.task = normalizeTask(snap.task);
-        state.backendConflicts = (snap.conflicts || []).map((c) => ({
-            id: c.id,
-            relPath: c.rel_path,
-            localCopy: c.local_copy,
-            remoteRev: c.remote_rev,
-            createdAt: c.created_at,
-        }));
         state.backendHistory = (snap.history || []).map((r) => ({
             id: r.id,
             startedAt: r.started_at,
@@ -131,11 +144,9 @@
             uploaded: r.uploaded,
             downloaded: r.downloaded,
             deleted: r.deleted,
-            conflicts: r.conflicts,
             uploadedFiles: Array.isArray(r.uploaded_files) ? r.uploaded_files : [],
             downloadedFiles: Array.isArray(r.downloaded_files) ? r.downloaded_files : [],
             deletedFiles: Array.isArray(r.deleted_files) ? r.deleted_files : [],
-            conflictFiles: Array.isArray(r.conflict_files) ? r.conflict_files : [],
             errors: Array.isArray(r.errors) ? r.errors : [],
         }));
     }
@@ -315,27 +326,22 @@
 
     // ─────────────────────────── 概览 ───────────────────────────
 
-    // ─────────────────────────── 冲突/历史/设置 ───────────────────────────
+    // ─────────────────────────── 同步方向/历史/设置 ───────────────────────────
 
-    function conflictsPage() {
-        const list = state.backendConflicts || [];
-        if (!list.length) {
-            return `<div class="sync-blank-page"><div class="sync-blank-icon">${icon('<path d="m5 12 4 4L19 6"/>', 26)}</div><h2>没有需要处理的冲突</h2><p>本地和云端同时修改同一个文件时，会在这里保留双方副本，不会静默覆盖。</p></div>`;
-        }
-        return `<div class="sync-overview">
-            <section class="sync-card">
-                <div class="sync-card-head"><span class="sync-card-title">待处理冲突</span><span class="pill warn">${list.length}</span></div>
-                <div class="sync-card-body">
-                    ${list.map((c) => `<div class="sync-conflict-row">
-                        <div class="sync-conflict-main"><b>${esc(c.relPath)}</b><span title="远端旧副本：${esc(c.localCopy)}">远端旧副本：${esc(c.localCopy)}</span></div>
-                        <div class="sync-conflict-actions">
-                            <button class="btn btn-success btn-sm" data-sync-act="resolve-conflict" data-id="${esc(c.id)}" data-resolution="local">保留本地</button>
-                            <button class="btn btn-purple btn-sm" data-sync-act="resolve-conflict" data-id="${esc(c.id)}" data-resolution="remote">使用云端</button>
-                        </div>
-                    </div>`).join('')}
-                </div>
-            </section>
-        </div>`;
+    /**
+     * 同步方向选择卡片（单向同步 / 反向同步）。
+     * @param {string} active 当前方向
+     * @param {string} actName 点击动作名（表单内 'mode' / 设置页 'set-mode'）
+     */
+    function modeCards(active, actName) {
+        const act = actName || 'mode';
+        const current = normalizeMode(active);
+        return `<div class="sync-mode-grid">${Object.entries(MODE_META).map(([id, m]) => `
+            <div class="sync-mode-card ${current === id ? 'selected' : ''}" data-sync-act="${act}" data-mode="${id}" role="radio" aria-checked="${current === id}">
+                ${current === id ? '<span class="check">✓</span>' : ''}
+                <div class="sync-mode-title">${m.label}<span class="sync-mode-dir">${m.dir}</span></div>
+                <div class="sync-mode-desc">${m.desc}</div>
+            </div>`).join('')}</div>`;
     }
 
     function durationMsOf(run) {
@@ -381,7 +387,7 @@
             return `<tr>
                 <td>${relativeTime(r.finishedAt)}</td>
                 <td><span class="pill ${statusClass(r.status)}">${esc(statusLabel(r.status))}</span></td>
-                <td>${r.uploaded}</td><td>${r.downloaded}</td><td>${r.deleted}</td><td>${r.conflicts}</td>
+                <td>${r.uploaded}</td><td>${r.downloaded}</td><td>${r.deleted}</td>
                 <td class="muted">${formatDuration(durationMsOf(r))}</td>
             </tr>`;
         }).join('');
@@ -393,7 +399,7 @@
             </section>
             <section class="sync-card">
                 <div class="sync-card-head"><span class="sync-card-title">同步历史</span><span class="card-sub">最近 50 次</span></div>
-                ${rows ? `<table class="sync-history-table"><thead><tr><th>时间</th><th>结果</th><th>上传</th><th>下载</th><th>删除</th><th>冲突</th><th>耗时</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="sync-blank-page" style="min-height:260px"><div class="sync-blank-icon">' + icon('<path d="M12 8v5l3 2"/><circle cx="12" cy="12" r="9"/>', 26) + '</div><h2>还没有同步记录</h2><p>点击「立即同步」后，这里会显示每次同步的结果。</p></div>'}
+                ${rows ? `<table class="sync-history-table"><thead><tr><th>时间</th><th>结果</th><th>上传</th><th>下载</th><th>删除</th><th>耗时</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="sync-blank-page" style="min-height:260px"><div class="sync-blank-icon">' + icon('<path d="M12 8v5l3 2"/><circle cx="12" cy="12" r="9"/>', 26) + '</div><h2>还没有同步记录</h2><p>点击「立即同步」后，这里会显示每次同步的结果。</p></div>'}
             </section>
         </div>`;
     }
@@ -423,6 +429,13 @@
                     <div class="sync-card-body">
                         <div class="sync-provider-row">${providerIcon(task.provider, 34)}<div><div class="sync-provider-name">${PROVIDERS[task.provider].name}</div><div class="sync-provider-sub">${esc(task.account || (state.backendAuthorized ? '已授权' : '待授权'))} · ${esc(task.provider === 'webdav' ? (task.webdavUrl || '未设置') : (task.remote || '待设置'))}</div></div><div class="sync-provider-actions">${task.provider === 'google' ? `<button class="btn btn-purple btn-sm" data-sync-act="google-auth">${state.backendAuthorized ? '重新授权' : '授权 Google'}</button>` : ''}</div></div>
                         <div class="sync-mutual-note">切换云盘会清除当前授权与连接，需要重新完成 1–4 步设置。</div>
+                    </div>
+                </section>
+                <section class="sync-card">
+                    <div class="sync-card-head"><span class="sync-card-title">同步方向</span><span class="pill neutral nodot">单向</span></div>
+                    <div class="sync-card-body">
+                        ${modeCards(task.mode, 'set-mode')}
+                        <div class="hint" style="margin-top:8px">切换方向会重置同步索引；下次同步只复制与更新，不会删除目标端已有文件。</div>
                     </div>
                 </section>
                 <section class="sync-card">
@@ -456,7 +469,7 @@
                     <div class="sync-card-body">
                         <div class="sync-settings-row"><span>连接</span><span class="${hasBackend ? 'sync-ok' : 'sync-pending'}">${hasBackend ? '正常' : '未接入'}</span></div>
                         <div class="sync-settings-row"><span>索引文件</span><span>${state.backendFiles || 0} 条</span></div>
-                        <div class="sync-settings-row"><span>待处理</span><span>${(state.backendConflicts || []).length} 冲突</span></div>
+                        <div class="sync-settings-row"><span>同步方向</span><span>${modeShort(task.mode)}</span></div>
                         <div class="sync-settings-row"><span>上次同步</span><span>${state.backend && state.backend.last_sync_at ? relativeTime(state.backend.last_sync_at) : '—'}</span></div>
                     </div>
                 </section>
@@ -517,6 +530,7 @@
                     ? formInput('sync-remote', '云端文件夹', state.form.remote, 'mdgo/' + baseName(state.rootPath))
                     : `<div class="sync-root-box"><span>WebDAV 云端目标</span><code>${esc(state.form.url || '请在上一步填写 WebDAV 文件夹 URL')}</code><small>以第二步的文件夹 URL 为准</small></div>`}
                 ${formInput('sync-name', '任务名称', state.form.name, baseName(state.rootPath))}
+                <div class="sync-mode-block"><div class="sync-mode-label">同步方向</div>${modeCards(state.form.mode, 'mode')}</div>
                 <div class="sync-ignore-grid">
                     ${ignoreEditor('dirs', state.form.ignoreDirs, 'form')}
                     ${ignoreEditor('files', state.form.ignoreFiles, 'form')}
@@ -527,10 +541,11 @@
         return `${stepHead(reset ? '确认并保存设置' : '确认创建系统同步任务', reset ? '保存后替换当前同步配置；不会删除本地或云端文件。' : '创建后立即开始同步；同步过程中可以取消。')}
             <div class="preview-pair">
                 ${providerIcon(state.form.provider, 28)}
-                <div><div style="font-size:12px;font-weight:650">${esc(state.form.name || baseName(state.rootPath))} <span style="color:#9aa4b2">↔</span> ${PROVIDERS[state.form.provider].name} · ${esc(state.form.provider === 'webdav' ? (state.form.url || 'WebDAV') : (state.form.remote || 'mdgo/' + baseName(state.rootPath)))}</div><div class="hint" style="margin-top:3px">${esc(state.rootPath)}</div></div>
-                <div class="spacer"></div><span class="pill sync">就绪</span>
+                <div><div style="font-size:12px;font-weight:650">${esc(state.form.name || baseName(state.rootPath))} <span style="color:#9aa4b2">${normalizeMode(state.form.mode) === 'remote' ? '←' : '→'}</span> ${PROVIDERS[state.form.provider].name} · ${esc(state.form.provider === 'webdav' ? (state.form.url || 'WebDAV') : (state.form.remote || 'mdgo/' + baseName(state.rootPath)))}</div><div class="hint" style="margin-top:3px">${esc(state.rootPath)}</div></div>
+                <div class="spacer"></div><span class="pill sync">${MODE_META[normalizeMode(state.form.mode)].label}</span>
             </div>
-            <div class="notice">冲突时始终保留双方副本：主文件保留本地版本，云端旧版本保存到应用数据目录，可在「冲突」中处理。首次同步不会自动删除任何文件。</div>`;
+            <div class="hint" style="margin:8px 0 0">同步方向：<b>${modeShort(state.form.mode)}</b></div>
+            <div class="notice">${MODE_META[normalizeMode(state.form.mode)].desc} 同步只以所选方向复制与更新；目标端从未同步过的文件不会被删除（首次同步安全）。</div>`;
     }
 
     function dialog() {
@@ -578,7 +593,7 @@
     }
 
     function recentSummary(run) {
-        return `上传 ${run.uploaded} · 下载 ${run.downloaded} · 删除 ${run.deleted} · 冲突 ${run.conflicts}${(run.errors || []).length ? ` · 失败 ${run.errors.length}` : ''}`;
+        return `上传 ${run.uploaded} · 下载 ${run.downloaded} · 删除 ${run.deleted}${(run.errors || []).length ? ` · 失败 ${run.errors.length}` : ''}`;
     }
 
     function recentItems(latest) {
@@ -587,7 +602,6 @@
         (latest.uploadedFiles || []).forEach((path) => items.push({ type: 'uploaded', label: '上传', path }));
         (latest.downloadedFiles || []).forEach((path) => items.push({ type: 'downloaded', label: '下载', path }));
         (latest.deletedFiles || []).forEach((path) => items.push({ type: 'deleted', label: '删除', path }));
-        (latest.conflictFiles || []).forEach((path) => items.push({ type: 'conflict', label: '冲突', path }));
         (latest.errors || []).forEach((error) => {
             const sep = error.indexOf(': ');
             const path = sep > 0 ? error.slice(0, sep) : error;
@@ -635,7 +649,6 @@
         const paused = task.paused;
         const history = state.backendHistory || [];
         const latest = history[0] || null;
-        const conflicts = (state.backendConflicts || []).length;
         const files = state.backendFiles || 0;
         const running = state.backendStatus === 'running';
         const cancelling = state.backendStatus === 'cancelling';
@@ -671,7 +684,7 @@
             </section>
             <section class="sync-metrics">
                 <div class="sync-metric"><div class="sync-metric-top"><span>已同步文件</span><span class="sync-metric-ic blue">${icon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"/><path d="M14 2v6h6"/>', 14)}</span></div><div class="sync-metric-value">${files}</div><div class="sync-metric-foot">当前索引中的文件</div></div>
-                <div class="sync-metric"><div class="sync-metric-top"><span>待处理冲突</span><span class="sync-metric-ic amber">${icon('<path d="M12 8v5M12 16.5v.5"/><path d="M10.3 3.9 2.7 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.6-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/>', 14)}</span></div><div class="sync-metric-value">${conflicts}</div><div class="sync-metric-foot">${conflicts ? '需要选择保留版本' : '没有待处理冲突'}</div></div>
+                <div class="sync-metric"><div class="sync-metric-top"><span>同步方向</span><span class="sync-metric-ic amber">${icon('<path d="M4 7h13l-3-3M20 17H7l3 3"/>', 14)}</span></div><div class="sync-metric-value">${MODE_META[normalizeMode(task.mode)].label}</div><div class="sync-metric-foot">${MODE_META[normalizeMode(task.mode)].dir}</div></div>
                 <div class="sync-metric"><div class="sync-metric-top"><span>上次上传</span><span class="sync-metric-ic green">${icon('<path d="M12 19V5M5 12l7-7 7 7"/>', 14)}</span></div><div class="sync-metric-value">${latest ? latest.uploaded : 0}</div><div class="sync-metric-foot">最近一次同步</div></div>
                 <div class="sync-metric"><div class="sync-metric-top"><span>上次下载</span><span class="sync-metric-ic orange">${icon('<path d="M12 5v14M5 12l7 7 7-7"/>', 14)}</span></div><div class="sync-metric-value">${latest ? latest.downloaded : 0}</div><div class="sync-metric-foot">最近一次同步</div></div>
             </section>
@@ -684,7 +697,7 @@
                         <div class="sync-card-body">
                             <div class="sync-info-row"><span>文档库</span><code>${esc(task.rootPath)}</code></div>
                             <div class="sync-info-row"><span>云盘目标</span><code>${esc(task.provider === 'webdav' ? (task.webdavUrl || '未设置') : (task.remote || '待设置'))}</code></div>
-                            <div class="sync-info-row"><span>同步方向</span><b>双向同步</b></div>
+                            <div class="sync-info-row"><span>同步方向</span><b>${modeShort(task.mode)}</b></div>
                             <div class="sync-info-row"><span>忽略规则</span><b>${task.ignoreDirs.length} 个文件夹 · ${task.ignoreFiles.length} 个文件</b></div>
                         </div>
                     </section>
@@ -692,10 +705,10 @@
                         <div class="sync-card-head"><span class="sync-card-title">最近同步</span><span class="spacer"></span><button class="btn btn-success btn-sm" data-sync-tab="history">查看历史</button></div>
                         <div class="sync-card-body">
                             ${busy
-                                ? `<div class="sync-last-run"><div><b>${done}</b><span>已处理文件</span></div><div class="sync-last-stats"><span>${progress.uploaded || 0}<small>上传</small></span><span>${progress.downloaded || 0}<small>下载</small></span><span>${progress.deleted || 0}<small>删除</small></span><span>${progress.conflicts || 0}<small>冲突</small></span></div></div><div class="sync-last-note">${cancelling ? '正在取消同步…' : '同步进行中，完成后会显示具体文件。'}</div>`
-                                : latest ? `<div class="sync-last-run"><div><b>${latest.uploaded + latest.downloaded}</b><span>个文件发生变化</span></div><div class="sync-last-stats"><span>${latest.uploaded}<small>上传</small></span><span>${latest.downloaded}<small>下载</small></span><span>${latest.deleted}<small>删除</small></span><span>${latest.conflicts}<small>冲突</small></span><span>${(latest.errors || []).length}<small>失败</small></span></div></div><div class="sync-last-note">${esc(recentSummary(latest))} · ${relativeTime(latest.finishedAt)}</div>
+                                ? `<div class="sync-last-run"><div><b>${done}</b><span>已处理文件</span></div><div class="sync-last-stats"><span>${progress.uploaded || 0}<small>上传</small></span><span>${progress.downloaded || 0}<small>下载</small></span><span>${progress.deleted || 0}<small>删除</small></span></div></div><div class="sync-last-note">${cancelling ? '正在取消同步…' : '同步进行中，完成后会显示具体文件。'}</div>`
+                                : latest ? `<div class="sync-last-run"><div><b>${latest.uploaded + latest.downloaded}</b><span>个文件发生变化</span></div><div class="sync-last-stats"><span>${latest.uploaded}<small>上传</small></span><span>${latest.downloaded}<small>下载</small></span><span>${latest.deleted}<small>删除</small></span><span>${(latest.errors || []).length}<small>失败</small></span></div></div><div class="sync-last-note">${esc(recentSummary(latest))} · ${relativeTime(latest.finishedAt)}</div>
                                 <div class="sync-recent-toolbar">
-                                    <div class="sync-recent-filters">${[['all','全部'],['uploaded','上传'],['downloaded','下载'],['deleted','删除'],['conflict','冲突'],['error','失败']].map(([id,label]) => {
+                                    <div class="sync-recent-filters">${[['all','全部'],['uploaded','上传'],['downloaded','下载'],['deleted','删除'],['error','失败']].map(([id,label]) => {
                                         const count = id === 'all' ? recentItems(latest).length : recentItems(latest).filter((i) => i.type === id).length;
                                         return `<button class="sync-recent-filter ${state.recentFilter === id ? 'active' : ''}" data-sync-act="recent-filter" data-filter="${id}">${label}${count ? ` <span>${count}</span>` : ''}</button>`;
                                     }).join('')}</div>
@@ -732,7 +745,6 @@
         if (!state.rootPath) body = noRootPage();
         else if (!state.task) body = emptyPage();
         else if (!sameRoot(state.task.rootPath, state.rootPath)) body = mismatchPage();
-        else if (state.tab === 'conflicts') body = conflictsPage();
         else if (state.tab === 'history') body = historyPage();
         else if (state.tab === 'settings') body = settingsPage();
         else body = overviewPageV2();
@@ -758,7 +770,7 @@
             googleClientSecret: '',
             name: baseName(state.rootPath),
             remote: 'mdgo/' + baseName(state.rootPath),
-            mode: 'merge',
+            mode: 'local',
             ignoreDirs: state.defaults.dirs.slice(),
             ignoreFiles: state.defaults.files.slice(),
         };
@@ -782,7 +794,7 @@
             googleClientSecret: '',
             name: task.name || baseName(task.rootPath),
             remote: task.remote || 'mdgo/' + baseName(task.rootPath),
-            mode: task.mode || 'merge',
+            mode: normalizeMode(task.mode),
             ignoreDirs: (task.ignoreDirs || []).slice(),
             ignoreFiles: (task.ignoreFiles || []).slice(),
         };
@@ -1052,14 +1064,24 @@
         }
     }
 
-    async function resolveConflict(id, resolution) {
-        if (!hasBackend) { notify('冲突处理需要桌面端环境', 'warning'); return; }
+    /** 设置页：切换同步方向（立即保存；后端会重置同步索引，避免旧方向记录误删） */
+    async function setMode(mode) {
+        if (!state.task) return;
+        const next = normalizeMode(mode);
+        if (state.task.mode === next) return;
+        if (!hasBackend) {
+            state.task.mode = next;
+            saveState();
+            render();
+            notify('同步方向已切换为' + MODE_META[next].label, 'success');
+            return;
+        }
         try {
-            await invoke('sync_resolve_conflict', { conflictId: id, resolution });
+            await invoke('sync_update_task', { input: { mode: next } });
             await refreshBackend();
-            notify(resolution === 'remote' ? '已恢复云端版本' : '已保留本地版本', 'success');
+            notify('同步方向已切换为' + MODE_META[next].label + '（已重置同步索引，下次同步只复制不删除）', 'success');
         } catch (e) {
-            notify('处理冲突失败：' + (e && e.message ? e.message : e), 'error');
+            notify('切换同步方向失败：' + (e && e.message ? e.message : e), 'error');
         }
     }
 
@@ -1084,12 +1106,12 @@
             case 'recent-more': state.recentLimit += 20; updateRecentList(); break;
             case 'step-next': if (state.step < 4) { state.step += 1; updateDialog(); } break;
             case 'step-back': if (state.step > 1) { state.step -= 1; updateDialog(); } break;
-            case 'mode': state.form.mode = action.getAttribute('data-mode') || 'merge'; updateDialog(); break;
+            case 'mode': state.form.mode = normalizeMode(action.getAttribute('data-mode')); updateDialog(); break;
+            case 'set-mode': setMode(action.getAttribute('data-mode')); break;
             case 'create-task': createTask(); break;
             case 'run': startSync(); break;
             case 'cancel': cancelSync(); break;
             case 'google-auth': authGoogle(); break;
-            case 'resolve-conflict': resolveConflict(action.getAttribute('data-id'), action.getAttribute('data-resolution')); break;
             case 'toggle-pause': if (state.task) setPaused(!state.task.paused); break;
             case 'settings': state.tab = 'settings'; render(); break;
             case 'clear-ignores': clearIgnores(); break;

@@ -11,7 +11,8 @@ use walkdir::WalkDir;
 
 use super::ignore::IgnoreMatcher;
 use super::remote::RemoteProvider;
-use super::types::{IndexEntry, LocalEntry, RemoteEntry, SyncConflict, SyncIndex, SyncProgress, SyncTask};
+use super::types::{IndexEntry, LocalEntry, RemoteEntry, SyncIndex, SyncProgress, SyncTask};
+use super::types::{MODE_LOCAL, MODE_REMOTE};
 use crate::core::sync::types::SyncRun;
 
 #[derive(Debug, Default)]
@@ -19,14 +20,11 @@ pub struct EngineResult {
     pub uploaded: usize,
     pub downloaded: usize,
     pub deleted: usize,
-    pub conflicts: usize,
-    pub conflict_items: Vec<SyncConflict>,
     pub skipped: usize,
     pub errors: Vec<String>,
     pub uploaded_files: Vec<String>,
     pub downloaded_files: Vec<String>,
     pub deleted_files: Vec<String>,
-    pub conflict_files: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -56,7 +54,6 @@ struct WorkOutcome {
     action: Action,
     index: Option<IndexEntry>,
     remove: bool,
-    conflict: Option<SyncConflict>,
     error: Option<String>,
 }
 
@@ -170,21 +167,26 @@ pub async fn run(
         .map(|e| (e.rel_path.clone(), e))
         .collect();
 
-    // 空目录也属于同步范围：本地新增目录推到云端，云端目录补到本地。
+    // 空目录也属于同步范围：只按同步方向在目标端创建（不做反向操作）。
+    let mode = normalize_mode(Some(task.mode.as_str()));
     log::info!(
-        "[云同步] 目录准备：本地 {} 个，云端 {} 个",
+        "[云同步] 目录准备（方向 {}）：本地 {} 个，云端 {} 个",
+        mode,
         local_dirs.len(),
         remote_dirs.len()
     );
-    for rel in local_dirs.difference(&remote_dirs) {
-        if let Err(e) = remote.ensure_dir(rel).await {
-            log::warn!("[云同步] 创建远端目录失败 {rel}: {e}");
+    if mode == MODE_LOCAL {
+        for rel in local_dirs.difference(&remote_dirs) {
+            if let Err(e) = remote.ensure_dir(rel).await {
+                log::warn!("[云同步] 创建远端目录失败 {rel}: {e}");
+            }
         }
-    }
-    for rel in remote_dirs.difference(&local_dirs) {
-        let dest = root.join(rel);
-        if let Err(e) = tokio::fs::create_dir_all(&dest).await {
-            log::warn!("[云同步] 创建本地目录失败 {rel}: {e}");
+    } else {
+        for rel in remote_dirs.difference(&local_dirs) {
+            let dest = root.join(rel);
+            if let Err(e) = tokio::fs::create_dir_all(&dest).await {
+                log::warn!("[云同步] 创建本地目录失败 {rel}: {e}");
+            }
         }
     }
     log::info!("[云同步] 目录准备完成");
@@ -219,7 +221,7 @@ pub async fn run(
     let mut result = EngineResult::default();
     let mut done = 0usize;
     let work = stream::iter(items)
-        .map(|item| execute(task, remote, &root, base_dir, item))
+        .map(|item| execute(remote, &root, base_dir, item))
         .buffer_unordered(concurrency);
     futures_util::pin_mut!(work);
 
@@ -243,7 +245,6 @@ pub async fn run(
             current,
             uploaded: result.uploaded,
             downloaded: result.downloaded,
-            conflicts: result.conflicts,
             deleted: result.deleted,
         });
     }
@@ -255,16 +256,14 @@ pub async fn run(
         current: String::new(),
         uploaded: result.uploaded,
         downloaded: result.downloaded,
-        conflicts: result.conflicts,
         deleted: result.deleted,
     });
     log::info!(
-        "[云同步] 同步计划完成：路径={} 上传={} 下载={} 删除={} 冲突={} 失败={} 取消={} 本地扫描={}ms 云端扫描={}ms 总耗时={}ms",
+        "[云同步] 同步计划完成：路径={} 上传={} 下载={} 删除={} 失败={} 取消={} 本地扫描={}ms 云端扫描={}ms 总耗时={}ms",
         total,
         result.uploaded,
         result.downloaded,
         result.deleted,
-        result.conflicts,
         result.errors.len(),
         result.cancelled,
         scan_ms,
@@ -272,12 +271,11 @@ pub async fn run(
         run_started.elapsed().as_millis()
     );
     eprintln!(
-        "[云同步] 同步计划完成：路径={} 上传={} 下载={} 删除={} 冲突={} 失败={} 取消={}",
+        "[云同步] 同步计划完成：路径={} 上传={} 下载={} 删除={} 失败={} 取消={}",
         total,
         result.uploaded,
         result.downloaded,
         result.deleted,
-        result.conflicts,
         result.errors.len(),
         result.cancelled
     );
@@ -302,7 +300,6 @@ fn env_bool(name: &str, fallback: bool) -> bool {
 }
 
 async fn execute(
-    task: &SyncTask,
     remote: &dyn RemoteProvider,
     root: &Path,
     base_dir: &Path,
@@ -314,7 +311,6 @@ async fn execute(
         action,
         index: None,
         remove: false,
-        conflict: None,
         error: Some(error),
     };
 
@@ -324,14 +320,14 @@ async fn execute(
                 (Some(local), Some(remote)) => Some(index_entry(local, remote)),
                 _ => None,
             };
-            WorkOutcome { rel, action, index, remove: false, conflict: None, error: None }
+            WorkOutcome { rel, action, index, remove: false, error: None }
         }
         Action::Upload => {
             let Some(local) = local.as_ref() else {
                 return failure("本地文件不存在".into());
             };
             match upload_file(remote, root, local, remote_entry.as_ref()).await {
-                Ok(index) => WorkOutcome { rel, action, index: Some(index), remove: false, conflict: None, error: None },
+                Ok(index) => WorkOutcome { rel, action, index: Some(index), remove: false, error: None },
                 Err(e) => failure(e),
             }
         }
@@ -339,24 +335,15 @@ async fn execute(
             let Some(remote_entry) = remote_entry.as_ref() else {
                 return failure("云端文件不存在".into());
             };
-            match download_file(remote, root, remote_entry).await {
-                Ok(index) => WorkOutcome { rel, action, index: Some(index), remove: false, conflict: None, error: None },
-                Err(e) => failure(e),
+            // 反向同步以云端为准：下载前先把本地副本移入应用回收站，
+            // 避免本地未同步的修改被静默覆盖（可恢复）。
+            if let Some(local) = local.as_ref() {
+                if let Err(e) = trash_local(base_dir, root, &local.rel_path).await {
+                    log::warn!("[云同步] 下载前备份本地副本失败 {}: {e}", local.rel_path);
+                }
             }
-        }
-        Action::Conflict => {
-            let (Some(local), Some(remote_entry)) = (local.as_ref(), remote_entry.as_ref()) else {
-                return failure("冲突文件不存在".into());
-            };
-            match resolve_conflict(task, remote, root, base_dir, local, remote_entry).await {
-                Ok((conflict, index)) => WorkOutcome {
-                    rel,
-                    action,
-                    index: Some(index),
-                    remove: false,
-                    conflict: Some(conflict),
-                    error: None,
-                },
+            match download_file(remote, root, remote_entry).await {
+                Ok(index) => WorkOutcome { rel, action, index: Some(index), remove: false, error: None },
                 Err(e) => failure(e),
             }
         }
@@ -365,7 +352,7 @@ async fn execute(
                 return failure("本地文件不存在".into());
             };
             match trash_local(base_dir, root, &local.rel_path).await {
-                Ok(()) => WorkOutcome { rel, action, index: None, remove: true, conflict: None, error: None },
+                Ok(()) => WorkOutcome { rel, action, index: None, remove: true, error: None },
                 Err(e) => failure(e),
             }
         }
@@ -374,28 +361,11 @@ async fn execute(
                 return failure("云端文件不存在".into());
             };
             match remote.delete(remote_entry).await {
-                Ok(()) => WorkOutcome { rel, action, index: None, remove: true, conflict: None, error: None },
+                Ok(()) => WorkOutcome { rel, action, index: None, remove: true, error: None },
                 Err(e) => failure(e),
             }
         }
-        Action::KeepLocalDeleteRemote => {
-            let mut errors = Vec::new();
-            if let Some(remote_entry) = remote_entry.as_ref() {
-                if let Err(e) = remote.delete(remote_entry).await {
-                    errors.push(e);
-                }
-            }
-            if let Some(local) = local.as_ref() {
-                if let Err(e) = trash_local(base_dir, root, &local.rel_path).await {
-                    errors.push(e);
-                }
-            }
-            if errors.is_empty() {
-                WorkOutcome { rel, action, index: None, remove: true, conflict: None, error: None }
-            } else {
-                failure(errors.join("；"))
-            }
-        }
+        Action::DropIndex => WorkOutcome { rel, action, index: None, remove: true, error: None },
     }
 }
 
@@ -419,18 +389,20 @@ fn apply_outcome(outcome: WorkOutcome, index: &mut SyncIndex, result: &mut Engin
             result.downloaded += 1;
             result.downloaded_files.push(outcome.rel);
         }
-        Action::Conflict => {
-            result.conflicts += 1;
-            result.conflict_files.push(outcome.rel);
-            if let Some(conflict) = outcome.conflict {
-                result.conflict_items.push(conflict);
-            }
-        }
-        Action::DeleteLocal | Action::DeleteRemote | Action::KeepLocalDeleteRemote => {
+        Action::DeleteLocal | Action::DeleteRemote => {
             result.deleted += 1;
             result.deleted_files.push(outcome.rel);
         }
+        Action::DropIndex => {} // 仅清理索引，不算删除
         Action::Skip => result.skipped += 1,
+    }
+}
+
+/// 同步方向归一：仅接受 local / remote；历史值（merge 等）迁移为 local。
+pub fn normalize_mode(mode: Option<&str>) -> String {
+    match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        Some(MODE_REMOTE) => MODE_REMOTE.to_string(),
+        _ => MODE_LOCAL.to_string(),
     }
 }
 
@@ -439,51 +411,68 @@ enum Action {
     Skip,
     Upload,
     Download,
-    Conflict,
     DeleteLocal,
     DeleteRemote,
-    KeepLocalDeleteRemote,
+    DropIndex,
 }
 
+/// 单向同步决策（源端为准，目标端镜像）：
+///
+/// - `local`（单向：本地→云端）：只上传；从不下载；本地删除会删除云端对应文件。
+/// - `remote`（反向：云端→本地）：只下载；从不上传；云端删除会把本地文件移入应用回收站。
+/// - 目标端"从未同步过"的独有文件不删除（首次同步安全，避免误删目标端已有内容）。
+/// - 双方都无、索引仍有记录 → 仅清理索引（DropIndex）。
 fn decide(
     task: &SyncTask,
     local: Option<&LocalEntry>,
     remote: Option<&RemoteEntry>,
     idx: Option<&IndexEntry>,
 ) -> Action {
+    let remote_mode = normalize_mode(Some(task.mode.as_str())) == MODE_REMOTE;
     match (local, remote, idx) {
-        (Some(_), Some(_), None) => match task.mode.as_str() {
-            "local" => Action::Upload,
-            "remote" => Action::Download,
-            _ => Action::Conflict,
-        },
-        (Some(local), Some(_), Some(idx)) => {
+        (Some(_), Some(_), None) => {
+            if remote_mode { Action::Download } else { Action::Upload }
+        }
+        (Some(local), Some(remote), Some(idx)) => {
             let local_changed = local.hash != idx.local_hash;
-            let remote_changed = remote.map(|r| r.rev != idx.remote_rev).unwrap_or(false);
-            match (local_changed, remote_changed) {
-                (false, false) => Action::Skip,
-                (true, false) => Action::Upload,
-                (false, true) => Action::Download,
-                (true, true) => Action::Conflict,
-            }
-        }
-        (Some(_), None, None) => Action::Upload,
-        (Some(local), None, Some(idx)) => {
-            if local.hash != idx.local_hash {
-                Action::Upload
+            let remote_changed = remote.rev != idx.remote_rev;
+            if !local_changed && !remote_changed {
+                Action::Skip
+            } else if remote_mode {
+                Action::Download // 反向：云端为准
             } else {
-                Action::DeleteLocal
+                Action::Upload // 单向：本地为准
             }
         }
-        (None, Some(_), None) => Action::Download,
-        (None, Some(remote), Some(idx)) => {
-            if remote.rev != idx.remote_rev {
+        (Some(_), None, None) => {
+            if remote_mode {
+                Action::Skip // 本地独有且从未同步：反向模式下保留，不误删
+            } else {
+                Action::Upload
+            }
+        }
+        (Some(_), None, Some(_)) => {
+            if remote_mode {
+                Action::DeleteLocal // 云端删除传播到本地（进回收站）
+            } else {
+                Action::Upload // 云端被删：以本地为准重新上传
+            }
+        }
+        (None, Some(_), None) => {
+            if remote_mode {
                 Action::Download
             } else {
-                Action::DeleteRemote
+                Action::Skip // 云端独有且从未同步：单向模式下保留，不误删
             }
         }
-        (None, None, Some(_)) => Action::KeepLocalDeleteRemote,
+        (None, Some(_), Some(_)) => {
+            if remote_mode {
+                Action::Download // 本地缺失：以云端为准补齐
+            } else {
+                Action::DeleteRemote // 本地删除传播到云端
+            }
+        }
+        (None, None, Some(_)) => Action::DropIndex,
         (None, None, None) => Action::Skip,
     }
 }
@@ -667,64 +656,6 @@ async fn download_file(
     })
 }
 
-async fn resolve_conflict(
-    task: &SyncTask,
-    remote: &dyn RemoteProvider,
-    root: &Path,
-    base_dir: &Path,
-    local: &LocalEntry,
-    remote_entry: &RemoteEntry,
-) -> Result<(SyncConflict, IndexEntry), String> {
-    if !safe_rel(&local.rel_path) {
-        return Err("非法冲突路径".into());
-    }
-    let stamp = format!(
-        "{}-{}",
-        chrono::Local::now().format("%Y%m%d-%H%M%S"),
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    );
-    let name = local.rel_path.rsplit('/').next().unwrap_or(&local.rel_path);
-    let parent = local.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-    let ext = name.rsplit_once('.').map(|(_, e)| format!(".{e}")).unwrap_or_default();
-    let stem = name.strip_suffix(&ext).unwrap_or(name);
-    let conflict_rel = if parent.is_empty() {
-        format!("{stem}.conflict-{stamp}{ext}")
-    } else {
-        format!("{parent}/{stem}.conflict-{stamp}{ext}")
-    };
-    let remote_saved = base_dir
-        .join("conflicts")
-        .join(&task.id)
-        .join(&conflict_rel);
-    remote.download(remote_entry, &remote_saved).await?;
-    // 保留本地版本为主文件，远端旧版本已保存到应用数据目录。
-    let full = root.join(&local.rel_path);
-    let uploaded = remote
-        .upload_with_existing(&local.rel_path, &full, Some(remote_entry))
-        .await?;
-    let index = IndexEntry {
-        kind: "file".into(),
-        local_hash: local.hash.clone(),
-        local_size: local.size,
-        local_mtime: local.mtime,
-        local_mtime_ns: local.mtime_ns,
-        remote_rev: uploaded.rev,
-        remote_id: uploaded.id,
-        remote_size: uploaded.size,
-    };
-    Ok((
-        SyncConflict {
-            id: format!("conflict_{}", uuid::Uuid::new_v4()),
-            rel_path: local.rel_path.clone(),
-            local_copy: remote_saved.to_string_lossy().to_string(),
-            remote_rev: remote_entry.rev.clone(),
-            created_at: chrono::Utc::now().timestamp(),
-            resolved: false,
-        },
-        index,
-    ))
-}
-
 async fn trash_local(base_dir: &Path, root: &Path, rel: &str) -> Result<(), String> {
     if !safe_rel(rel) {
         return Err("非法本地路径".into());
@@ -811,21 +742,53 @@ mod tests {
     }
 
     #[test]
-    fn decides_upload_download_conflict_and_skip() {
-        let t = task("merge");
+    fn decides_one_way_local_mode() {
+        let t = task("local");
+        // 新文件：本地→云端上传；云端独有（从未同步）保留
         assert_eq!(decide(&t, Some(&local("h1")), None, None), Action::Upload);
-        assert_eq!(decide(&t, None, Some(&remote("r1")), None), Action::Download);
-        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r1")), None), Action::Conflict);
+        assert_eq!(decide(&t, None, Some(&remote("r1")), None), Action::Skip);
+        // 双方都有但无索引：本地为准上传
+        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r1")), None), Action::Upload);
+        // 双方都未变化：跳过
         assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r1")), Some(&index("h1", "r1"))), Action::Skip);
+        // 任一端变化（含仅云端变化）：本地为准上传
         assert_eq!(decide(&t, Some(&local("h2")), Some(&remote("r1")), Some(&index("h1", "r1"))), Action::Upload);
-        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r2")), Some(&index("h1", "r1"))), Action::Download);
-        assert_eq!(decide(&t, Some(&local("h2")), Some(&remote("r2")), Some(&index("h1", "r1"))), Action::Conflict);
+        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r2")), Some(&index("h1", "r1"))), Action::Upload);
+        // 本地删除（索引存在）→ 删除云端副本
+        assert_eq!(decide(&t, None, Some(&remote("r1")), Some(&index("h1", "r1"))), Action::DeleteRemote);
+        // 云端被外部删除但本地仍在 → 以本地为准重新上传
+        assert_eq!(decide(&t, Some(&local("h1")), None, Some(&index("h1", "r1"))), Action::Upload);
+        // 双方都不存在 → 清理索引
+        assert_eq!(decide(&t, None, None, Some(&index("h1", "r1"))), Action::DropIndex);
+        assert_eq!(decide(&t, None, None, None), Action::Skip);
     }
 
     #[test]
-    fn local_mode_prefers_upload_and_remote_mode_prefers_download() {
-        assert_eq!(decide(&task("local"), Some(&local("h1")), Some(&remote("r1")), None), Action::Upload);
-        assert_eq!(decide(&task("remote"), Some(&local("h1")), Some(&remote("r1")), None), Action::Download);
+    fn decides_reverse_mode_remote_wins() {
+        let t = task("remote");
+        // 本地独有且从未同步：保留（不误删）
+        assert_eq!(decide(&t, Some(&local("h1")), None, None), Action::Skip);
+        assert_eq!(decide(&t, None, Some(&remote("r1")), None), Action::Download);
+        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r1")), None), Action::Download);
+        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r1")), Some(&index("h1", "r1"))), Action::Skip);
+        // 任一端变化：云端为准下载
+        assert_eq!(decide(&t, Some(&local("h2")), Some(&remote("r1")), Some(&index("h1", "r1"))), Action::Download);
+        assert_eq!(decide(&t, Some(&local("h1")), Some(&remote("r2")), Some(&index("h1", "r1"))), Action::Download);
+        // 本地缺失但云端存在（索引存在）→ 补齐下载
+        assert_eq!(decide(&t, None, Some(&remote("r1")), Some(&index("h1", "r1"))), Action::Download);
+        // 云端删除（源端删除）→ 本地移入回收站
+        assert_eq!(decide(&t, Some(&local("h1")), None, Some(&index("h1", "r1"))), Action::DeleteLocal);
+        assert_eq!(decide(&t, None, None, Some(&index("h1", "r1"))), Action::DropIndex);
+    }
+
+    #[test]
+    fn legacy_mode_migrates_to_local() {
+        assert_eq!(normalize_mode(Some("merge")), "local");
+        assert_eq!(normalize_mode(Some("")), "local");
+        assert_eq!(normalize_mode(None), "local");
+        assert_eq!(normalize_mode(Some("local")), "local");
+        assert_eq!(normalize_mode(Some("remote")), "remote");
+        assert_eq!(normalize_mode(Some("REMOTE")), "remote");
     }
 
     #[test]
@@ -897,7 +860,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_uploads_downloads_and_conflicts() {
+    async fn one_way_local_sync_uploads_updates_and_propagates_deletes() {
         let tmp = std::env::temp_dir().join(format!("mdgo-sync-test-{}", uuid::Uuid::new_v4()));
         let root = tmp.join("kb");
         let base = tmp.join("data");
@@ -910,27 +873,87 @@ mod tests {
             provider: "webdav".into(), account: String::new(), remote_root: "mdgo".into(),
             webdav_url: String::new(), webdav_username: String::new(),
             google_client_id: String::new(), ignore_dirs: vec![], ignore_files: vec![],
-            mode: "merge".into(), paused: false, created_at: 0,
+            mode: "local".into(), paused: false, created_at: 0,
         };
         let mut index = SyncIndex::default();
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
+
+        // 首次同步：本地 → 云端上传 2 个文件
         let result = run(&task, &remote, &mut index, &base, cancel.clone(), |_| {}).await.unwrap();
         assert_eq!(result.uploaded, 2);
+        assert_eq!(result.downloaded, 0);
         assert!(remote.files.lock().unwrap().contains_key("a.md"));
+        assert!(remote.files.lock().unwrap().contains_key("sub/b.txt"));
 
-        // 远端新增，应下载。
+        // 云端独有且从未同步：单向模式不下载、不删除
         remote.files.lock().unwrap().insert("remote.md".into(), b"remote".to_vec());
         let result = run(&task, &remote, &mut index, &base, cancel.clone(), |_| {}).await.unwrap();
-        assert_eq!(result.downloaded, 1);
-        assert_eq!(std::fs::read(root.join("remote.md")).unwrap(), b"remote");
+        assert_eq!(result.downloaded, 0);
+        assert_eq!(result.deleted, 0);
+        assert!(remote.files.lock().unwrap().contains_key("remote.md"));
+        assert!(!root.join("remote.md").exists());
 
-        // 双方同时修改，应保留冲突副本并继续。
+        // 本地修改 + 本地删除：修改上传覆盖、删除传播到云端
         std::fs::write(root.join("a.md"), "local-a2").unwrap();
-        remote.files.lock().unwrap().insert("a.md".into(), b"remote-a2".to_vec());
+        std::fs::remove_file(root.join("sub/b.txt")).unwrap();
         let result = run(&task, &remote, &mut index, &base, cancel, |_| {}).await.unwrap();
-        assert_eq!(result.conflicts, 1);
+        assert_eq!(result.uploaded, 1);
+        assert_eq!(result.deleted, 1);
+        assert_eq!(
+            remote.files.lock().unwrap().get("a.md").map(|v| v.as_slice()),
+            Some("local-a2".as_bytes())
+        );
+        assert!(!remote.files.lock().unwrap().contains_key("sub/b.txt"));
+        // 本地文件从不被云端覆盖
         assert_eq!(std::fs::read(root.join("a.md")).unwrap(), b"local-a2");
-        assert!(!result.conflict_items.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn reverse_sync_downloads_remote_wins_and_trashes_local() {
+        let tmp = std::env::temp_dir().join(format!("mdgo-sync-rev-test-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("kb");
+        let base = tmp.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "local-a").unwrap();
+        let remote = FakeRemote { files: std::sync::Mutex::new(BTreeMap::new()) };
+        remote.files.lock().unwrap().insert("a.md".into(), b"remote-a".to_vec());
+        let task = SyncTask {
+            id: "t".into(), root_path: root.to_string_lossy().to_string(), name: "t".into(),
+            provider: "webdav".into(), account: String::new(), remote_root: "mdgo".into(),
+            webdav_url: String::new(), webdav_username: String::new(),
+            google_client_id: String::new(), ignore_dirs: vec![], ignore_files: vec![],
+            mode: "remote".into(), paused: false, created_at: 0,
+        };
+        let mut index = SyncIndex::default();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+
+        // 首次同步：云端为准下载，本地旧副本进回收站
+        let result = run(&task, &remote, &mut index, &base, cancel.clone(), |_| {}).await.unwrap();
+        assert_eq!(result.downloaded, 1);
+        assert_eq!(result.uploaded, 0);
+        assert_eq!(std::fs::read(root.join("a.md")).unwrap(), b"remote-a");
+        let trash_files: Vec<_> = WalkDir::new(base.join("trash"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        assert_eq!(trash_files.len(), 1, "本地旧副本应备份到回收站");
+
+        // 本地独有且从未同步：保留，绝不上传
+        std::fs::write(root.join("local.md"), "local-only").unwrap();
+        let result = run(&task, &remote, &mut index, &base, cancel.clone(), |_| {}).await.unwrap();
+        assert_eq!(result.uploaded, 0);
+        assert!(!remote.files.lock().unwrap().contains_key("local.md"));
+        assert!(root.join("local.md").exists());
+
+        // 云端删除（源端删除）→ 本地移入回收站
+        remote.files.lock().unwrap().remove("a.md");
+        let result = run(&task, &remote, &mut index, &base, cancel, |_| {}).await.unwrap();
+        assert_eq!(result.deleted, 1);
+        assert!(!root.join("a.md").exists());
+        assert!(root.join("local.md").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

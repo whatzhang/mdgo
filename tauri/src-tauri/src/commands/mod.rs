@@ -13,6 +13,7 @@ pub mod git;
 pub mod git_ai;
 pub mod git_types;
 pub mod githubstars;
+pub mod inline_completion;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;

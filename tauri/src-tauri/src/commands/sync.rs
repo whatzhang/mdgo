@@ -50,12 +50,3 @@ pub async fn sync_cancel(app: AppHandle) -> Result<(), String> {
 pub async fn sync_google_auth(app: AppHandle, task_id: String) -> Result<(), String> {
     manager(&app).google_auth(&task_id).await
 }
-
-#[tauri::command]
-pub async fn sync_resolve_conflict(
-    app: AppHandle,
-    conflict_id: String,
-    resolution: String,
-) -> Result<SyncSnapshot, String> {
-    manager(&app).resolve_conflict(&conflict_id, &resolution).await
-}

@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// 同步方向：`local` = 单向同步（本地 → 云端，本地为源）；
+/// `remote` = 反向同步（云端 → 本地，云端为源）。
+/// 历史配置中的旧值（如 `merge`）在加载时统一迁移为 `local`。
+pub const MODE_LOCAL: &str = "local";
+pub const MODE_REMOTE: &str = "remote";
+
 /// 单个系统同步任务。一个文档库只允许存在一个。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncTask {
@@ -16,6 +22,7 @@ pub struct SyncTask {
     pub google_client_id: String,
     pub ignore_dirs: Vec<String>,
     pub ignore_files: Vec<String>,
+    /// 同步方向：local | remote（见 [`MODE_LOCAL`] / [`MODE_REMOTE`]）
     pub mode: String,
     pub paused: bool,
     pub created_at: i64,
@@ -29,18 +36,7 @@ pub struct SyncProgress {
     pub current: String,
     pub uploaded: usize,
     pub downloaded: usize,
-    pub conflicts: usize,
     pub deleted: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SyncConflict {
-    pub id: String,
-    pub rel_path: String,
-    pub local_copy: String,
-    pub remote_rev: String,
-    pub created_at: i64,
-    pub resolved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -55,7 +51,6 @@ pub struct SyncRun {
     pub uploaded: usize,
     pub downloaded: usize,
     pub deleted: usize,
-    pub conflicts: usize,
     pub skipped: usize,
     #[serde(default)]
     pub uploaded_files: Vec<String>,
@@ -63,8 +58,6 @@ pub struct SyncRun {
     pub downloaded_files: Vec<String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
-    #[serde(default)]
-    pub conflict_files: Vec<String>,
     #[serde(default)]
     pub errors: Vec<String>,
 }
@@ -75,7 +68,6 @@ pub struct SyncSnapshot {
     pub status: String,
     pub message: String,
     pub progress: SyncProgress,
-    pub conflicts: Vec<SyncConflict>,
     pub history: Vec<SyncRun>,
     pub last_sync_at: i64,
     pub files_synced: usize,

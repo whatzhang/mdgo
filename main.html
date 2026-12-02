@@ -2905,6 +2905,41 @@
                                 </div>
                             </div>
                         </div>
+                        <!-- AI 内联建议交互统计（元数据入库，跨会话；数据源 {dir}/.mdgo/mdgo.db） -->
+                        <div class="chart-card" style="margin-bottom: 0.25rem;">
+                            <div class="activity-column">
+                                <div class="chart-title"
+                                    style="display: flex; justify-content: space-between; align-items: center;">
+                                    <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                            stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+                                            <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
+                                        </svg>AI 内联建议</div>
+                                    <span id="kb-inline-summary" style="font-size:0.6875rem;color:var(--t3);"></span>
+                                </div>
+                                <div id="kb-inline-panel" class="kb-inline-panel">
+                                    <div class="kb-inline-ring-wrap">
+                                        <div class="kb-inline-ring" id="kb-inline-ring">
+                                            <div class="kb-inline-ring-inner">
+                                                <span id="kb-inline-rate">--</span>
+                                                <small>接受率</small>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="kb-inline-kpis" id="kb-inline-kpis"></div>
+                                    <div class="kb-inline-comp-wrap">
+                                        <div class="kb-inline-comp" id="kb-inline-comp"></div>
+                                        <div class="kb-inline-legend" id="kb-inline-legend"></div>
+                                    </div>
+                                    <div id="kb-inline-trend" class="kb-inline-trend"></div>
+                                </div>
+                                <div id="kb-inline-empty"
+                                    style="display:none;padding:0.75rem;font-size:0.75rem;color:var(--t3);">
+                                    暂无数据：在 Markdown 编辑区使用内联建议后自动统计（仅记录元数据，可在设置中关闭）
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -3793,6 +3828,10 @@
             const prev = currentRootPath || '';
             const next = String(nextPath == null ? '' : nextPath).replace(/[\/\\]+$/, '');
             currentRootPath = next;
+            // 内联建议交互统计按知识库目录入库：根目录变化时同步给前端引擎
+            if (typeof MdInlineSuggest !== 'undefined') {
+                try { MdInlineSuggest.setDirPath(next); } catch (e) { /* ignore */ }
+            }
             if (prev !== next) {
                 if (typeof docQaCloseIfDockedOpen === 'function') {
                     try { docQaCloseIfDockedOpen(); } catch (e) { /* ignore */ }
@@ -4616,7 +4655,9 @@
             initMonacoEditor().then(() => {
                 currentEditor = createMonacoEditor(editorInner, {
                     value: initialContent,
-                    language: getMonacoLanguage(currentFileName)
+                    language: getMonacoLanguage(currentFileName),
+                    // 看板（Obsidian Kanban）是结构化元数据文档，不参与自然语言续写
+                    inlineSuggest: isKanban ? false : undefined
                 });
                 updateStatus(currentEditor, contentEdit, '', false);
                 currentEditor.focus();
@@ -5021,6 +5062,13 @@
                         showNotification('✗ 保存失败: ' + (err && err.message ? err.message : err), 'error');
                     });
                 });
+            }
+            // AI 内联建议（Markdown）：挂载 Monaco 原生内联补全（css_js/modules/editor/inline-suggest.js）
+            // 仅文档编辑器（markdown 且非嵌入式 skipCtrlS）生效；options.inlineSuggest 可显式开关
+            const wantInlineSuggest = options.inlineSuggest === true ||
+                (options.inlineSuggest !== false && !options.skipCtrlS && (options.language || '') === 'markdown');
+            if (wantInlineSuggest && typeof MdInlineSuggest !== 'undefined') {
+                try { MdInlineSuggest.attach(editor); } catch (e) { console.warn('AI 内联建议挂载失败:', e); }
             }
             return editor;
         }
@@ -32691,6 +32739,28 @@ kanban-plugin: basic
                 }
             }
             const rootDirPath = safeLocalStorageGet("ROOT_DIR") || currentRootPath;
+            // AI 内联建议：平台化快捷键提示（macOS = ⌘/Option，Windows·Linux = Ctrl/Alt）+ 多行帮助文案
+            const inlineHints = (typeof MdInlineSuggest !== 'undefined')
+                ? MdInlineSuggest.getShortcutHints()
+                : { platform: 'windows', accept: 'Tab', dismiss: 'Esc', acceptWord: 'Ctrl+→', acceptLine: 'Ctrl+Shift+→', nextCandidate: 'Alt+]', prevCandidate: 'Alt+[', manual: 'Alt+\\' };
+            const inlineHelpText = [
+                'Markdown 写作续写：停止输入后在光标处显示幽灵文本建议',
+                '快捷键：',
+                '  ' + inlineHints.accept + '　接受全部',
+                '  ' + inlineHints.dismiss + '　忽略',
+                '  ' + inlineHints.acceptWord + '　逐词接受',
+                '  ' + inlineHints.acceptLine + '　逐行接受',
+                '  ' + inlineHints.nextCandidate + ' / ' + inlineHints.prevCandidate + '　切换候选',
+                '  ' + inlineHints.manual + '　手动触发',
+                '不触发区域：代码块、行内代码、Frontmatter、表格、标题行。',
+                '隐私：仅发送光标前后的局部上下文，不发送整篇文档。',
+                '统计：交互元数据（不含正文）本地入库，可在「知识库大屏」查看。'
+            ].join('\n');
+            const inlineSettings = (typeof MdInlineSuggest !== 'undefined')
+                ? MdInlineSuggest.getSettings()
+                : { enabled: true, autoTrigger: true, debounceMs: 300, length: 'medium', language: 'auto', style: 'follow_document' };
+            const inlinePaused = (typeof MdInlineSuggest !== 'undefined') ? MdInlineSuggest.isPaused() : false;
+            const switchClass = (on) => 'vpn-switch vpn-switch-sm' + (on ? ' on' : '');
             const overlay = document.createElement('div');
             overlay.className = 'setting-modal-overlay';
             const inputId = (id) => 'setting-' + id;
@@ -32721,6 +32791,68 @@ kanban-plugin: basic
                                         <label></label>
                                         <button class="setting-tag-add-btn" onclick="openModelProfileModal(null)">＋ 新增模型</button>
                                     </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="setting-section">
+                            <div class="setting-section-title">AI 内联建议 <span class="setting-help setting-help-md" data-tippy-content="${escapeHtml(inlineHelpText)}">ⓘ</span></div>
+                            <div class="setting-section-body">
+                                <div class="setting-row">
+                                    <label>启用内联建议</label>
+                                    <button type="button" class="${switchClass(inlineSettings.enabled)}" id="${inputId('inlineEnabled')}" role="switch" aria-checked="${inlineSettings.enabled}"></button>
+                                    <span class="setting-switch-state">${inlineSettings.enabled ? '已开启' : '已关闭'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>自动触发</label>
+                                    <button type="button" class="${switchClass(inlineSettings.autoTrigger)}" id="${inputId('inlineAutoTrigger')}" role="switch" aria-checked="${inlineSettings.autoTrigger}"></button>
+                                    <span class="setting-switch-state">${inlineSettings.autoTrigger ? '停止输入后自动建议' : '仅手动触发（' + escapeHtml(inlineHints.manual) + '）'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>临时暂停</label>
+                                    <button type="button" class="${switchClass(inlinePaused)}" id="${inputId('inlinePaused')}" role="switch" aria-checked="${inlinePaused}"></button>
+                                    <span class="setting-switch-state">${inlinePaused ? '本次会话暂停建议' : '正常建议'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>触发延迟</label>
+                                    <select class="setting-text" id="${inputId('inlineDebounce')}">
+                                        <option value="200">200ms</option>
+                                        <option value="300">300ms（推荐）</option>
+                                        <option value="500">500ms</option>
+                                        <option value="800">800ms</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>建议长度</label>
+                                    <select class="setting-text" id="${inputId('inlineLength')}">
+                                        <option value="short">短</option>
+                                        <option value="medium">中</option>
+                                        <option value="long">长</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>写作语言</label>
+                                    <select class="setting-text" id="${inputId('inlineLanguage')}">
+                                        <option value="auto">自动（跟随文档）</option>
+                                        <option value="zh">中文</option>
+                                        <option value="en">英文</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>写作风格</label>
+                                    <select class="setting-text" id="${inputId('inlineStyle')}">
+                                        <option value="follow_document">保持文档原风格</option>
+                                        <option value="concise">简洁</option>
+                                        <option value="formal">正式</option>
+                                        <option value="natural">自然</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>使用模型</label>
+                                    <span style="flex:1;color:var(--color-text-secondary);font-size:12px;">跟随「模型接入」中的默认文本模型</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>交互统计</label>
+                                    <span id="${inputId('inlineStats')}" style="flex:1;color:var(--color-text-secondary);font-size:12px;">统计加载中...</span>
                                 </div>
                             </div>
                         </div>
@@ -32798,10 +32930,58 @@ kanban-plugin: basic
             document.body.appendChild(overlay);
             // 渲染模型接入列表（v2：多模型配置）
             renderSettingModelList();
-            const tippyInstances = tippy(overlay.querySelectorAll('.setting-help'), {
+            // AI 内联建议设置回填 + 交互统计（P1 基础统计）
+            (function initInlineSuggestForm() {
+                if (typeof MdInlineSuggest === 'undefined') return;
+                // 开关类：回填按钮状态并绑定点击切换（文案随状态更新）
+                const bindSwitch = (id, onLabel, offLabel) => {
+                    const el = document.getElementById(inputId(id));
+                    if (!el) return;
+                    const stateEl = el.parentNode && el.parentNode.querySelector('.setting-switch-state');
+                    if (stateEl) stateEl.textContent = el.classList.contains('on') ? onLabel : offLabel;
+                    el.addEventListener('click', () => {
+                        const on = !el.classList.contains('on');
+                        el.classList.toggle('on', on);
+                        el.setAttribute('aria-checked', String(on));
+                        if (stateEl) stateEl.textContent = on ? onLabel : offLabel;
+                    });
+                };
+                const s = MdInlineSuggest.getSettings();
+                bindSwitch('inlineEnabled', '已开启', '已关闭');
+                bindSwitch('inlineAutoTrigger', '停止输入后自动建议', '仅手动触发（' + inlineHints.manual + '）');
+                bindSwitch('inlinePaused', '本次会话暂停建议', '正常建议');
+                // 选择类：回填当前值
+                const setv = (id, v) => { const el = document.getElementById(inputId(id)); if (el) el.value = v; };
+                setv('inlineDebounce', String(s.debounceMs));
+                setv('inlineLength', s.length);
+                setv('inlineLanguage', s.language);
+                setv('inlineStyle', s.style);
+                const statsEl = document.getElementById(inputId('inlineStats'));
+                if (statsEl) {
+                    MdInlineSuggest.getStats().then(st => {
+                        const l = (st && st.local) || {};
+                        const b = st && st.backend ? st.backend : null;
+                        const fmt = (x) => (x === undefined || x === null) ? '-' : x;
+                        statsEl.textContent = '展示 ' + fmt(l.shown) + ' · 全量接受 ' + fmt(l.acceptedFull) +
+                            ' · 部分接受 ' + fmt(l.acceptedPartial) + ' · 忽略 ' + fmt(l.rejected) +
+                            ' · 过期 ' + fmt(l.expired) +
+                            (b ? ' · P50 ' + fmt(b.p50LatencyMs) + 'ms / P90 ' + fmt(b.p90LatencyMs) + 'ms' : '');
+                    }).catch(() => { statsEl.textContent = '统计不可用'; });
+                }
+            })();
+            const tippyInstances = tippy(overlay.querySelectorAll('.setting-help:not(.setting-help-md)'), {
                 theme: 'custom',
                 content: (ref) => ref.getAttribute('data-tippy-content'),
             });
+            // 多行帮助（AI 内联建议快捷键说明）：独立主题以启用 white-space: pre-line 分段换行
+            const mdHelpEls = overlay.querySelectorAll('.setting-help-md');
+            const mdHelpTippy = mdHelpEls.length ? tippy(mdHelpEls, {
+                theme: 'custom mdgo-inline-help',
+                content: (ref) => ref.getAttribute('data-tippy-content'),
+                placement: 'left',
+                maxWidth: 380,
+                appendTo: () => document.body,
+            }) : [];
             // 标签列表
             const dirBlacklistItems = [...DIR_BLACKLIST];
             const fileBlacklistItems = [...FILE_BLACKLIST];
@@ -32859,6 +33039,11 @@ kanban-plugin: basic
                 } else if (tippyInstances && Array.isArray(tippyInstances)) {
                     tippyInstances.forEach(t => t.destroy());
                 }
+                if (mdHelpTippy && mdHelpTippy.destroy) {
+                    mdHelpTippy.destroy();
+                } else if (Array.isArray(mdHelpTippy)) {
+                    mdHelpTippy.forEach(t => t.destroy());
+                }
                 overlay.remove();
             }
             overlay.querySelector('.setting-modal-close').addEventListener('click', () => closeModal(false));
@@ -32907,6 +33092,22 @@ kanban-plugin: basic
                     // 模型接入：由模型管理区（+新增模型模态）实时保存，此处将活跃模型同步到全局镜像与后端
                     applyActiveProfileToGlobals();
                     syncLlmConfigToBackend();
+                    // AI 内联建议设置（V1.1：延迟/长度/语言/风格/开关；开关读取 vpn-switch 的 on 状态）
+                    if (typeof MdInlineSuggest !== 'undefined') {
+                        const inlineSwitchOn = (id) => {
+                            const el = document.getElementById(inputId(id));
+                            return !!(el && el.classList && el.classList.contains('on'));
+                        };
+                        MdInlineSuggest.configure({
+                            enabled: inlineSwitchOn('inlineEnabled'),
+                            autoTrigger: inlineSwitchOn('inlineAutoTrigger'),
+                            debounceMs: parseInt(document.getElementById(inputId('inlineDebounce')).value, 10) || 300,
+                            length: document.getElementById(inputId('inlineLength')).value,
+                            language: document.getElementById(inputId('inlineLanguage')).value,
+                            style: document.getElementById(inputId('inlineStyle')).value,
+                        });
+                        MdInlineSuggest.pauseCurrentDoc(inlineSwitchOn('inlinePaused'));
+                    }
                     DIR_BLACKLIST = dirBlacklistItems;
                     FILE_BLACKLIST = fileBlacklistItems;
                     RANDOM_DIR_BLACKLIST = randomDirItems;
@@ -32924,7 +33125,8 @@ kanban-plugin: basic
                         dirBlacklist: DIR_BLACKLIST,
                         fileBlacklist: FILE_BLACKLIST,
                         randomDirBlacklist: RANDOM_DIR_BLACKLIST,
-                        htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST
+                        htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
+                        inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : null)
                     }, null, 4);
                     await saveAppSettings(settingsJson);
                     compileAllRules();
@@ -33024,6 +33226,10 @@ kanban-plugin: basic
                 initModelProfiles();
                 // 加载配置后同步 LLM 配置到后端
                 syncLlmConfigToBackend();
+                // AI 内联建议设置（V1.1：持久化于 setting.json 的 inlineSuggest 字段）
+                if (setting.inlineSuggest && typeof MdInlineSuggest !== 'undefined') {
+                    MdInlineSuggest.configure(setting.inlineSuggest);
+                }
                 return setting;
             } catch (e) {
                 console.error('加载设置文件失败:', e);
@@ -33052,7 +33258,11 @@ kanban-plugin: basic
                 dirBlacklist: DIR_BLACKLIST,
                 fileBlacklist: FILE_BLACKLIST,
                 randomDirBlacklist: RANDOM_DIR_BLACKLIST,
-                htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST
+                htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
+                inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : {
+                    enabled: true, autoTrigger: true, debounceMs: 300,
+                    length: 'medium', language: 'auto', style: 'follow_document'
+                })
             };
         }
         /** 同步 LLM 配置到后端内存（中央化配置入口，v2 增加协议） */
@@ -37508,7 +37718,7 @@ kanban-plugin: basic
                 return;
             }
             try {
-                const [kbStatus, chatStats, aiStats, scanData, embInfo, skillMetrics, bmStats, skill, mcp, ghsStats] = await Promise.all([
+                const [kbStatus, chatStats, aiStats, scanData, embInfo, skillMetrics, bmStats, skill, mcp, ghsStats, inlineSuggestStats] = await Promise.all([
                     window.__TAURI__.core.invoke('kb_status', { dirPath: path }),
                     window.__TAURI__.core.invoke('kb_chat_stats', { dirPath: path }).catch(() => null),
                     window.__TAURI__.core.invoke('ai_history_stats', { dirPath: path }).catch(() => null),
@@ -37519,6 +37729,7 @@ kanban-plugin: basic
                     window.__TAURI__.core.invoke('kb_skill', { dirPath: path }).catch(() => null),
                     window.__TAURI__.core.invoke('kb_mcp', { dirPath: path }).catch(() => null),
                     window.__TAURI__.core.invoke('githubstars_stat', { dirPath: path }).catch(() => null),
+                    window.__TAURI__.core.invoke('inline_suggest_stats', { dirPath: path }).catch(() => null),
                 ]);
                 if (kbStatus && kbStatus.vector_count > 0) {
                     statusDot.className = 'kb-status-dot ready';
@@ -37578,6 +37789,8 @@ kanban-plugin: basic
                 }
                 // 技能执行统计与知识库索引状态无关，无条件渲染
                 renderSkillMetrics(skillMetrics);
+                // AI 内联建议交互统计（元数据入库，跨会话；同样与索引状态无关）
+                renderInlineSuggestStats(inlineSuggestStats);
             } catch (e) {
                 console.warn('知识库面板加载失败:', e);
                 statusDot.className = 'kb-status-dot error';
@@ -38076,6 +38289,142 @@ kanban-plugin: basic
                 '</tr></thead><tbody>' + rows + '</tbody></table>';
         }
 
+        /**
+         * AI 内联建议交互统计（知识库大屏面板）。
+         * 数据源：`{dir}/.mdgo/mdgo.db` 的 `inline_suggest_events`（仅元数据，跨会话持久）。
+         * UI：接受率环 + KPI（展示/完整接受/部分接受/忽略/过期/P50-P90）+ 构成条 + 近 7 天趋势。
+         */
+        function renderInlineSuggestStats(stats) {
+            const panel = document.getElementById('kb-inline-panel');
+            const emptyEl = document.getElementById('kb-inline-empty');
+            const summaryEl = document.getElementById('kb-inline-summary');
+            const kpisEl = document.getElementById('kb-inline-kpis');
+            const compEl = document.getElementById('kb-inline-comp');
+            const legendEl = document.getElementById('kb-inline-legend');
+            const ringEl = document.getElementById('kb-inline-ring');
+            const rateEl = document.getElementById('kb-inline-rate');
+            const trendEl = document.getElementById('kb-inline-trend');
+            if (!panel || !kpisEl) return;
+
+            const num = (v) => (typeof v === 'number' && isFinite(v) ? v : 0);
+            const totalShown = num(stats && stats.totalShown);
+            const acceptedFull = num(stats && stats.acceptedFull);
+            const acceptedPartial = num(stats && stats.acceptedPartial);
+            const rejected = num(stats && stats.rejected);
+            const expired = num(stats && stats.expired);
+            const errors = num(stats && stats.errors);
+            const p50 = num(stats && stats.p50LatencyMs);
+            const p90 = num(stats && stats.p90LatencyMs);
+            const daily = (stats && Array.isArray(stats.daily)) ? stats.daily : [];
+            const hasData = totalShown > 0 || acceptedFull > 0 || acceptedPartial > 0 ||
+                rejected > 0 || expired > 0 || errors > 0;
+
+            if (!hasData) {
+                panel.style.display = 'none';
+                if (emptyEl) emptyEl.style.display = '';
+                if (summaryEl) summaryEl.textContent = '';
+                if (ringEl) ringEl.style.setProperty('--kb-inline-rate', '0');
+                if (rateEl) rateEl.textContent = '--';
+                if (kbCharts['kb-inline-trend']) {
+                    try { kbCharts['kb-inline-trend'].dispose(); } catch (e) { /* ignore */ }
+                    delete kbCharts['kb-inline-trend'];
+                }
+                return;
+            }
+            panel.style.display = '';
+            if (emptyEl) emptyEl.style.display = 'none';
+
+            const acceptRate = totalShown > 0
+                ? Math.round(((acceptedFull + acceptedPartial) / totalShown) * 100)
+                : 0;
+            if (summaryEl) {
+                summaryEl.textContent = '展示 ' + totalShown + ' 次 · 接受 ' + (acceptedFull + acceptedPartial) +
+                    ' 次 · 接受率 ' + acceptRate + '%' + (p50 ? ' · P50 ' + p50 + 'ms' : '');
+            }
+            if (ringEl) ringEl.style.setProperty('--kb-inline-rate', String(acceptRate));
+            if (rateEl) rateEl.textContent = acceptRate + '%';
+
+            const kpi = (label, value, hint) => '<div class="kb-inline-kpi" title="' + escapeHtml(hint || '') + '">' +
+                '<div class="kb-inline-kpi-value">' + value + '</div>' +
+                '<div class="kb-inline-kpi-label">' + label + '</div></div>';
+            kpisEl.innerHTML = [
+                kpi('展示', totalShown),
+                kpi('完整接受', acceptedFull),
+                kpi('部分接受', acceptedPartial),
+                kpi('忽略', rejected),
+                kpi('过期', expired),
+                kpi('P50 / P90', p50 + ' / ' + p90 + 'ms', '内联建议端到端时延分位')
+            ].join('');
+
+            // 构成条（完整/部分接受、忽略、过期、错误）
+            const parts = [
+                { label: '完整接受', n: acceptedFull, color: '#165bfa' },
+                { label: '部分接受', n: acceptedPartial, color: '#5b8cff' },
+                { label: '忽略', n: rejected, color: '#94a3b8' },
+                { label: '过期', n: expired, color: '#f59e0b' },
+                { label: '错误', n: errors, color: '#ef4444' }
+            ];
+            const denom = parts.reduce((s, p) => s + p.n, 0);
+            if (compEl) {
+                compEl.innerHTML = denom > 0 ? parts.map((p) => p.n > 0
+                    ? '<span class="kb-inline-comp-seg" style="width:' + ((p.n / denom) * 100).toFixed(2) +
+                    '%;background:' + p.color + ';" title="' + p.label + ' ' + p.n + '"></span>'
+                    : '').join('') : '';
+            }
+            if (legendEl) {
+                legendEl.innerHTML = parts.map((p) =>
+                    '<span class="kb-inline-legend-item"><i style="background:' + p.color + ';"></i>' +
+                    p.label + ' ' + p.n + '</span>').join('');
+            }
+
+            // 近 7 天趋势（展示 / 接受 双折线）
+            if (!trendEl) return;
+            const recent = daily.slice(-7);
+            if (!recent.length) {
+                if (kbCharts['kb-inline-trend']) {
+                    try { kbCharts['kb-inline-trend'].dispose(); } catch (e) { /* ignore */ }
+                    delete kbCharts['kb-inline-trend'];
+                }
+                trendEl.innerHTML = '<div style="height:100%;display:flex;align-items:center;justify-content:center;font-size:0.6875rem;color:var(--t3);">暂无趋势数据</div>';
+                return;
+            }
+            trendEl.innerHTML = '';
+            if (kbCharts['kb-inline-trend']) {
+                try { kbCharts['kb-inline-trend'].dispose(); } catch (e) { /* ignore */ }
+            }
+            kbCharts['kb-inline-trend'] = echarts.init(trendEl);
+            kbCharts['kb-inline-trend'].setOption({
+                tooltip: { trigger: 'axis', confine: true, textStyle: { fontSize: 11 } },
+                legend: { show: true, top: 0, right: 0, itemWidth: 8, itemHeight: 8, textStyle: { fontSize: 10 } },
+                grid: { left: '3%', right: '3%', bottom: '1%', top: '14%', containLabel: true },
+                xAxis: {
+                    type: 'category',
+                    boundaryGap: false,
+                    data: recent.map(function (d) {
+                        const seg = String(d.date || '').split('-');
+                        return seg.length === 3 ? (Number(seg[1]) + SLASH + Number(seg[2])) : d.date;
+                    }),
+                    axisLabel: { fontSize: 10 }
+                },
+                yAxis: { type: 'value', minInterval: 1, axisLabel: { fontSize: 10 } },
+                series: [
+                    {
+                        name: '展示', type: 'line', smooth: true, symbol: 'circle', symbolSize: 5,
+                        data: recent.map((d) => num(d.shown)),
+                        lineStyle: { color: '#165bfa', width: 1.5 },
+                        itemStyle: { color: '#165bfa' },
+                        areaStyle: { color: 'rgba(22,91,250,0.08)' }
+                    },
+                    {
+                        name: '接受', type: 'line', smooth: true, symbol: 'circle', symbolSize: 5,
+                        data: recent.map((d) => num(d.acceptedFull) + num(d.acceptedPartial)),
+                        lineStyle: { color: '#2EA043', width: 1.5 },
+                        itemStyle: { color: '#2EA043' }
+                    }
+                ]
+            });
+        }
+
         /** 文件监听开关：控制索引业务，不控制 watcher 启停 */
         async function toggleWatcher(enabled) {
             safeLocalStorageSet('KB_WATCHER_ENABLED', enabled ? 'true' : 'false');
@@ -38340,7 +38689,7 @@ kanban-plugin: basic
                 const vendor = llmGetVendorById(p.vendorId);
                 const isActive = p.id === activeId;
                 const protocolLabel = p.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容';
-                return `<div class="setting-model-item ${isActive ? 'active' : ''}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--border,#333);border-radius:6px;margin-bottom:6px;${isActive ? 'border-color:var(--color-primary);' : ''}">
+                return `<div class="setting-model-item ${isActive ? 'active' : ''}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--color-border,#333);border-radius:6px;margin-bottom:6px;${isActive ? 'border-color:var(--color-primary);' : ''}">
                     <div style="flex:1;min-width:0;">
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                             <span style="font-weight:600;font-size:13px;">${escapeHtml(p.model)}</span>
@@ -39940,6 +40289,8 @@ kanban-plugin: basic
     <script src="./css_js/modules/chat-history.js"></script>
     <script src="./css_js/modules/editor/export.js"></script>
     <script src="./css_js/modules/editor/slides.js"></script>
+    <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
+    <script src="./css_js/modules/editor/inline-suggest.js"></script>
     <script src="./css_js/modules/skill.js"></script>
     <script src="./css_js/modules/prompt.js"></script>
     <script src="./css_js/modules/mcp.js"></script>
