@@ -738,6 +738,7 @@ pub fn run() {
             // GitHub 星标知识库命令（token/连接/同步/列表/检索/统计/详情/富化/设置）
             commands::githubstars::githubstars_set_token,
             commands::githubstars::githubstars_test_connection,
+            commands::githubstars::githubstars_token_status,
             commands::githubstars::githubstars_sync,
             commands::githubstars::githubstars_list,
             commands::githubstars::githubstars_search,

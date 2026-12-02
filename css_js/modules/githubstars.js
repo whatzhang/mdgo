@@ -86,6 +86,8 @@
         testing: false,
         syncing: false,
         tokenEditing: false,
+        tokenStatus: null,            // { connected, masked } —— keyring 中是否已有 Token（脱敏回显）
+        connStatus: null,             // { ok, login, remaining, limit, at, error } —— 上次连接测试结果（持久化）
         tokenDraft: '',
         pendingEnriching: false,
     };
@@ -402,6 +404,31 @@
         try { window.localStorage.setItem(syncStoreKey(), JSON.stringify(record)); } catch (e) { /* 忽略配额 */ }
     }
 
+    // ── 本地持久化：上次连接测试结果（每知识库一份，进入设置页即可回显状态） ──
+
+    function connStoreKey() {
+        return 'mdgo.githubstars.conn:' + (state.rootPath || '_');
+    }
+
+    function loadConnStatus() {
+        try {
+            const raw = window.localStorage.getItem(connStoreKey());
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch (e) { return null; }
+    }
+
+    function persistConnStatus(record) {
+        state.connStatus = record;
+        try { window.localStorage.setItem(connStoreKey(), JSON.stringify(record)); } catch (e) { /* 忽略配额 */ }
+    }
+
+    function clearConnStatus() {
+        state.connStatus = null;
+        try { window.localStorage.removeItem(connStoreKey()); } catch (e) { /* 忽略 */ }
+    }
+
     // ── 数据加载 ──
 
     /** 全量分页拉取（PRD：1500 条规模；逐页 500，防御上限 10000 条） */
@@ -457,6 +484,17 @@
             state.settings = normalizeSettings(d);
             state.stats = normalizeStats(pick(d, ['stats']) || {});
             state.lastSyncedAt = toTime(pick(d, ['last_synced_at', 'lastSyncedAt']));
+        }
+        // keyring 中是否已有 Token（只读本地凭据库，无网络）：用于回显「已设置 + 脱敏 Token」
+        const ts = await safe(call('tokenStatus'));
+        if (!mounted) return;
+        if (ts.ok) {
+            state.tokenStatus = {
+                connected: bool(pick(ts.data, ['connected'])),
+                masked: str(pick(ts.data, ['masked'])),
+            };
+        } else {
+            state.tokenStatus = { connected: false, masked: '', error: errText(ts.err) };
         }
         renderHero();
         renderSettings();
@@ -688,7 +726,7 @@
         return '' +
             '<div class="gs-d-section">' +
                 '<div class="gs-d-actions">' +
-                    '<a class="btn btn-success btn-sm" href="' + esc(r.url) + '" target="_blank" rel="noopener" data-gs-act="open-link">打开 GitHub</a>' +
+                    '<button class="btn btn-success btn-sm" data-gs-act="open-link" data-id="' + esc(r.id) + '">打开 GitHub</button>' +
                     '<button class="btn btn-success btn-sm" data-gs-act="copy-link" data-id="' + esc(r.id) + '">复制链接</button>' +
                 '</div>' +
             '</div>' +
@@ -864,7 +902,7 @@
                 box.innerHTML = state.repos.length
                     ? '<div class="gs-state-box">没有匹配的仓库。' +
                         (state.q ? '试试清空搜索关键词，' : '') + '或放宽筛选条件。</div>'
-                    : '<div class="gs-state-box">暂无星标仓库。<br>请到「⚙ 同步与设置」配置 PAT 并点击「立即同步」。' +
+                    : '<div class="gs-state-box">暂无星标仓库。<br>请到「⚙ 同步与设置」配置 Token 并点击「立即同步」。' +
                         '<div class="gs-state-actions"><button class="btn btn-primary btn-sm" data-gs-act="go-settings">前往设置</button></div></div>';
             } else {
                 box.innerHTML = pageItems.map(cardHtml).join('');
@@ -1004,35 +1042,56 @@
 
     // ① 账号
     function sectionAccount() {
-        const info = state.testInfo;
-        const connected = !!info || !!(state.settings && state.settings.hasToken);
         const tokenRow = state.tokenEditing
             ? '<div class="gs-row gs-row-input">' +
-                    '<input class="setting-text" id="gs-token-input" type="password" data-gs-input="token" autocomplete="off" placeholder="ghp_… 或 fine-grained 只读 token（repo:read 即可）" value="' + esc(state.tokenDraft) + '">' +
+                    '<input class="setting-text" id="gs-token-input" type="password" data-gs-input="token" autocomplete="off" placeholder="粘贴 GitHub Token（ghp_… 或 fine-grained，只需只读权限）" value="' + esc(state.tokenDraft) + '">' +
                     '<button class="btn btn-primary btn-sm" data-gs-act="save-token">保存到钥匙串</button>' +
                     '<button class="btn btn-sm" data-gs-act="cancel-token">取消</button>' +
                 '</div>'
             : '';
-        const statusLine = state.testing
-            ? '正在测试连接…'
-            : (info
-                ? ('✅ ' + esc(info.login || 'GitHub') +
-                    (info.remaining !== null ? ' · API 配额 ' + info.remaining + '/' + info.limit : ''))
-                : '未测试（保存 PAT 后点「测试连接」）');
+        const ts = state.tokenStatus;          // keyring 状态（是否已设置 + 脱敏串）
+        const conn = state.connStatus;         // 上次连接测试结果（本地持久化）
+        let statusHtml;
+        if (state.testing) {
+            statusHtml = '<span class="gs-status gs-status-warn">正在测试连接…</span>';
+        } else if (!ts) {
+            statusHtml = '<span class="gs-status gs-status-muted">正在检测 Token…</span>';
+        } else if (!ts.connected) {
+            statusHtml = '<span class="gs-status gs-status-err">未设置 Token</span>' +
+                '<span class="gs-muted"> · 点「设置 / 更换 Token」粘贴，或点「新建 Token」去 GitHub 创建</span>';
+        } else if (conn && conn.ok) {
+            statusHtml = '<span class="gs-status gs-status-ok">连接正常</span>' +
+                '<span class="gs-muted"> · ' + esc(conn.login || 'GitHub') +
+                (conn.remaining !== null && conn.remaining !== undefined
+                    ? ' · 配额 ' + conn.remaining + '/' + conn.limit : '') +
+                (conn.at ? ' · 上次测试 ' + esc(relTime(conn.at)) : '') + '</span>';
+        } else if (conn && conn.ok === false) {
+            statusHtml = '<span class="gs-status gs-status-err">连接失败</span>' +
+                '<span class="gs-muted"> · ' + esc(conn.error || '未知错误') +
+                (conn.at ? ' · 上次测试 ' + esc(relTime(conn.at)) : '') + '</span>';
+        } else {
+            statusHtml = '<span class="gs-status gs-status-warn">已设置 Token，尚未验证</span>' +
+                '<span class="gs-muted"> · 点「测试连接」检查是否可用</span>';
+        }
+        const tokenLine = '<div class="gs-row"><span class="gs-row-k">Token</span>' +
+            '<span class="gs-row-v">' + (ts && ts.connected
+                ? '<code class="gs-token-mask">' + esc(ts.masked || '****') + '</code>' +
+                    ' <span class="gs-muted"></span>'
+                : '<span class="gs-muted">未设置</span>') + '</span></div>';
         return '<section class="gs-set-card">' +
-            sectionHead('1', '账号与连接', 'PAT 只存系统钥匙串；GitHub API 全部在桌面端完成，不经过前端。') +
+            sectionHead('1', '账号与连接', 'Token 只存系统钥匙串；GitHub API 全部在桌面端完成，不经过前端。') +
             '<div class="gs-rows">' +
                 '<div class="gs-row"><span class="gs-row-k">连接状态</span>' +
-                    '<span class="gs-row-v">' + statusLine + '</span>' +
+                    '<span class="gs-row-v">' + statusHtml + '</span>' +
                     '<span class="gs-row-actions">' +
                         '<button class="btn btn-warning btn-sm" data-gs-act="test-conn"' + (state.testing ? ' disabled' : '') + '>测试连接</button>' +
-                        '<button class="btn btn-warning btn-sm" data-gs-act="edit-token">设置 / 更换 PAT</button>' +
+                        '<button class="btn btn-warning btn-sm" data-gs-act="edit-token">设置 / 更换 Token</button>' +
+                        '<button class="btn btn-warning btn-sm" data-gs-act="new-token">新建 Token</button>' +
                         '<button class="btn btn-danger btn-sm" data-gs-act="disconnect">断开</button>' +
                     '</span>' +
                 '</div>' +
+                tokenLine +
                 tokenRow +
-                '<div class="gs-row"><span class="gs-row-k">Token 说明</span>' +
-                    '<span class="gs-row-v gs-muted">只读权限即可；写入 keyring（service=mdgo-github），前端不落盘。</span></div>' +
             '</div>' +
         '</section>';
     }
@@ -1361,12 +1420,19 @@
 
     async function saveToken() {
         const token = state.tokenDraft.trim();
-        if (!token) { notify('请粘贴 GitHub Personal Access Token', 'warning'); return; }
+        if (!token) { notify('请粘贴 GitHub Token', 'warning'); return; }
         const res = await safe(call('setToken', token));
-        if (!res.ok) { notify('保存 token 失败：' + errText(res.err), 'error'); return; }
+        if (!res.ok) { notify('保存 Token 失败：' + errText(res.err), 'error'); return; }
         state.tokenEditing = false;
         state.tokenDraft = '';
-        notify('token 已保存到系统钥匙串');
+        // 后端回传 { connected, masked }：立即回显脱敏 Token，无需等下一次进入设置页
+        const st = res.data || {};
+        state.tokenStatus = {
+            connected: bool(pick(st, ['connected'])),
+            masked: str(pick(st, ['masked'])),
+        };
+        clearConnStatus();
+        notify('Token 已保存到系统钥匙串');
         await testConnection();
     }
 
@@ -1374,6 +1440,8 @@
         const res = await safe(call('setToken', null));
         if (!res.ok) { notify('断开失败：' + errText(res.err), 'error'); return; }
         state.testInfo = null;
+        state.tokenStatus = { connected: false, masked: '' };
+        clearConnStatus();
         notify('已断开连接，钥匙串凭据已清除');
         renderSettings();
     }
@@ -1386,10 +1454,20 @@
         state.testing = false;
         if (!res.ok) {
             state.testInfo = null;
+            // 持久化失败状态：下次进入设置页仍能看到「连接失败 + 原因」，而不是「未测试」
+            persistConnStatus({ ok: false, error: errText(res.err), at: Date.now() });
             notify('连接测试失败：' + errText(res.err), 'error');
         } else {
-            state.testInfo = normalizeTest(res.data);
-            notify('连接成功：' + (state.testInfo.login || 'GitHub'), 'success');
+            const info = normalizeTest(res.data);
+            state.testInfo = info;
+            persistConnStatus({
+                ok: true,
+                login: info.login || '',
+                remaining: info.remaining,
+                limit: info.limit,
+                at: Date.now(),
+            });
+            notify('连接成功：' + (info.login || 'GitHub'), 'success');
         }
         renderSettings();
     }
@@ -1450,10 +1528,28 @@
         renderDrawer();
     }
 
+    /** 通过主程序的 openUrlInBrowser 打开外部链接（Tauri 下是系统浏览器；
+     *  浏览器预览环境该函数为 window.open）。直接 window.open/超链接在
+     *  Tauri WebView 内会被拦截，表现为「点击无反应」。 */
+    function openExternal(url) {
+        if (!url) return;
+        // 1) 优先使用主程序已有的 openUrlInBrowser（Tauri 下委托 __tauriOpenUrl；
+        //    浏览器预览环境为 window.open）
+        try {
+            if (typeof openUrlInBrowser === 'function') { openUrlInBrowser(url); return; }
+        } catch (e) { /* 继续尝试 */ }
+        // 2) 直接调用 Tauri 适配层（避免个别打包/作用域下拿不到上面的绑定）
+        try {
+            if (typeof window.__tauriOpenUrl === 'function') { window.__tauriOpenUrl(url); return; }
+        } catch (e) { /* 继续尝试 */ }
+        // 3) 最后回落到浏览器原生
+        try { window.open(url, '_blank'); } catch (e) { notify('无法打开链接：' + url, 'error'); }
+    }
+
     function openRepo(id) {
         const r = findRepo(id);
         if (!r) return;
-        try { window.open(r.url, '_blank'); } catch (e) { notify('无法打开链接：' + r.url, 'error'); }
+        openExternal(r.url);
     }
 
     function copyLink(id) {
@@ -1605,7 +1701,7 @@
             case 'card-copy': event.stopPropagation(); copyLink(id); break;
             // 抽屉
             case 'drawer-close': closeDrawer(); break;
-            case 'open-link': break; // <a> 原生行为
+            case 'open-link': openRepo(id); break;
             case 'copy-link': copyLink(id); break;
             case 'reanalyze': reanalyze(id); break;
             case 'deep-prepare': state.deepConfirm = true; renderDrawer(); break;
@@ -1615,6 +1711,7 @@
             case 'tag-remove': removeTag(id, action.getAttribute('data-v')); break;
             // 设置
             case 'edit-token': editToken(); break;
+            case 'new-token': openExternal('https://github.com/settings/tokens'); break;
             case 'cancel-token': state.tokenEditing = false; state.tokenDraft = ''; renderSettings(); break;
             case 'save-token': saveToken(); break;
             case 'disconnect': disconnect(); break;
@@ -1703,6 +1800,8 @@
         state.drawerId = null;
         state.deepConfirm = false;
         state.syncResult = loadSyncResult();
+        state.connStatus = loadConnStatus();
+        state.tokenStatus = null;
         const a0 = adapter();
         if (a0 && typeof a0.configure === 'function') a0.configure({ dirPath: state.rootPath });
         root.classList.add('gs-view');

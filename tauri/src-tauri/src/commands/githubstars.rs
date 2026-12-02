@@ -218,6 +218,24 @@ pub async fn githubstars_test_connection() -> Result<UserProbe, GithubStarsError
     Ok(api.current_user().await?)
 }
 
+/// 当前 token 设置状态（**只读 keyring，不走网络**）：
+/// 设置页进入时回显「已设置 + 脱敏 token」，避免每次都显示「未测试」而不知道是否配过。
+#[tauri::command]
+pub async fn githubstars_token_status() -> Result<sync::TokenStatus, GithubStarsError> {
+    match sync::load_token() {
+        Ok(t) => Ok(sync::TokenStatus {
+            connected: true,
+            masked: sync::mask_token(&t),
+        }),
+        // 未设置属正常状态，不按错误返回（前端据此显示「未设置 Token」）
+        Err(GitHubError::MissingToken) => Ok(sync::TokenStatus {
+            connected: false,
+            masked: String::new(),
+        }),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// 星标同步（默认全量 + unstar 检测；`mode="incremental"` 走 starred_at 游标早停）。
 /// 设置 `enrich_on_sync=true` 时同步完成后自动启动富化 Worker。
 #[tauri::command]

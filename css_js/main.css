@@ -2296,7 +2296,7 @@ iframe {
     overflow-y: visible;
     position: relative;
     white-space: normal;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.15);
+    /* box-shadow: 0 4px 10px rgba(0, 0, 0, 0.15); */border: 1px solid var(--color-border-light);
     transition: all 0.2s ease;
     user-select: none;
     -webkit-user-select: none;
@@ -9973,7 +9973,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     border: none;
     cursor: pointer;
     font-size: 13px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+    border: 1px solid var(--color-border-light);
     transition: all 0.2s ease;
 }
 
@@ -10002,8 +10003,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     transition: all .15s;
     position: relative;
     cursor: pointer;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    transition: all 0.2s ease;
+    border: 1px solid var(--color-border-light);
 }
 
 .cron-expr-box:hover {
@@ -10587,7 +10587,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 /* ── 播放历史面板 ── */
 .video-history-panel {
     position: absolute;
-    top: 40px;
+    top: 30px;
     right: 0;
     width: 250px;
     height: 60%;
@@ -10841,22 +10841,16 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .raw-dropzone {
-    border: 1px dashed var(--color-border);
     border-radius: var(--radius-xl);
-    background: var(--color-bg);
-    padding: 20px;
     text-align: center;
     cursor: pointer;
     transition: all var(--ease);
     position: relative;
-    height: calc(60vh);
-    ;
-    margin: 100px;
     display: flex;
+    margin: 6px 0;
+    height: calc(100% - 12px);
     align-items: center;
     justify-content: center;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
-    transition: all 0.2s ease;
 }
 
 .raw-dropzone:hover,
@@ -11110,7 +11104,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     background: var(--color-bg);
     border-radius: 0.75rem;
     padding: 1rem;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     transition: all 0.2s ease;
 }
 
@@ -11157,7 +11151,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .urlEncoder-footer {
     text-align: center;
     margin-top: 1rem;
-    font-size: 0.75rem;
+    font-size: 12px;
     color: var(--color-text-tertiary);
 }
 
@@ -12808,7 +12802,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     background: var(--color-bg);
     padding: 6px;
     border-radius: 16px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     transition: all 0.2s ease;
 }
 
@@ -12962,7 +12956,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     display: flex;
     align-items: center;
     gap: 8px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     transition: all 0.2s ease;
 }
 
@@ -13022,9 +13016,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     margin-top: 8px;
     padding: 16px 20px;
     background: var(--color-bg);
-    /* border: 1px solid var(--color-border); */
     border-radius: 16px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     transition: all 0.2s ease;
 }
 

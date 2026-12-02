@@ -99,6 +99,11 @@
             return invoke('githubstars_test_connection', {});
         },
 
+        /** token 是否已设置（只读 keyring，无网络）：返回 { connected, masked } */
+        tokenStatus: function () {
+            return invoke('githubstars_token_status', {});
+        },
+
         /** 立即同步星标；opts.force = true 时忽略游标全量拉取（mode="full"） */
         sync: function (opts) {
             return invoke('githubstars_sync', {

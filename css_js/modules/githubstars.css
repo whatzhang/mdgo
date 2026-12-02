@@ -30,10 +30,11 @@
     flex-direction: column;
     flex: 1 1 auto;
     min-height: 0;
-    padding: 10px;
+    padding: 8px 10px 0 10px;
     width: 100%;
     max-width: none;
     margin: 0;
+    background: var(--color-bg-secondary, #fafafa);
 }
 
 /* 布局约束：页面不滚动，内容区高度固定；卡片列表内部滚动 */
@@ -70,7 +71,7 @@
     justify-content: space-between;
     gap: 20px;
     padding: 10px 12px;
-    border: 1px solid var(--color-border-light, #eee);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     border-radius: var(--radius-lg, 8px);
     background: linear-gradient(135deg, rgba(22, 91, 250, 0.06), rgba(22, 91, 250, 0.01) 60%, transparent);
     margin-bottom: 6px;
@@ -81,10 +82,10 @@
 .gs-hero-sub { margin-top: 4px; color: var(--color-text-secondary, #8b949e); font-size: 12px; }
 .gs-hero-flow {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    margin-top: 12px; font-size: 12px; color: var(--color-text-secondary, #8b949e);
+    margin-top: 12px; font-size: 11px; color: var(--color-text-secondary, #8b949e);
 }
 .gs-hero-flow span {
-    padding: 3px 10px;
+    padding: 4px 10px;
     border: 1px solid var(--color-border, #d0d7de);
     border-radius: 999px;
     background: var(--color-bg, #fff);
@@ -95,10 +96,9 @@
 .gs-stat {
     min-width: 96px;
     padding: 10px 14px;
-    border: 1px solid var(--color-border-light, #eee);
     border-radius: var(--radius-md, 6px);
     background: var(--color-bg, #fff);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
 }
 .gs-stat-v { font-size: 20px; font-weight: 700; line-height: 1.15; }
 .gs-stat-l { margin-top: 2px; font-size: 12px; color: var(--color-text, #1d1d1f); }
@@ -108,11 +108,11 @@
 .gs-page-tabs {
     display: flex; align-items: center; gap: 14px;
     border-bottom: 1px solid var(--color-border-light, #eee);
-    margin-bottom: 14px;
+    margin-bottom: 8px;
 }
 .gs-page-tab {
     position: relative;
-    height: 40px; padding: 0 4px;
+    height: 30px; padding: 0 4px;
     border: 0; background: transparent;
     color: var(--color-text-secondary, #8b949e);
     font-size: 13px; font-weight: 600; cursor: pointer;
@@ -132,7 +132,7 @@
 /* 工具条控件：统一 30px 高（筛选 / 排序下拉 / 升降序 / 视图 / 刷新） */
 .gs-view .gs-btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    height: 30px; padding: 0 12px;
+    height: 30px; padding: 0 8px;
     border: 1px solid var(--color-border, #d0d7de);
     border-radius: var(--radius-md, 6px);
     background: var(--color-bg, #fff);
@@ -207,7 +207,7 @@
     border-color: var(--color-primary, #165bfa);
     box-shadow: 0 0 0 2px rgba(22, 91, 250, .10);
 }
-.gs-search-icon { padding: 0 6px 0 10px; font-size: 12px; opacity: .6; line-height: 1; }
+.gs-search-icon { padding: 0 6px 0 6px; font-size: 12px; opacity: .6; line-height: 1; }
 .gs-search input {
     flex: 1; height: 100%; min-width: 0;
     border: 0; outline: none; background: transparent;
@@ -233,7 +233,7 @@
 /* ---------- 范围 / 分类 / 已选筛选（胶囊 chip，视觉还原） ---------- */
 .gs-quick-row, .gs-cat-row {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-    margin-top: 12px;
+    margin-top: 6px;
 }
 .gs-quick-label {
     font-size: 12px; color: var(--color-text-tertiary, #8c959f);
@@ -283,7 +283,7 @@
 .gs-cat-empty { font-size: 12px; color: var(--color-text-tertiary, #8c959f); }
 
 /* ---------- 已选筛选条 ---------- */
-.gs-active-bar { display: none; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.gs-active-bar { display: none; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .gs-active-bar.show { display: flex; }
 .gs-active-label { font-size: 11px; color: var(--color-text-tertiary, #8c959f); }
 .gs-x-chip {
@@ -305,14 +305,14 @@
 /* ---------- 列表元信息 / 分页 ---------- */
 .gs-list-meta {
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    margin: 14px 0 10px;
+    margin: 6px 0 6px;
     color: var(--color-text-secondary, #8b949e); font-size: 12px;
 }
 .gs-list-meta b { color: var(--color-text, #1d1d1f); }
 .gs-sep-dot { opacity: .5; }
 .gs-meta-loading { color: var(--color-primary, #165bfa); }
 
-.gs-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 16px 0 6px; }
+.gs-pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 6px 0 6px; }
 .gs-pager-info { font-size: 12px; color: var(--color-text-secondary, #8b949e); }
 .gs-pager-info b { color: var(--color-text, #1d1d1f); margin: 0 2px; }
 
@@ -321,18 +321,18 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
     align-items: start;   /* 卡片高度随内容，避免被同排最高卡片拉出大片空白中部 */
-    gap: 12px;
+    gap: 10px;padding: 6px;
 }
 .gs-cards-list { grid-template-columns: 1fr; gap: 8px; }
 .gs-card {
     position: relative;
     display: flex; flex-direction: column; gap: 8px;
     padding: 12px 13px;
-    border: 1px solid var(--color-border-light, #eee);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     border-radius: var(--radius-lg, 8px);
     background: var(--color-bg, #fff);
     cursor: pointer;
-    transition: border-color .15s, box-shadow .15s, transform .12s;
+    transition:box-shadow .15s, transform .12s;
     outline: none;
 }
 .gs-card:hover { border-color: rgba(22, 91, 250, .35); box-shadow: 0 4px 14px rgba(22, 91, 250, .08); }
@@ -551,7 +551,7 @@
 .gs-drawer.gs-open { transform: translateX(0); }
 .gs-drawer-head {
     display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
-    padding: 16px 18px 12px;
+    padding: 10px 18px 10px;
     border-bottom: 1px solid var(--color-border-light, #eee);
 }
 .gs-drawer-id { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
@@ -675,6 +675,32 @@
 }
 .gs-sec-title { font-size: 13px; font-weight: 700; }
 .gs-sec-desc { margin-top: 2px; font-size: 11px; line-height: 1.6; color: var(--color-text-secondary, #8b949e); }
+
+/* 账号状态徽标：正常 / 警告 / 失败 / 未知 */
+.gs-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 600;
+}
+.gs-status::before {
+    content: '';
+    width: 7px; height: 7px; border-radius: 50%;
+    background: currentColor; flex: none;
+}
+.gs-status-ok { color: #1a7f37; }
+.gs-status-warn { color: var(--color-orange, #d2691e); }
+.gs-status-err { color: var(--color-danger, #cf222e); }
+.gs-status-muted { color: var(--color-text-secondary, #8b949e); font-weight: 400; }
+
+/* 脱敏 Token 回显 */
+.gs-token-mask {
+    font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace);
+    font-size: 12px; letter-spacing: .5px;
+    padding: 1px 7px;
+    border: 1px solid var(--color-border-light, #eee);
+    border-radius: 4px;
+    background: var(--color-bg-panel, #f8f9fa);
+    color: var(--color-text, #1d1d1f);
+}
 .gs-rows { padding: 4px 16px 12px; }
 .gs-row {
     display: flex; align-items: center; gap: 12px; flex-wrap: wrap;

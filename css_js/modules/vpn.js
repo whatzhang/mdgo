@@ -19,8 +19,8 @@
     // ─────────────────────────── 常量 ───────────────────────────
     const VPN_VERSION = '1.0.0';
     const VPN_TABS = [
-        ['proxies', '代理'],
         ['profiles', '订阅'],
+        ['proxies', '代理'],
         ['rules', '规则'],
         ['connections', '连接'],
         ['logs', '日志'],
@@ -45,7 +45,7 @@
         logsDropped: 0,
         logsActive: false,
         diag: null,
-        tab: 'proxies',
+        tab: 'profiles',
         groupIdx: 0,
         pickerGroup: null,
         testingGroup: '',
@@ -1694,7 +1694,7 @@
             vpnState.diag = null;
             vpnState.modal = '';
             vpnState.modalData = null;
-            vpnState.tab = 'proxies';
+            vpnState.tab = 'profiles';
             vpnState.groupIdx = 0;
             vpnState.pickerGroup = null;
             vpnState.testingGroup = '';
