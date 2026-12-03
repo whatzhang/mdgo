@@ -122,7 +122,7 @@
 }
 
 .process-timeline summary::before {
-    content: '▸';
+    content: '\25B8';
     display: inline-block;
     transition: transform 0.2s;
     color: var(--t3, #aaa);

@@ -28,6 +28,12 @@
 
     var RE_CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3007]/g;
 
+    /** 各编辑器新建文档时的根节点默认标题：这类"占位根节点"不触发 AI 建议。 */
+    var DEFAULT_ROOT_TEXT = Object.freeze({
+        mindmap: '思维导图',
+        outline: '大纲笔记'
+    });
+
     /** 归一化单段文本：换行折叠为空格、去首尾空白、按字符上限截断 */
     function cleanSegment(value, maxChars) {
         var s = String(value == null ? '' : value).replace(/\r\n?/g, '\n').replace(/\s+/g, ' ').trim();
@@ -96,6 +102,13 @@
         if (!input || !input.node || !input.node.id) return null;
 
         var nodeText = cleanSegment(input.node.text, BUDGET.totalChars);
+        // 根节点仍是新建文档的默认占位文字（思维导图 / 大纲笔记）时，不触发任何补全
+        if (input.node.isRoot) {
+            var defaultRoot = DEFAULT_ROOT_TEXT[input.surface];
+            if (defaultRoot && String(input.node.text == null ? '' : input.node.text).trim() === defaultRoot) {
+                return null;
+            }
+        }
         var nodePath = cleanList(input.path, BUDGET.pathSegmentChars, 64).slice(-BUDGET.pathSegments);
         var siblings = pickSiblings(input.siblings);
         var children = cleanList(input.children, BUDGET.pathSegmentChars, BUDGET.children);
@@ -151,6 +164,7 @@
 
     return {
         BUDGET: BUDGET,
+        DEFAULT_ROOT_TEXT: DEFAULT_ROOT_TEXT,
         build: build,
         cleanup: cleanSegment,
         detectLanguage: detectLanguage

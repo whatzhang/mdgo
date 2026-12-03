@@ -704,6 +704,9 @@ Suggesting
 | 14 | 思维导图/大纲未保存修改切页无确认提示 | 直接切换导致数据丢失 | 适配器内容指纹基线 + `_confirmTreeUnsaved` 接入 `toggleFile`/新建入口；保存成功清脏；视图缓存携带脏标记 |
 | 15 | 大纲接受子节点候选后模型有节点但 DOM 未渲染、图标变三角 | 用户看不到子节点 | 幽灵行改用独立 `.tree-ghost-host`（不再复用 `.mindmap-children`）；接受时先清 UI，再由适配器直接改模型 + `_rebuildDOM` 后选中/进入编辑 |
 | 16 | 新建空节点进入编辑偶发不触发自动续写（begin_edit 通知竞态） | 空白编辑器无建议 | 增加 `focusin` 与"选中后编辑态观察"两条兜底触发路径；`onEditingStart` 仍只对空文本生效 |
+| 17 | 新建文档的默认根节点（思维导图 / 大纲笔记）也会触发建议 | 占位根节点产生无意义 AI 请求 | `context.build` 对根节点默认标题直接返回 null；改名后恢复；非根同名节点不受影响 |
+| 18 | Dashboard 左上角 GitHub 链接在 Tauri 内点击无反应 | 无法在系统浏览器打开项目主页 | 链接改为调用 `open_url` 命令（系统默认浏览器），浏览器环境回退 `window.open` |
+| 19 | 树视图点右上角「编辑」进入源码模式直接销毁树，未保存修改丢失 | 数据丢失 | `enterEditMode` / `previewFile` 入口接入 `_confirmTreeUnsaved`，与切换页面一致先确认保存 |
 
 ### 17.4 验证结果
 

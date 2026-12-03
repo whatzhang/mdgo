@@ -166,7 +166,7 @@
 }
 
 .gs-meta .gs-dot::before {
-    content: '·';
+    content: '\B7';
     margin-right: 8px;
     color: var(--color-border);
 }
