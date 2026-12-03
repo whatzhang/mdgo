@@ -861,3 +861,33 @@ Visible
 - 响应式：宽度 ≤900px 时环与 KPI 同排，构成条与趋势整行堆叠。
 - 生命周期：随知识库面板刷新并行拉取；ECharts 实例纳入 `kbCharts` 池，统一 resize / dispose。
 
+### 18.8 Monaco 生命周期契约（排查记录）
+
+本仓捆绑的 Monaco 版本与新版 API 存在差异，实现时必须按**实际版本**验证：
+
+1. **`freeInlineCompletions` 为必需方法**：`InlineCompletionList.removeRef()` 会**无条件**调用
+   `provider.freeInlineCompletions(completions)`。缺少该方法会抛
+   `this.provider.freeInlineCompletions is not a function`，并中断
+   `triggerExplicitly`（自动/手动触发均走此路径，表现为"按了没反应"）。
+   实现要求：按"当前结果身份"（`state.currentCompletions`）处理，旧结果被释放时
+   不得清掉正在展示的新建议状态；仅在结果仍处于展示态时兜底结算一次 `expired`。
+2. **该版本没有 `handleEndOfLifetime`**：建议结束的兜底结算由
+   `freeInlineCompletions` 承担；接受（Tab）与拒绝（Esc / 继续输入）仍由
+   内容变更匹配与快捷键路径结算（`endSuggestion` 保证同一建议只结算一次）。
+3. **`triggerExplicitly` 会复用缓存**：若上下文（位置 + 版本）未变且已有结果，
+   Monaco 不会重新请求。因此手动触发在"建议可见"时先收起再触发；若上下文未变，
+   前端语义缓存（`MdInlineCore`）命中后直接再展示，不重复消耗模型 token。
+4. **`KeyCode` 枚举名**：为 `Backslash`(93) / `BracketLeft`(92) / `BracketRight`(94)，
+   不存在旧版 `US_BACKSLASH` 等；绑定前需做兼容解析，否则 `Alt | undefined`
+   会退化为"Alt 单键"绑定（快捷键静默失效，详见 §18.4）。
+5. **回归验证方式**：无头 Monaco 中注册 `window.onerror` / `unhandledrejection` 捕获，
+   覆盖"建议展示后重复触发 / setValue 换值 / 快速连续输入"等 dispose 路径，
+   断言 0 未捕获异常且遥测只结算一次。
+6. **取消类未处理拒绝的收纳**：`InlineCompletionsController` 的 accessibility-signal autorun
+   用 `timeout(50, cancelOnDispose(store))` 等待无障碍提示；建议在窗口内被快速替换时，
+   `DisposableStore.clear()` 会 cancel 内部 token，`timeout` 以
+   `CancellationError('Canceled')` 拒绝且 Monaco 未 catch → 控制台出现
+   `Uncaught (in promise) Canceled`。本模块在注册 provider 时安装一次性
+   `unhandledrejection` 兜底：**仅**对 name/message 为 `Canceled` 的拒绝调用
+   `preventDefault()`（属正常取消，不是故障）；其余未处理拒绝保持原样上报，不掩盖真实问题。
+

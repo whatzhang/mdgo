@@ -684,10 +684,10 @@
             </section>
             <section class="sync-metrics">
                 <div class="sync-metric"><div class="sync-metric-top"><span>已同步文件</span><span class="sync-metric-ic blue">${icon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"/><path d="M14 2v6h6"/>', 14)}</span></div><div class="sync-metric-value">${files}</div><div class="sync-metric-foot">当前索引中的文件</div></div>
-                <div class="sync-metric"><div class="sync-metric-top"><span>同步方向</span><span class="sync-metric-ic amber">${icon('<path d="M4 7h13l-3-3M20 17H7l3 3"/>', 14)}</span></div><div class="sync-metric-value">${MODE_META[normalizeMode(task.mode)].label}</div><div class="sync-metric-foot">${MODE_META[normalizeMode(task.mode)].dir}</div></div>
                 <div class="sync-metric"><div class="sync-metric-top"><span>上次上传</span><span class="sync-metric-ic green">${icon('<path d="M12 19V5M5 12l7-7 7 7"/>', 14)}</span></div><div class="sync-metric-value">${latest ? latest.uploaded : 0}</div><div class="sync-metric-foot">最近一次同步</div></div>
                 <div class="sync-metric"><div class="sync-metric-top"><span>上次下载</span><span class="sync-metric-ic orange">${icon('<path d="M12 5v14M5 12l7 7 7-7"/>', 14)}</span></div><div class="sync-metric-value">${latest ? latest.downloaded : 0}</div><div class="sync-metric-foot">最近一次同步</div></div>
-            </section>
+                <div class="sync-metric"><div class="sync-metric-top"><span>同步方向</span><span class="sync-metric-ic amber">${icon('<path d="M4 7h13l-3-3M20 17H7l3 3"/>', 14)}</span></div><div class="sync-metric-value">${MODE_META[normalizeMode(task.mode)].label}</div><div class="sync-metric-foot">${MODE_META[normalizeMode(task.mode)].dir}</div></div>
+                </section>
             <div class="sync-columns">
                 <div class="sync-col">
                     <section class="sync-card sync-progress-card">

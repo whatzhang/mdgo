@@ -1,0 +1,252 @@
+/* ==========================================================================
+   AI 节点补全（思维导图 / 大纲笔记）—— 灰字、幽灵子节点、统计卡片
+   仅本功能使用；不影响既有样式。
+   ========================================================================== */
+
+/* ---- 节点编辑 textarea 的灰色续写层（镜像层） ---- */
+.tree-ghost-layer {
+    pointer-events: none;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: hidden;
+    /* 高于 jsMind 自定义 textarea（z-index:1000），否则会被不透明背景遮住 */
+    z-index: 1001;
+}
+
+.tree-ghost-pill {
+    position: absolute;
+    left: 0;
+    top: 100%;
+    margin-top: 4px;
+    max-width: 320px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--color-bg, #fff);
+    border: 1px dashed var(--color-border, #d0d7de);
+    color: var(--color-text-secondary, #57606a);
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    pointer-events: none;
+    z-index: 20;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ---- 思维导图：幽灵子节点浮层 ---- */
+.tree-ghost-children {
+    position: absolute;
+    min-width: 180px;
+    max-width: 280px;
+    padding: 6px;
+    border-radius: 10px;
+    border: 1px dashed var(--color-primary, #165bfa);
+    background: var(--color-bg, #fff);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+    pointer-events: none;
+    z-index: 30;
+}
+
+.tree-ghost-child {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--color-text-secondary, #57606a);
+}
+
+.tree-ghost-child.active {
+    background: rgba(22, 91, 250, 0.08);
+    color: var(--color-text, #1f2328);
+}
+
+.tree-ghost-child-index {
+    flex: 0 0 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    min-width: 16px;
+    height: 16px;
+    margin: 0;
+    padding: 0;
+    border-radius: 50%;
+    background: var(--color-primary, #165bfa);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    /* 用与圆同高的 line-height 让数字在圆内垂直居中；Arial 数字字形更对称 */
+    line-height: 16px;
+    font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
+    text-align: center;
+    vertical-align: middle;
+    letter-spacing: 0;
+    box-sizing: border-box;
+}
+
+.tree-ghost-child-text {
+    word-break: break-word;
+}
+
+.tree-ghost-hint {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--color-border, #d0d7de);
+    font-size: 10px;
+    color: var(--color-text-tertiary, #8a94a6);
+    text-align: center;
+    white-space: nowrap;
+}
+
+/* ---- 大纲笔记：幽灵行 ---- */
+.tree-ghost-host {
+    padding-left: 24px;
+    width: 100%;
+    position: relative;
+    box-sizing: border-box;
+}
+
+.tree-ghost-host::before {
+    content: '';
+    position: absolute;
+    left: 7px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: #e0e0e0;
+}
+
+.tree-ghost-outline {
+    pointer-events: none;
+}
+
+.tree-ghost-outline .tree-ghost-node {
+    opacity: 0.72;
+    border-left: 2px dashed var(--color-primary, #165bfa);
+}
+
+.tree-ghost-outline .tree-ghost-node.active {
+    opacity: 1;
+    background: rgba(22, 91, 250, 0.06);
+}
+
+.tree-ghost-outline .tree-ghost-node .mindmap-head-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 22px;
+}
+
+.tree-ghost-outline .tree-ghost-child-index {
+    margin: 0;
+}
+
+/* 候选标题（大纲幽灵行）：13px、非加粗、次要色，避免沿用真实节点的 15px/600/红色 */
+.tree-ghost-node-text {
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 22px;
+    color: var(--color-text-secondary, #57606a);
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+/* ---- 设置面板：并入「AI 内联建议」区块的子分区标题 ---- */
+.setting-sub-title {
+    margin-top: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px dashed var(--color-border, #d0d7de);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--color-text-secondary, #57606a);
+}
+
+/* ---- 知识库大屏：AI 节点补全独立卡片 ---- */
+.kb-node-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.5rem 0.25rem 0.25rem;
+    align-items: stretch;
+}
+
+.kb-node-surfaces {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem 0.9rem;
+}
+
+.kb-node-surface {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    min-width: 0;
+    padding: 0.45rem 0.55rem;
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: 0.6rem;
+}
+
+.kb-node-surface-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+    font-size: 0.75rem;
+    color: var(--color-text-secondary, #57606a);
+}
+
+.kb-node-surface-rate {
+    font-weight: 600;
+    color: var(--color-text, #1f2328);
+}
+
+.kb-node-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.25rem 0.4rem;
+}
+
+.kb-node-kpi {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+}
+
+.kb-node-kpi-value {
+    font-size: 0.875rem;
+    font-weight: 600;
+    line-height: 1.2;
+    color: var(--color-text, #1f2328);
+}
+
+.kb-node-kpi-label {
+    font-size: 0.6875rem;
+    color: var(--color-text-tertiary, #8a94a6);
+}
+
+.kb-node-comp {
+    display: flex;
+    height: 0.4rem;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--color-border, #d0d7de);
+}
+
+.kb-node-comp-seg {
+    height: 100%;
+}
+
+.kb-node-trend {
+    width: 100%;
+    height: 7rem;
+}
+
+@media (max-width: 900px) {
+    .kb-node-surfaces {
+        grid-template-columns: 1fr;
+    }
+}

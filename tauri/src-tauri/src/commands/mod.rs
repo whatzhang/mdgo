@@ -25,6 +25,7 @@ pub mod schedule;
 pub mod skill;
 pub mod stats;
 pub mod system;
+pub mod tree_completion;
 pub mod usage;
 pub mod vpn;
 pub mod sync;

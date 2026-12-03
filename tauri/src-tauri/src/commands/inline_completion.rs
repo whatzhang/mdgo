@@ -122,6 +122,12 @@ pub struct CompletionEventDto {
     /// suggestion_shown | suggestion_accepted | suggestion_rejected |
     /// suggestion_expired | suggestion_error
     pub kind: String,
+    /// 埋点来源（markdown | mindmap | outline；缺省按 markdown 兼容旧调用）
+    #[serde(default)]
+    pub surface: Option<String>,
+    /// 补全模式（node_text | child_nodes；Markdown 内联建议留空）
+    #[serde(default)]
+    pub mode: Option<String>,
     pub latency_ms: Option<u64>,
     pub text_length: Option<u32>,
     pub accepted_length: Option<u32>,
@@ -135,6 +141,19 @@ pub struct CompletionEventDto {
     /// 本地日期 `YYYY-MM-DD`（前端按本地日历计算，供日维度聚合）
     #[serde(default)]
     pub date: Option<String>,
+}
+
+/// 按 surface 分桶的埋点计数（shown/accepted/rejected/expired/errors）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct SurfaceCounters {
+    pub shown: u64,
+    pub accepted_full: u64,
+    pub accepted_partial: u64,
+    pub rejected: u64,
+    pub expired: u64,
+    pub errors: u64,
 }
 
 /// 遥测快照（dashboard 展示用）。
@@ -157,6 +176,9 @@ pub struct CompletionStatsSnapshot {
     pub p90_latency_ms: u64,
     pub avg_input_tokens: u64,
     pub avg_output_tokens: u64,
+    /// 按 surface 分桶的埋点计数（追加字段；旧字段语义不变）
+    #[serde(default)]
+    pub by_surface: HashMap<String, SurfaceCounters>,
 }
 
 // ─── 遥测 ───
@@ -185,6 +207,8 @@ struct CompletionTelemetry {
     total_output_tokens: u64,
     /// 有 usage 的完成次数（均值分母）
     usage_samples: u64,
+    /// 按 surface 分桶的埋点计数（markdown/mindmap/outline…；旧字段仍只统计 markdown）
+    by_surface: HashMap<String, SurfaceCounters>,
 }
 
 /// 最近秩分位数（nearest-rank）：升序样本取第 ceil(p%·n) 位（1-based）。
@@ -312,22 +336,63 @@ impl InlineCompletionState {
         self.telemetry.lock().unwrap_or_else(|e| e.into_inner()).errors += 1;
     }
 
-    /// 前端埋点计数（accepted 按 full_or_partial 分流）。
+    /// 前端埋点计数（旧调用：等价于 surface = markdown）。
+    ///
+    /// 保留该入口是为了 `markdown_completion_event` 等既有调用零改动；内部委托到
+    /// [`Self::record_event_with_surface`]，因此 markdown 的旧计数语义完全不变。
     pub fn record_event(&self, event: &CompletionEventDto) {
+        self.record_event_with_surface(event);
+    }
+
+    /// 前端埋点计数（按 `event.surface` 分桶；accepted 按 full_or_partial 分流）。
+    ///
+    /// 兼容语义：**顶层旧字段只累计 surface = markdown 的事件**（缺省即 markdown），
+    /// 因此思维导图/大纲的埋点不会污染设置页既有的 Markdown 统计；非 markdown 事件
+    /// 只进入 `by_surface` 桶。
+    pub fn record_event_with_surface(&self, event: &CompletionEventDto) {
+        let surface = event
+            .surface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("markdown")
+            .to_ascii_lowercase();
+        let is_markdown = surface == "markdown";
         let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1) 旧字段：仅 markdown（suggestion_error 仍不计入顶层 errors，保持旧语义）
+        if is_markdown {
+            match event.kind.as_str() {
+                "suggestion_shown" => t.shown += 1,
+                "suggestion_accepted" => {
+                    if event.full_or_partial.as_deref() == Some("partial") {
+                        t.accepted_partial += 1;
+                    } else {
+                        t.accepted_full += 1;
+                    }
+                }
+                "suggestion_rejected" => t.rejected_by_user += 1,
+                "suggestion_expired" => t.expired += 1,
+                // suggestion_error 等其余埋点：错误链路计数（errors/timeout/cancelled_*）
+                // 已由后端生成流程自记，这里不再重复
+                _ => {}
+            }
+        }
+
+        // 2) surface 桶：包含 errors（前端上报的 suggestion_error 计入该 surface）
+        let counters = t.by_surface.entry(surface).or_default();
         match event.kind.as_str() {
-            "suggestion_shown" => t.shown += 1,
+            "suggestion_shown" => counters.shown += 1,
             "suggestion_accepted" => {
                 if event.full_or_partial.as_deref() == Some("partial") {
-                    t.accepted_partial += 1;
+                    counters.accepted_partial += 1;
                 } else {
-                    t.accepted_full += 1;
+                    counters.accepted_full += 1;
                 }
             }
-            "suggestion_rejected" => t.rejected_by_user += 1,
-            "suggestion_expired" => t.expired += 1,
-            // suggestion_error 等其余埋点：错误链路计数（errors/timeout/cancelled_*）
-            // 已由后端生成流程自记，这里不再重复
+            "suggestion_rejected" => counters.rejected += 1,
+            "suggestion_expired" => counters.expired += 1,
+            "suggestion_error" => counters.errors += 1,
             _ => {}
         }
     }
@@ -364,6 +429,7 @@ impl InlineCompletionState {
             p90_latency_ms: percentile(&sorted, 90),
             avg_input_tokens,
             avg_output_tokens,
+            by_surface: t.by_surface.clone(),
         }
     }
 }
@@ -873,7 +939,8 @@ pub async fn markdown_completion_event(
     state: State<'_, AppState>,
     event: CompletionEventDto,
 ) -> Result<(), String> {
-    state.inline_completion.record_event(&event);
+    // surface 缺省 markdown：既更新旧字段（仅 markdown），也写入对应 surface 桶
+    state.inline_completion.record_event_with_surface(&event);
 
     // 入库（仅元数据）：异步阻塞任务隔离，失败只告警
     let dir_path = event.dir_path.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -895,6 +962,12 @@ pub async fn markdown_completion_event(
             full_or_partial: event.full_or_partial.clone(),
             reason: event.reason.clone(),
             error_category: event.error_category.clone(),
+            // surface 缺省 markdown（旧调用方/旧前端兼容）；非法值由存储层归一
+            surface: event
+                .surface
+                .clone()
+                .unwrap_or_else(|| "markdown".to_string()),
+            mode: event.mode.clone(),
         };
         let _ = tokio::task::spawn_blocking(move || {
             match crate::core::db::with_busy_retry(3, || store.record(std::slice::from_ref(&ev))) {
@@ -1243,6 +1316,8 @@ mod tests {
         let mut event = CompletionEventDto {
             request_id: Some("r1".to_string()),
             kind: "suggestion_shown".to_string(),
+            surface: None,
+            mode: None,
             latency_ms: Some(10),
             text_length: Some(20),
             accepted_length: None,
@@ -1272,6 +1347,118 @@ mod tests {
         assert_eq!(snap.accepted_partial, 1);
         assert_eq!(snap.rejected_by_user, 1);
         assert_eq!(snap.expired, 1);
+    }
+
+    /// 构造埋点事件（测试用：surface/mode 可空，其余字段留空）。
+    fn make_event(
+        surface: Option<&str>,
+        kind: &str,
+        full_or_partial: Option<&str>,
+    ) -> CompletionEventDto {
+        CompletionEventDto {
+            request_id: Some("r1".to_string()),
+            kind: kind.to_string(),
+            surface: surface.map(str::to_string),
+            mode: None,
+            latency_ms: None,
+            text_length: None,
+            accepted_length: None,
+            full_or_partial: full_or_partial.map(str::to_string),
+            reason: None,
+            error_category: None,
+            dir_path: None,
+            date: None,
+        }
+    }
+
+    #[test]
+    fn record_event_with_surface_buckets_and_keeps_markdown_legacy_counts() {
+        let state = InlineCompletionState::default();
+
+        // 旧入口（surface 缺省）→ 顶层旧字段与 markdown 桶同步累计
+        state.record_event(&make_event(None, "suggestion_shown", None));
+        state.record_event(&make_event(None, "suggestion_accepted", Some("full")));
+        state.record_event(&make_event(None, "suggestion_accepted", Some("partial")));
+        state.record_event(&make_event(None, "suggestion_rejected", None));
+        state.record_event(&make_event(None, "suggestion_expired", None));
+        // suggestion_error 不计入顶层 errors（旧语义），但计入 surface 桶
+        state.record_event(&make_event(None, "suggestion_error", None));
+
+        // mindmap / outline：只进各自桶，不污染 markdown 顶层计数
+        state.record_event_with_surface(&make_event(Some("mindmap"), "suggestion_shown", None));
+        state.record_event_with_surface(&make_event(
+            Some("mindmap"),
+            "suggestion_accepted",
+            Some("full"),
+        ));
+        state.record_event_with_surface(&make_event(
+            Some("mindmap"),
+            "suggestion_rejected",
+            None,
+        ));
+        state.record_event_with_surface(&make_event(
+            Some("mindmap"),
+            "suggestion_error",
+            None,
+        ));
+        state.record_event_with_surface(&make_event(Some("outline"), "suggestion_shown", None));
+        state.record_event_with_surface(&make_event(
+            Some("outline"),
+            "suggestion_expired",
+            None,
+        ));
+        // surface 大小写归一
+        state.record_event_with_surface(&make_event(Some("MindMap"), "suggestion_shown", None));
+
+        let snap = state.snapshot();
+        // 顶层旧字段：只统计 markdown（mindmap/outline 不参与）
+        assert_eq!(snap.shown, 1);
+        assert_eq!(snap.accepted_full, 1);
+        assert_eq!(snap.accepted_partial, 1);
+        assert_eq!(snap.rejected_by_user, 1);
+        assert_eq!(snap.expired, 1);
+        assert_eq!(snap.errors, 0);
+
+        let markdown = snap.by_surface.get("markdown").expect("markdown 桶");
+        assert_eq!(markdown.shown, 1);
+        assert_eq!(markdown.accepted_full, 1);
+        assert_eq!(markdown.accepted_partial, 1);
+        assert_eq!(markdown.rejected, 1);
+        assert_eq!(markdown.expired, 1);
+        assert_eq!(markdown.errors, 1);
+
+        let mindmap = snap.by_surface.get("mindmap").expect("mindmap 桶");
+        assert_eq!(mindmap.shown, 2);
+        assert_eq!(mindmap.accepted_full, 1);
+        assert_eq!(mindmap.accepted_partial, 0);
+        assert_eq!(mindmap.rejected, 1);
+        assert_eq!(mindmap.expired, 0);
+        assert_eq!(mindmap.errors, 1);
+
+        let outline = snap.by_surface.get("outline").expect("outline 桶");
+        assert_eq!(outline.shown, 1);
+        assert_eq!(outline.expired, 1);
+        assert_eq!(outline.errors, 0);
+    }
+
+    #[test]
+    fn record_event_with_unknown_kind_is_ignored() {
+        let state = InlineCompletionState::default();
+        state.record_event_with_surface(&make_event(Some("mindmap"), "unknown_kind", None));
+        let snap = state.snapshot();
+        let mindmap = snap.by_surface.get("mindmap").expect("mindmap 桶（未知埋点也会建桶）");
+        assert_eq!(
+            (
+                mindmap.shown,
+                mindmap.accepted_full,
+                mindmap.accepted_partial,
+                mindmap.rejected,
+                mindmap.expired,
+                mindmap.errors
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+        assert_eq!(snap.shown, 0);
     }
 
     #[test]

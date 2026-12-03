@@ -562,6 +562,7 @@
     var seq = 0;                                     // requestId 自增
     var editorSeq = 0;                               // editorId 自增
     var providerRegistered = false;
+    var cancellationGuardInstalled = false;
     var attachedEditors = new WeakSet();
     var states = new Map();                          // editor -> state
     var modelStates = new Map();                     // model -> state（provider 回调按 model 反查）
@@ -1085,8 +1086,10 @@
                 requestId: requestId
             });
 
-            // completions 挂内部句柄，供 handlePartialAccept / handleEndOfLifetime 反查
-            return { items: items, _mdgo: { state: state, requestId: requestId } };
+            // completions 挂内部句柄，供 handlePartialAccept / freeInlineCompletions 反查
+            var resultObj = { items: items, _mdgo: { state: state, requestId: requestId } };
+            state.currentCompletions = resultObj; // 身份标记：释放旧结果时不误伤当前建议
+            return resultObj;
         } catch (e) {
             return EMPTY_RESULT();
         }
@@ -1096,11 +1099,37 @@
         provideInlineCompletions: function (model, position, context, token) {
             return provideInlineCompletions(model, position, context, token);
         },
+        /**
+         * Monaco 生命周期：释放一次内联补全结果。
+         *
+         * 本版本 `InlineCompletionList.removeRef()` **无条件**调用该方法（无存在性判断），
+         * 缺失会抛 `this.provider.freeInlineCompletions is not a function` 并中断
+         * `triggerExplicitly`（自动/手动触发都会走这里）；同样本版本没有
+         * `handleEndOfLifetime`，因此"建议结束"的兜底由本方法承担。
+         *
+         * 只处理"当前结果"：旧结果被释放时不能清掉正在展示的新建议状态。
+         */
+        freeInlineCompletions: function (completions) {
+            try {
+                var st = completions && completions._mdgo && completions._mdgo.state;
+                if (!st) return;
+                if (st.currentCompletions !== completions) return; // 过期结果释放：勿动当前建议
+                st.currentCompletions = null;
+                var wasVisible = st.suggestionVisible;
+                st.suggestionVisible = false;
+                st.lastShownText = null;
+                // 建议在展示态被释放（编辑器换值/切换/被新结果替代）→ 计一次过期；只结算一次
+                if (wasVisible && endSuggestion(st)) {
+                    emit('suggestion_expired', { reason: 'disposed' });
+                }
+            } catch (e) { /* 忽略 */ }
+        },
         /** P1：逐词/逐行部分接受（本地计数由 emit 统一，避免重复计数） */
         handlePartialAccept: function (completions, item, acceptedLength) {
             try {
-                emit('suggestion_accepted', { fullOrPartial: 'partial', acceptedLength: acceptedLength });
                 var st = completions && completions._mdgo && completions._mdgo.state;
+                if (st && st.currentCompletions && completions !== st.currentCompletions) return; // 旧结果
+                emit('suggestion_accepted', { fullOrPartial: 'partial', acceptedLength: acceptedLength });
                 if (st) {
                     // 部分接受后剩余 Ghost Text 仍在显示：短窗内继续变化不判拒绝、也不重新触发
                     st.lastShownText = null;
@@ -1108,7 +1137,7 @@
                 }
             } catch (e) { /* 忽略 */ }
         },
-        /** 建议生命周期结束：接受 / 过期二选一结算（与 Tab 内容变更路径互为兜底） */
+        /** 建议生命周期结束：接受 / 过期二选一结算（新版 Monaco 才有；与内容变更路径互为兜底） */
         handleEndOfLifetime: function (completions, item, reason) {
             try {
                 var r = reason;
@@ -1117,6 +1146,7 @@
                         (r.kind === 'accepted' || r.reason === 'accepted' || r.value === 'accepted'));
                 var st = completions && completions._mdgo && completions._mdgo.state;
                 if (!st) return;
+                if (st.currentCompletions && completions !== st.currentCompletions) return; // 旧结果
                 if (isAccepted) {
                     // Tab 全量接受：若 onDidChangeModelContent 尚未结算 → 兜底计一次
                     if (endSuggestion(st)) {
@@ -1133,6 +1163,36 @@
         }
     };
 
+    /**
+     * Monaco 内部取消拒绝的精准抑制（仅 CancellationError）。
+     *
+     * 触发场景：InlineCompletionsController 的 accessibility-signal autorun 使用
+     * `timeout(50, cancelOnDispose(store))` 等待无障碍提示；当建议在窗口内被快速替换
+     * （连续触发 / 快速输入 / Esc）时，`DisposableStore.clear()` 会 cancel 内部 token，
+     * `timeout` 以 `CancellationError('Canceled')` 拒绝，而 Monaco 未 catch →
+     * 控制台出现 `Uncaught (in promise) Canceled`。这是上游已知形态，属正常取消而非故障。
+     *
+     * 只吞 name/message 为 Canceled 的未处理拒绝，其余错误保持原样上报（不掩盖真实问题）。
+     */
+    function installCancellationGuard() {
+        if (cancellationGuardInstalled) return;
+        try {
+            if (!global || typeof global.addEventListener !== 'function') return;
+            global.addEventListener('unhandledrejection', function (ev) {
+                try {
+                    var r = ev && ev.reason;
+                    if (!r) return;
+                    var name = (r && r.name) || '';
+                    var msg = (r && r.message) || (typeof r === 'string' ? r : '');
+                    if (name === 'Canceled' || name === 'CancellationError' || msg === 'Canceled') {
+                        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+                    }
+                } catch (e) { /* 忽略 */ }
+            });
+            cancellationGuardInstalled = true;
+        } catch (e) { /* 忽略 */ }
+    }
+
     /** 首次 attach 时注册全局 markdown provider（幂等） */
     function ensureProvider() {
         if (providerRegistered) return true;
@@ -1141,6 +1201,7 @@
             if (monaco && monaco.languages && typeof monaco.languages.registerInlineCompletionsProvider === 'function') {
                 monaco.languages.registerInlineCompletionsProvider('markdown', provider);
                 providerRegistered = true;
+                installCancellationGuard();
             }
         } catch (e) { /* 忽略 */ }
         return providerRegistered;
@@ -1168,6 +1229,47 @@
         var Shift = (KM.Shift | 0);
         var CtrlCmd = (KM.CtrlCmd | 0);  // macOS = ⌘ / Windows·Linux = Ctrl
 
+        // KeyCode 枚举兼容：不同 Monaco 版本命名不同——本仓捆绑版本为
+        // Backslash=93 / BracketLeft=92 / BracketRight=94（旧版才是 US_BACKSLASH 等）。
+        // 取不到时**必须**回落到 monaco 稳定数值：`Alt | undefined` 会静默退化成
+        // 「Alt 单键」绑定，导致 Alt+\ 与 Alt+]/Alt+[ 完全无响应（V1.1 回归 bug）。
+        var keyCodeNum = function (preferred, legacy, fallback) {
+            if (typeof preferred === 'number') return preferred;
+            if (typeof legacy === 'number') return legacy;
+            return fallback;
+        };
+        var KC_BACKSLASH = keyCodeNum(KC.Backslash, KC.US_BACKSLASH, 93);
+        var KC_BRACKET_LEFT = keyCodeNum(KC.BracketLeft, KC.US_OPEN_SQUARE_BRACKET, 92);
+        var KC_BRACKET_RIGHT = keyCodeNum(KC.BracketRight, KC.US_CLOSE_SQUARE_BRACKET, 94);
+
+        /** 手动触发统一入口（Action 键位与 DOM 兜底共用，300ms 去重防双触发） */
+        var startManualRequest = function (ed) {
+            try {
+                if (!states.has(ed)) return; // 编辑器已销毁
+                state.manualArmed = true;
+                if (!triggerCommand(ed, 'editor.action.inlineSuggest.trigger')) {
+                    state.manualArmed = false;
+                }
+            } catch (e) { /* 忽略 */ }
+        };
+        var fireManual = function (ed) {
+            try {
+                var now = Date.now();
+                if (now - (state.lastManualTriggerAt || 0) < 300) return;
+                state.lastManualTriggerAt = now;
+                // 已有可见建议：先收起再触发——Monaco 在建议可见且上下文未变时
+                // triggerExplicitly 会复用缓存结果、不会重新请求（PRD 要求手动触发一次请求）
+                if (state.suggestionVisible) {
+                    state.suggestionVisible = false;
+                    state.lastShownText = null;
+                    triggerCommand(ed, 'editor.action.inlineSuggest.hide');
+                    setTimeout(function () { startManualRequest(ed); }, 0);
+                    return;
+                }
+                startManualRequest(ed);
+            } catch (e) { /* 忽略 */ }
+        };
+
         // Tab：全量接受（precondition：有建议时才接管，否则走原生 Tab 行为）
         addAction(editor, 'mdgo.inlineSuggest.commit', 'MDGO: 接受内联建议',
             [KC.Tab], CONTEXT_VISIBLE,
@@ -1189,10 +1291,10 @@
 
         // P1 多候选切换：Alt+] / Alt+[
         addAction(editor, 'mdgo.inlineSuggest.showNext', 'MDGO: 下一个内联建议候选',
-            [Alt | KC.US_CLOSE_SQUARE_BRACKET], CONTEXT_VISIBLE,
+            [Alt | KC_BRACKET_RIGHT], CONTEXT_VISIBLE,
             function (ed) { triggerCommand(ed, 'editor.action.inlineSuggest.showNext'); });
         addAction(editor, 'mdgo.inlineSuggest.showPrevious', 'MDGO: 上一个内联建议候选',
-            [Alt | KC.US_OPEN_SQUARE_BRACKET], CONTEXT_VISIBLE,
+            [Alt | KC_BRACKET_LEFT], CONTEXT_VISIBLE,
             function (ed) { triggerCommand(ed, 'editor.action.inlineSuggest.showPrevious'); });
 
         // P1 部分接受：⌘→ / Ctrl+→（逐词）、⌘Shift→ / Ctrl+Shift+→（逐行）
@@ -1206,13 +1308,36 @@
 
         // 手动触发：Alt+\（autoTrigger 关闭时仍可用；precondition 限定编辑器聚焦）
         addAction(editor, 'mdgo.inlineSuggest.trigger', 'MDGO: 手动触发内联建议',
-            [Alt | KC.US_BACKSLASH], 'editorTextFocus',
-            function (ed) {
-                state.manualArmed = true;
-                if (!triggerCommand(ed, 'editor.action.inlineSuggest.trigger')) {
-                    state.manualArmed = false;
-                }
-            });
+            [Alt | KC_BACKSLASH], 'editorTextFocus',
+            function (ed) { fireManual(ed); });
+
+        // 手动触发 DOM 兜底：不同键盘布局下 `Alt+\` 的 event.key 可能不是 '\'（如 '|'），
+        // 且部分环境会先被系统/框架消费；这里按 `event.code === 'Backslash'` 再兜一层。
+        // 与上面的 Action 键位共用 fireManual 去重，不会重复请求。
+        try {
+            var dom = editor.getDomNode ? editor.getDomNode() : null;
+            if (dom && typeof dom.addEventListener === 'function') {
+                var onKeyDown = function (e) {
+                    try {
+                        if (!e || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+                        if (!settings.enabled || paused) return;
+                        var code = e.code || '';
+                        var key = e.key || '';
+                        if (code !== 'Backslash' && code !== 'IntlBackslash' && key !== '\\' && key !== '|') return;
+                        if (state.model && !isMarkdownModel(state.model)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        fireManual(state.editor);
+                    } catch (err) { /* 忽略 */ }
+                };
+                dom.addEventListener('keydown', onKeyDown, true);
+                state.disposables.push({
+                    dispose: function () {
+                        try { dom.removeEventListener('keydown', onKeyDown, true); } catch (err) { /* 忽略 */ }
+                    }
+                });
+            }
+        } catch (e) { /* 忽略 */ }
     }
 
     /**
@@ -1235,6 +1360,8 @@
                 timerGen: 0,
                 manualArmed: false,
                 schedulerFired: false,
+                lastManualTriggerAt: 0,
+                currentCompletions: null,
                 suppressUntil: 0,
                 acceptGuardUntil: 0,
                 lastShownText: null,

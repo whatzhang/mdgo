@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
+    <link rel="stylesheet" href="./css_js/modules/tree-completion.css" />
     <link rel="stylesheet" href="./css_js/cdn/katex.min.css" media="print" onload="this.media='all'" />
     <!-- 核心 JS 库（同步加载，体积小） -->
     <script src="./css_js/cdn/marked.min.js"></script>
@@ -2940,6 +2941,29 @@
                                 </div>
                             </div>
                         </div>
+                        <!-- AI 节点补全统计（思维导图 / 大纲记录，独立卡片，不与内联建议混排） -->
+                        <div class="chart-card" style="margin-bottom: 0.25rem;">
+                            <div class="activity-column">
+                                <div class="chart-title"
+                                    style="display: flex; justify-content: space-between; align-items: center;">
+                                    <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                            stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <path d="M4 6h6M4 12h6M4 18h6" />
+                                            <path d="M14 8l3 0M17 8l3 0M17 8v8M14 16h3M17 16h3" />
+                                        </svg>AI 节点补全</div>
+                                    <span id="kb-node-summary" style="font-size:0.6875rem;color:var(--t3);"></span>
+                                </div>
+                                <div id="kb-node-panel" class="kb-node-panel">
+                                    <div id="kb-node-surfaces" class="kb-node-surfaces"></div>
+                                    <div id="kb-node-trend" class="kb-node-trend"></div>
+                                </div>
+                                <div id="kb-node-empty"
+                                    style="display:none;padding:0.75rem;font-size:0.75rem;color:var(--t3);">
+                                    暂无数据：在思维导图 / 大纲笔记中使用节点补全后自动统计（仅记录元数据，可在设置中关闭）
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -3832,6 +3856,10 @@
             if (typeof MdInlineSuggest !== 'undefined') {
                 try { MdInlineSuggest.setDirPath(next); } catch (e) { /* ignore */ }
             }
+            // AI 节点补全统计同样按知识库目录入库
+            if (typeof MdTreeCompletion !== 'undefined') {
+                try { MdTreeCompletion.setDirPath(next); } catch (e) { /* ignore */ }
+            }
             if (prev !== next) {
                 if (typeof docQaCloseIfDockedOpen === 'function') {
                     try { docQaCloseIfDockedOpen(); } catch (e) { /* ignore */ }
@@ -3979,12 +4007,87 @@
         let mmModel = ''; // 当前思维导图模型类型（opml 或 mm）
         let isTempEditor = false; // 是否为临时编辑器
         // 视图切换缓存：避免来回切换时反复转换导致数据丢失
-        let _viewCache = { opmlXml: null, jsMindData: null };
+        let _viewCache = { opmlXml: null, jsMindData: null, dirty: false };
         function _cacheCurrentViewData() {
             if (opmlHandle) { try { _viewCache.opmlXml = opmlHandle._serializeTree(); } catch (e) { } }
             if (jsMindHandle?.jm) { try { _viewCache.jsMindData = jsMindHandle.jm.get_data('node_tree'); } catch (e) { } }
+            // 视图切换会销毁编辑器；把"是否有未保存修改"带到下一个视图（同一文档）
+            try {
+                _viewCache.dirty = !!(typeof MdTreeCompletion !== 'undefined' &&
+                    (MdTreeCompletion.isDirty('mindmap') || MdTreeCompletion.isDirty('outline')));
+            } catch (e) { /* 忽略 */ }
         }
-        function _clearViewCache() { _viewCache = { opmlXml: null, jsMindData: null }; }
+        function _clearViewCache() { _viewCache = { opmlXml: null, jsMindData: null, dirty: false }; }
+
+        /** 当前可编辑的树视图类型（只读视图不参与保存提示）。 */
+        function _currentTreeSurface() {
+            try {
+                if (mmModel === 'mm' && jsMindHandle && jsMindHandle.jm && jsMindHandle.jm.get_editable()) return 'mindmap';
+                if (mmModel === 'opml' && opmlHandle && !opmlHandle._readonly) return 'outline';
+            } catch (e) { /* 忽略 */ }
+            return null;
+        }
+
+        /** 标记当前树视图已保存（适配器基线与视图缓存同时清理）。 */
+        function _markTreeSaved(surface) {
+            try { if (typeof MdTreeCompletion !== 'undefined') MdTreeCompletion.markSaved(surface); } catch (e) { /* 忽略 */ }
+            if (_viewCache) _viewCache.dirty = false;
+        }
+
+        /**
+         * 保存当前树视图。
+         * 返回 true 表示已直接写入文件（可以继续切换）；false 表示无法直接保存
+         * （新建文件会弹保存对话框 / 没有文件句柄），调用方应中止本次切换。
+         */
+        async function _saveCurrentTree(surface) {
+            try {
+                if (surface === 'mindmap') {
+                    if (!jsMindHandle) return false;
+                    const cannotDirectSave = !!jsMindHandle.isNew || !currentFileHandle;
+                    await saveFileOnly();
+                    return !cannotDirectSave && !_treeStillDirty(surface);
+                }
+                if (surface === 'outline') {
+                    if (!opmlHandle) return false;
+                    const cannotDirectSave = !!opmlHandle._isNew || !currentFileHandle;
+                    await saveFileOnly();
+                    return !cannotDirectSave && !_treeStillDirty(surface);
+                }
+            } catch (e) {
+                console.warn('树形文件保存失败:', e);
+            }
+            return false;
+        }
+
+        /** 保存后仍脏 → 视为保存失败（保存函数内部会吞异常，需要二次确认）。 */
+        function _treeStillDirty(surface) {
+            try {
+                if (typeof MdTreeCompletion !== 'undefined' && MdTreeCompletion.isDirty(surface)) return true;
+            } catch (e) { /* 忽略 */ }
+            return !!(_viewCache && _viewCache.dirty);
+        }
+
+        /**
+         * 离开树视图前的未保存确认（与 Markdown 的 destroyEditor(diffSave) 对齐）：
+         * 返回 true 表示应中止切换，false 表示可以继续。
+         */
+        async function _confirmTreeUnsaved() {
+            const surface = _currentTreeSurface();
+            if (!surface) return false;
+            let dirty = false;
+            try {
+                dirty = (typeof MdTreeCompletion !== 'undefined' && MdTreeCompletion.isDirty(surface)) ||
+                    !!(_viewCache && _viewCache.dirty);
+            } catch (e) { dirty = false; }
+            if (!dirty) return false;
+            const confirmed = await showConfirmModalAsync('确认保存', '当前有未保存的修改，是否保存？');
+            if (!confirmed) {
+                if (_viewCache) _viewCache.dirty = false; // 用户选择不保存：继续切换
+                return false;
+            }
+            const saved = await _saveCurrentTree(surface);
+            return !saved;
+        }
 
         // ====== DOM 元素缓存（避免重复查询） ======
         const treeElement = document.getElementById('tree');
@@ -4236,6 +4339,9 @@
             let diffSave = lastToggle === 'renderFile'
                 || lastToggle === 'randomOpen';
 
+            // 思维导图/大纲：离开前按 Markdown 同样的语义确认未保存修改
+            if (await _confirmTreeUnsaved()) return false;
+
             if (await destroyEditor(destroyForce, diffSave)) {
                 // 编辑器销毁被取消（如未保存内容用户中止切换）→ 视为切换失败
                 return false;
@@ -4372,6 +4478,8 @@
         }
 
         async function renderFile(relativePath = '', fileSpan) {
+            // 打开任意文件都清除上一文档的树视图缓存/未保存标记，避免脏标记串文件
+            _clearViewCache();
             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
             fileSpan.classList.add('active-file');
             currentActiveItem = fileSpan;
@@ -5873,7 +5981,7 @@
             closeNewFilePanel();
         }
 
-        async function doSaveToFolder(dirHandle, dirPath, fileName, content, isCreate = false) {
+        async function doSaveToFolder(dirHandle, dirPath, fileName, content, isCreate = false, onSaved = null) {
             try {
                 let fileExists = false;
                 try {
@@ -5886,6 +5994,11 @@
                 const newRelativePath = newRelativeParentPath ? joinPath(newRelativeParentPath, fileName) : fileName;
                 const doSave = async (fileExists = false) => {
                     const fileHandle = await writeFileByDirHandle(dirHandle, fileName, content);
+                    // 写入成功即清理树形编辑器的未保存标记（放在 clickFileSpan 之前，
+                    // 避免保存后重新打开文件时再次弹出未保存确认）
+                    if (typeof onSaved === 'function') {
+                        try { onSaved(); } catch (e) { /* 忽略 */ }
+                    }
                     safeLocalStorageSet(LAST_FILE_KEY, newRelativePath);
                     if (newRelativeParentPath) {
                         const dom = await _ensureLazyDirLoaded(newRelativeParentPath);
@@ -5911,6 +6024,10 @@
                     const fileSpan = document.querySelector('.file-item[data-file-path="' + fileName + '"]');
                     if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
                     recordOperation(fileName, newRelativePath, !isCreate ? OPERATION_TYPES.SAVE : OPERATION_TYPES.CREATE);
+                    // 可选回调：仅供树形编辑器在确认保存后清理未保存标记（其他调用方不传）
+                    if (typeof onSaved === 'function') {
+                        try { onSaved(); } catch (e) { /* 忽略 */ }
+                    }
                     showNotification(`✓ 文件已保存: ${newRelativePath}`, 'success');
                 };
                 if (fileExists) {
@@ -6004,6 +6121,10 @@
         let _jsmindClickCleanup = null; // 清理右键菜单关闭用的 document click 监听器
         // 销毁 jsMind，释放 Canvas/DOM
         async function destroyJsMind() {
+            // 先解除 AI 节点补全（取消在途请求、移除监听、恢复包装方法）
+            if (typeof MdTreeCompletion !== 'undefined') {
+                try { MdTreeCompletion.detach('mindmap'); } catch (e) { /* 忽略 */ }
+            }
             // 关闭右键菜单（如果打开）
             const ctxMenu = document.querySelector('.jsmind-context-menu');
             if (ctxMenu) ctxMenu.remove();
@@ -6030,6 +6151,10 @@
 
         // 销毁 OPML 大纲编辑器，释放资源
         async function destroyOPML() {
+            // 先解除 AI 节点补全（取消在途请求、移除监听、恢复包装方法）
+            if (typeof MdTreeCompletion !== 'undefined') {
+                try { MdTreeCompletion.detach('outline'); } catch (e) { /* 忽略 */ }
+            }
             const ctxMenu = document.querySelector('.jsmind-context-menu');
             if (ctxMenu) ctxMenu.remove();
             if (opmlHandle) {
@@ -7934,6 +8059,13 @@
                 contentMain.innerHTML = '';
                 return opmlHandle.render(contentMain).then(() => {
                     document.addEventListener('keydown', opmlHandle.handleGlobalKeydown, true);
+                    // AI 节点补全：挂载（只读视图由适配器拦截）
+                    if (typeof MdTreeCompletion !== 'undefined') {
+                        try { MdTreeCompletion.attachOutline(opmlHandle); } catch (e) { console.warn('节点补全挂载失败:', e); }
+                        if (_viewCache.dirty && !readonly) {
+                            try { MdTreeCompletion.markDirty('outline'); } catch (e) { /* 忽略 */ }
+                        }
+                    }
                     setOPMLControls({ readonly, isMmSource });
                     generateTOC('', 'opml', opmlHandle.getToc());
                 });
@@ -7994,6 +8126,7 @@
         }
 
         async function openMindMap() {
+            if (await _confirmTreeUnsaved()) return;
             await switchToView(contentMain);
             try {
                 mmModel = 'mm';
@@ -8011,10 +8144,12 @@
         }
 
         async function openOPMLOutline() {
+            if (await _confirmTreeUnsaved()) return;
             await switchToView(contentMain);
             try {
                 await destroyOPML();
                 await destroyJsMind();
+                _clearViewCache();
                 // 新建空白 OPML 模板
                 const templateXml = '<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0">\n  <head>\n    <title>大纲笔记</title>\n  </head>\n  <body>\n  </body>\n</opml>';
                 opmlHandle = new OPMLHandle(templateXml, false);
@@ -8023,6 +8158,9 @@
                 contentMain.innerHTML = '';
                 await opmlHandle.render(contentMain);
                 document.addEventListener('keydown', opmlHandle.handleGlobalKeydown, true);
+                if (typeof MdTreeCompletion !== 'undefined') {
+                    try { MdTreeCompletion.attachOutline(opmlHandle); } catch (e) { console.warn('节点补全挂载失败:', e); }
+                }
                 setOPMLControls({ readonly: false, isNew: true });
                 setControlsState({ editBtn: false });
                 if (opmlMindmapBtn) opmlMindmapBtn.style.display = 'none';
@@ -8106,6 +8244,14 @@
             }
             jsMindHandle = new JsMindHandle(jm, data, ismmFile);
             jsMindHandle.add_event_listener();
+            // AI 节点补全：挂载（只读视图由适配器 isEditable 拦截，不产生请求）
+            if (typeof MdTreeCompletion !== 'undefined') {
+                try { MdTreeCompletion.attachMindMap(jsMindHandle); } catch (e) { console.warn('节点补全挂载失败:', e); }
+                // 从视图缓存恢复的未保存内容：继续标记为脏（只读视图除外）
+                if (_viewCache.dirty && !readonly) {
+                    try { MdTreeCompletion.markDirty('mindmap'); } catch (e) { /* 忽略 */ }
+                }
+            }
             // 拖动思维导图时，鼠标移出容器（如进入左侧文件树区域）应退出拖动。
             if (!container.__jsmindDragLeaveBound) {
                 container.__jsmindDragLeaveBound = true;
@@ -8855,6 +9001,8 @@
                 // 如果正在编辑节点，不拦截（包括自定义编辑和原生编辑）
                 if (this._customEditTA) return;
                 if (this.jm && this.jm.view && this.jm.view.is_editing()) return;
+                // AI 节点补全：有建议时接管 Tab/Enter/Esc/↑↓；无建议时手动触发 Alt+\；否则返回 false 走原逻辑
+                if (typeof MdTreeCompletion !== 'undefined' && MdTreeCompletion.handleKeydown(e, 'mindmap')) return;
                 const node = this.jm.get_selected_node();
                 if (!node) return;
                 // Backspace/Delete 需额外检查：输入框内不拦截
@@ -8953,16 +9101,22 @@
                         title: '保存思维导图',
                         getDefaultFileName: () => 'untitled.mm',
                         getContent: () => rtn,
-                        onSave: withMmOpmlConversion(doSaveToFolder)
+                        onSave: withMmOpmlConversion(function (dirHandle, dirPath, fileName, content, isCreate) {
+                            return doSaveToFolder(dirHandle, dirPath, fileName, content, isCreate, function () {
+                                _markTreeSaved('mindmap');
+                            });
+                        })
                     });
                     return;
                 }
                 const fileHandle = currentFileHandle;
                 if (!fileHandle) return;
                 if (rtn !== originalContent) {
-                    await saveMmOpmlContent(rtn, true, fileHandle, _getCurrentFileFullPath());
+                    const saved = await saveMmOpmlContent(rtn, true, fileHandle, _getCurrentFileFullPath());
+                    if (saved !== false) _markTreeSaved('mindmap');
                 } else {
                     showNotification('✓ 文件没有变动', 'success');
+                    _markTreeSaved('mindmap');
                 }
             }
             _idCounter = 0;
@@ -9741,10 +9895,12 @@
             // ---- 树操作方法 ----
             _newId() { return 'opml_' + Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9); }
             /** 在 nodeId 节点下添加空子节点，展开并进入编辑 */
-            _addChild(nodeId) {
+            _addChild(nodeId, opts = null) {
                 const parent = this._findNode(nodeId);
                 if (!parent) return;
-                const child = { id: this._newId(), head: '', note: '', images: '', local_images: '', color: '', children: [], _parent: parent };
+                // opts.text：AI 节点补全接受时直接带初始标题（默认行为不变）
+                const initHead = (opts && typeof opts.text === 'string') ? opts.text : '';
+                const child = { id: this._newId(), head: initHead, note: '', images: '', local_images: '', color: '', children: [], _parent: parent };
                 parent.children.push(child);
                 // 确保子容器存在且可见
                 let childrenEl = this._container?.querySelector(`.mindmap-children[data-node-id="${nodeId}"]`);
@@ -9767,7 +9923,10 @@
                     this._renderNodeHtml(child, level).then(html => {
                         childrenEl.insertAdjacentHTML('beforeend', html);
                         this._selectNode(child.id);
-                        this._editingNewNodeId = child.id;
+                        // 仅空节点标记为「新建中」（Esc 取消时删除空节点）；
+                        // 带 AI 初始标题时不能标记，否则 Esc 走「撤销新建」分支会跳过
+                        // DOM 恢复，导致节点显示为空而模型仍有标题。
+                        this._editingNewNodeId = initHead ? null : child.id;
                         setTimeout(() => this._startEdit(child.id), 50);
                     });
                 }
@@ -9984,6 +10143,8 @@
                 }
                 // 内联编辑中不拦截（Ctrl+S 已处理）
                 if (this._customEditTA) return;
+                // AI 节点补全：有建议时接管 Tab/Enter/Esc/↑↓；无建议时手动触发 Alt+\；否则返回 false 走原逻辑
+                if (typeof MdTreeCompletion !== 'undefined' && MdTreeCompletion.handleKeydown(e, 'outline')) return;
                 const node = this._getSelected();
                 if (!node) return;
                 // Backspace/Delete：输入框内不拦截
@@ -10171,18 +10332,24 @@
                         title: '保存 OPML 文件',
                         getDefaultFileName: () => 'untitled.opml',
                         getContent: () => xml,
-                        onSave: withMmOpmlConversion(doSaveToFolder)
+                        onSave: withMmOpmlConversion(function (dirHandle, dirPath, fileName, content, isCreate) {
+                            return doSaveToFolder(dirHandle, dirPath, fileName, content, isCreate, function () {
+                                _markTreeSaved('outline');
+                            });
+                        })
                     });
                     return;
                 }
                 if (!currentFileHandle) return;
                 if (currentFileName.endsWith('.mm')) {
                     const mmXml = this._toFreeMind();
-                    await saveMmOpmlContent(mmXml, true, currentFileHandle, _getCurrentFileFullPath());
+                    const saved = await saveMmOpmlContent(mmXml, true, currentFileHandle, _getCurrentFileFullPath());
+                    if (saved !== false) _markTreeSaved('outline');
                     return;
                 }
                 const xml = this._serializeTree();
-                await saveMmOpmlContent(xml, true, currentFileHandle, _getCurrentFileFullPath());
+                const saved = await saveMmOpmlContent(xml, true, currentFileHandle, _getCurrentFileFullPath());
+                if (saved !== false) _markTreeSaved('outline');
             }
             /** 将内部树序列化为 OPML 2.0 XML 字符串 */
             _serializeTree() {
@@ -10991,6 +11158,9 @@
                 await opmlHandle.render(contentMain);
                 // 注册全局键盘监听
                 document.addEventListener('keydown', opmlHandle.handleGlobalKeydown, true);
+                if (typeof MdTreeCompletion !== 'undefined') {
+                    try { MdTreeCompletion.attachOutline(opmlHandle); } catch (e) { console.warn('节点补全挂载失败:', e); }
+                }
                 // 生成 TOC
                 generateTOC('', 'opml', opmlHandle.getToc());
                 setOPMLControls({ readonly: false });
@@ -11227,7 +11397,8 @@
                     // .opml 源文件在思维导图视图中：转为 OPML XML 后直接覆盖原文件
                     const data = jsMindHandle.jm.get_data('node_tree');
                     const opmlXml = exportFreeMindToOpml(data);
-                    await saveMmOpmlContent(opmlXml, true, currentFileHandle, _getCurrentFileFullPath());
+                    const saved = await saveMmOpmlContent(opmlXml, true, currentFileHandle, _getCurrentFileFullPath());
+                    if (saved !== false) _markTreeSaved('mindmap');
                 } else {
                     // .mm 源文件
                     await jsMindHandle.jsmind_save();
@@ -11324,9 +11495,11 @@
                     }
                 } catch (e) { /* 忽略 */ }
                 if (notify) showNotification('✓ 文件保存成功', 'success');
+                return true;
             } catch (error) {
                 console.error('保存文件失败:', error);
                 if (notify) showNotification('✗ 保存文件失败: ' + error.message, 'error');
+                return false;
             }
         }
 
@@ -11565,6 +11738,7 @@
         /** 把当前 Markdown 渲染为只读思维导图（方案 B：Markdown → Knowledge Tree → jsMind 视图）。
          * 复用现有 jsMind 渲染链路；返回顶部「预览」按钮可切回 md 渲染。 */
         async function viewMarkdownAsMindmap() {
+            _clearViewCache();
             const text = currentEditor ? currentEditor.getValue() : originalContent;
             const data = _parseMarkdownToJsMind(text);
             if (!data) {
@@ -32760,6 +32934,11 @@ kanban-plugin: basic
                 ? MdInlineSuggest.getSettings()
                 : { enabled: true, autoTrigger: true, debounceMs: 300, length: 'medium', language: 'auto', style: 'follow_document' };
             const inlinePaused = (typeof MdInlineSuggest !== 'undefined') ? MdInlineSuggest.isPaused() : false;
+            // 节点补全（思维导图 / 大纲）：并入本区块作为子分区
+            const treeSettings = (typeof MdTreeCompletion !== 'undefined')
+                ? MdTreeCompletion.getSettings()
+                : { enabled: true, autoChild: true, debounceMs: 400, candidateCount: 2, length: 'medium', language: 'auto', style: 'follow_document' };
+            const treePaused = (typeof MdTreeCompletion !== 'undefined') ? MdTreeCompletion.isPaused() : false;
             const switchClass = (on) => 'vpn-switch vpn-switch-sm' + (on ? ' on' : '');
             const overlay = document.createElement('div');
             overlay.className = 'setting-modal-overlay';
@@ -32853,6 +33032,65 @@ kanban-plugin: basic
                                 <div class="setting-row">
                                     <label>交互统计</label>
                                     <span id="${inputId('inlineStats')}" style="flex:1;color:var(--color-text-secondary);font-size:12px;">统计加载中...</span>
+                                </div>
+                                <div class="setting-sub-title">节点补全（思维导图 / 大纲）</div>
+                                <div class="setting-row">
+                                    <label>启用节点补全</label>
+                                    <button type="button" class="${switchClass(treeSettings.enabled)}" id="${inputId('treeEnabled')}" role="switch" aria-checked="${treeSettings.enabled}"></button>
+                                    <span class="setting-switch-state">${treeSettings.enabled ? '已开启' : '已关闭'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>自动触发（子节点）</label>
+                                    <button type="button" class="${switchClass(treeSettings.autoChild)}" id="${inputId('treeAutoChild')}" role="switch" aria-checked="${treeSettings.autoChild}"></button>
+                                    <span class="setting-switch-state">${treeSettings.autoChild ? '选中节点停顿后自动建议' : '仅手动触发（' + escapeHtml(inlineHints.manual) + '）'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>临时暂停</label>
+                                    <button type="button" class="${switchClass(treePaused)}" id="${inputId('treePaused')}" role="switch" aria-checked="${treePaused}"></button>
+                                    <span class="setting-switch-state">${treePaused ? '本次会话暂停节点补全' : '正常建议'}</span>
+                                </div>
+                                <div class="setting-row">
+                                    <label>触发延迟</label>
+                                    <select class="setting-text" id="${inputId('treeDebounce')}">
+                                        <option value="200">200ms</option>
+                                        <option value="300">300ms</option>
+                                        <option value="400">400ms（推荐）</option>
+                                        <option value="600">600ms</option>
+                                        <option value="800">800ms</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>候选数量</label>
+                                    <select class="setting-text" id="${inputId('treeCandidateCount')}">
+                                        <option value="1">1 个</option>
+                                        <option value="2">2 个（推荐）</option>
+                                        <option value="3">3 个</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>节点标题长度</label>
+                                    <select class="setting-text" id="${inputId('treeLength')}">
+                                        <option value="short">短（20 字）</option>
+                                        <option value="medium">中（30 字）</option>
+                                        <option value="long">长（50 字）</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>写作语言</label>
+                                    <select class="setting-text" id="${inputId('treeLanguage')}">
+                                        <option value="auto">自动（跟随树）</option>
+                                        <option value="zh">中文</option>
+                                        <option value="en">英文</option>
+                                    </select>
+                                </div>
+                                <div class="setting-row">
+                                    <label>写作风格</label>
+                                    <select class="setting-text" id="${inputId('treeStyle')}">
+                                        <option value="follow_document">跟随树</option>
+                                        <option value="concise">简洁</option>
+                                        <option value="formal">正式</option>
+                                        <option value="natural">自然</option>
+                                    </select>
                                 </div>
                             </div>
                         </div>
@@ -32968,6 +33206,32 @@ kanban-plugin: basic
                             (b ? ' · P50 ' + fmt(b.p50LatencyMs) + 'ms / P90 ' + fmt(b.p90LatencyMs) + 'ms' : '');
                     }).catch(() => { statsEl.textContent = '统计不可用'; });
                 }
+            })();
+            // AI 节点补全（思维导图 / 大纲）设置回填
+            (function initTreeCompletionForm() {
+                if (typeof MdTreeCompletion === 'undefined') return;
+                const bindSwitch = (id, onLabel, offLabel) => {
+                    const el = document.getElementById(inputId(id));
+                    if (!el) return;
+                    const stateEl = el.parentNode && el.parentNode.querySelector('.setting-switch-state');
+                    if (stateEl) stateEl.textContent = el.classList.contains('on') ? onLabel : offLabel;
+                    el.addEventListener('click', () => {
+                        const on = !el.classList.contains('on');
+                        el.classList.toggle('on', on);
+                        el.setAttribute('aria-checked', String(on));
+                        if (stateEl) stateEl.textContent = on ? onLabel : offLabel;
+                    });
+                };
+                const ts = MdTreeCompletion.getSettings();
+                bindSwitch('treeEnabled', '已开启', '已关闭');
+                bindSwitch('treeAutoChild', '选中节点停顿后自动建议', '仅手动触发（' + inlineHints.manual + '）');
+                bindSwitch('treePaused', '本次会话暂停节点补全', '正常建议');
+                const setv = (id, v) => { const el = document.getElementById(inputId(id)); if (el) el.value = v; };
+                setv('treeDebounce', String(ts.debounceMs));
+                setv('treeCandidateCount', String(ts.candidateCount));
+                setv('treeLength', ts.length);
+                setv('treeLanguage', ts.language);
+                setv('treeStyle', ts.style);
             })();
             const tippyInstances = tippy(overlay.querySelectorAll('.setting-help:not(.setting-help-md)'), {
                 theme: 'custom',
@@ -33108,6 +33372,23 @@ kanban-plugin: basic
                         });
                         MdInlineSuggest.pauseCurrentDoc(inlineSwitchOn('inlinePaused'));
                     }
+                    // AI 节点补全（思维导图 / 大纲）设置
+                    if (typeof MdTreeCompletion !== 'undefined') {
+                        const treeSwitchOn = (id) => {
+                            const el = document.getElementById(inputId(id));
+                            return !!(el && el.classList && el.classList.contains('on'));
+                        };
+                        MdTreeCompletion.configure({
+                            enabled: treeSwitchOn('treeEnabled'),
+                            autoChild: treeSwitchOn('treeAutoChild'),
+                            debounceMs: parseInt(document.getElementById(inputId('treeDebounce')).value, 10) || 400,
+                            candidateCount: parseInt(document.getElementById(inputId('treeCandidateCount')).value, 10) || 2,
+                            length: document.getElementById(inputId('treeLength')).value,
+                            language: document.getElementById(inputId('treeLanguage')).value,
+                            style: document.getElementById(inputId('treeStyle')).value,
+                        });
+                        MdTreeCompletion.pauseCurrentDoc(treeSwitchOn('treePaused'));
+                    }
                     DIR_BLACKLIST = dirBlacklistItems;
                     FILE_BLACKLIST = fileBlacklistItems;
                     RANDOM_DIR_BLACKLIST = randomDirItems;
@@ -33126,13 +33407,16 @@ kanban-plugin: basic
                         fileBlacklist: FILE_BLACKLIST,
                         randomDirBlacklist: RANDOM_DIR_BLACKLIST,
                         htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
-                        inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : null)
+                        inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : null),
+                        treeCompletion: (typeof MdTreeCompletion !== 'undefined' ? MdTreeCompletion.getSettings() : null)
                     }, null, 4);
                     await saveAppSettings(settingsJson);
                     compileAllRules();
                     await closeModal(true);
                     const data = await scanDashboardData(true);
-                    await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                    if (isInit) {
+                        await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                    }
                 } catch (e) {
                     showNotification('✗ 保存设置参数失败', 'error');
                     console.error('保存设置参数失败:', e);
@@ -33230,6 +33514,10 @@ kanban-plugin: basic
                 if (setting.inlineSuggest && typeof MdInlineSuggest !== 'undefined') {
                     MdInlineSuggest.configure(setting.inlineSuggest);
                 }
+                // AI 节点补全设置（V1.0：并入 inlineSuggest 同级字段 treeCompletion）
+                if (setting.treeCompletion && typeof MdTreeCompletion !== 'undefined') {
+                    MdTreeCompletion.configure(setting.treeCompletion);
+                }
                 return setting;
             } catch (e) {
                 console.error('加载设置文件失败:', e);
@@ -33262,6 +33550,10 @@ kanban-plugin: basic
                 inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : {
                     enabled: true, autoTrigger: true, debounceMs: 300,
                     length: 'medium', language: 'auto', style: 'follow_document'
+                }),
+                treeCompletion: (typeof MdTreeCompletion !== 'undefined' ? MdTreeCompletion.getSettings() : {
+                    enabled: true, autoChild: true, debounceMs: 400,
+                    candidateCount: 2, length: 'medium', language: 'auto', style: 'follow_document'
                 })
             };
         }
@@ -37791,6 +38083,8 @@ kanban-plugin: basic
                 renderSkillMetrics(skillMetrics);
                 // AI 内联建议交互统计（元数据入库，跨会话；同样与索引状态无关）
                 renderInlineSuggestStats(inlineSuggestStats);
+                // AI 节点补全统计（思维导图 / 大纲，独立卡片）
+                renderNodeCompletionStats(inlineSuggestStats);
             } catch (e) {
                 console.warn('知识库面板加载失败:', e);
                 statusDot.className = 'kb-status-dot error';
@@ -38423,6 +38717,129 @@ kanban-plugin: basic
                     }
                 ]
             });
+        }
+
+        /**
+         * AI 节点补全统计（知识库大屏独立卡片）。
+         * 数据源：inlineSuggestStats.bySurface（mindmap / outline），仅元数据，跨会话。
+         */
+        function renderNodeCompletionStats(stats) {
+            const panel = document.getElementById('kb-node-panel');
+            const emptyEl = document.getElementById('kb-node-empty');
+            const summaryEl = document.getElementById('kb-node-summary');
+            const trendEl = document.getElementById('kb-node-trend');
+            const surfacesEl = document.getElementById('kb-node-surfaces');
+            if (!panel) return;
+            const by = (stats && stats.bySurface) || {};
+            const num = (v) => (typeof v === 'number' && isFinite(v) ? v : 0);
+            const surfaces = [
+                { key: 'mindmap', label: '思维导图', color: '#165bfa' },
+                { key: 'outline', label: '大纲笔记', color: '#2EA043' }
+            ];
+            const data = surfaces.map((s) => {
+                const raw = by[s.key] || {};
+                return Object.assign({}, s, {
+                    shown: num(raw.totalShown), full: num(raw.acceptedFull), partial: num(raw.acceptedPartial),
+                    rejected: num(raw.rejected), expired: num(raw.expired), errors: num(raw.errors),
+                    acceptRate: num(raw.acceptRate), p50: num(raw.p50LatencyMs),
+                    daily: Array.isArray(raw.daily) ? raw.daily : []
+                });
+            });
+            const totalShown = data.reduce((a, d) => a + d.shown, 0);
+            const totalAccepted = data.reduce((a, d) => a + d.full + d.partial, 0);
+            const hasData = data.some((d) => d.shown || d.full || d.partial || d.rejected || d.expired || d.errors);
+
+            // 旧的趋势图实例先释放
+            if (kbCharts['kb-node-trend']) {
+                try { kbCharts['kb-node-trend'].dispose(); } catch (e) { /* 忽略 */ }
+                delete kbCharts['kb-node-trend'];
+            }
+
+            if (!hasData) {
+                panel.style.display = 'none';
+                if (emptyEl) emptyEl.style.display = '';
+                if (summaryEl) summaryEl.textContent = '';
+                return;
+            }
+            panel.style.display = '';
+            if (emptyEl) emptyEl.style.display = 'none';
+            if (summaryEl) {
+                summaryEl.textContent = '展示 ' + totalShown + ' 次 · 接受 ' + totalAccepted + ' 次' +
+                    (totalShown ? ' · 接受率 ' + Math.round((totalAccepted / totalShown) * 100) + '%' : '');
+            }
+            if (surfacesEl) {
+                surfacesEl.innerHTML = data.map((d) => {
+                    const rate = d.acceptRate ? Math.round(d.acceptRate)
+                        : (d.shown ? Math.round(((d.full + d.partial) / d.shown) * 100) : 0);
+                    const parts = [
+                        { n: d.full, color: '#165bfa' },
+                        { n: d.partial, color: '#5b8cff' },
+                        { n: d.rejected, color: '#94a3b8' },
+                        { n: d.expired, color: '#f59e0b' },
+                        { n: d.errors, color: '#ef4444' }
+                    ];
+                    const denom = parts.reduce((a, p) => a + p.n, 0);
+                    const segs = denom > 0 ? parts.map((p) => p.n > 0
+                        ? '<span class="kb-node-comp-seg" style="width:' + ((p.n / denom) * 100).toFixed(2) +
+                          '%;background:' + p.color + ';"></span>'
+                        : '').join('') : '';
+                    return '<div class="kb-node-surface">' +
+                        '<div class="kb-node-surface-head"><span>' + escapeHtml(d.label) + '</span>' +
+                        '<span class="kb-node-surface-rate">' + rate + '%</span></div>' +
+                        '<div class="kb-node-kpis">' +
+                        '<div class="kb-node-kpi"><div class="kb-node-kpi-value">' + d.shown + '</div><div class="kb-node-kpi-label">展示</div></div>' +
+                        '<div class="kb-node-kpi"><div class="kb-node-kpi-value">' + (d.full + d.partial) + '</div><div class="kb-node-kpi-label">接受</div></div>' +
+                        '<div class="kb-node-kpi"><div class="kb-node-kpi-value">' + d.rejected + '</div><div class="kb-node-kpi-label">忽略</div></div>' +
+                        '<div class="kb-node-kpi"><div class="kb-node-kpi-value">' + d.p50 + 'ms</div><div class="kb-node-kpi-label">P50</div></div>' +
+                        '</div>' +
+                        '<div class="kb-node-comp">' + segs + '</div>' +
+                        '<div class="kb-node-kpi-label">完整 ' + d.full + ' · 部分 ' + d.partial +
+                        ' · 过期 ' + d.expired + ' · 错误 ' + d.errors + '</div>' +
+                        '</div>';
+                }).join('');
+            }
+
+            // 近 7 天趋势（两张 surface 的展示量）
+            if (trendEl) {
+                const dateSet = {};
+                data.forEach((d) => d.daily.forEach((p) => { if (p && p.date) dateSet[p.date] = true; }));
+                const days = Object.keys(dateSet).sort().slice(-7);
+                const hasChart = typeof echarts !== 'undefined' && days.length > 0;
+                if (!hasChart) {
+                    trendEl.style.display = 'none';
+                    trendEl.innerHTML = '';
+                } else {
+                    trendEl.style.display = '';
+                    trendEl.innerHTML = '';
+                    try {
+                        kbCharts['kb-node-trend'] = echarts.init(trendEl);
+                        const seriesFor = (d, color, name) => ({
+                            name: name, type: 'line', smooth: true, symbol: 'circle', symbolSize: 5,
+                            data: days.map((day) => {
+                                const hit = d.daily.find((p) => p && p.date === day);
+                                return hit ? (hit.shown || 0) : 0;
+                            }),
+                            lineStyle: { color: color, width: 1.5 },
+                            itemStyle: { color: color }
+                        });
+                        kbCharts['kb-node-trend'].setOption({
+                            tooltip: { trigger: 'axis', confine: true, textStyle: { fontSize: 11 } },
+                            legend: { show: true, top: 0, right: 0, itemWidth: 8, itemHeight: 8, textStyle: { fontSize: 10 } },
+                            grid: { left: '3%', right: '3%', bottom: '1%', top: '16%', containLabel: true },
+                            xAxis: {
+                                type: 'category', boundaryGap: false,
+                                data: days.map((s) => { const p = s.split('-'); return p.length === 3 ? (Number(p[1]) + SLASH + Number(p[2])) : s; }),
+                                axisLabel: { fontSize: 10 }
+                            },
+                            yAxis: { type: 'value', minInterval: 1, axisLabel: { fontSize: 10 } },
+                            series: [seriesFor(data[0], '#165bfa', '思维导图'), seriesFor(data[1], '#2EA043', '大纲笔记')]
+                        });
+                    } catch (e) {
+                        console.warn('节点补全趋势图渲染失败:', e);
+                        trendEl.style.display = 'none';
+                    }
+                }
+            }
         }
 
         /** 文件监听开关：控制索引业务，不控制 watcher 启停 */
@@ -40291,6 +40708,18 @@ kanban-plugin: basic
     <script src="./css_js/modules/editor/slides.js"></script>
     <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
     <script src="./css_js/modules/editor/inline-suggest.js"></script>
+    <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
+    <script src="./css_js/modules/editor/tree-completion/ports.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/context.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/auto-trigger.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/cache.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/telemetry.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/ghost-text.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/ghost-nodes.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/adapters/mindmap.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/adapters/outline.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/controller.js"></script>
+    <script src="./css_js/modules/editor/tree-completion/index.js"></script>
     <script src="./css_js/modules/skill.js"></script>
     <script src="./css_js/modules/prompt.js"></script>
     <script src="./css_js/modules/mcp.js"></script>

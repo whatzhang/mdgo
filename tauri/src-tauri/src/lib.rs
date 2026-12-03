@@ -918,6 +918,9 @@ pub fn run() {
             commands::inline_completion::markdown_completion_event,
             commands::inline_completion::markdown_completion_stats,
             commands::inline_completion::inline_suggest_stats,
+            // ── 思维导图 / 大纲笔记 AI 节点补全 ──
+            commands::tree_completion::complete_tree_node,
+            commands::tree_completion::cancel_tree_node_completion,
         ]);
 
     // Windows/Linux：拦截主窗口关闭请求，点击右上角关闭按钮 → 隐藏到系统托盘。
