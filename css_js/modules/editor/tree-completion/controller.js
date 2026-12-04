@@ -142,7 +142,7 @@
         if (!nodeId) return;
         var self = this;
         var s = this._settings();
-        if (!s.enabled || !s.autoChild || s.paused) return;
+        if (!s.enabled || !s.autoChild) return;
         var delay = 600;
         this.autoTimer = setTimeout(function () {
             self.autoTimer = 0;
@@ -181,7 +181,6 @@
         var decision = global.MdTreeAutoTrigger.decide({
             enabled: !!s.enabled,
             autoChildEnabled: !!s.autoChild,
-            paused: !!s.paused,
             editable: this.adapter.isEditable(),
             editing: this.adapter.isEditingNode(),
             interacting: this.interacting,
@@ -224,7 +223,7 @@
     TreeCompletionController.prototype.onEditingStart = function () {
         if (this.disposed) return;
         var s = this._settings();
-        if (!s.enabled || s.paused) return;
+        if (!s.enabled) return;
         if (!this.adapter.isEditable() || !this.adapter.isEditingNode()) return;
         var ta = this.adapter.getEditingTextarea();
         if (!ta) return;
@@ -237,7 +236,7 @@
     TreeCompletionController.prototype._scheduleText = function () {
         this._clearTimers();
         var s = this._settings();
-        if (!s.enabled || s.paused) return;
+        if (!s.enabled) return;
         if (!this.adapter.isEditable() || !this.adapter.isEditingNode()) return;
         var self = this;
         this.textTimer = setTimeout(function () {
@@ -263,7 +262,7 @@
         if (!nodeId) return;
         var self = this;
         var s = this._settings();
-        if (!s.enabled || !s.autoChild || s.paused) return;
+        if (!s.enabled || !s.autoChild) return;
         this.autoTimer = setTimeout(function () {
             self.autoTimer = 0;
             self._maybeAutoTrigger(nodeId);
@@ -287,7 +286,7 @@
         if (this.disposed || !e) return false;
         if (e.defaultPrevented) return false;
         var s = this._settings();
-        if (!s.enabled || s.paused) return false;
+        if (!s.enabled) return false;
 
         if (this.state === 'suggesting' && this.suggestion) {
             var mode = this.suggestion.mode;
@@ -379,7 +378,7 @@
     TreeCompletionController.prototype.request = function (mode, trigger) {
         if (this.disposed) return false;
         var s = this._settings();
-        if (!s.enabled || s.paused) return false;
+        if (!s.enabled) return false;
         if (!this.adapter.isEditable()) return false;
         if (mode === MODES.NODE_TEXT && !this.adapter.isEditingNode()) return false;
         if (mode === MODES.CHILD_NODES && !this.adapter.getSelectedNode()) return false;

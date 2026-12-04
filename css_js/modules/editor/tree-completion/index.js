@@ -33,7 +33,6 @@
         language: DEFAULTS.language,
         style: DEFAULTS.style
     };
-    var paused = false;
     var dirPath = '';
     var attachments = new Map(); // surface -> { handle, adapter, controller, view, listeners, container }
     var seq = 0;
@@ -373,22 +372,9 @@
             candidateCount: settings.candidateCount,
             length: settings.length,
             language: settings.language,
-            style: settings.style,
-            paused: paused
+            style: settings.style
         };
     }
-
-    function pauseCurrentDoc(flag) {
-        paused = (flag === undefined) ? true : !!flag;
-        if (paused) {
-            attachments.forEach(function (holder) {
-                try { holder.controller.pauseNow(); } catch (e) { /* 忽略 */ }
-            });
-        }
-        return paused;
-    }
-
-    function isPaused() { return paused; }
 
     function setDirPath(path) {
         dirPath = String(path == null ? '' : path).trim();
@@ -426,8 +412,6 @@
         DEFAULTS: DEFAULTS,
         configure: configure,
         getSettings: getSettings,
-        pauseCurrentDoc: pauseCurrentDoc,
-        isPaused: isPaused,
         setDirPath: setDirPath,
         attachMindMap: attachMindMap,
         attachOutline: attachOutline,

@@ -17,6 +17,7 @@ pub mod inline_completion;
 pub mod knowledge;
 pub mod llm;
 pub mod mcp;
+pub mod model_catalog;
 pub mod open_url;
 pub mod plan;
 pub mod prompt;

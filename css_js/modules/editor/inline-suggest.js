@@ -545,7 +545,6 @@
         style: 'follow_document'
     };
 
-    var paused = false;                              // 当前文档会话级暂停（P1）
     var dirPath = '';                                // 当前知识库目录（落库统计用，由 main.html 注入）
     // 平台判定：macOS 用 ⌘ / Option，Windows/Linux 用 Ctrl / Alt
     var IS_MAC = (function () {
@@ -704,21 +703,6 @@
         };
     }
 
-    function pauseCurrentDoc(flag) {
-        paused = (flag === undefined) ? true : !!flag;
-        if (paused) {
-            states.forEach(function (st) {
-                try {
-                    clearTimer(st);
-                    hideSuggestion(st);
-                } catch (e) { /* 忽略 */ }
-            });
-        }
-        return paused;
-    }
-
-    function isPaused() { return paused; }
-
     function clearTimer(state) {
         try {
             if (state.timer) { clearTimeout(state.timer); state.timer = 0; }
@@ -730,7 +714,7 @@
     function scheduleTrigger(state, delayMs) {
         try {
             clearTimer(state);
-            if (!settings.enabled || !settings.autoTrigger || paused) return;
+            if (!settings.enabled || !settings.autoTrigger) return;
             var gen = ++state.timerGen;
             state.timer = setTimeout(function () {
                 state.timer = 0;
@@ -748,7 +732,7 @@
 
     function fireTrigger(state) {
         try {
-            if (!settings.enabled || paused) return;
+            if (!settings.enabled) return;
             // 部分接受窗口内剩余 ghost text 仍在显示：不触发新请求（避免抖动/打断逐词接受）
             if (state.suggestionVisible && Date.now() < state.acceptGuardUntil) return;
             var sel = state.editor && state.editor.getSelection && state.editor.getSelection();
@@ -927,7 +911,7 @@
 
     function isEligible(state, model, manual) {
         try {
-            if (!settings.enabled || paused) return false;
+            if (!settings.enabled) return false;
             // 自动触发受设置约束；手动触发（Alt+\）不受 autoTrigger 影响
             if (!manual && !settings.autoTrigger) return false;
             var sel = state.editor && state.editor.getSelection && state.editor.getSelection();
@@ -1320,7 +1304,7 @@
                 var onKeyDown = function (e) {
                     try {
                         if (!e || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-                        if (!settings.enabled || paused) return;
+                        if (!settings.enabled) return;
                         var code = e.code || '';
                         var key = e.key || '';
                         if (code !== 'Backslash' && code !== 'IntlBackslash' && key !== '\\' && key !== '|') return;
@@ -1403,8 +1387,6 @@
     var MdInlineSuggest = {
         configure: configure,
         getSettings: getSettings,
-        pauseCurrentDoc: pauseCurrentDoc,
-        isPaused: isPaused,
         attach: attach,
         getStats: getStats,
         setDirPath: setDirPath,

@@ -3151,73 +3151,150 @@
         ];
         const MODEL_PROFILES_STORAGE_KEY = 'mdgo_model_profiles';
         const ACTIVE_PROFILE_STORAGE_KEY = 'mdgo_active_model_profile';
-        let LOCAL_LLM_PROTOCOL = 'openai';   // 当前活跃模型协议（openai | anthropic）
-        let MODEL_PROFILES = [];             // 模型配置列表
-        let ACTIVE_PROFILE_ID = '';          // 当前活跃模型 id
+        let LOCAL_LLM_PROTOCOL = 'openai';   // 当前活跃接入层的协议（openai | anthropic）
+        let MODEL_PROFILES = [];             // 接入层列表：每条含 name + models[]（多模型）+ 当前选中的 model
+        let ACTIVE_PROFILE_ID = '';          // 当前活跃接入层 id
 
         /** 按厂商 id 查询预设（找不到返回 null） */
         function llmGetVendorById(vendorId) {
             return LLM_VENDOR_PRESETS.find(v => v.id === vendorId) || null;
         }
-        /** 按 profile id 查询模型配置 */
+        /** 按 profile id 查询接入层 */
         function llmGetProfileById(id) {
             return MODEL_PROFILES.find(p => p.id === id) || null;
         }
-        /** 获取当前活跃模型配置（含兜底：第一个启用配置） */
+        /** 获取当前活跃接入层（含兜底：第一条） */
         function llmGetActiveProfile() {
-            const p = llmGetProfileById(ACTIVE_PROFILE_ID);
-            if (p) return p;
-            return MODEL_PROFILES.find(p => p.display !== false) || MODEL_PROFILES[0] || null;
+            return llmGetProfileById(ACTIVE_PROFILE_ID) || MODEL_PROFILES[0] || null;
+        }
+
+        // ─── 接入层内的模型（每个模型自带 contextLength / maxTokens） ───
+
+        /** 规范化单个模型条目：名字必填，参数缺省回落到全局默认 */
+        function llmNormalizeModelEntry(entry) {
+            const name = String((entry && entry.name) || '').trim();
+            if (!name) return null;
+            return {
+                name,
+                contextLength: Number(entry.contextLength) || AGENT_LIMITS.contextLength,
+                maxTokens: Number(entry.maxTokens) || AGENT_LIMITS.maxTokens,
+            };
+        }
+        /** 接入层的模型清单（始终返回数组，元素已规范化） */
+        function llmProfileModels(profile) {
+            if (!profile || !Array.isArray(profile.models)) return [];
+            return profile.models.map(llmNormalizeModelEntry).filter(Boolean);
+        }
+        /** 按模型名查条目（先精确后忽略大小写；找不到返回 null） */
+        function llmGetModelEntry(profile, modelName) {
+            const models = llmProfileModels(profile);
+            const name = String(modelName || '').trim();
+            if (!name) return null;
+            return models.find(m => m.name === name)
+                || models.find(m => m.name.toLowerCase() === name.toLowerCase())
+                || null;
+        }
+        /** 当前选中的模型条目（profile.model 失效时回退第一个） */
+        function llmGetActiveModelEntry(profile) {
+            if (!profile) return null;
+            return llmGetModelEntry(profile, profile.model) || llmProfileModels(profile)[0] || null;
+        }
+
+        /** 把「测试连接返回的模型列表」并入当前工作清单（供接入层编辑弹窗使用）。
+         *  - 返回列表排在前面；同名模型**沿用已配置的 contextLength/maxTokens**（不重置用户参数）；
+         *  - 返回列表里没有、但用户手填过的模型保留在末尾（不丢配置）。
+         *  @param {Array} workingModels 现有清单（[{name, contextLength, maxTokens}]）
+         *  @param {Array<string>} returned 测试返回的模型名
+         *  @param {{contextLength:number, maxTokens:number}} defaults 新模型的默认参数
+         *  @returns {Array} 合并后的清单（不修改入参） */
+        function llmMergeProbedModels(workingModels, returned, defaults) {
+            const list = Array.isArray(workingModels) ? workingModels : [];
+            const names = Array.isArray(returned) ? returned : [];
+            const find = (name) => list.find(m => m.name === name)
+                || list.find(m => m.name.toLowerCase() === String(name).toLowerCase())
+                || null;
+            const merged = names
+                .map(name => {
+                    const old = find(name);
+                    return old
+                        ? { ...old }
+                        : { name, contextLength: defaults.contextLength, maxTokens: defaults.maxTokens };
+                });
+            const extras = list.filter(m => !names.some(n => String(n).toLowerCase() === m.name.toLowerCase()));
+            return merged.concat(extras.map(m => ({ ...m })));
         }
 
         function applyActiveProfileToGlobals() {
             const p = llmGetActiveProfile();
-            if (!p) {
+            const entry = p ? llmGetActiveModelEntry(p) : null;
+            if (!p || !entry) {
                 LOCAL_LLM_ENDPOINT = ''; LOCAL_LLM_TOKEN = ''; LOCAL_LLM_MODEL = '';
                 LOCAL_LLM_PROTOCOL = 'openai';
+                LOCAL_LLM_CONTEXT_LENGTH = AGENT_LIMITS.contextLength;
+                LOCAL_LLM_MAX_TOKENS = AGENT_LIMITS.maxTokens;
                 return;
             }
             LOCAL_LLM_ENDPOINT = p.baseURL ? normalizeLlmEndpoint(p.baseURL) : '';
             LOCAL_LLM_TOKEN = p.apiKey || '';
-            LOCAL_LLM_MODEL = p.model || '';
+            LOCAL_LLM_MODEL = entry.name;
             LOCAL_LLM_PROTOCOL = p.protocol || 'openai';
+            // contextLength / maxTokens 以**模型**为锚点：切换模型即切换这两项
+            LOCAL_LLM_CONTEXT_LENGTH = entry.contextLength;
+            LOCAL_LLM_MAX_TOKENS = entry.maxTokens;
             // think 档位由聊天区独立管理，切换模型不覆盖
-            LOCAL_LLM_CONTEXT_LENGTH = p.contextLength || AGENT_LIMITS.contextLength;
-            LOCAL_LLM_MAX_TOKENS = p.maxTokens || AGENT_LIMITS.maxTokens;
         }
         function persistModelProfiles() {
             safeLocalStorageSet(MODEL_PROFILES_STORAGE_KEY, JSON.stringify(MODEL_PROFILES));
             safeLocalStorageSet(ACTIVE_PROFILE_STORAGE_KEY, ACTIVE_PROFILE_ID);
         }
-        /** 初始化模型列表：首次使用从旧单配置迁移（幂等） */
+        /** 初始化接入层列表。
+         *  只接受新结构（name + models[]）；历史上"一条配置=一个模型"的旧数据直接丢弃
+         *  （软件仍在测试阶段，不做兼容迁移）。 */
         function initModelProfiles() {
             let profiles = [];
             try {
                 const raw = safeLocalStorageGet(MODEL_PROFILES_STORAGE_KEY);
                 if (raw) {
                     const parsed = JSON.parse(raw);
-                    if (Array.isArray(parsed)) profiles = parsed.filter(p => p && p.baseURL && p.model);
+                    if (Array.isArray(parsed)) profiles = parsed.filter(llmIsValidProfile).map(llmSanitizeProfile);
                 }
             } catch (e) { profiles = []; }
-            if (profiles.length === 0 && LOCAL_LLM_ENDPOINT && LOCAL_LLM_MODEL) {
-                profiles = [{
-                    id: 'profile-' + Date.now(),
-                    vendorId: 'custom',
-                    protocol: 'openai',
-                    baseURL: LOCAL_LLM_ENDPOINT,
-                    apiKey: LOCAL_LLM_TOKEN || '',
-                    model: LOCAL_LLM_MODEL,
-                    contextLength: LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength,
-                    maxTokens: LOCAL_LLM_MAX_TOKENS || AGENT_LIMITS.maxTokens,
-                    display: true,
-                }];
-            }
             MODEL_PROFILES = profiles;
             ACTIVE_PROFILE_ID = safeLocalStorageGet(ACTIVE_PROFILE_STORAGE_KEY) || '';
-            if (!llmGetActiveProfile() && MODEL_PROFILES.length > 0) {
+            if (!llmGetProfileById(ACTIVE_PROFILE_ID) && MODEL_PROFILES.length > 0) {
                 ACTIVE_PROFILE_ID = MODEL_PROFILES[0].id;
             }
             applyActiveProfileToGlobals();
+        }
+        /** 校验：新结构必需字段齐全（接入层名称、接口地址、至少一个模型） */
+        function llmIsValidProfile(p) {
+            if (!p || typeof p !== 'object') return false;
+            if (!p.id || !String(p.name || '').trim()) return false;
+            if (!String(p.baseURL || '').trim()) return false;
+            const models = Array.isArray(p.models) ? p.models : [];
+            return models.some(m => m && String(m.name || '').trim());
+        }
+        /** 清洗：模型去重 + 选中模型必须存在于清单内 */
+        function llmSanitizeProfile(p) {
+            const models = llmProfileModels(p);
+            const seen = new Set();
+            const unique = models.filter(m => {
+                const key = m.name.toLowerCase();
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+            const model = unique.some(m => m.name === p.model) ? p.model : (unique[0] ? unique[0].name : '');
+            return {
+                id: String(p.id),
+                name: String(p.name).trim(),
+                vendorId: p.vendorId || 'custom',
+                protocol: p.protocol === 'anthropic' ? 'anthropic' : 'openai',
+                baseURL: String(p.baseURL).trim(),
+                apiKey: p.apiKey || '',
+                model,
+                models: unique,
+            };
         }
         /** 保存模型列表：持久化 + 全局生效 + 同步后端（单一保存入口） */
         function saveModelProfiles() {
@@ -3227,11 +3304,22 @@
             // 同步聊天区模型下拉（若已初始化）
             if (typeof renderChatModelSelector === 'function') renderChatModelSelector();
         }
-        /** 切换当前活跃模型 */
+        /** 切换当前活跃接入层 */
         function llmSetActiveProfile(id) {
             if (!llmGetProfileById(id)) return false;
             ACTIVE_PROFILE_ID = id;
             saveModelProfiles();
+            return true;
+        }
+        /** 切换当前活跃接入层内的选中模型（Agent 页模型选择器调用） */
+        function llmSetActiveModel(modelName) {
+            const p = llmGetActiveProfile();
+            if (!p) return false;
+            const entry = llmGetModelEntry(p, modelName);
+            if (!entry) return false;
+            if (p.model === entry.name) return true;
+            p.model = entry.name;
+            saveModelProfiles(); // 持久化 + 重算全局（含该模型自己的 context/maxTokens）+ 同步后端
             return true;
         }
         /** 从触发元素读取 data-id 设为活跃（内联 onclick 安全入口，避免字符串注入面） */
@@ -3269,7 +3357,8 @@
         function anthropicMessagesUrl(baseURL) {
             let u = String(baseURL || '').trim().replace(/\/+$/, '');
             if (!u) return '';
-            return /\/v1$/i.test(u) ? u + '/messages' : u + '/v1/messages';
+            // 同一条版本段规则：已含版本段直接补 /messages，否则补 /v1（官方 base 属后者）
+            return llmBaseHasVersion(u) ? u + '/messages' : u + '/v1/messages';
         }
         /**
          * AI Agent 指标参数集中配置（与后端 core/agent/limits.rs 对齐的单一口径）。
@@ -7953,7 +8042,7 @@
             }
         }
 
-        async function jsMindCreate(data = null, ismmFile, readonly = false) {
+        async function jsMindCreate(data = null, ismmFile, readonly = false, viewOptions = {}) {
             contentMain.innerHTML = '';
             let html = '';
             const div = document.createElement('div');
@@ -8164,14 +8253,15 @@
                 const allSame = root.children.every(c => c.direction === firstDir);
                 return allSame ? firstDir : 'side';
             };
-            setActiveBtn(detectLayout());
+            const initialDir = viewOptions.fullViewOnly ? 'side' : detectLayout();
+            setActiveBtn(initialDir);
             // 初始化时同步 monkey-patch，确保从文件打开的布局模式下新增节点方向正确
-            if (jsMindHandle) jsMindHandle._patchNextChildDirection(detectLayout());
+            if (jsMindHandle) jsMindHandle._patchNextChildDirection(initialDir);
 
         }
 
-        async function renderJsMind(jsMindData, ismmFile, readonly = false) {
-            await jsMindCreate(jsMindData, ismmFile, readonly);
+        async function renderJsMind(jsMindData, ismmFile, readonly = false, viewOptions = {}) {
+            await jsMindCreate(jsMindData, ismmFile, readonly, viewOptions);
         }
         async function jsMindSaveOpml() {
             // 优先使用 jsMindHandle（思维导图视图），降级到 opmlHandle（大纲视图）
@@ -11454,25 +11544,151 @@
 
         let mdIsKanban = false; // 是否为看板格式
 
+        /** 解析单条看板卡片的原始 Markdown 片段（card.md），按缩进还原子项的父子层级。
+         *  看板解析器 parseKanbanCard 会把任意深度的缩进项压平成 taskList，丢失层级；
+         *  这里直接基于原始文本的缩进深度重建树，跳过代码块/表格等非列表内容。
+         *  每个列表项其后紧邻的非列表行（正文）会一并收集，作为该项的 Markdown 内容展示，
+         *  保证看板全部内容（而不只是标题）进入思维导图。返回挂在卡片节点下的子节点数组。 */
+        async function _buildKanbanCardChildNodes(card, mkNode, checkedMark) {
+            const raw = typeof card.md === 'string' ? card.md : '';
+            // 无原始片段（如外部构造的数据）时，退回旧的扁平 taskList（含正文），保证不回归
+            if (!raw.trim()) {
+                const nodes = [];
+                for (const task of card.taskList || []) {
+                    const node = await mkNode(checkedMark(task.checked) + (task.task || ''), null);
+                    await _attachKanbanBody(node, task.body);
+                    nodes.push(node);
+                }
+                return nodes;
+            }
+            const lines = raw.split(/\r?\n/);
+            // 顶格卡片行（- / * 开头）作为基准，其后的缩进项才是子项
+            const baseIndent = (lines[0] && lines[0].match(/^\s*/) || [''])[0].length;
+            // 栈元素：{ indent, node }；栈底是虚拟卡片根（indent = baseIndent）
+            const stack = [{ indent: baseIndent, node: null }];
+            const roots = [];
+            let inFence = false;
+            let bodyLines = [];   // 当前列表项其后紧邻的非列表正文行
+            let hasItem = false;  // 是否已进入过缩进列表项
+            // 把收集到的正文行挂到指定节点（标题 + 正文合并渲染为 Markdown）
+            const flushBody = async (node) => {
+                if (!node || bodyLines.length === 0) return;
+                const bodyText = dedentStr(bodyLines.join('\n'));
+                bodyLines = [];
+                if (!bodyText.trim()) return;
+                node.markdown = await markedParse(parseObsidianToHTML(normalizeMarkdownTable(node.topic + '\n\n' + bodyText)));
+                node.isMarkdown = true;
+            };
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                // 围栏代码块（```/~~~）整体跳过，避免把代码里的缩进行误判为子任务
+                if (/^\s*(```|~~~)/.test(line)) { inFence = !inFence; continue; }
+                if (inFence) continue;
+                if (!line.trim()) {
+                    // 保留空白行以维持段落分隔（仅当已进入某个列表项）
+                    if (hasItem) bodyLines.push('');
+                    continue;
+                }
+                // 仅处理列表项：- / * / + 开头（可带 [x]/[ ] 复选框）
+                const m = line.match(/^(\s*)[-*+]\s+(.*)$/);
+                if (!m) {
+                    // 表格、普通文本等非列表内容：属于当前列表项的正文（顶格卡片行除外）
+                    const indent = (line.match(/^\s*/) || [''])[0].length;
+                    if (indent > baseIndent && hasItem) bodyLines.push(line);
+                    continue;
+                }
+                const indent = m[1].length;
+                // 顶格卡片行本身（基准层级）跳过，它已由卡片节点表达
+                if (indent <= baseIndent) { bodyLines = []; hasItem = false; continue; }
+                // 新列表项：先把上一个列表项的正文行挂上去
+                await flushBody(stack[stack.length - 1].node);
+                // 本地解析列表项：剥离 -/*/+ 标记与可选 [x]/[ ] 复选框
+                // （parseCheckboxTitle 只识别 '-'，对 '*'/'+' 会残留标记，故此处自行处理）
+                let itemText = m[2].trim();
+                let checked = null;
+                const cb = itemText.match(/^\[(x|X| )\]\s+(.*)$/);
+                if (cb) {
+                    checked = cb[1].trim() === '' ? false : true;
+                    itemText = cb[2].trim();
+                }
+                const node = await mkNode(checkedMark(checked) + itemText, null);
+                // 弹出缩进 >= 当前项的栈帧，找到最近的更浅缩进父级
+                while (stack.length > 1 && stack[stack.length - 1].indent >= indent) stack.pop();
+                const parentFrame = stack[stack.length - 1];
+                if (parentFrame.node) {
+                    parentFrame.node.children.push(node);
+                } else {
+                    roots.push(node); // 父级是卡片本身
+                }
+                stack.push({ indent, node });
+                hasItem = true;
+            }
+            // 收尾：最后一个列表项后的正文行
+            if (hasItem) await flushBody(stack[stack.length - 1].node);
+            return roots;
+        }
+
+        /** 把看板正文（Markdown 片段）附加到节点：标题 + 正文合并渲染，节点展示完整内容。 */
+        async function _attachKanbanBody(node, bodyText) {
+            const body = typeof bodyText === 'string' ? bodyText.trim() : '';
+            if (!body || !node) return;
+            node.markdown = await markedParse(parseObsidianToHTML(normalizeMarkdownTable(node.topic + '\n\n' + body)));
+            node.isMarkdown = true;
+        }
+
+        /** 单行短标题的 Markdown 检测：直接匹配常见行内语法。
+         *  hasMarkdown 的弱信号统计对短文本偏保守（单个 **加粗** 不会命中），
+         *  思维导图节点标题多为单行，这里复用其同一组正则直接判定。 */
+        function _topicHasMarkdown(topic) {
+            if (!topic || typeof topic !== 'string') return false;
+            if (hasMarkdown(topic)) return true;
+            return /(?:^|[^A-Za-z0-9_*])\*\*[^*\s\n][^*\n]*\*\*(?:[^A-Za-z0-9_*]|$)/.test(topic) ||
+                /(?:^|[^A-Za-z0-9_*])\*(?!\*)[^*\s\n][^*\n]*\*(?:[^A-Za-z0-9_*]|$)/.test(topic) ||
+                /(?:^|[^A-Za-z0-9_])__(?!_)[^_\s\n][^_\n]*__(?:[^A-Za-z0-9_]|$)/.test(topic) ||
+                /(?:^|[^A-Za-z0-9_])_(?!_)[^_\s\n][^_\n]*_(?:[^A-Za-z0-9_]|$)/.test(topic) ||
+                /~~[^~\s\n][^~\n]*~~/.test(topic) ||
+                /`[^`\s\n][^`\n]*`/.test(topic) ||
+                /!?\[[^\]\n]+\]\([^)\n]+\)/.test(topic) ||
+                /^\s{0,3}#{1,6}\s+\S/.test(topic);
+        }
+
         /** 把看板（kanban-plugin）解析结果 columnListData 转为 jsMind node_tree。
-         *  层级映射：列(##) → 卡片(- [ ]) → 子任务/属性（缩进项）；勾选状态用 ✓/☐ 符号保留。 */
-        function _parseKanbanDataToJsMind(columnListData) {
+         *  层级映射：文档标题(#) → 列(##) → 卡片(- [ ]) → 按缩进嵌套的子任务/属性；
+         *  勾选状态用 ✓/☐ 符号保留。看板全部内容都会展示：列说明、卡片正文、子任务正文，
+         *  内容为 Markdown（或含 Markdown 的标题）时，复用与看板渲染同一套解析逻辑
+         *  （parseMarkdownKanban + markedParse）渲染为 HTML 存入节点 markdown 字段，
+         *  由 customNodeRender 以 markdown-body 展示。 */
+        async function _parseKanbanDataToJsMind(columnListData) {
             const root = { id: 'root', topic: columnListData?.[0]?.topic || '看板', children: [] };
             const checkedMark = (c) => c === true ? '✓ ' : c === false ? '☐ ' : '';
             let nodeId = 0;
-            const mkNode = (topic, parent) => {
-                const nd = { id: 'n' + (nodeId++), topic, children: [] };
-                if (!parent.children) parent.children = [];
-                parent.children.push(nd);
+            // 生成节点：topic 为纯文本兜底；若包含 Markdown 则渲染 HTML 存入节点 markdown 字段
+            const mkNode = async (topic, parent) => {
+                const nd = { id: 'n' + (nodeId++), topic, children: [], data: { heading: 0, color: '' } };
+                if (parent) {
+                    if (!parent.children) parent.children = [];
+                    parent.children.push(nd);
+                }
+                if (topic && _topicHasMarkdown(topic)) {
+                    nd.markdown = await markedParse(parseObsidianToHTML(normalizeMarkdownTable(topic)));
+                    nd.isMarkdown = true;
+                }
                 return nd;
             };
+            // 根节点标题若含 Markdown 也一并渲染
+            if (root.topic && _topicHasMarkdown(root.topic)) {
+                root.markdown = await markedParse(parseObsidianToHTML(normalizeMarkdownTable(root.topic)));
+                root.isMarkdown = true;
+            }
             for (const col of columnListData || []) {
-                const colNode = mkNode(col.title || '未命名列', root);
+                const colNode = await mkNode(col.title || '未命名列', root);
+                await _attachKanbanBody(colNode, col.body);
                 for (const card of col.cards || []) {
-                    const cardNode = mkNode(checkedMark(card.checked) + (card.content || ''), colNode);
-                    for (const task of card.taskList || []) {
-                        mkNode(checkedMark(task.checked) + (task.task || ''), cardNode);
-                    }
+                    const cardNode = await mkNode(checkedMark(card.checked) + (card.content || ''), colNode);
+                    await _attachKanbanBody(cardNode, card.body);
+                    // 基于原始缩进重建子项层级，附加到卡片节点下（含每项正文）
+                    const childRoots = await _buildKanbanCardChildNodes(card, mkNode, checkedMark);
+                    for (const child of childRoots) cardNode.children.push(child);
                 }
             }
             if (root.children.length === 0) return null;
@@ -11483,10 +11699,10 @@
          *  - 普通 md：`#`/`##`/… 逐级映射树层级；跳过 frontmatter（--- 块）与非标题行；
          *  - 看板（kanban-plugin basic/board）：复用 parseMarkdownKanban，映射 列 → 卡片 → 子任务 三级；
          *  - 无任何可解析结构时返回 null。 */
-        function _parseMarkdownToJsMind(mdText) {
+        async function _parseMarkdownToJsMind(mdText) {
             // 看板兼容：kanban-plugin 格式走既有看板解析器（与看板渲染同一套解析，保证层级一致）
             if (isObsidianKanban(mdText)) {
-                return _parseKanbanDataToJsMind(parseMarkdownKanban(mdText));
+                return await _parseKanbanDataToJsMind(parseMarkdownKanban(mdText));
             }
             const lines = String(mdText || '').split(/\r?\n/);
             // 跳过 frontmatter
@@ -11517,16 +11733,26 @@
         }
 
         /** 把当前 Markdown 渲染为只读思维导图（方案 B：Markdown → Knowledge Tree → jsMind 视图）。
-         * 复用现有 jsMind 渲染链路；返回顶部「预览」按钮可切回 md 渲染。 */
+         * 复用现有 jsMind 渲染链路；返回顶部「预览」按钮可切回 md 渲染。
+         * 看板来源时默认「完整视图」（两侧分布），并隐藏左/右视图按钮。 */
         async function viewMarkdownAsMindmap() {
             _clearViewCache();
-            const text = currentEditor ? currentEditor.getValue() : originalContent;
-            const data = _parseMarkdownToJsMind(text);
+            // 看板视图：以当前看板数据（含全部卡片正文）为准重新生成 Markdown，
+            // 保证示例看板 / 未保存修改也能正确转换；普通 md 走编辑器或原文。
+            const isKanban = !!currentKanban && mdIsKanban;
+            const text = isKanban && typeof generateKanbanMarkdown === 'function'
+                ? generateKanbanMarkdown(currentKanban)
+                : (currentEditor ? currentEditor.getValue() : originalContent);
+            const data = await _parseMarkdownToJsMind(text);
             if (!data) {
                 showNotification('当前文档没有可解析的结构（标题层级或看板列/卡片），无法生成思维导图', 'warning');
                 return;
             }
-            await renderJsMind(data, false, true); // node_tree 数据、非 .mm 源、只读
+            await renderJsMind(data, false, true, { fullViewOnly: isKanban }); // node_tree 数据、非 .mm 源、只读
+            // 看板转换：默认完整视图（两侧分布），不需要左视图和右视图
+            if (isKanban && jsMindHandle && typeof jsMindHandle.jsMindSetLayout === 'function') {
+                jsMindHandle.jsMindSetLayout('side');
+            }
             // 思维导图视图的工具栏：提供「预览」返回 md 渲染，隐藏编辑/保存/导出图片
             setControlsState({
                 topControls: true, editBtn: false, previewBtn: true, saveBtn: false, copyBtn: false, mdImageBtn: false, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: false,
@@ -11535,6 +11761,7 @@
             if (opmlBackBtn) opmlBackBtn.style.display = 'none';
             if (opmlMindmapBtn) opmlMindmapBtn.style.display = 'none';
             if (tocContainer) tocContainer.style.display = 'none';
+            if (mdImageBtn) mdImageBtn.style.display = 'none';
         }
 
         async function renderMarkdownFile(text) {
@@ -16157,12 +16384,13 @@
          */
         async function callAIAPI(promptStr, systemPrompt, { signal } = {}) {
             const profile = llmGetActiveProfile();
-            if (!profile || !profile.baseURL || !profile.model) {
+            const entry = profile ? llmGetActiveModelEntry(profile) : null;
+            if (!profile || !profile.baseURL || !entry) {
                 throw new Error('请先在设置中配置模型');
             }
             // Anthropic Messages API：独立请求路径与响应解析
             if (profile.protocol === 'anthropic') {
-                return await callAnthropicAPI(promptStr, systemPrompt, profile, { signal });
+                return await callAnthropicAPI(promptStr, systemPrompt, profile, entry, { signal });
             }
             // OpenAI 兼容 Chat Completions
             const endpoint = normalizeLlmEndpoint(profile.baseURL);
@@ -16177,10 +16405,10 @@
                     'Authorization': 'Bearer ' + (profile.apiKey || '')
                 },
                 body: JSON.stringify({
-                    model: profile.model,
+                    model: entry.name,
                     messages: messages,
                     stream: false,
-                    max_tokens: profile.maxTokens || AGENT_LIMITS.maxTokens,
+                    max_tokens: entry.maxTokens,
                 }),
                 signal,
             });
@@ -16210,7 +16438,7 @@
          * 调用 Anthropic Messages API（非流式，浏览器模式 AI 面板使用）。
          * 仅提取 text 内容块（thinking 块忽略），错误时抛出可读信息。
          */
-        async function callAnthropicAPI(promptStr, systemPrompt, profile, { signal } = {}) {
+        async function callAnthropicAPI(promptStr, systemPrompt, profile, entry, { signal } = {}) {
             const url = anthropicMessagesUrl(profile.baseURL);
             if (!url) throw new Error('Anthropic 地址无效');
             const response = await fetch(url, {
@@ -16221,8 +16449,8 @@
                     'anthropic-version': '2023-06-01',
                 },
                 body: JSON.stringify({
-                    model: profile.model,
-                    max_tokens: profile.maxTokens || AGENT_LIMITS.maxTokens,
+                    model: entry.name,
+                    max_tokens: entry.maxTokens,
                     system: withTimeContext(systemPrompt) || undefined,
                     messages: [{ role: 'user', content: promptStr }],
                 }),
@@ -24932,25 +25160,28 @@
         const CHAT_THINK_STORAGE_KEY = 'mdgo_chat_think_level';
         let chatThinkLevel = 'auto';
 
-        /** 渲染模型下拉（label + 弹层列表） */
+        /** 渲染模型下拉（label + 弹层列表）
+         *  列表内容 = **当前接入层的全部模型**（取自定义填写的名称时只有它一项）。
+         *  接入层切换只在系统设置里进行（Agent 页不提供切换入口）。 */
         function renderChatModelSelector() {
             const label = document.getElementById('chat-model-select-label');
             const popup = document.getElementById('chat-model-select-popup');
             const profile = llmGetActiveProfile();
+            const activeEntry = profile ? llmGetActiveModelEntry(profile) : null;
             if (label) {
-                if (profile) {
-                    // 显示模型名（不再使用显示名称 name）
-                    label.textContent = profile.model || '未命名';
-                    label.title = (profile.model || '') + (profile.baseURL ? ' · ' + profile.baseURL : '');
+                if (activeEntry) {
+                    label.textContent = activeEntry.name;
+                    label.title = `${profile.name || '未命名接入层'} · ${activeEntry.name}${profile.baseURL ? ' · ' + profile.baseURL : ''}`;
                 } else {
                     label.textContent = '选择模型';
                 }
             }
             if (!popup) return;
-            if (!MODEL_PROFILES.length) {
+            const models = profile ? llmProfileModels(profile) : [];
+            if (!profile || !models.length) {
                 popup.innerHTML = '<div style="padding:0.5rem;font-size:0.75rem;color:var(--t3,#888);">尚未配置模型</div>' +
                     `<div class="prompt-popup-footer">
-                        <button class="prompt-settings-btn" onclick="openModelProfileModal(null)">
+                        <button class="prompt-settings-btn" onclick="openModelProfileModal(null)" title="新增接入层">
                             <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path>
                             </svg>
@@ -24958,18 +25189,21 @@
                     </div>`;
                 return;
             }
-            const activeId = llmGetActiveProfile()?.id;
-            popup.innerHTML = MODEL_PROFILES.map(p => {
-                const vendor = llmGetVendorById(p.vendorId);
-                const isActive = p.id === activeId;
-                return `<div style="display:flex;align-items:center;gap:0.375rem;padding:0.25rem 0.5rem;border-radius:0.25rem;${isActive ? 'cursor:default;background:rgba(22,91,250,.12);' : 'cursor:pointer;'}" onclick="chatSelectModel(this);" data-id="${escapeHtml(p.id)}" title="${escapeHtml(p.baseURL || '')}">
-                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.model)}<span class="chat-model-vendor" style="opacity:.7;font-size:.65rem;margin-left:0.25rem;">${vendor ? escapeHtml(vendor.name) : ''}</span></span>
-                    ${p.protocol === 'anthropic' ? '<span style="font-size:.6rem;padding:0 4px;border-radius:6px;background:rgba(217,119,6,.18);color:#d97706;">A</span>' : ''}
-                    ${isActive ? '✓' : ''}
-                </div>`;
-            }).join('') +
+            popup.innerHTML =
+                // 接入层抬头：只读展示，切换接入层需到系统设置（需求 3）
+                `<div style="display:flex;align-items:center;gap:0.375rem;padding:0.25rem 0.5rem;font-size:0.7rem;color:var(--t3,#888);border-bottom:1px solid var(--color-border,#e5e5e5);margin-bottom:2px;">
+                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">接入层：${escapeHtml(profile.name || '未命名')}</span>
+                    <span style="flex:none;">${models.length} 个模型</span>
+                </div>` +
+                models.map(m => {
+                    const isActive = activeEntry && m.name === activeEntry.name;
+                    return `<div style="display:flex;align-items:center;gap:0.375rem;padding:0.25rem 0.5rem;border-radius:0.25rem;${isActive ? 'cursor:default;background:rgba(22,91,250,.12);' : 'cursor:pointer;'}" onclick="chatSelectModel(this);" data-model="${escapeHtml(m.name)}" title="${escapeHtml(m.name)} · 上下文 ${m.contextLength} · 输出上限 ${m.maxTokens}">
+                        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(m.name)}</span>
+                        ${isActive ? '✓' : ''}
+                    </div>`;
+                }).join('') +
                 `<div class="prompt-popup-footer">
-                <button class="prompt-settings-btn" onclick="openModelProfileModal(null)">
+                <button class="prompt-settings-btn" onclick="openModelProfileModal(null)" title="新增接入层">
                     <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"></path>
                     </svg>
@@ -24994,19 +25228,20 @@
             popup.style.display = isOpening ? 'block' : 'none';
         }
 
-        /** 切换当前模型（含流式中保护）。trigger 为内联点击元素，从 data-id 读取 */
+        /** 切换当前接入层内的模型（含流式中保护）。trigger 从 data-model 读取模型名 */
         function chatSelectModel(trigger) {
             if (chatStreaming) { showNotification('生成中，请稍后再切换模型', 'warning'); return; }
-            const id = trigger && trigger.dataset ? trigger.dataset.id : '';
-            if (!id) return;
+            const modelName = trigger && trigger.dataset ? trigger.dataset.model : '';
+            if (!modelName) return;
+            const profile = llmGetActiveProfile();
+            const activeEntry = profile ? llmGetActiveModelEntry(profile) : null;
             // 当前已选中的模型：不可重复选择，点击仅关闭弹层（主流 Agent 行为）
-            const active = llmGetActiveProfile();
-            if (active && id === active.id) {
+            if (activeEntry && activeEntry.name === modelName) {
                 const popup = document.getElementById('chat-model-select-popup');
                 if (popup) popup.style.display = 'none';
                 return;
             }
-            if (!llmSetActiveProfile(id)) return;
+            if (!llmSetActiveModel(modelName)) return;
             // 切换后应用 think 档位（独立于模型）
             applyChatThinkLevel();
             renderChatModelSelector();
@@ -28523,18 +28758,26 @@
 
         /** 渲染设置面板中的模型列表 */
 
-        /** 删除模型（带确认；删除活跃项自动切换）。trigger 为内联点击元素，从 data-id 读取 */
+        /** 删除接入层（带确认；删除活跃项自动切换）。trigger 从 data-id 读取 */
         function llmDeleteProfileConfirm(trigger) {
             const id = trigger && trigger.dataset ? trigger.dataset.id : '';
             const p = llmGetProfileById(id);
             if (!p) return;
-            if (!window.confirm(`确定删除模型「${p.model}」？`)) return;
+            if (!window.confirm(`确定删除接入层「${p.name}」？该层下的 ${llmProfileModels(p).length} 个模型会一并删除。`)) return;
             llmDeleteProfile(id);
             renderSettingModelList();
-            showNotification('✓ 模型已删除', 'success');
+            showNotification('✓ 接入层已删除', 'success');
         }
 
-        /** 打开新增/编辑模型模态（厂商向导）。trigger 为内联点击元素（null=新增），从 data-id 读取 */
+        /** 打开新增/编辑接入层模态。
+         *  trigger 为内联点击元素（null=新增），从 data-id 读取。
+         *
+         *  交互要点：
+         *  - 「接入层名称」必填，用于在设置列表 / Agent 弹层里标识这一层；
+         *  - 「模型名称」是下拉：选项 = 该层的模型清单（来自测试返回或已保存），
+         *    末项「自定义输入…」用于测试不返回列表时手填；
+         *  - 「上下文长度 / 最大输出 Token」**以模型为锚点**：切换模型即切换这两个值，
+         *    每个模型的参数各自保存。 */
         function openModelProfileModal(trigger) {
             const profileId = trigger && trigger.dataset ? trigger.dataset.id : '';
             const existing = profileId ? llmGetProfileById(profileId) : null;
@@ -28546,15 +28789,19 @@
             overlay.innerHTML = `
                 <div class="setting-modal" style="width:35rem;max-width:70%;">
                     <div class="setting-modal-header">
-                        <span>${existing ? '编辑模型' : '新增模型'}</span>
+                        <span>${existing ? '编辑接入层' : '新增接入层'}</span>
                         <button class="setting-modal-close">✕</button>
                     </div>
                     <div class="setting-modal-body">
                         <div style="padding:0;">
                             <div class="setting-section-body">
                                 <div class="setting-row">
+                                    <label>接入层名称</label>
+                                    <input class="setting-text" id="mpp-name" value="${existing ? escapeHtml(existing.name || '') : ''}" placeholder="必填，例如「公司 OpenAI」「本地 Ollama」" autocomplete="off">
+                                </div>
+                                <div class="setting-row">
                                     <label>厂商</label>
-                                    <select class="setting-text" id="mpp-vendor" style="width:100%;">
+                                    <select class="setting-text" id="mpp-vendor">
                                         ${vendorOptions}
                                     </select>
                                 </div>
@@ -28572,16 +28819,26 @@
                                 </div>
                                 <div class="setting-row">
                                     <label>模型名称</label>
-                                    <input class="setting-text" id="mpp-model" value="${existing ? escapeHtml(existing.model || '') : ''}" list="mpp-model-list" placeholder="选择预设或手动输入" autocomplete="off">
-                                    <datalist id="mpp-model-list"></datalist>
+                                    <!-- 自定义下拉（原生 option 内无法放删除图标）：每项尾部带删除按钮；仅显示其一时自动撑满 -->
+                                    <div style="flex:1;display:flex;align-items:center;gap:8px;min-width:0;">
+                                        <div style="flex:1 1 0;min-width:0;">
+                                            <button type="button" class="setting-text mpp-model-trigger" id="mpp-model-trigger" aria-haspopup="listbox">
+                                                <span class="mpp-model-trigger-label" id="mpp-model-label">自定义输入…</span>
+                                                <svg class="mpp-model-trigger-arrow" width="10" height="6" viewBox="0 0 10 6" fill="none" aria-hidden="true">
+                                                    <path d="M1 1l4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                                                </svg>
+                                            </button>
+                                        </div>
+                                        <input class="setting-text" id="mpp-model-custom" placeholder="输入模型名称" autocomplete="off" style="display:none;flex:1 1 0;min-width:0;height:1.75rem;">
+                                    </div>
                                 </div>
                                 <div class="setting-row">
                                     <label>上下文长度</label>
-                                    <input class="setting-number" id="mpp-context" type="number" min="1000" max="10000000" step="10000" value="${existing?.contextLength || AGENT_LIMITS.contextLength}" autocomplete="off">
+                                    <input class="setting-number" id="mpp-context" type="number" min="1000" max="10000000" step="10000" value="${AGENT_LIMITS.contextLength}" autocomplete="off">
                                 </div>
                                 <div class="setting-row">
                                     <label>最大输出 Token</label>
-                                    <input class="setting-number" id="mpp-maxtokens" type="number" min="256" max="32000" step="256" value="${existing?.maxTokens || AGENT_LIMITS.maxTokens}" autocomplete="off">
+                                    <input class="setting-number" id="mpp-maxtokens" type="number" min="256" max="32000" step="256" value="${AGENT_LIMITS.maxTokens}" autocomplete="off">
                                 </div>
                                 <div class="setting-row">
                                     <label></label>
@@ -28599,140 +28856,451 @@
                     </div>
                 </div>`;
             document.body.appendChild(overlay);
+            const nameInput = overlay.querySelector('#mpp-name');
             const vendorSel = overlay.querySelector('#mpp-vendor');
             const baseUrlInput = overlay.querySelector('#mpp-baseurl');
             const protocolDiv = overlay.querySelector('#mpp-protocol');
-            const modelInput = overlay.querySelector('#mpp-model');
-            const modelList = overlay.querySelector('#mpp-model-list');
-            const closeModal = () => overlay.remove();
+            const apiKeyInput = overlay.querySelector('#mpp-apikey');
+            const triggerBtn = overlay.querySelector('#mpp-model-trigger');
+            const triggerLabel = overlay.querySelector('#mpp-model-label');
+            const customModelInput = overlay.querySelector('#mpp-model-custom');
+            const ctxInput = overlay.querySelector('#mpp-context');
+            const maxTokensInput = overlay.querySelector('#mpp-maxtokens');
+            const closeModal = () => { closeModelMenu(); overlay.remove(); };
             overlay.querySelector('.setting-modal-close').addEventListener('click', closeModal);
             overlay.querySelector('#mpp-cancel').addEventListener('click', closeModal);
             overlay.addEventListener('click', (e) => { if (e.target === overlay) closeModal(); });
-            /** 厂商切换：自动带出 baseURL / 协议 / 模型示例 */
+
+            // ─── 本层的模型清单（工作副本；含每个模型自己的 context/maxTokens） ───
+            const CUSTOM_MODEL_OPTION = '__custom_model__';
+            const defaultCtx = () => AGENT_LIMITS.contextLength;
+            const defaultMax = () => AGENT_LIMITS.maxTokens;
+            let workingModels = (existing ? llmProfileModels(existing) : []).map(m => ({ ...m }));
+            /** 当前选中的模型名（仅非自定义模式有效） */
+            let selectedModel = '';
+            /** 是否「自定义输入」模式（此时模型名取输入框内容） */
+            let customMode = false;
+            /** 自定义模式下用户调过的参数（切走再切回时恢复） */
+            let customParams = { contextLength: defaultCtx(), maxTokens: defaultMax() };
+
+            const findModelEntry = (name) => {
+                const n = String(name || '').trim();
+                if (!n) return null;
+                return workingModels.find(m => m.name === n)
+                    || workingModels.find(m => m.name.toLowerCase() === n.toLowerCase())
+                    || null;
+            };
+            /** 当前生效的模型名 */
+            const currentModelName = () => (customMode
+                ? customModelInput.value.trim()
+                : String(selectedModel || '').trim());
+
+            /** 把输入框里的参数写回指定模型条目 */
+            function writeModelParams(name) {
+                const entry = findModelEntry(name);
+                if (!entry) return;
+                entry.contextLength = parseInt(ctxInput.value, 10) || defaultCtx();
+                entry.maxTokens = parseInt(maxTokensInput.value, 10) || defaultMax();
+            }
+            /** 把某模型的参数载入输入框 */
+            function loadModelParams(name) {
+                const entry = findModelEntry(name);
+                ctxInput.value = entry ? entry.contextLength : defaultCtx();
+                maxTokensInput.value = entry ? entry.maxTokens : defaultMax();
+            }
+
+            // ─── 模型下拉菜单 ───
+            // 原生 <option> 无法内嵌删除图标，故自绘；用 fixed 定位挂到 body，
+            // 避免被 .setting-modal-body 的 overflow-y:auto 裁剪。
+            let modelMenu = null;
+
+            function closeModelMenu() {
+                if (!modelMenu) return;
+                modelMenu.remove();
+                modelMenu = null;
+                document.removeEventListener('mousedown', onDocMouseDown, true);
+                document.removeEventListener('keydown', onMenuKeyDown, true);
+                window.removeEventListener('resize', closeModelMenu);
+                window.removeEventListener('scroll', closeModelMenu, true);
+            }
+            function onDocMouseDown(e) {
+                if (modelMenu && !modelMenu.contains(e.target) && !triggerBtn.contains(e.target)) closeModelMenu();
+            }
+            function onMenuKeyDown(e) {
+                if (e.key === 'Escape') { e.stopPropagation(); closeModelMenu(); }
+            }
+            function onModelMenuClick(e) {
+                const del = e.target.closest('.mpp-model-del');
+                if (del) {
+                    // 删除该模型（仅影响当前编辑中的清单，点「保存」才落库）
+                    e.stopPropagation();
+                    deleteWorkingModel(del.dataset.name);
+                    return;
+                }
+                const row = e.target.closest('.mpp-model-option');
+                if (!row) return;
+                chooseModel(row.dataset.name);
+                closeModelMenu();
+            }
+
+            /** 顶部按钮文案 + 自定义输入框显隐 */
+            function updateModelTrigger() {
+                const label = customMode
+                    ? (customModelInput.value.trim() || '自定义输入…')
+                    : (selectedModel || '自定义输入…');
+                triggerLabel.textContent = label;
+                triggerLabel.title = label;
+                customModelInput.style.display = customMode ? 'block' : 'none';
+            }
+            /** 绘制菜单项：每个模型尾部带删除按钮，末尾为「自定义输入…」 */
+            function renderModelMenu() {
+                if (!modelMenu) return;
+                const rows = workingModels.map(m => {
+                    const isActive = !customMode && m.name === selectedModel;
+                    return `<div class="mpp-model-option ${isActive ? 'active' : ''}" data-name="${escapeHtml(m.name)}" role="option" aria-selected="${isActive}">
+                        <span class="mpp-model-name">${escapeHtml(m.name)}</span>
+                        <button type="button" class="mpp-model-del" data-name="${escapeHtml(m.name)}" title="删除该模型" aria-label="删除模型 ${escapeHtml(m.name)}">✕</button>
+                    </div>`;
+                }).join('');
+                const sep = workingModels.length ? '<div class="mpp-model-sep"></div>' : '';
+                modelMenu.innerHTML = rows + sep +
+                    `<div class="mpp-model-option ${customMode ? 'active' : ''}" data-name="${CUSTOM_MODEL_OPTION}" role="option" aria-selected="${customMode}">
+                        <span class="mpp-model-name">自定义输入…</span>
+                    </div>`;
+            }
+            /** 打开菜单（定位到触发按钮正下方，高度自适应可用空间） */
+            function openModelMenu() {
+                closeModelMenu();
+                modelMenu = document.createElement('div');
+                modelMenu.className = 'mpp-model-menu';
+                modelMenu.setAttribute('role', 'listbox');
+                document.body.appendChild(modelMenu);
+                renderModelMenu();
+                const rect = triggerBtn.getBoundingClientRect();
+                modelMenu.style.left = rect.left + 'px';
+                modelMenu.style.width = rect.width + 'px';
+                modelMenu.style.top = (rect.bottom + 4) + 'px';
+                modelMenu.style.maxHeight = Math.max(120, Math.min(280, window.innerHeight - rect.bottom - 16)) + 'px';
+                modelMenu.addEventListener('click', onModelMenuClick);
+                document.addEventListener('mousedown', onDocMouseDown, true);
+                document.addEventListener('keydown', onMenuKeyDown, true);
+                window.addEventListener('resize', closeModelMenu);
+                window.addEventListener('scroll', closeModelMenu, true);
+            }
+            function toggleModelMenu() {
+                if (modelMenu) closeModelMenu();
+                else openModelMenu();
+            }
+
+            /** 选择某个模型（或切到自定义模式） */
+            function chooseModel(name) {
+                if (name === CUSTOM_MODEL_OPTION) {
+                    if (!customMode) {
+                        writeModelParams(selectedModel);
+                        customParams = {
+                            contextLength: parseInt(ctxInput.value, 10) || defaultCtx(),
+                            maxTokens: parseInt(maxTokensInput.value, 10) || defaultMax(),
+                        };
+                    }
+                    customMode = true;
+                    ctxInput.value = customParams.contextLength;
+                    maxTokensInput.value = customParams.maxTokens;
+                    updateModelTrigger();
+                    renderModelMenu();
+                    customModelInput.focus();
+                    return;
+                }
+                if (!customMode && selectedModel === name) return;
+                if (customMode) {
+                    // 离开自定义模式：记住其参数，供切回时恢复
+                    customParams = {
+                        contextLength: parseInt(ctxInput.value, 10) || defaultCtx(),
+                        maxTokens: parseInt(maxTokensInput.value, 10) || defaultMax(),
+                    };
+                } else {
+                    writeModelParams(selectedModel);
+                }
+                customMode = false;
+                selectedModel = name;
+                loadModelParams(selectedModel);
+                updateModelTrigger();
+                renderModelMenu();
+            }
+
+            /** 删除清单里的模型；删的是当前选中项时自动改选第一个，没有则回到自定义 */
+            function deleteWorkingModel(name) {
+                const idx = workingModels.findIndex(m => m.name === name);
+                if (idx < 0) return;
+                workingModels.splice(idx, 1);
+                if (!customMode && selectedModel === name) {
+                    if (workingModels.length) {
+                        selectedModel = workingModels[0].name;
+                        loadModelParams(selectedModel);
+                    } else {
+                        selectedModel = '';
+                        customMode = true;
+                        ctxInput.value = customParams.contextLength;
+                        maxTokensInput.value = customParams.maxTokens;
+                    }
+                }
+                updateModelTrigger();
+                renderModelMenu();
+            }
+
+            triggerBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                toggleModelMenu();
+            });
+            customModelInput.addEventListener('input', () => {
+                if (customMode) updateModelTrigger();
+            });
+
+            /** 厂商切换：自动带出 baseURL / 协议；模型清单不动（由测试结果或已保存值决定） */
             function applyVendor() {
                 const v = llmGetVendorById(vendorSel.value);
                 if (!v) return;
                 protocolDiv.textContent = v.protocol === 'anthropic' ? 'Anthropic Messages API' : 'OpenAI 兼容 Chat Completions';
                 if (!existing || !baseUrlInput.value) baseUrlInput.value = v.baseURL || '';
-                modelList.innerHTML = (v.models || []).map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
             }
             vendorSel.value = existing?.vendorId || 'openai';
             applyVendor();
             vendorSel.addEventListener('change', applyVendor);
-            // 测试连接（双协议；成功后回调模型 id 列表，自动填入模型名称与下拉选项）
+
+            // 初始选中：已保存的当前模型；新增时清单为空 → 自定义输入待填
+            selectedModel = existing?.model || '';
+            if (!selectedModel && workingModels.length) selectedModel = workingModels[0].name;
+            customMode = !selectedModel;
+            loadModelParams(customMode ? '' : selectedModel);
+            updateModelTrigger();
+
+            // 测试连接（双协议；成功且返回列表时填充模型下拉，无列表时保持自定义输入）
             overlay.querySelector('#mpp-test-btn').addEventListener('click', async (e) => {
                 const btn = e.target;
                 const rtn = overlay.querySelector('#mpp-test-rtn');
+                // 测试前把参数写回，避免切换/测试丢失手工调整值
+                if (!customMode && selectedModel) writeModelParams(selectedModel);
                 await testLlmConnectionWith({
                     baseURL: baseUrlInput.value.trim(),
                     protocol: llmGetVendorById(vendorSel.value)?.protocol || 'openai',
-                    apiKey: overlay.querySelector('#mpp-apikey').value.trim(),
-                    model: modelInput.value.trim(),
-                    maxTokens: parseInt(overlay.querySelector('#mpp-maxtokens').value, 10) || 4096,
+                    apiKey: apiKeyInput.value.trim(),
+                    model: currentModelName(),
+                    maxTokens: parseInt(maxTokensInput.value, 10) || defaultMax(),
                 }, btn, rtn, (models) => {
+                    // 需求 2：测试成功但没有模型列表 → 保持手填，不改动下拉
                     if (!models || !models.length) return;
-                    // 1) 将获取的模型列表合并进下拉选项（预设 + 实际，去重），供用户重新选择
-                    const preset = llmGetVendorById(vendorSel.value)?.models || [];
-                    const merged = [...new Set([...preset, ...models])];
-                    modelList.innerHTML = merged.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
-                    // 2) 已输入时：列表包含则默认选中（规范化为列表中的确切 id）；不包含保持用户输入
-                    const current = modelInput.value.trim();
-                    if (current) {
-                        const matched = models.find(m => m === current)
-                            || models.find(m => m.toLowerCase() === current.toLowerCase());
-                        if (matched) modelInput.value = matched;
-                    } else {
-                        modelInput.value = models[0];
-                    }
+                    // 需求 1：返回列表并入清单（同名沿用已配置参数、手填模型保留），
+                    // 默认选中第一个；若当前选中仍在列表中则保持（编辑时不打断用户）
+                    workingModels = llmMergeProbedModels(workingModels, models, {
+                        contextLength: defaultCtx(),
+                        maxTokens: defaultMax(),
+                    });
+                    const keep = findModelEntry(selectedModel);
+                    selectedModel = keep ? keep.name : workingModels[0].name;
+                    customMode = false;
+                    loadModelParams(selectedModel);
+                    updateModelTrigger();
+                    renderModelMenu();
                 });
             });
+
             // 保存
             overlay.querySelector('#mpp-save').addEventListener('click', () => {
                 const vendorId = vendorSel.value;
                 const vendor = llmGetVendorById(vendorId);
+                const layerName = nameInput.value.trim();
                 const baseURL = baseUrlInput.value.trim().replace(/\/+$/, '');
-                const model = modelInput.value.trim();
-                const apiKey = overlay.querySelector('#mpp-apikey').value.trim();
+                const apiKey = apiKeyInput.value.trim();
+                const modelName = currentModelName();
+                if (!layerName) { showNotification('✗ 请填写接入层名称', 'warning'); nameInput.focus(); return; }
                 if (!baseURL) { showNotification('✗ 请填写接口地址', 'warning'); return; }
                 if (!/^https?:\/\//i.test(baseURL)) { showNotification('✗ 接口地址需以 http:// 或 https:// 开头', 'warning'); return; }
-                if (!model) { showNotification('✗ 请填写模型名称', 'warning'); return; }
+                if (!modelName) { showNotification('✗ 请填写模型名称', 'warning'); return; }
+                // 把当前输入框里的参数落到当前模型条目；不在清单里的手填模型则新建条目
+                const params = {
+                    contextLength: parseInt(ctxInput.value, 10) || defaultCtx(),
+                    maxTokens: parseInt(maxTokensInput.value, 10) || defaultMax(),
+                };
+                const entry = findModelEntry(modelName);
+                if (entry) Object.assign(entry, params);
+                else workingModels.push({ name: modelName, ...params });
+                // 去重（大小写不敏感，保留先出现的）
+                const seen = new Set();
+                const models = workingModels.filter(m => {
+                    const key = m.name.toLowerCase();
+                    if (seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                });
                 const profile = {
                     id: existing?.id || '',
+                    name: layerName,
                     vendorId,
-                    protocol: vendor.protocol,
+                    protocol: vendor ? vendor.protocol : (existing?.protocol || 'openai'),
                     baseURL,
                     apiKey,
-                    model,
-                    contextLength: parseInt(overlay.querySelector('#mpp-context').value, 10) || AGENT_LIMITS.contextLength,
-                    maxTokens: parseInt(overlay.querySelector('#mpp-maxtokens').value, 10) || AGENT_LIMITS.maxTokens,
-                    display: true,
+                    model: modelName,
+                    models,
                 };
-                llmUpsertProfile(profile);
-                overlay.remove();
+                const savedId = llmUpsertProfile(profile);
+                // 新建接入层即设为当前：保存后 Agent 页应立即看到这一层的模型（需求 1）
+                if (!existing && savedId) llmSetActiveProfile(savedId);
+                closeModal(); // 走统一关闭入口，顺带清理可能打开着的模型菜单
                 renderSettingModelList();
-                showNotification('✓ 模型配置已保存', 'success');
+                showNotification('✓ 接入层已保存', 'success');
             });
         }
 
+        /** 后端探测能力是否可用（Tauri 运行时）。
+         *  纯浏览器页面（如直接打开 main.html）没有 __TAURI__，需退回 fetch 兜底。 */
+        function llmProbeBackendAvailable() {
+            return !!(window.__TAURI__ && window.__TAURI__.core
+                && typeof window.__TAURI__.core.invoke === 'function');
+        }
+
+        /** 把任意 rejection 值转成可读文案。
+         *
+         *  Tauri 命令返回 `Err(String)` 时，`invoke` 的 rejection 是**字符串**而非 Error；
+         *  直接取 `e.message` 会得到 undefined（历史问题：弹窗显示「✗ undefined」，
+         *  真正原因被吞掉）。这里统一兜底，保证任何形态都能给出可读文本。 */
+        function llmErrorMessage(raw) {
+            if (raw === null || raw === undefined) {
+                return '后端未返回错误信息（命令可能未注册，或页面与后端版本不一致）';
+            }
+            if (typeof raw === 'string') return raw.trim() || '后端返回空错误信息';
+            if (raw instanceof Error) return raw.message || String(raw);
+            if (typeof raw === 'object') {
+                const m = raw.message || raw.error || raw.reason;
+                if (typeof m === 'string' && m.trim()) return m;
+                try { return JSON.stringify(raw); } catch (_) { return String(raw); }
+            }
+            return String(raw);
+        }
+
+        /** 给 IPC 层错误补上排查指引（这些错误通常意味着前后端版本/接口对不上）。 */
+        function llmErrorWithHint(message) {
+            const msg = String(message || '');
+            if (/not found|unknown command|unknown cmd|invalid args|missing required key|invalid command/i.test(msg)) {
+                return msg + '（后端未提供该命令或参数不匹配：请重新构建 Tauri，使前端与 Rust 后端版本一致）';
+            }
+            return msg;
+        }
+
+        /** 经 Rust 后端探测 LLM 端点（主路径）。
+         *
+         *  为什么必须走后端：浏览器 `fetch` 受同源策略约束，provider（如火山方舟
+         *  ark.cn-beijing.volces.com）不返回 Access-Control-Allow-Origin，带
+         *  Authorization / JSON 的请求又要先过 OPTIONS 预检，预检不通过即被拦。
+         *  Rust 侧原生 HTTP 不参与同源策略，API Key 也不经过 WebView 网络层。
+         *
+         *  @returns {Promise<{latency:number, models:string[]}>} */
+        async function llmProbeViaBackend(cfg) {
+            const payload = {
+                baseUrl: cfg.baseURL || '',
+                apiKey: cfg.apiKey || '',
+                protocol: cfg.protocol || 'openai',
+                model: cfg.model || '',
+                maxTokens: cfg.maxTokens || 4096,
+            };
+            // 请求参数先落一条：前端侧也能看出"到底发了什么"（key 只记是否配置）
+            console.info('[llm-catalog] → invoke llm_catalog_probe',
+                { ...payload, apiKey: payload.apiKey ? '已配置' : '未配置' });
+            try {
+                const res = await window.__TAURI__.core.invoke('llm_catalog_probe', payload);
+                return {
+                    latency: Number(res && res.latencyMs) || 0,
+                    models: Array.isArray(res && res.models) ? res.models : [],
+                };
+            } catch (raw) {
+                // 原始 rejection 必须打出来：命令未注册/参数不匹配时，这是唯一线索
+                // （后端此时不会写任何日志，因为请求根本没进命令体）。
+                console.error('[llm-catalog] ✗ 后端探测失败，原始错误 =', raw);
+                throw new Error(llmErrorWithHint(llmErrorMessage(raw)));
+            }
+        }
+
+        /** 浏览器直连探测（无 Tauri 时的兜底）。双协议：
+         *  openai 走 /models 列表；anthropic 走最小 messages 请求（无列表接口 → 空数组）。
+         *  注意：跨域且 provider 未开放 CORS 时必然失败，仅同源/已开放跨域的服务可用。 */
+        async function llmProbeViaFetch(cfg) {
+            const start = Date.now();
+            console.info('[llm-catalog] → 浏览器直连 fetch（当前页面无 Tauri 后端）',
+                { protocol: cfg.protocol || 'openai', baseUrl: cfg.baseURL || '' });
+            if (cfg.protocol === 'anthropic') {
+                const url = anthropicMessagesUrl(cfg.baseURL);
+                if (!url) throw new Error('接口地址无效');
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-api-key': cfg.apiKey || '',
+                        'anthropic-version': '2023-06-01',
+                    },
+                    body: JSON.stringify({
+                        model: cfg.model || 'claude-sonnet-4-5',
+                        max_tokens: Math.min(cfg.maxTokens || 4096, 1024),
+                        messages: [{ role: 'user', content: 'ping' }],
+                    }),
+                });
+                if (!res.ok) {
+                    let msg = 'HTTP ' + res.status;
+                    try { const d = await res.json(); msg = d?.error?.message || msg; } catch (e) { /* ignore */ }
+                    throw new Error(msg);
+                }
+                return { latency: Date.now() - start, models: [] };
+            }
+            const endpoint = llmEndpointFor(cfg.baseURL, '/models');
+            if (!endpoint) throw new Error('接口地址无效');
+            const res = await fetch(endpoint, {
+                headers: { 'Authorization': cfg.apiKey ? 'Bearer ' + cfg.apiKey : '' },
+            });
+            if (res.status === 404) {
+                throw new Error('该服务不支持模型列表接口（GET /models），请手动填写模型名称');
+            }
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+            const modelIds = (data && Array.isArray(data.data))
+                ? data.data.map(m => (m && m.id) ? String(m.id) : '').filter(Boolean)
+                : [];
+            return { latency: Date.now() - start, models: modelIds };
+        }
+
+        /** 渲染探测结果（成功态）：延迟 + 模型列表（最多展示 100 个）。 */
+        function renderLlmProbeSuccess(rtnEl, latency, modelIds) {
+            if (!rtnEl) return;
+            const listHtml = modelIds.length
+                ? '<div style="margin-top:4px;max-height:10rem;overflow-y:auto;line-height:1.6;white-space:pre-wrap;">' + modelIds.slice(0, 100).map(id => escapeHtml(id)).join('\n') + (modelIds.length > 100 ? `\n…（共 ${modelIds.length} 个）` : '') + '</div>'
+                : '';
+            rtnEl.innerHTML = `✓ 连接成功 延迟 ${latency}ms${listHtml}`;
+            rtnEl.style.display = 'block';
+        }
+
         /** 双协议连接测试（openai 走 /models 列表；anthropic 走最小 messages 请求）。
+         *  Tauri 运行时经 Rust 后端转发（绕开 CORS）；纯浏览器页面退回 fetch 兜底。
          *  成功后通过 onModels 回调返回模型 id 列表（anthropic 无列表时传空数组）。 */
         async function testLlmConnectionWith(cfg, btn, rtnEl, onModels) {
             if (btn) { btn.disabled = true; btn.textContent = '测试中...'; }
             if (rtnEl) { rtnEl.style.display = 'none'; rtnEl.textContent = ''; }
             try {
-                const start = Date.now();
-                if (cfg.protocol === 'anthropic') {
-                    const url = anthropicMessagesUrl(cfg.baseURL);
-                    if (!url) throw new Error('接口地址无效');
-                    const res = await fetch(url, {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'x-api-key': cfg.apiKey || '',
-                            'anthropic-version': '2023-06-01',
-                        },
-                        body: JSON.stringify({
-                            model: cfg.model || 'claude-sonnet-4-5',
-                            max_tokens: Math.min(cfg.maxTokens || 4096, 1024),
-                            messages: [{ role: 'user', content: 'ping' }],
-                        }),
-                    });
-                    if (!res.ok) {
-                        let msg = 'HTTP ' + res.status;
-                        try { const d = await res.json(); msg = d?.error?.message || msg; } catch (e) { /* ignore */ }
-                        throw new Error(msg);
-                    }
-                    const latency = Date.now() - start;
-                    if (rtnEl) { rtnEl.textContent = `✓ 连接成功 延迟 ${latency}ms`; rtnEl.style.display = 'block'; }
-                    showNotification(`✓ 连接成功 延迟 ${latency}ms`, 'success');
-                    if (typeof onModels === 'function') onModels([]);
-                } else {
-                    const endpoint = normalizeLlmEndpoint(cfg.baseURL);
-                    const res = await fetch(endpoint.replace(/\/chat\/completions.*/, '/models'), {
-                        headers: { 'Authorization': cfg.apiKey ? 'Bearer ' + cfg.apiKey : '' },
-                    });
-                    if (res.status === 404) {
-                        throw new Error('该服务不支持模型列表接口（GET /models），请手动填写模型名称');
-                    }
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                    const data = await res.json();
-                    const latency = Date.now() - start;
-                    const modelIds = (data && Array.isArray(data.data))
-                        ? data.data.map(m => (m && m.id) ? String(m.id) : '').filter(Boolean)
-                        : [];
-                    if (rtnEl) {
-                        const listHtml = modelIds.length
-                            ? '<div style="margin-top:4px;max-height:10rem;overflow-y:auto;line-height:1.6;white-space:pre-wrap;">' + modelIds.slice(0, 100).map(id => escapeHtml(id)).join('\n') + (modelIds.length > 100 ? `\n…（共 ${modelIds.length} 个）` : '') + '</div>'
-                            : '';
-                        rtnEl.innerHTML = `✓ 连接成功 延迟 ${latency}ms${listHtml}`;
-                        rtnEl.style.display = 'block';
-                    }
-                    showNotification(`✓ 连接成功 延迟 ${latency}ms，发现 ${modelIds.length} 个模型`, 'success');
-                    if (typeof onModels === 'function') onModels(modelIds);
-                }
+                const { latency, models: modelIds } = llmProbeBackendAvailable()
+                    ? await llmProbeViaBackend(cfg)
+                    : await llmProbeViaFetch(cfg);
+                renderLlmProbeSuccess(rtnEl, latency, modelIds);
+                showNotification(
+                    modelIds.length
+                        ? `✓ 连接成功 延迟 ${latency}ms，发现 ${modelIds.length} 个模型`
+                        : `✓ 连接成功 延迟 ${latency}ms`,
+                    'success'
+                );
+                if (typeof onModels === 'function') onModels(modelIds);
             } catch (e) {
-                if (rtnEl) { rtnEl.textContent = '✗ ' + e.message; rtnEl.style.display = 'block'; }
-                showNotification('✗ 连接失败: ' + e.message, 'error');
+                // 统一走文案归一化：任何形态的 rejection 都不会再渲染成 "undefined"
+                let message = llmErrorMessage(e);
+                // 浏览器直连兜底：失败多为同源策略拦截，给出可操作指引
+                if (!llmProbeBackendAvailable() && /failed to fetch|network ?error|load failed/i.test(message)) {
+                    message += '（当前为浏览器直连模式，受同源策略限制；请在 Tauri 应用内重试）';
+                }
+                if (rtnEl) { rtnEl.textContent = '✗ ' + message; rtnEl.style.display = 'block'; }
+                showNotification('✗ 连接失败: ' + message, 'error');
             } finally {
                 if (btn) { btn.disabled = false; btn.textContent = '测试连接'; }
             }
@@ -28760,10 +29328,33 @@
         }
 
         /**
+        * 判断 LLM base 是否已含版本段（`/v1`、`/v3`、`/v4` …）。
+        * 各厂商 base 常常自带版本：OpenAI `/v1`、智谱 `/api/paas/v4`、火山方舟 `/api/v3`。
+        * 与 Rust 侧 `services/model_catalog::has_version_segment` 保持同一口径。
+        * 注意只认"整段就是 v+数字"，`/v1beta`、`version2`、域名里的 v1 都不算。
+        */
+        function llmBaseHasVersion(url) {
+            return /(?:^|\/)[vV]\d+(?:\/|$)/.test(String(url || '').trim());
+        }
+
+        /** 由 base 派生某后缀端点（/chat/completions、/models、/messages）。
+         *  已含版本段 → 直接拼接；否则补 `/v1`（裸地址如 https://api.openai.com 需要）。
+         *  与后端 `services/model_catalog` 的 URL 推导同口径，避免"测试"和"真实调用"打到不同地址。 */
+        function llmEndpointFor(baseURL, suffix) {
+            const base = String(baseURL || '').trim().replace(/\/+$/, '');
+            if (!base) return '';
+            let root = base.replace(/\/chat\/completions$/i, '');
+            if (!llmBaseHasVersion(root)) root += '/v1';
+            return root + suffix;
+        }
+
+        /**
         * 规范化 LLM API 地址：自动补全 OpenAI 兼容路径尾缀 /chat/completions。
         * - 已含 /chat/completions → 原样返回
-        * - 以 /v1 结尾（仅版本前缀）→ 补 /chat/completions
-        * - 其余（裸地址/自定义路径）→ 补 /v1/chat/completions
+        * - 已含版本段（/v1、/api/v3、/api/paas/v4 …）→ 直接补 /chat/completions
+        *   （此前只认 `/v1`，会把方舟 `/api/v3`、智谱 `/api/paas/v4` 拼成
+        *    `/api/v3/v1/chat/completions` 这类不存在的双版本路径）
+        * - 裸地址/无版本段的自定义路径 → 补 /v1/chat/completions
         *   （LM Studio 网关拒绝缺 /v1 的 /chat/completions 路径，故必须保留版本前缀）
         */
         function normalizeLlmEndpoint(url) {
@@ -28772,7 +29363,7 @@
             if (!u) return u;
             u = u.replace(/\/+$/, '');
             if (/\/chat\/completions$/i.test(u)) return u;
-            if (/\/v1$/i.test(u)) return u + '/chat/completions';
+            if (llmBaseHasVersion(u)) return u + '/chat/completions';
             return u + '/v1/chat/completions';
         }
 

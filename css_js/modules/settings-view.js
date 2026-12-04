@@ -39,7 +39,6 @@
                 ? MdInlineSuggest.getShortcutHints()
                 : { platform: 'windows', accept: 'Tab', dismiss: 'Esc', acceptWord: 'Ctrl+→', acceptLine: 'Ctrl+Shift+→', nextCandidate: 'Alt+]', prevCandidate: 'Alt+[', manual: 'Alt+\\' };
             const inlineHelpText = [
-                'Markdown 写作续写：停止输入后在光标处显示幽灵文本建议',
                 '快捷键：',
                 '  ' + inlineHints.accept + '　接受全部',
                 '  ' + inlineHints.dismiss + '　忽略',
@@ -54,12 +53,10 @@
             const inlineSettings = (typeof MdInlineSuggest !== 'undefined')
                 ? MdInlineSuggest.getSettings()
                 : { enabled: true, autoTrigger: true, debounceMs: 300, length: 'medium', language: 'auto', style: 'follow_document' };
-            const inlinePaused = (typeof MdInlineSuggest !== 'undefined') ? MdInlineSuggest.isPaused() : false;
             // 节点补全（思维导图 / 大纲）：并入本区块作为子分区
             const treeSettings = (typeof MdTreeCompletion !== 'undefined')
                 ? MdTreeCompletion.getSettings()
                 : { enabled: true, autoChild: true, debounceMs: 400, candidateCount: 2, length: 'medium', language: 'auto', style: 'follow_document' };
-            const treePaused = (typeof MdTreeCompletion !== 'undefined') ? MdTreeCompletion.isPaused() : false;
             const switchClass = (on) => 'vpn-switch vpn-switch-sm' + (on ? ' on' : '');
             const overlay = document.createElement('div');
             overlay.className = 'setting-modal-overlay';
@@ -83,20 +80,21 @@
                         </div> 
                     ` : ''}
                         <div class="setting-section">
-                            <div class="setting-section-title">模型接入 <span class="setting-help" data-tippy-content="支持多模型配置（OpenAI 兼容 / Anthropic），内置主流厂商预设模板，选择厂商自动带出接口地址">ⓘ</span></div>
+                            <div class="setting-section-title">模型接入层 <span class="setting-help" data-tippy-content="一个接入层 = 一个端点 + 一组可用模型（每个模型各自带上下文长度与输出上限）。Agent 页的模型选择项只列出当前接入层的模型">ⓘ</span></div>
                             <div class="setting-section-body">
                                 <div id="setting-model-mgr">
                                     <div class="setting-model-list" id="settingModelList"></div>
                                     <div class="setting-row">
                                         <label></label>
-                                        <button class="setting-tag-add-btn" onclick="openModelProfileModal(null)">＋ 新增模型</button>
+                                        <button class="setting-tag-add-btn" onclick="openModelProfileModal(null)">＋ 新增接入层</button>
                                     </div>
                                 </div>
                             </div>
                         </div>
-                        <div class="setting-section">
+                        <div class="setting-section" id="setting-inline-suggest-section">
                             <div class="setting-section-title">AI 内联建议 <span class="setting-help setting-help-md" data-tippy-content="${escapeHtml(inlineHelpText)}">ⓘ</span></div>
                             <div class="setting-section-body">
+                                <div class="setting-sub-title" style="border: none;margin-top: 0;padding-top: 0;">Markdown 补全</div>
                                 <div class="setting-row">
                                     <label>启用内联建议</label>
                                     <button type="button" class="${switchClass(inlineSettings.enabled)}" id="${inputId('inlineEnabled')}" role="switch" aria-checked="${inlineSettings.enabled}"></button>
@@ -106,11 +104,6 @@
                                     <label>自动触发</label>
                                     <button type="button" class="${switchClass(inlineSettings.autoTrigger)}" id="${inputId('inlineAutoTrigger')}" role="switch" aria-checked="${inlineSettings.autoTrigger}"></button>
                                     <span class="setting-switch-state">${inlineSettings.autoTrigger ? '停止输入后自动建议' : '仅手动触发（' + escapeHtml(inlineHints.manual) + '）'}</span>
-                                </div>
-                                <div class="setting-row">
-                                    <label>临时暂停</label>
-                                    <button type="button" class="${switchClass(inlinePaused)}" id="${inputId('inlinePaused')}" role="switch" aria-checked="${inlinePaused}"></button>
-                                    <span class="setting-switch-state">${inlinePaused ? '本次会话暂停建议' : '正常建议'}</span>
                                 </div>
                                 <div class="setting-row">
                                     <label>触发延迟</label>
@@ -150,10 +143,6 @@
                                     <label>使用模型</label>
                                     <span style="flex:1;color:var(--color-text-secondary);font-size:12px;">跟随「模型接入」中的默认文本模型</span>
                                 </div>
-                                <div class="setting-row">
-                                    <label>交互统计</label>
-                                    <span id="${inputId('inlineStats')}" style="flex:1;color:var(--color-text-secondary);font-size:12px;">统计加载中...</span>
-                                </div>
                                 <div class="setting-sub-title">节点补全（思维导图 / 大纲）</div>
                                 <div class="setting-row">
                                     <label>启用节点补全</label>
@@ -164,11 +153,6 @@
                                     <label>自动触发（子节点）</label>
                                     <button type="button" class="${switchClass(treeSettings.autoChild)}" id="${inputId('treeAutoChild')}" role="switch" aria-checked="${treeSettings.autoChild}"></button>
                                     <span class="setting-switch-state">${treeSettings.autoChild ? '选中节点停顿后自动建议' : '仅手动触发（' + escapeHtml(inlineHints.manual) + '）'}</span>
-                                </div>
-                                <div class="setting-row">
-                                    <label>临时暂停</label>
-                                    <button type="button" class="${switchClass(treePaused)}" id="${inputId('treePaused')}" role="switch" aria-checked="${treePaused}"></button>
-                                    <span class="setting-switch-state">${treePaused ? '本次会话暂停节点补全' : '正常建议'}</span>
                                 </div>
                                 <div class="setting-row">
                                     <label>触发延迟</label>
@@ -213,6 +197,7 @@
                                         <option value="natural">自然</option>
                                     </select>
                                 </div>
+                                <div class="setting-sub-title" style="color:var(--color-text-secondary);font-size: 0.75rem;font-weight: 400;">交互统计数据（接受率、KPI、近 7 天趋势）可在「知识库大屏」查看</div>
                             </div>
                         </div>
                         <!-- 没有 Embedding 配置区块 — 使用本地模型 bge-small-zh-v1.5 自动处理 -->
@@ -289,7 +274,7 @@
             document.body.appendChild(overlay);
             // 渲染模型接入列表（v2：多模型配置）
             renderSettingModelList();
-            // AI 内联建议设置回填 + 交互统计（P1 基础统计）
+            // AI 内联建议设置回填
             (function initInlineSuggestForm() {
                 if (typeof MdInlineSuggest === 'undefined') return;
                 // 开关类：回填按钮状态并绑定点击切换（文案随状态更新）
@@ -308,25 +293,12 @@
                 const s = MdInlineSuggest.getSettings();
                 bindSwitch('inlineEnabled', '已开启', '已关闭');
                 bindSwitch('inlineAutoTrigger', '停止输入后自动建议', '仅手动触发（' + inlineHints.manual + '）');
-                bindSwitch('inlinePaused', '本次会话暂停建议', '正常建议');
                 // 选择类：回填当前值
                 const setv = (id, v) => { const el = document.getElementById(inputId(id)); if (el) el.value = v; };
                 setv('inlineDebounce', String(s.debounceMs));
                 setv('inlineLength', s.length);
                 setv('inlineLanguage', s.language);
                 setv('inlineStyle', s.style);
-                const statsEl = document.getElementById(inputId('inlineStats'));
-                if (statsEl) {
-                    MdInlineSuggest.getStats().then(st => {
-                        const l = (st && st.local) || {};
-                        const b = st && st.backend ? st.backend : null;
-                        const fmt = (x) => (x === undefined || x === null) ? '-' : x;
-                        statsEl.textContent = '展示 ' + fmt(l.shown) + ' · 全量接受 ' + fmt(l.acceptedFull) +
-                            ' · 部分接受 ' + fmt(l.acceptedPartial) + ' · 忽略 ' + fmt(l.rejected) +
-                            ' · 过期 ' + fmt(l.expired) +
-                            (b ? ' · P50 ' + fmt(b.p50LatencyMs) + 'ms / P90 ' + fmt(b.p90LatencyMs) + 'ms' : '');
-                    }).catch(() => { statsEl.textContent = '统计不可用'; });
-                }
             })();
             // AI 节点补全（思维导图 / 大纲）设置回填
             (function initTreeCompletionForm() {
@@ -346,7 +318,6 @@
                 const ts = MdTreeCompletion.getSettings();
                 bindSwitch('treeEnabled', '已开启', '已关闭');
                 bindSwitch('treeAutoChild', '选中节点停顿后自动建议', '仅手动触发（' + inlineHints.manual + '）');
-                bindSwitch('treePaused', '本次会话暂停节点补全', '正常建议');
                 const setv = (id, v) => { const el = document.getElementById(inputId(id)); if (el) el.value = v; };
                 setv('treeDebounce', String(ts.debounceMs));
                 setv('treeCandidateCount', String(ts.candidateCount));
@@ -491,7 +462,6 @@
                             language: document.getElementById(inputId('inlineLanguage')).value,
                             style: document.getElementById(inputId('inlineStyle')).value,
                         });
-                        MdInlineSuggest.pauseCurrentDoc(inlineSwitchOn('inlinePaused'));
                     }
                     // AI 节点补全（思维导图 / 大纲）设置
                     if (typeof MdTreeCompletion !== 'undefined') {
@@ -508,7 +478,6 @@
                             language: document.getElementById(inputId('treeLanguage')).value,
                             style: document.getElementById(inputId('treeStyle')).value,
                         });
-                        MdTreeCompletion.pauseCurrentDoc(treeSwitchOn('treePaused'));
                     }
                     DIR_BLACKLIST = dirBlacklistItems;
                     FILE_BLACKLIST = fileBlacklistItems;
@@ -662,28 +631,33 @@
             const listEl = document.getElementById('settingModelList');
             if (!listEl) return;
             if (!MODEL_PROFILES.length) {
-                listEl.innerHTML = '<div class="setting-empty-hint" style="color:var(--t3);font-size:12px;padding:4px 0 8px;">尚未配置模型，点击下方「＋ 新增模型」添加</div>';
+                listEl.innerHTML = '<div class="setting-empty-hint" style="color:var(--t3);font-size:12px;padding:4px 0 8px;">尚未配置接入层，点击下方「＋ 新增接入层」添加</div>';
                 return;
             }
-            const activeId = llmGetActiveProfile()?.id;
+            const activeProfile = llmGetActiveProfile();
+            const activeId = activeProfile ? activeProfile.id : '';
             listEl.innerHTML = MODEL_PROFILES.map(p => {
                 const vendor = llmGetVendorById(p.vendorId);
                 const isActive = p.id === activeId;
                 const protocolLabel = p.protocol === 'anthropic' ? 'Anthropic' : 'OpenAI 兼容';
+                const models = llmProfileModels(p);
+                const activeEntry = isActive ? llmGetActiveModelEntry(p) : null;
+                const currentModel = activeEntry ? activeEntry.name : (models[0] ? models[0].name : '未配置');
                 return `<div class="setting-model-item ${isActive ? 'active' : ''}" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--color-border,#333);border-radius:6px;margin-bottom:6px;${isActive ? 'border-color:var(--color-primary);' : ''}">
                     <div style="flex:1;min-width:0;">
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                            <span style="font-weight:600;font-size:13px;">${escapeHtml(p.model)}</span>
+                            <span style="font-weight:600;font-size:13px;">${escapeHtml(p.name || '未命名接入层')}</span>
                             <span style="font-size:11px;color:var(--t2,#aaa);">${escapeHtml(vendor ? vendor.name : '自定义')}</span>
                             <span style="font-size:10px;padding:0 6px;border-radius:8px;background:${p.protocol === 'anthropic' ? 'rgba(217,119,6,.18)' : 'rgba(22,91,250,.15)'};color:${p.protocol === 'anthropic' ? '#d97706' : '#7ba4ff'};">${protocolLabel}</span>
+                            <span style="font-size:10px;padding:0 6px;border-radius:8px;background:rgba(120,120,120,.15);color:var(--t2,#aaa);">${models.length} 个模型</span>
                             ${isActive ? '<span style="font-size:10px;padding:0 6px;border-radius:8px;background:rgba(26,127,55,.18);color:#3fb950;">当前</span>' : ''}
                         </div>
-                        <div style="font-size:11px;color:var(--t3,#888);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.model)} · ${escapeHtml(p.baseURL || '')}</div>
+                        <div style="font-size:11px;color:var(--t3,#888);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isActive ? '当前模型：' + escapeHtml(currentModel) + ' · ' : ''}${escapeHtml(p.baseURL || '')}</div>
                     </div>
                     <div style="flex:none;display:flex;gap:4px;flex-shrink:0;">
-                        ${isActive ? '' : `<button class="setting-tag-add-btn" onclick="llmSetActiveFromEl(this);" data-id="${escapeHtml(p.id)}" title="设为当前">设为当前</button>`}
+                        ${isActive ? '' : `<button class="setting-tag-add-btn setting-tag-add-btn--success" onclick="llmSetActiveFromEl(this);" data-id="${escapeHtml(p.id)}" title="设为当前">设为当前</button>`}
                         <button class="setting-tag-add-btn" onclick="openModelProfileModal(this);" data-id="${escapeHtml(p.id)}">编辑</button>
-                        <button class="setting-tag-add-btn" style="background-color:var(--color-danger,#cf222e);border:none;" onclick="llmDeleteProfileConfirm(this);" data-id="${escapeHtml(p.id)}">删除</button>
+                        <button class="setting-tag-add-btn" style="background-color:var(--color-danger,#cf222e);border-color:var(--color-danger,#cf222e);" onclick="llmDeleteProfileConfirm(this);" data-id="${escapeHtml(p.id)}">删除</button>
                     </div>
                 </div>`;
             }).join('');

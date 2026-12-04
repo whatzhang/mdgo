@@ -369,6 +369,44 @@ kanban-plugin: basic
             }
         }
 
+        /** 把一行行首的复选框标记改写为目标勾选状态（checked === null 表示本无复选框）。
+         *  只替换标记本身、保留原始缩进，避免重建卡片时丢失子项层级。 */
+        function _setLineCheckedMark(line, checked) {
+            const m = line.match(/^(\s*[-*+]\s+)(\[[ xX]?\]\s*)?(.*)$/);
+            if (!m) return line;
+            const prefix = m[1];
+            const text = m[3];
+            if (checked === null) return prefix + text;
+            return prefix + (checked ? '[x] ' : '[ ] ') + text;
+        }
+
+        /** 把卡片的勾选状态同步回原始 Markdown 片段（card.md）与 DOM 缓存（dataset.content）。
+         *  此前勾选只更新 currentKanban 数据与 DOM 样式，原始片段仍是旧状态：
+         *  双击卡片进入编辑时文本框读的正是 dataset.content，于是仍显示未勾选；
+         *  而顶部「编辑」走 originalContent（保存时由 generateKanbanMarkdown 重建），已是最新。
+         *  任务项按 parseKanbanCard 的匹配顺序（缩进的 "- " 行）与 card.taskList 一一对应。 */
+        function _syncCardRawChecked(cardEl, card) {
+            const raw = typeof card.md === 'string' ? card.md : '';
+            if (!raw.trim()) return;
+            const lines = raw.split('\n');
+            // 第 0 行是卡片行本身（parseKanbanCard 从卡片行首开始切片）
+            if (lines.length > 0) lines[0] = _setLineCheckedMark(lines[0], card.checked);
+            // 其余缩进 "- " 列表项按出现顺序对应 card.taskList（与解析器同一套正则）
+            let taskIndex = 0;
+            for (let i = 1; i < lines.length; i++) {
+                if (!/^\s+-\s+/.test(lines[i])) continue;
+                const task = card.taskList && card.taskList[taskIndex];
+                if (task && task.checked !== null) {
+                    lines[i] = _setLineCheckedMark(lines[i], task.checked);
+                }
+                taskIndex++;
+            }
+            const next = lines.join('\n');
+            if (next === raw) return;
+            card.md = next;
+            if (cardEl) cardEl.dataset.content = next;
+        }
+
         function toggleCardCheckbox(cardEl) {
             const colIndex = parseInt(cardEl.parentElement.dataset.colIndex);
             const cardIndex = parseInt(cardEl.dataset.cardIndex);
@@ -396,6 +434,8 @@ kanban-plugin: basic
                     }
                 });
             }
+            // 原始 Markdown 同步，保证双击编辑/思维导图读到的是最新勾选状态
+            _syncCardRawChecked(cardEl, card);
         }
 
         async function handleKanbanAddInput() {
@@ -630,6 +670,8 @@ kanban-plugin: basic
             const task = card.taskList[taskIndex];
             task.checked = !task.checked;
             itemEl.classList.toggle('checked', task.checked);
+            // 原始 Markdown 同步，保证双击编辑时任务项的勾选状态也是最新的
+            _syncCardRawChecked(cardEl, card);
         }
 
         function initKanbanDrag() {

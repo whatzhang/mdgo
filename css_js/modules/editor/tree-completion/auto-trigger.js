@@ -32,7 +32,6 @@
      * @param {Object} input
      * @param {boolean} input.enabled 节点补全总开关
      * @param {boolean} input.autoChildEnabled 子节点自动触发开关
-     * @param {boolean} [input.paused]
      * @param {boolean} [input.editable]
      * @param {boolean} [input.editing] 当前节点是否处于编辑态
      * @param {boolean} [input.interacting] 拖拽/平移/菜单/弹窗中
@@ -51,7 +50,6 @@
     function decide(input) {
         input = input || {};
         if (!input.enabled || !input.autoChildEnabled) return { trigger: false, reason: 'disabled' };
-        if (input.paused) return { trigger: false, reason: 'paused' };
         if (!input.editable) return { trigger: false, reason: 'readonly' };
         if (input.editing) return { trigger: false, reason: 'editing' };
         if (input.interacting) return { trigger: false, reason: 'interacting' };

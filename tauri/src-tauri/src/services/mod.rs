@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod chat;
 pub mod inline_suggest;
 pub mod llm;
+pub mod model_catalog;
 pub mod prompt;
 pub mod tree_completion;
 pub mod tree_output;
