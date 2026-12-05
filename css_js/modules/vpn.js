@@ -319,11 +319,11 @@
         const proxyTitle = `系统代理：${sysText}${proxy.detail ? ' · ' + proxy.detail : ''}${ports.mixed ? ' · 127.0.0.1:' + ports.mixed : ''}`;
         const powerTitle = powerBusy ? stateText : powerOn ? '代理已开启' : '代理已关闭';
         const groups = vpnState.proxies;
-        let node = '—';
+        let node = '';
         if (groups.length) {
             const group = groups.find((g) => (g.nodes || []).some((n) => n.name === g.now)) || groups[0];
             const hit = (group.nodes || []).find((n) => n.name === group.now);
-            node = (vpnStripFlag(group.now) || '—') + (hit && hit.delay ? ' · ' + hit.delay + 'ms' : '');
+            node = (vpnStripFlag(group.now) || '') + (hit && hit.delay ? ' · ' + hit.delay + 'ms' : '');
         }
         const mode = (s.mode) || (vpnState.settings && vpnState.settings.mode) || 'rule';
         return { powerOn, powerBusy, stateText, powerTitle, coreCls, coreText, coreTitle, sysCls, sysText, proxyTitle, node, mode };

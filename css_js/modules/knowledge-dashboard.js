@@ -14,6 +14,9 @@
             // 同步文件监听开关状态
             const watcherCb = document.getElementById('kb-watcher-checkbox');
             if (watcherCb) watcherCb.checked = safeLocalStorageGet('KB_WATCHER_ENABLED') === 'true';
+            // 同步代码文件索引开关状态（默认关）
+            const codeIndexCb = document.getElementById('kb-code-index-checkbox');
+            if (codeIndexCb) codeIndexCb.checked = safeLocalStorageGet('KB_CODE_INDEX_ENABLED') === 'true';
 
             const dirHandle = getRootHandle();
             const statusText = document.getElementById('kb-status-text');

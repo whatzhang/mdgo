@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
@@ -11,7 +11,7 @@ use tantivy::tokenizer::{
     LowerCaser, RemoveLongFilter, TextAnalyzer, Token, TokenStream, Tokenizer,
 };
 use tantivy::{
-    doc, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term,
+    doc, Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term,
 };
 
 use super::lance::{DocumentChunk, SearchHit};
@@ -279,10 +279,111 @@ const SCHEMA_VERSION: &str = "5";
 const SCHEMA_MARKER: &str = ".schema_v5";
 
 /// Windows 下 tantivy commit/merge 偶发 `PermissionDenied`（Defender 实时扫描刚创建的
-/// segment 文件；或上一 commit 残留的后台 merge 与本次 commit 竞争 `.managed.json` 重命名）。
-/// 失败为瞬时且非破坏性，按退避重试即可恢复。COMMIT_MAX_ATTEMPTS 含首次尝试。
-const COMMIT_MAX_ATTEMPTS: usize = 3;
-const COMMIT_RETRY_BACKOFF_MS: u64 = 200;
+/// segment 文件；或后台 merge 与下一次 commit 竞争 `.managed.json` 重命名）。
+///
+/// 结构性修复（见 [`Bm25Index`] 的字段注释）已把并发源头收敛为「单 Index + 单 writer」，
+/// 但文件系统扫描/同步盘仍可能瞬时占用文件，因此保留退避重试作为兜底。
+/// COMMIT_MAX_ATTEMPTS 含首次尝试。
+const COMMIT_MAX_ATTEMPTS: usize = 5;
+const COMMIT_RETRY_BACKOFF_MS: u64 = 150;
+
+/// 索引 writer 的内存预算（tantivy 按线程均分）。
+const WRITER_MEMORY_BUDGET: usize = 50_000_000;
+
+/// 单进程内、同一索引目录共享的写锁。
+///
+/// 为什么需要：知识库切换时 [`Bm25Index`] 缓存可能被替换，旧实例仍被后台任务持有；
+/// 两个实例各自持有一份 tantivy `ManagedDirectory`，并发写会让 `.managed.json`
+/// 互相覆盖（Windows 上是 rename 冲突 → PermissionDenied）。按目录共享同一把锁，
+/// 保证同一路径永远只有一个写入者。
+fn path_write_lock(path: &str) -> Arc<Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    // 规范化 key：绝对化 + 统一分隔符 + Windows 小写（避免大小写差异导致两把锁）
+    let key = {
+        let p = Path::new(path);
+        let canonical = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = canonical.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(map.entry(key).or_default())
+}
+
+/// 删除目录并退避重试（Windows 上刚关闭/正被扫描的文件会短暂不可删除）。
+fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..COMMIT_MAX_ATTEMPTS {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < COMMIT_MAX_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        COMMIT_RETRY_BACKOFF_MS * (1 << attempt),
+                    ));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all 未知失败")))
+}
+
+/// schema 版本标记原子写入：避免半截文件被误判为「版本不符/缺失」而触发误重建。
+fn write_schema_marker(dir: &Path) -> Result<(), String> {
+    let target = dir.join(SCHEMA_MARKER);
+    let tmp = dir.join(format!("{}.tmp", SCHEMA_MARKER));
+    fs::write(&tmp, SCHEMA_VERSION)
+        .map_err(|e| format!("写入 BM25 schema 版本标记失败: {}", e))?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("写入 BM25 schema 版本标记失败: {}", e)
+    })
+}
+
+/// 索引字段句柄（一次解析，写入时复用，避免每次 `get_field`）。
+struct Fields {
+    doc_id: Field,
+    doc_name: Field,
+    file_path: Field,
+    chunk_index: Field,
+    text: Field,
+    display_text: Field,
+    title: Field,
+    heading: Field,
+    tags: Field,
+    symbol_name: Field,
+    symbol_kind: Field,
+    chunk_type: Field,
+}
+
+impl Fields {
+    fn from_schema(schema: &Schema) -> Self {
+        let f = |name: &str| schema.get_field(name).expect("BM25 schema 字段缺失");
+        Self {
+            doc_id: f("doc_id"),
+            doc_name: f("doc_name"),
+            file_path: f("file_path"),
+            chunk_index: f("chunk_index"),
+            text: f("text"),
+            display_text: f("display_text"),
+            title: f("title"),
+            heading: f("heading"),
+            tags: f("tags"),
+            symbol_name: f("symbol_name"),
+            symbol_kind: f("symbol_kind"),
+            chunk_type: f("chunk_type"),
+        }
+    }
+}
 
 /// 依据 doc_name 提取文件名主干（title 字段）：`src/tools/parse_json.rs` → `parse_json`
 fn file_title(doc_name: &str) -> String {
@@ -325,10 +426,40 @@ fn body_text(chunk: &DocumentChunk) -> String {
     chunk.text.clone()
 }
 
+/// BM25 全文索引。
+///
+/// # 并发模型（本模块最关键的设计约束）
+///
+/// - **单 `Index`**：构造时打开一次并长驻。tantivy 的 `ManagedDirectory` 在内存里
+///   维护一份 `.managed.json` 视图，每次 commit/merge 都要整体重写；如果每次写入都
+///   `Index::open_in_dir`，就会同时存在多份视图 → 互相覆盖（Windows 上 rename 冲突
+///   直接 `PermissionDenied`，正是历史日志里 `.fast/.store` 打不开的根因）。
+/// - **单 `IndexWriter`**：批量写入复用同一个 writer，减少 commit 次数与后台 merge
+///   风暴；commit 失败时丢弃 writer 重建（此时 commit 未发布 meta，重新 add 安全）。
+/// - **路径级写锁**：同一目录的所有实例共享（知识库切换时可能出现两个实例）。
+/// - **reader**：查询用的缓存 reader，写入前失效；写入期间的 mmap 不影响 commit，
+///   仅可能让后台 merge 的旧文件删除延后（tantivy 会在后续 GC 重试）。
 pub struct Bm25Index {
     index_path: String,
+    /// 长驻 Index（共享同一个 ManagedDirectory 实例）
+    index: RwLock<Index>,
     reader: Mutex<Option<IndexReader>>,
-    write_lock: Mutex<()>,
+    /// 长驻 writer（懒创建；`clear`/重试/Drop 时丢弃并等待 merge 收敛）
+    writer: Mutex<Option<IndexWriter<TantivyDocument>>>,
+    /// 目录级写锁（同一路径的多个实例共享）
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl Drop for Bm25Index {
+    fn drop(&mut self) {
+        // 必须等后台 merge 收敛后再还目录锁：否则 merge 线程可能在下一个实例
+        // 打开目录后继续写 `.managed.json`，重新引入并发。
+        if let Some(writer) = self.writer.get_mut().ok().and_then(|g| g.take()) {
+            if let Err(e) = writer.wait_merging_threads() {
+                log::warn!("[bm25] 关闭时等待后台 merge 失败（忽略）: {}", e);
+            }
+        }
+    }
 }
 
 impl Bm25Index {
@@ -433,15 +564,14 @@ impl Bm25Index {
             // 旧目录删除失败时中止重建：在残留文件上 Index::create_in_dir 可能产生
             // 半新半旧的不一致索引（C1）
             let p = Path::new(path);
-            fs::remove_dir_all(p)
+            remove_dir_all_with_retry(p)
                 .map_err(|e| format!("删除旧 BM25 索引目录失败（无法重建）: {}", e))?;
             return Self::create(path);
         }
-        Ok(Self {
-            index_path: path.to_string(),
-            reader: Mutex::new(None),
-            write_lock: Mutex::new(()),
-        })
+        let index =
+            Index::open_in_dir(path).map_err(|e| format!("打开 BM25 索引失败: {}", e))?;
+        Self::register_tokenizers(&index);
+        Ok(Self::from_index(path, index))
     }
 
     /// 创建新索引（若目录不存在则创建）
@@ -454,22 +584,24 @@ impl Bm25Index {
         let index = Index::create_in_dir(path, schema)
             .map_err(|e| format!("创建 BM25 索引失败: {}", e))?;
         Self::register_tokenizers(&index);
-        // 写入 schema 版本标记
-        fs::write(p.join(SCHEMA_MARKER), SCHEMA_VERSION)
-            .map_err(|e| format!("写入 BM25 schema 版本标记失败: {}", e))?;
-        Ok(Self {
-            index_path: path.to_string(),
-            reader: Mutex::new(None),
-            write_lock: Mutex::new(()),
-        })
+        // 原子写版本标记：半截标记会被误判为版本不符而丢库
+        write_schema_marker(p)?;
+        Ok(Self::from_index(path, index))
     }
 
-    /// 获取 Index 实例（已注册中文分词器）
-    fn open_index(&self) -> Result<Index, String> {
-        let index = Index::open_in_dir(&self.index_path)
-            .map_err(|e| format!("打开 BM25 索引失败: {}", e))?;
-        Self::register_tokenizers(&index);
-        Ok(index)
+    fn from_index(path: &str, index: Index) -> Self {
+        Self {
+            index_path: path.to_string(),
+            index: RwLock::new(index),
+            reader: Mutex::new(None),
+            writer: Mutex::new(None),
+            write_lock: path_write_lock(path),
+        }
+    }
+
+    /// 取（克隆）长驻 Index 句柄。
+    fn index(&self) -> Index {
+        self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 获取缓存的 reader（首次调用时创建，写入后需手动清理缓存）
@@ -478,7 +610,7 @@ impl Bm25Index {
         if let Some(ref reader) = *reader_guard {
             return Ok(reader.clone());
         }
-        let index = self.open_index()?;
+        let index = self.index();
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
@@ -494,100 +626,186 @@ impl Bm25Index {
         *reader_guard = None;
     }
 
-    /// 批量建立全文索引（解决 M3：减少 writer 创建次数）
+    /// 取（或懒创建）长驻 writer。
+    ///
+    /// 调用方必须先持有 `write_lock`（保证同一时刻只有一个写入者）。
+    fn writer_slot(&self) -> Result<MutexGuard<'_, Option<IndexWriter<TantivyDocument>>>, String> {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let index = self.index();
+            let writer = index
+                .writer::<TantivyDocument>(WRITER_MEMORY_BUDGET)
+                .map_err(|e| format!("创建 BM25 writer 失败: {}", e))?;
+            *guard = Some(writer);
+        }
+        Ok(guard)
+    }
+
+    /// 丢弃 writer 并等待后台 merge 收敛（重试 / clear / Drop 前调用）。
+    fn reset_writer(&self) {
+        let taken = {
+            let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(writer) = taken {
+            if let Err(e) = writer.wait_merging_threads() {
+                log::warn!("[bm25] 等待后台 merge 收敛失败（忽略）: {}", e);
+            }
+        }
+    }
+
+    /// 带退避重试的写入入口。
+    ///
+    /// `fill` 负责「重新灌入本批次文档」——commit 失败后 writer 会整体丢弃重建，
+    /// 因此每次尝试都必须完整重放（不会重复：上一次 commit 未发布 meta）。
+    fn write_with_retry<F>(&self, what: &str, mut fill: F) -> Result<(), String>
+    where
+        F: FnMut(&mut IndexWriter<TantivyDocument>) -> Result<(), String>,
+    {
+        // 写入前释放 reader 缓存的 mmap（Windows 下 merge 删除旧 segment 需要）
+        self.invalidate_reader();
+        let mut last_err = String::new();
+        for attempt in 0..COMMIT_MAX_ATTEMPTS {
+            match self.try_write(&mut fill) {
+                Ok(()) => {
+                    self.invalidate_reader();
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = e;
+                    // commit 失败后 writer 内部状态不可信：丢弃重建再重试
+                    self.reset_writer();
+                    self.invalidate_reader();
+                    if attempt + 1 < COMMIT_MAX_ATTEMPTS {
+                        log::warn!(
+                            "[bm25] {}失败（第 {} 次，重建 writer 后重试）: {}",
+                            what,
+                            attempt + 1,
+                            last_err
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            COMMIT_RETRY_BACKOFF_MS * (1 << attempt),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "BM25 {}失败（重试 {} 次后仍失败）: {}",
+            what, COMMIT_MAX_ATTEMPTS, last_err
+        ))
+    }
+
+    /// 单次写入 + commit。
+    fn try_write<F>(&self, fill: &mut F) -> Result<(), String>
+    where
+        F: FnMut(&mut IndexWriter<TantivyDocument>) -> Result<(), String>,
+    {
+        let mut guard = self.writer_slot()?;
+        let writer = guard.as_mut().expect("writer 已确保存在");
+        fill(writer)?;
+        writer
+            .commit()
+            .map(|_| ())
+            .map_err(|e| format!("commit: {}", e))
+    }
+
+    /// 把一个 chunk 追加进 writer。
+    fn add_chunk(
+        writer: &mut IndexWriter<TantivyDocument>,
+        fields: &Fields,
+        chunk: &DocumentChunk,
+    ) -> Result<(), String> {
+        // text 仅索引纯正文（B5），展示文本单独存 display_text
+        let body = body_text(chunk);
+        // P0-1：title 优先使用 frontmatter title（缺失回退文件名主干）
+        let title = chunk
+            .doc_title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| file_title(&chunk.doc_name));
+        // P0-1：tags 字段（frontmatter tags + aliases，JSON 数组字符串）
+        let tags = chunk.tags.as_deref().unwrap_or("");
+        writer
+            .add_document(doc!(
+                fields.doc_id => chunk.id.as_str(),
+                fields.doc_name => chunk.doc_name.as_str(),
+                fields.file_path => chunk.doc_name.as_str(),
+                fields.chunk_index => chunk.chunk_index as u64,
+                fields.text => body.as_str(),
+                fields.display_text => chunk.text.as_str(),
+                fields.title => title.as_str(),
+                fields.heading => heading_text(&chunk.path_json).as_str(),
+                fields.tags => tags,
+                fields.symbol_name => chunk.symbol_name.as_deref().unwrap_or(""),
+                fields.symbol_kind => chunk.symbol_kind.as_deref().unwrap_or(""),
+                fields.chunk_type => chunk.chunk_type.as_deref().unwrap_or(""),
+            ))
+            .map(|_| ())
+            .map_err(|e| format!("添加文档到 BM25 失败: {}", e))
+    }
+
+    /// 批量追加文档（不删除旧数据；全量索引清空后使用）。
     pub fn add_documents(&self, chunks: &[DocumentChunk]) -> Result<(), String> {
         if chunks.is_empty() {
             return Ok(());
         }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.invalidate_reader();
-        let mut last_err = String::new();
-        for attempt in 0..COMMIT_MAX_ATTEMPTS {
-            match self.try_add_documents(chunks) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    last_err = e;
-                    if attempt + 1 >= COMMIT_MAX_ATTEMPTS {
-                        break;
-                    }
-                    log::warn!(
-                        "[bm25] 提交失败（第 {} 次），释放句柄后重试: {}",
-                        attempt + 1,
-                        last_err
-                    );
-                    self.invalidate_reader();
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        COMMIT_RETRY_BACKOFF_MS * (1 << attempt),
-                    ));
-                }
+        let fields = Fields::from_schema(&Self::schema());
+        self.write_with_retry("提交", move |writer| {
+            for chunk in chunks {
+                Self::add_chunk(writer, &fields, chunk)?;
             }
-        }
-        Err(format!(
-            "BM25 提交失败(重试 {} 次后仍失败): {}",
-            COMMIT_MAX_ATTEMPTS, last_err
-        ))
+            Ok(())
+        })
     }
 
-    /// 单次写入+提交（失败由 add_documents 决定是否重试）
-    fn try_add_documents(&self, chunks: &[DocumentChunk]) -> Result<(), String> {
-        let index = self.open_index()?;
-        let schema = Self::schema();
-        let doc_id_field = schema.get_field("doc_id").unwrap();
-        let doc_name_field = schema.get_field("doc_name").unwrap();
-        let file_path_field = schema.get_field("file_path").unwrap();
-        let chunk_index_field = schema.get_field("chunk_index").unwrap();
-        let text_field = schema.get_field("text").unwrap();
-        let display_text_field = schema.get_field("display_text").unwrap();
-        let title_field = schema.get_field("title").unwrap();
-        let heading_field = schema.get_field("heading").unwrap();
-        let tags_field = schema.get_field("tags").unwrap();
-        let symbol_name_field = schema.get_field("symbol_name").unwrap();
-        let symbol_kind_field = schema.get_field("symbol_kind").unwrap();
-        let chunk_type_field = schema.get_field("chunk_type").unwrap();
+    /// 整篇替换一个文档（delete_term + add + **一次** commit）。
+    ///
+    /// 相比旧实现的 delete/add 两次提交：提交次数减半、重试天然幂等
+    /// （重试时先删再加，不会出现重复 chunk），也不会出现「删完还没加」的空窗。
+    pub fn replace_documents(&self, doc_name: &str, chunks: &[DocumentChunk]) -> Result<(), String> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fields = Fields::from_schema(&Self::schema());
+        let term = Term::from_field_text(fields.doc_name, doc_name);
+        self.write_with_retry("替换提交", move |writer| {
+            writer.delete_term(term.clone());
+            for chunk in chunks {
+                Self::add_chunk(writer, &fields, chunk)?;
+            }
+            Ok(())
+        })
+    }
 
-        let mut writer = index
-            .writer(50_000_000)
-            .map_err(|e| format!("创建 BM25 writer 失败: {}", e))?;
-
-        for chunk in chunks {
-            // text 仅索引纯正文（B5），展示文本单独存 display_text
-            let body = body_text(chunk);
-            // P0-1：title 优先使用 frontmatter title（缺失回退文件名主干）
-            let title = chunk
-                .doc_title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| file_title(&chunk.doc_name));
-            // P0-1：tags 字段（frontmatter tags + aliases，JSON 数组字符串）
-            let tags = chunk.tags.as_deref().unwrap_or("");
-            writer
-                .add_document(doc!(
-                    doc_id_field => chunk.id.as_str(),
-                    doc_name_field => chunk.doc_name.as_str(),
-                    file_path_field => chunk.doc_name.as_str(),
-                    chunk_index_field => chunk.chunk_index as u64,
-                    text_field => body.as_str(),
-                    display_text_field => chunk.text.as_str(),
-                    title_field => title.as_str(),
-                    heading_field => heading_text(&chunk.path_json).as_str(),
-                    tags_field => tags,
-                    symbol_name_field => chunk.symbol_name.as_deref().unwrap_or(""),
-                    symbol_kind_field => chunk.symbol_kind.as_deref().unwrap_or(""),
-                    chunk_type_field => chunk.chunk_type.as_deref().unwrap_or(""),
-                ))
-                .map_err(|e| format!("添加文档到 BM25 失败: {}", e))?;
+    /// 批量整篇替换（多个文档一次 commit）。
+    ///
+    /// 增量批处理的关键优化：一批 N 个文件 → **1 次提交**，把 writer/merge 次数
+    /// 从 2N 降到 1，避免 commit 风暴放大的文件锁竞争。
+    pub fn replace_documents_batch(
+        &self,
+        items: &[(String, Vec<DocumentChunk>)],
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
         }
-
-        // 防御性重注册：确保 commit 时 tantivy writer 能获取到 jieba_chinese 分词器
-        Self::register_tokenizers(&index);
-
-        writer
-            .commit()
-            .map_err(|e| format!("BM25 提交失败: {}", e))?;
-
-        self.invalidate_reader();
-        Ok(())
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fields = Fields::from_schema(&Self::schema());
+        let terms: Vec<Term> = items
+            .iter()
+            .map(|(doc_name, _)| Term::from_field_text(fields.doc_name, doc_name))
+            .collect();
+        self.write_with_retry("批量替换提交", move |writer| {
+            for term in &terms {
+                writer.delete_term(term.clone());
+            }
+            for (_, chunks) in items {
+                for chunk in chunks {
+                    Self::add_chunk(writer, &fields, chunk)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// 关键词检索（BM25 分数，**minimum_should_match 严格语义**，供混合检索管线使用）。
@@ -607,7 +825,7 @@ impl Bm25Index {
         top_k: u32,
         msm_ratio: f32,
     ) -> Result<Vec<SearchHit>, String> {
-        let index = self.open_index()?;
+        let index = self.index();
         let reader = self.get_reader()?;
         let searcher = reader.searcher();
 
@@ -829,95 +1047,64 @@ impl Bm25Index {
     /// 返回实际删除的文档（chunk）数，调用方可据此判断是否真的删除了数据，
     /// 避免对从未索引的文档误更新元数据。
     pub fn delete_document(&self, doc_name: &str) -> Result<usize, String> {
-        // 与 add_documents 相同：串行化写入 + 先释放 reader 句柄，commit 失败按退避重试
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.invalidate_reader();
-        let mut last_err = String::new();
-        for attempt in 0..COMMIT_MAX_ATTEMPTS {
-            match self.try_delete_document(doc_name) {
-                Ok(n) => return Ok(n),
-                Err(e) => {
-                    last_err = e;
-                    if attempt + 1 >= COMMIT_MAX_ATTEMPTS {
-                        break;
-                    }
-                    log::warn!(
-                        "[bm25] 删除提交失败（第 {} 次），释放句柄后重试: {}",
-                        attempt + 1,
-                        last_err
-                    );
-                    self.invalidate_reader();
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        COMMIT_RETRY_BACKOFF_MS * (1 << attempt),
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "BM25 提交删除失败(重试 {} 次后仍失败): {}",
-            COMMIT_MAX_ATTEMPTS, last_err
-        ))
-    }
-
-    /// 单次删除+提交（失败由 delete_document 决定是否重试）
-    fn try_delete_document(&self, doc_name: &str) -> Result<usize, String> {
-        let index = self.open_index()?;
-        let schema = Self::schema();
-        let doc_name_field = schema.get_field("doc_name").unwrap();
-        let term = tantivy::Term::from_field_text(doc_name_field, doc_name);
-
-        // 先统计匹配文档数——`writer.delete_term()` 返回的是 **Opstamp（操作戳）**
-        // 而非删除文档数（tantivy 语义）。原实现误把操作戳当「删除条数」返回，
-        // 调用方（remove_file）据此把 chunk_delta 扣成整个索引的操作戳数量，
-        // 导致「删除一个文件 → chunk_count/vector_count 元数据被清零、整个知识库
-        // 显示被清空」。用 Count collector 在删除前统计 doc_name 精确匹配的真实数量。
-        let term_query = TermQuery::new(term.clone(), IndexRecordOption::Basic);
-        let reader = index
-            .reader_builder()
-            .reload_policy(ReloadPolicy::Manual)
-            .try_into()
-            .map_err(|e| format!("打开 BM25 读取器失败: {}", e))?;
-        let searcher = reader.searcher();
-        let matched = searcher
-            .search(&term_query, &Count)
-            .map_err(|e| format!("统计 BM25 待删除文档数失败: {}", e))?;
-
-        let mut writer: tantivy::IndexWriter<TantivyDocument> = index
-            .writer(50_000_000)
-            .map_err(|e| format!("创建 BM25 writer 失败: {}", e))?;
-
-        // Tantivy 使用 term 删除（doc_name 精确匹配，仅删除该文档的 chunk）
-        writer.delete_term(term);
-        writer
-            .commit()
-            .map_err(|e| format!("BM25 提交删除失败: {}", e))?;
-
-        self.invalidate_reader();
+        // 先统计真实匹配数（`writer.delete_term()` 返回的是 Opstamp，不是删除条数）
+        let matched = self.count_documents(doc_name)?;
+        let fields = Fields::from_schema(&Self::schema());
+        let term = Term::from_field_text(fields.doc_name, doc_name);
+        self.write_with_retry("删除提交", move |writer| {
+            writer.delete_term(term.clone());
+            Ok(())
+        })?;
         if matched > 0 {
             log::info!("[bm25] 删除文档 '{}': 删除了 {} 条", doc_name, matched);
         }
         Ok(matched)
     }
 
+    /// 统计某个 doc_name 下的 chunk 数（只读，用缓存 reader，调用后即释放）。
+    fn count_documents(&self, doc_name: &str) -> Result<usize, String> {
+        let schema = Self::schema();
+        let field = schema.get_field("doc_name").expect("BM25 schema 字段缺失");
+        let query = TermQuery::new(
+            Term::from_field_text(field, doc_name),
+            IndexRecordOption::Basic,
+        );
+        let reader = self.get_reader()?;
+        // searcher 只在本函数内使用，返回前随 reader clone 一并释放，
+        // 避免把 mmap 句柄带进随后的写入/merge。
+        let searcher = reader.searcher();
+        searcher
+            .search(&query, &Count)
+            .map_err(|e| format!("统计 BM25 待删除文档数失败: {}", e))
+    }
+
     /// 清空索引
     ///
     /// 直接删除整个目录再重建，比逐文件删除快得多。
+    ///
+    /// 失败必须向上传播（调用方据此中止全量重建）：旧实现调用方 `let _ = clear()`
+    /// 吞掉错误，残留的旧索引会被后续 add 叠加，导致同一文件重复入库。
     pub fn clear(&self) -> Result<(), String> {
         // 串行化写入：防止与 add_documents / delete_document 并发操作同一索引目录
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // 先释放 reader 的 mmap 句柄，避免 Windows 下 remove_dir_all 删除被占用文件
+        // 1) 先丢弃 writer 并等后台 merge 收敛：否则它持有目录句柄、
+        //    且可能在删除后继续写 `.managed.json`
         self.invalidate_reader();
+        self.reset_writer();
+        // 2) 删除目录（带重试：Windows 上刚关闭的 mmap 文件会短暂不可删）
         let path = Path::new(&self.index_path);
         if path.exists() {
-            fs::remove_dir_all(path).map_err(|e| format!("删除 BM25 目录失败: {}", e))?;
+            remove_dir_all_with_retry(path)
+                .map_err(|e| format!("删除 BM25 目录失败: {}", e))?;
         }
         fs::create_dir_all(path).map_err(|e| format!("重建 BM25 目录失败: {}", e))?;
-        let schema = Self::schema();
-        Index::create_in_dir(&self.index_path, schema)
+        // 3) 重建 Index 并原子写版本标记，最后替换长驻句柄
+        let index = Index::create_in_dir(&self.index_path, Self::schema())
             .map_err(|e| format!("重建 BM25 索引失败: {}", e))?;
-        // 重建后写回 schema 版本标记（与 create 保持一致）
-        fs::write(path.join(SCHEMA_MARKER), SCHEMA_VERSION)
-            .map_err(|e| format!("写入 BM25 schema 版本标记失败: {}", e))?;
+        Self::register_tokenizers(&index);
+        write_schema_marker(path)?;
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = index;
         self.invalidate_reader();
         Ok(())
     }
@@ -1070,6 +1257,136 @@ mod tests {
             !hits.iter().any(|h| h.doc_name == "drop.txt"),
             "drop.txt 的 chunk 必须已被删除"
         );
+    }
+
+    // ─── 阶段 A/B 回归：整篇替换 / 批量替换 / 长驻 writer / 路径锁 ───
+
+    /// `replace_documents` 必须「先删后加」一次完成：重复调用不产生重复 chunk。
+    /// （旧实现 delete+add 两次提交，重试/失败窗口里会出现重复或缺失）
+    #[test]
+    fn replace_documents_is_idempotent() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建 BM25 索引失败");
+
+        let v1 = vec![chunk("a1", "a.txt", 0, "第一版 苹果 香蕉")];
+        idx.replace_documents("a.txt", &v1).expect("首次替换失败");
+        assert_eq!(idx.count_documents("a.txt").unwrap(), 1);
+
+        // 重放同一批（模拟 commit 失败后的重试）：不能变成 2 条
+        idx.replace_documents("a.txt", &v1).expect("重放替换失败");
+        assert_eq!(idx.count_documents("a.txt").unwrap(), 1, "重放后不应重复入库");
+
+        // 换成 3 条：旧内容必须消失，只剩新内容
+        let v2 = vec![
+            chunk("a2", "a.txt", 0, "第二版 苹果"),
+            chunk("a3", "a.txt", 1, "第二版 香蕉"),
+            chunk("a4", "a.txt", 2, "第二版 樱桃"),
+        ];
+        idx.replace_documents("a.txt", &v2).expect("替换失败");
+        assert_eq!(idx.count_documents("a.txt").unwrap(), 3);
+    }
+
+    /// 批量替换：多个文档一次 commit，互不串数据。
+    #[test]
+    fn replace_documents_batch_replaces_each_doc() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建 BM25 索引失败");
+
+        idx.add_documents(&[
+            chunk("a1", "a.txt", 0, "旧内容 A"),
+            chunk("b1", "b.txt", 0, "旧内容 B"),
+            chunk("c1", "c.txt", 0, "不该被动的 C"),
+        ])
+        .expect("写入失败");
+
+        let items = vec![
+            ("a.txt".to_string(), vec![chunk("a2", "a.txt", 0, "新内容 A")]),
+            (
+                "b.txt".to_string(),
+                vec![chunk("b2", "b.txt", 0, "新内容 B1"), chunk("b3", "b.txt", 1, "新内容 B2")],
+            ),
+        ];
+        idx.replace_documents_batch(&items).expect("批量替换失败");
+
+        assert_eq!(idx.count_documents("a.txt").unwrap(), 1);
+        assert_eq!(idx.count_documents("b.txt").unwrap(), 2);
+        assert_eq!(idx.count_documents("c.txt").unwrap(), 1, "未参与替换的文档不能被删除");
+
+        let hits = idx.search_with_plan("新内容", 10, 0.6).expect("检索失败");
+        assert!(hits.iter().any(|h| h.doc_name == "a.txt"));
+        assert!(hits.iter().any(|h| h.doc_name == "b.txt"));
+    }
+
+    /// 关闭后重新打开必须能看到已提交数据（`.managed.json` 持久化正确）。
+    /// 这直接覆盖「commit 后 writer 被丢弃、merge 未收敛」的历史问题。
+    #[test]
+    fn reopen_sees_committed_documents() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().to_string_lossy().to_string();
+        {
+            let idx = Bm25Index::create(&path).expect("创建失败");
+            idx.replace_documents("doc.txt", &[chunk("d1", "doc.txt", 0, "持久化验证关键词")])
+                .expect("写入失败");
+        } // drop：等待 merge 收敛
+        let idx = Bm25Index::open(&path).expect("重新打开失败");
+        assert_eq!(idx.count_documents("doc.txt").unwrap(), 1, "重新打开后数据应仍在");
+        let hits = idx.search_with_plan("持久化验证关键词", 5, 0.6).expect("检索失败");
+        assert!(hits.iter().any(|h| h.doc_name == "doc.txt"));
+    }
+
+    /// clear 后再写入必须可用（目录被重建、长驻 Index 被替换）。
+    #[test]
+    fn clear_then_write_works() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk("x1", "x.txt", 0, "清理前内容")]).expect("写入失败");
+        idx.clear().expect("清空失败");
+        assert_eq!(idx.count_documents("x.txt").unwrap(), 0, "清空后不应有数据");
+
+        idx.replace_documents("y.txt", &[chunk("y1", "y.txt", 0, "清空后新内容")])
+            .expect("清空后写入失败");
+        assert_eq!(idx.count_documents("y.txt").unwrap(), 1);
+    }
+
+    /// 同一实例被多线程并发写入时，write_lock 必须串行化（不丢 data、不重复）。
+    #[test]
+    fn concurrent_writes_on_same_instance_are_serialized() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Arc::new(Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败"));
+
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let idx = Arc::clone(&idx);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..5 {
+                    let doc = format!("doc-{}.txt", tid);
+                    let chunks = vec![
+                        chunk(&format!("{}-{}-0", doc, round), &doc, 0, "并发写入内容"),
+                        chunk(&format!("{}-{}-1", doc, round), &doc, 1, "并发写入内容二"),
+                    ];
+                    idx.replace_documents(&doc, &chunks).expect("并发替换失败");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("线程 panic");
+        }
+        // 每个 doc 无论写了几轮，最终都只保留最后一轮的 2 条
+        for tid in 0..4 {
+            let doc = format!("doc-{}.txt", tid);
+            assert_eq!(idx.count_documents(&doc).unwrap(), 2, "{} 的 chunk 数异常", doc);
+        }
+    }
+
+    /// 路径写锁必须按目录共享（大小写/尾斜杠不同也命中同一把锁）。
+    #[test]
+    fn path_write_lock_is_shared_per_directory() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let p1 = dir.path().to_string_lossy().to_string();
+        let p2 = format!("{}{}", p1, std::path::MAIN_SEPARATOR);
+        let a = path_write_lock(&p1);
+        let b = path_write_lock(&p2);
+        assert!(Arc::ptr_eq(&a, &b), "同一目录必须共享写锁");
     }
 }
 

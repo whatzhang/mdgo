@@ -959,8 +959,7 @@ pub async fn agent_query(
 
     // 从中央化内存配置读取 LLM 配置
     let llm_cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
-
-    // v3：Anthropic 经 LlmAdapter seam 统一支持（OpenAI/Anthropic 双协议；rig 路径已移除）
+    log_active_llm_cfg("agent_query", &request_id, &llm_cfg);
 
     // 构建 LLM 客户端（失败转为错误事件，避免 panic 与注册表泄漏）
     let llm = match get_or_create_llm_client(
@@ -1978,6 +1977,31 @@ pub async fn agent_query(
 }
 
 
+/// 日志脱敏：只保留 API Key 尾 4 位，避免密钥进日志。
+fn mask_key_for_log(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    if chars.is_empty() {
+        return "<empty>".to_string();
+    }
+    if chars.len() <= 4 {
+        return "****".to_string();
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("****{} (len={})", tail, chars.len())
+}
+
+/// 请求前记录**后端实际生效**的 LLM 配置（脱敏）。
+///
+/// 排查"设置里测通了、对话却 401"时，这条日志能直接在第一时间区分：
+/// ① 端点/模型/协议是否与界面一致；② key 是否为空或与界面不同（比对尾 4 位）。
+fn log_active_llm_cfg(tag: &str, request_id: &str, cfg: &crate::LlmConfig) {
+    log::info!(
+        "[{}] LLM 配置 request_id={} endpoint={} model={} protocol={} key={} max_tokens={:?} ctx={}",
+        tag, request_id, cfg.endpoint, cfg.model, cfg.protocol,
+        mask_key_for_log(&cfg.api_key), cfg.max_tokens, cfg.context_length
+    );
+}
+
 /// 按协议选择 LlmAdapter（统一入口，实现在 core/agent/loop_tools；命令层薄转发）。
 fn build_adapter(llm_cfg: &crate::LlmConfig) -> Arc<dyn LoopLlmAdapter> {
     crate::core::agent::loop_tools::build_loop_adapter(llm_cfg)
@@ -2003,6 +2027,7 @@ pub async fn kb_llm_query(
 
     // 从中央化内存配置读取 LLM 配置
     let llm_cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    log_active_llm_cfg("kb_llm_query", &request_id, &llm_cfg);
 
     // 自我调节（chat 模式）：注入上一请求的 one-shot 过程摘要到 system 消息
     // （取走即清除，仅紧邻下一轮生效；OpenAI/Anthropic 两路共用）

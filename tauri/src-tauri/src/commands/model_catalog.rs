@@ -26,7 +26,9 @@ use crate::services::model_catalog::{
 };
 
 /// API Key 状态描述（排障需要知道"有没有带 key"，但不能泄露明文）。
-fn describe_api_key(key: Option<&str>) -> String {
+///
+/// `pub(crate)`：`commands::llm_chat` 复用同一套脱敏口径（单一实现源）。
+pub(crate) fn describe_api_key(key: Option<&str>) -> String {
     match key.map(str::trim) {
         Some(k) if !k.is_empty() => {
             let tail: String = k

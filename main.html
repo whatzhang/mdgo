@@ -180,7 +180,7 @@
                 </div>
                 <div id="sidebar-search-header">
                     <div id="file-tree-search-box">
-                        <input type="text" id="file-search" placeholder="🔍按下回车搜索文件..."
+                        <input type="text" id="file-search" placeholder="🔍按下回车搜索文件..." autocomplete="off"
                             onkeydown="handleSearchKeydown(event)">
                         <button id="clear-search" onclick="clearSearch()" style="display: none;">✕</button>
                         <select id="level-select" onchange="handleLevelChange(this.value)" title="层级选择">
@@ -1859,6 +1859,14 @@
                         </div>
                     </div>
                     <div class="todo-header-right">
+                        <label class="todo-gantt-switch" title="开启：甘特图视图；关闭：日历视图">
+                            <span class="todo-gantt-switch-text">切换甘特图</span>
+                            <button class="todo-gantt-switch-track" id="todo-ganttBtn" type="button"
+                                role="switch" aria-checked="false" aria-label="甘特图视图开关"
+                                onclick="todoToggleGantt()">
+                                <span class="todo-gantt-switch-thumb"></span>
+                            </button>
+                        </label>
                         <div class="todo-view-switcher">
                             <div class="todo-date-nav">
                                 <button class="todo-btn-icon todo-btn-today" onclick="todoGoToToday()">今天</button>
@@ -1890,10 +1898,12 @@
                                 </button>
                                 </button>
                             </div>
-                            <button class="todo-view-btn todo-active"
+                            <button class="todo-view-btn todo-active" data-view="month"
                                 onclick="todoSwitchView('month', event)">月</button>
-                            <button class="todo-view-btn" onclick="todoSwitchView('week', event)">周</button>
-                            <button class="todo-view-btn" onclick="todoSwitchView('day', event)">日</button>
+                            <button class="todo-view-btn" data-view="week"
+                                onclick="todoSwitchView('week', event)">周</button>
+                            <button class="todo-view-btn" data-view="day"
+                                onclick="todoSwitchView('day', event)">日</button>
                         </div>
                         <button class="btn btn-sm btn-primary" onclick="todoOpenModal()">
                             <span>新建日程</span>
@@ -1905,7 +1915,7 @@
                 </header>
                 <!-- 主体 -->
                 <div class="todo-main-container">
-                    <aside class="todo-sidebar">
+                    <aside class="todo-sidebar" id="todo-sidebar">
                         <div class="todo-mini-calendar">
                             <div class="todo-mini-calendar-header">
                                 <span id="todo-miniCalendarMonth">2026年6月</span>
@@ -2003,6 +2013,8 @@
                             </div>
                         </div>
                     </main>
+                    <!-- 甘特图视图（与日历视图互斥，整页替换日历主区域 + 左侧栏） -->
+                    <main class="todo-gantt-main" id="todo-ganttMain" style="display: none;"></main>
                 </div>
                 <!-- 新建/编辑日程弹窗 -->
                 <div class="todo-modal-overlay" id="todo-modal">
@@ -2623,6 +2635,12 @@
                                 <input type="checkbox" id="kb-watcher-checkbox" onchange="toggleWatcher(this.checked)">
                                 <span class="slider"></span>
                             </label>
+                            <span class="kb-toolbar-label" title="开启后代码文件参与索引与入库；关闭时只索引文档类文件">代码文件索引</span>
+                            <label class="ai-result-sw-lark" title="开启后代码文件参与索引与入库；关闭时只索引文档类文件">
+                                <input type="checkbox" id="kb-code-index-checkbox"
+                                    onchange="toggleCodeIndexing(this.checked)">
+                                <span class="slider"></span>
+                            </label>
                             <select class="btn btn-warning btn-sm" id="kb-index-select"
                                 onchange="onIndexSelectChange(this)">
                                 <option value="">索引选项</option>
@@ -2635,7 +2653,7 @@
                     </div>
 
                     <div id="kb-progress-wrap"
-                        style="display:none; padding: 0.5rem;margin: 0.5rem 0;background-color:transparent;">
+                        style="display:none; padding-top: 0.5rem;background-color:transparent;">
                         <div class="kb-progress">
                             <div class="kb-progress-bar" id="kb-progress-bar" style="width:0%"></div>
                         </div>
@@ -3132,7 +3150,7 @@
         let HOLIDAY_API = 'https://timor.tech/api/holiday/year/'; // 节假日接口，拼接年份使用
         // ====== 本地 LLM 配置 ======
         let LOCAL_LLM_ENDPOINT = 'http://192.168.31.152:12345/v1/chat/completions';
-        let LOCAL_LLM_TOKEN = 'c17f18e31adb10978d3a9cd0d6743d30a067af602a8789e7';
+        let LOCAL_LLM_TOKEN = 'token';
         let LOCAL_LLM_MODEL = 'gemma-4-e4b-it';
         // 协议：'openai' = OpenAI 兼容 Chat Completions；'anthropic' = Anthropic Messages API
         const LLM_VENDOR_PRESETS = [
@@ -4320,7 +4338,21 @@
         document.addEventListener('DOMContentLoaded', async () => {
             initDiffModel();
             compileAllRules();
+            // 接入层（模型配置）必须**无条件**初始化：这些值存在 localStorage，
+            // 不能依赖 initFromStorage 里 loadSetting() 的条件分支（该分支可能被跳过，
+            // 导致 MODEL_PROFILES / LOCAL_LLM_* 为空，随后把空或旧默认值推给后端）。
+            initModelProfiles();
             await initAll();
+            // 启动后再校准一次后端配置（后端已从磁盘恢复；这里用接入层当前值覆盖，
+            // 兜住"上次保存后又在别的会话改过接入层"的情况）。
+            await syncLlmConfigToBackend();
+            // 启动自检：把后端**实际生效**的 LLM 配置打到控制台（key 只显示尾 4 位）。
+            // 排查"设置里测通了、对话却 401"时，这一行能直接对比 端点/模型/协议/key 尾号。
+            if (window.__TAURI__ && window.__TAURI__.core) {
+                window.__TAURI__.core.invoke('kb_get_llm_config')
+                    .then((cfg) => console.info('[llm] 后端生效配置', cfg))
+                    .catch((e) => console.warn('[llm] 读取后端配置失败:', e));
+            }
             await updateTimeAll();
             await updateTimeHeader();
         });
@@ -5818,6 +5850,7 @@
                 Promise.resolve(destroyContentEdit()),
                 Promise.resolve(disposeAllCharts()),
                 Promise.resolve(cleanupImageDragEvents()),
+                Promise.resolve(destroyPlantUmlZoom()),
                 Promise.resolve(hideMarkdownSelectionToolbar()),
                 Promise.resolve(destroyExcalidraw()),
                 Promise.resolve(destroyJsMind()),
@@ -8733,7 +8766,7 @@
                 }
                 ta.remove();
                 this.editingNodeId = null;
-                // ESC 且内容为空 + 是本次会话新建的节点 → 撤销创建
+                // ESC + 本次会话新建的节点 → 撤销创建
                 if (cancel && this._editingNewNodeId === nodeId) {
                     this._editingNewNodeId = null;
                     const newNode = this.jm.get_node(nodeId);
@@ -8746,6 +8779,18 @@
                     return;
                 }
                 this._editingNewNodeId = null;
+                // 内容被清空后回车 → 直接删除该节点（根节点不可删除，恢复原文）
+                if (!cancel && newTopic === '' && nodeId) {
+                    const emptyNode = this.jm.get_node(nodeId);
+                    if (emptyNode && !emptyNode.isroot) {
+                        const parentNode = emptyNode.parent ? this.jm.get_node(emptyNode.parent) : null;
+                        this.jm.remove_node(emptyNode);
+                        const nextSelect = parentNode || this.jm.get_root();
+                        if (nextSelect) this.jm.select_node(nextSelect);
+                        return;
+                    }
+                    if (emptyNode && emptyNode.isroot) return;
+                }
                 if (!cancel && nodeId && newTopic !== null) {
                     const node = this.jm.get_node(nodeId);
                     if (node && node.topic !== newTopic) {
@@ -8781,6 +8826,22 @@
                         if (!!extraData) {
                             node.data = extraData
                             changed = 2;
+                        }
+
+                        // jsMind 的 view.update_node 只在 topic 非空时才重绘节点，
+                        // 清空文字后会残留旧内容；这里对空 topic 强制重绘一次。
+                        if (!node.topic) {
+                            const viewData = node._data && node._data.view;
+                            const el = viewData && viewData.element;
+                            if (el && typeof _jm.view.render_node === 'function') {
+                                _jm.view.render_node(el, node);
+                                // 节点无图片/备注时，custom_node_render 会提前返回不复位样式类，
+                                // 需清掉 markdown/卡片类，避免残留样式
+                                const nd = node.data || {};
+                                if (!nd.local_images && !nd.images && !nd.note) {
+                                    el.classList.remove('jm-node-markdown', 'jm-node-img', 'jm-node-with-note', 'jm-node-custom');
+                                }
+                            }
                         }
 
                         if (changed === 1) {
@@ -9672,7 +9733,7 @@
                 const headRow = this._container?.querySelector(`.mindmap-node[data-node-id="${nodeId}"] .mindmap-head-row`);
                 // 清空 headRow 彻底移除 textarea 和所有旧内容，避免残留
                 if (headRow) headRow.innerHTML = '';
-                // ESC 且内容为空 + 是本次会话新建的节点 → 撤销创建
+                // ESC + 本次会话新建的节点 → 撤销创建
                 if (cancel && this._editingNewNodeId === nodeId) {
                     this._editingNewNodeId = null;
                     const newNode = this._findNode(nodeId);
@@ -9682,6 +9743,18 @@
                     return;
                 }
                 this._editingNewNodeId = null;
+                // 内容被清空后回车 → 直接删除该节点（根节点不可删除，恢复原文）
+                if (!cancel && newHead === '' && nodeId) {
+                    const emptyNode = this._findNode(nodeId);
+                    if (emptyNode && emptyNode._parent) {
+                        this._deleteNode(nodeId);
+                        return;
+                    }
+                    if (emptyNode && !emptyNode._parent) {
+                        if (headRow && originalHtml) headRow.innerHTML = originalHtml;
+                        return;
+                    }
+                }
                 if (cancel) {
                     // Escape 取消：恢复原始节点内容
                     if (headRow && originalHtml) headRow.innerHTML = originalHtml;
@@ -11057,6 +11130,149 @@
 
         let cachedPlantUMLSource = '';   // 已缓存的源码内容
         let cachedPlantUMLSVG = '';      // 缓存的渲染结果SVG
+        let plantUmlZoomCtl = null;      // 复用的「拖拽缩放」控制器（createPanZoomController）
+        let plantUmlResizeHandler = null; // 窗口 resize 自适应监听
+
+        /** 销毁 PlantUML 缩放控制器（视图切换 / 重新渲染前调用，避免 document 级监听泄漏）。 */
+        function destroyPlantUmlZoom() {
+            if (plantUmlResizeHandler) {
+                window.removeEventListener('resize', plantUmlResizeHandler);
+                plantUmlResizeHandler = null;
+            }
+            if (plantUmlZoomCtl) {
+                try { plantUmlZoomCtl.destroy(); } catch (e) { /* 忽略 */ }
+                plantUmlZoomCtl = null;
+            }
+        }
+
+        /**
+         * 清洗 SVG：移除 `<script>` 与所有 `on*` 事件属性。
+         * 说明：旧实现用 sandbox iframe 防脚本执行；改为内联渲染后（为了缩放/拖拽交互），
+         * 必须先裁掉可执行内容——经 innerHTML 插入的 SVG 事件属性会真的执行。
+         * 只删可执行属性，不动结构与样式，PlantUML 的排版/字体保持不变。
+         */
+        function sanitizePlantUmlSvg(raw) {
+            try {
+                const doc = new DOMParser().parseFromString(raw, 'image/svg+xml');
+                if (!doc || !doc.documentElement || doc.getElementsByTagName('parsererror').length) return '';
+                doc.querySelectorAll('script').forEach(el => el.remove());
+                doc.querySelectorAll('*').forEach(el => {
+                    Array.from(el.attributes).forEach(attr => {
+                        const name = attr.name.toLowerCase();
+                        if (name.startsWith('on')) {
+                            el.removeAttribute(attr.name);
+                        } else if ((name === 'href' || name === 'xlink:href') && /^\s*(javascript|data):/i.test(attr.value)) {
+                            el.removeAttribute(attr.name);
+                        }
+                    });
+                });
+                return new XMLSerializer().serializeToString(doc.documentElement);
+            } catch (e) {
+                console.warn('PlantUML SVG 清洗失败，按原样渲染:', e);
+                return raw;
+            }
+        }
+
+        /** SVG 固有尺寸（优先 width/height 属性，其次 viewBox）：用于计算自适应比例。 */
+        function plantUmlIntrinsicSize(svgEl) {
+            const vb = svgEl.viewBox && svgEl.viewBox.baseVal;
+            const w = parseFloat(svgEl.getAttribute('width'));
+            const h = parseFloat(svgEl.getAttribute('height'));
+            return {
+                w: (w > 0 ? w : (vb && vb.width) || 0),
+                h: (h > 0 ? h : (vb && vb.height) || 0),
+            };
+        }
+
+        /** 自适应：等比缩放到容器内并居中（全部内容可见；小图不放大超过 100%）。 */
+        function fitPlantUmlToScreen() {
+            const ctl = plantUmlZoomCtl;
+            const container = document.getElementById('image-viewer-container');
+            const svgEl = document.querySelector('#puml-svg-stage svg');
+            if (!ctl || !container || !svgEl) return;
+            const cw = container.clientWidth;
+            const ch = container.clientHeight;
+            if (cw <= 0 || ch <= 0) return;
+            const size = plantUmlIntrinsicSize(svgEl);
+            if (!size.w || !size.h) return;
+            const padding = 24; // 四周留白，避免贴边
+            const scale = Math.min((cw - padding) / size.w, (ch - padding) / size.h, 1);
+            const pct = Math.max(1, scale * 100); // 超大图允许缩到 1%（否则会被 minZoom 截断而看不全）
+            ctl.setZoom(pct);
+            ctl.setPan((cw - size.w * pct / 100) / 2, (ch - size.h * pct / 100) / 2);
+        }
+
+        /**
+         * 渲染 PlantUML 结果：复用「图片查看器」的 UI 与交互：
+         * - 右下角 放大 / 缩小 / 重置 圆形按钮（`.image-controls` / `.image-btn` 现成样式）；
+         * - 鼠标滚轮缩放（以光标为中心）、按住拖拽平移；
+         * - 打开即自适应屏幕（fitPlantUmlToScreen 等比缩放居中，全部内容可见）；
+         * - 窗口 resize 自动重新适配。
+         * 缩放/平移逻辑复用现成的 `createPanZoomController`（Mermaid 预览同一套）。
+         *
+         * 非 SVG 结果（PlantUML 语法错误/空响应）仍按原逻辑显示错误框。
+         */
+        async function renderPlantUMLSvgResult(svgText) {
+            destroyPlantUmlZoom();
+            // 用 DOMParser 归一化（容忍前置空白/XML 声明；顺带剔除可执行内容）
+            const svgBody = sanitizePlantUmlSvg(String(svgText || ''));
+            if (!svgBody || !svgBody.startsWith('<svg')) {
+                const errMsg = svgText || '渲染返回为空';
+                contentMain.innerHTML = `<div style="color: #cf222e;background: #ffebe9;padding: 20px; border-radius: 8px; margin: 20px;white-space: pre-wrap;"><strong>❌ 渲染失败</strong>${escapeHtml(errMsg)}</div>`;
+                return false;
+            }
+            contentMain.innerHTML = `
+                <div id="image-viewer-container" class="image-viewer-container" style="padding: 0; overflow: hidden;">
+                    <div id="puml-svg-stage" style="position: absolute; left: 0; top: 0; transform-origin: 0 0;">${svgBody}</div>
+                    <div class="image-controls">
+                        <button class="image-btn" data-puml-zoom="in" title="放大">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+                        </button>
+                        <button class="image-btn" data-puml-zoom="out" title="缩小">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M19 13H5v-2h14v2z"/></svg>
+                        </button>
+                        <button class="image-btn reset" data-puml-zoom="reset" title="重置（自适应屏幕）">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/></svg>
+                        </button>
+                    </div>
+                </div>`;
+
+            const container = document.getElementById('image-viewer-container');
+            const stage = document.getElementById('puml-svg-stage');
+            plantUmlZoomCtl = createPanZoomController({
+                target: stage,
+                container: container,
+                initialZoom: 100,
+                minZoom: 1,
+                maxZoom: 500,
+                zoomStep: 10,
+                wheelStep: 5,
+                panOnlyZoomed: false, // 与图片查看器一致：任意比例都可拖拽
+            });
+            container.querySelectorAll('[data-puml-zoom]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    if (!plantUmlZoomCtl) return;
+                    const kind = btn.dataset.pumlZoom;
+                    if (kind === 'in') plantUmlZoomCtl.zoomIn();
+                    else if (kind === 'out') plantUmlZoomCtl.zoomOut();
+                    else fitPlantUmlToScreen();
+                });
+            });
+            // 首帧后再适配：同时排 rAF 与定时器——rAF 可能在页面不可见/后台时被推迟，
+            // 定时器兜底，保证进入视图后一定完成一次「自适应屏幕」。
+            requestAnimationFrame(() => fitPlantUmlToScreen());
+            setTimeout(() => {
+                if (document.getElementById('puml-svg-stage')) fitPlantUmlToScreen();
+            }, 50);
+            if (!plantUmlResizeHandler) {
+                plantUmlResizeHandler = function () {
+                    if (document.getElementById('puml-svg-stage')) fitPlantUmlToScreen();
+                };
+                window.addEventListener('resize', plantUmlResizeHandler);
+            }
+            return true;
+        }
+
         async function enterPlantUMLSvg() {
             const fileHandle = currentFileHandle;
             const text = currentEditor.getValue();
@@ -11074,13 +11290,9 @@
                 copyBtn: true,
                 formatBtn: false
             });
-            // 更新原始内容
+            // 命中缓存：同样交给查看器渲染（保留缩放/拖拽交互）
             if (text === cachedPlantUMLSource && cachedPlantUMLSVG) {
-                if (cachedPlantUMLSVG.startsWith('<svg')) {
-                    contentMain.innerHTML = `<div style=" display: flex;justify-content: center;padding: 20px;background: transparent;min-height: 100%;">${cachedPlantUMLSVG}</div>`;
-                } else {
-                    contentMain.innerHTML = `<div style="color: #cf222e;background: #ffebe9;padding: 20px; border-radius: 8px; margin: 20px;white-space: pre-wrap;"><strong>❌ 渲染失败</strong>${cachedPlantUMLSVG}</div>`;
-                }
+                await renderPlantUMLSvgResult(cachedPlantUMLSVG);
                 return;
             }
             contentMain.innerHTML = `<div style=" display: flex; align-items: center;justify-content: center;width: 100%; height: 200px;color: var(--t1); font-style: italic;font-size: 16px;background: #fafafa;border-radius: 8px;">⌛ 渲染中...</div>`;
@@ -11088,37 +11300,35 @@
             let response;
             try {
                 const encoded = plantumlEncoder.encode(text);
-                const url = 'https://www.plantuml.com/plantuml/svg/' + encoded;
-                response = await fetch(url);
-                if (!response.ok) {
-                    const respText = await response.text();
-                    console.error(`HTTP ${response.status}: ${respText}`);
-                    throw new Error(`HTTP ${response.status}: ${respText}`);
+                // 主路径：经 Rust 后端请求（plantuml.com 未对 WebView 源开放 CORS，直连会被拦）
+                if (llmProbeBackendAvailable()) {
+                    svgText = await window.__TAURI__.core.invoke('plantuml_render', { encoded });
+                } else {
+                    const url = 'https://www.plantuml.com/plantuml/svg/' + encoded;
+                    response = await fetch(url);
+                    if (!response.ok) {
+                        const respText = await response.text();
+                        console.error(`HTTP ${response.status}: ${respText}`);
+                        throw new Error(`HTTP ${response.status}: ${respText}`);
+                    }
+                    svgText = await response.text();
                 }
-                svgText = await response.text();
             } catch (e) {
                 contentMain.innerHTML = `
                     <div style="color: #cf222e; background: #ffebe9; padding: 20px; border-radius: 8px;margin: 20px;">
                         <strong>❌ 渲染失败</strong>
                         <p>无法连接到plantuml.com服务器</p>
                         <p>请检查网络连接后重试</p>
-                        <p style="font-family: var(--font-mono); margin-top: 10px;">${escapeHtml(e.message)}</p>
+                        <p style="font-family: var(--font-mono); margin-top: 10px;">${escapeHtml(llmErrorMessage(e))}</p>
                     </div>
                 `;
+                return;
             }
-            if (svgText.startsWith('<svg')) {
-                // 使用 sandbox iframe 安全渲染 SVG，防止 SVG 内嵌脚本执行
-                const svgIframe = document.createElement('iframe');
-                svgIframe.style.cssText = 'width:100%;height:100%;border:0;';
-                svgIframe.sandbox = '';
-                svgIframe.srcdoc = svgText;
-                contentMain.textContent = '';
-                contentMain.appendChild(svgIframe);
+            // 仅缓存成功渲染的 SVG，便于再次进入时免请求
+            const rendered = await renderPlantUMLSvgResult(svgText);
+            if (rendered) {
                 cachedPlantUMLSource = text;
                 cachedPlantUMLSVG = svgText;
-            } else {
-                const errMsg = svgText || '渲染返回为空';
-                contentMain.innerHTML = `<div style="color: #cf222e;background: #ffebe9;padding: 20px; border-radius: 8px; margin: 20px;white-space: pre-wrap;"><strong>❌ 渲染失败</strong>${escapeHtml(errMsg)}</div>`;
             }
         }
 
@@ -16388,6 +16598,17 @@
             if (!profile || !profile.baseURL || !entry) {
                 throw new Error('请先在设置中配置模型');
             }
+            // 主路径：经 Rust 后端转发（绕开浏览器同源策略，API Key 不进 WebView）
+            if (llmProbeBackendAvailable()) {
+                return await llmChatViaBackend({
+                    baseURL: profile.baseURL,
+                    apiKey: profile.apiKey || '',
+                    protocol: profile.protocol || 'openai',
+                    model: entry.name,
+                    maxTokens: entry.maxTokens || null,
+                }, withTimeContext(systemPrompt), promptStr);
+            }
+            // 浏览器模式兜底（无 Tauri 后端；跨域且 provider 未开放 CORS 时会失败）
             // Anthropic Messages API：独立请求路径与响应解析
             if (profile.protocol === 'anthropic') {
                 return await callAnthropicAPI(promptStr, systemPrompt, profile, entry, { signal });
@@ -16435,7 +16656,7 @@
             return '无法解析 API 响应，请检查 API 配置';
         }
         /**
-         * 调用 Anthropic Messages API（非流式，浏览器模式 AI 面板使用）。
+         * 调用 Anthropic Messages API（**仅浏览器兜底**；Tauri 下走 Rust 的 llm_chat_complete）。
          * 仅提取 text 内容块（thinking 块忽略），错误时抛出可读信息。
          */
         async function callAnthropicAPI(promptStr, systemPrompt, profile, entry, { signal } = {}) {
@@ -17651,8 +17872,10 @@
                 setTimeout(startWatcherIfNeeded, 500);
                 // 切换目录时索引开关默认关闭，需要用户手动开启
                 safeLocalStorageSet('KB_WATCHER_ENABLED', 'false');
+                safeLocalStorageSet('KB_CODE_INDEX_ENABLED', 'false');
                 setTimeout(() => {
                     window.__TAURI__.core.invoke('kb_set_indexing_enabled', { enabled: false }).catch(() => { });
+                    window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', { enabled: false, dirPath: null }).catch(() => { });
                 }, 800);
             } else {
                 openSetting(true);
@@ -24045,10 +24268,24 @@
          * 返回设置对象（无配置时返回 {}）。
          */
 
-        /** 同步 LLM 配置到后端内存（中央化配置入口，v2 增加协议） */
-        function syncLlmConfigToBackend() {
-            if (window.__TAURI__ && currentRootPath) {
-                window.__TAURI__.core.invoke('kb_update_llm_config', {
+        /** 同步 LLM 配置到后端内存（中央化配置入口，v2 增加协议）。
+         *
+         *  三条硬约束（旧实现缺失，导致"测试通、对话 401"）：
+         *  1. 端点/模型为空时**不推送**——否则会把旧默认值或空值写进后端内存，
+         *     后端随后用它发请求（Anthropic 端点 + 空 key = 401）；
+         *  2. 必须 await（保存流程要保证顺序，避免与 kb_save_setting 并发覆盖）；
+         *  3. 失败要可观测（返回 false + 控制台告警），不吞异常。
+         *
+         *  @returns {Promise<boolean>} 是否成功推送到后端
+         */
+        async function syncLlmConfigToBackend() {
+            if (!window.__TAURI__ || !currentRootPath) return false;
+            if (!LOCAL_LLM_ENDPOINT || !LOCAL_LLM_MODEL) {
+                console.warn('[llm] 跳过同步：端点/模型为空（接入层未加载或未配置）');
+                return false;
+            }
+            try {
+                await window.__TAURI__.core.invoke('kb_update_llm_config', {
                     dirPath: currentRootPath,
                     endpoint: LOCAL_LLM_ENDPOINT,
                     model: LOCAL_LLM_MODEL,
@@ -24059,8 +24296,31 @@
                     maxTokens: LOCAL_LLM_MAX_TOKENS || null,
                     // 模型上下文窗口长度（token）：后端压缩预算按 80% 计算
                     contextLength: LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength,
-                }).catch(e => console.warn('同步 LLM 配置到后端失败:', e));
+                });
+                _llmSyncedFingerprint = _llmConfigFingerprint();
+                return true;
+            } catch (e) {
+                console.warn('[llm] 同步 LLM 配置到后端失败:', e);
+                return false;
             }
+        }
+
+        /** 当前模型配置的指纹（用于判断“后端是否已是最新配置”） */
+        let _llmSyncedFingerprint = '';
+        function _llmConfigFingerprint() {
+            return [LOCAL_LLM_ENDPOINT, LOCAL_LLM_MODEL, LOCAL_LLM_TOKEN, LOCAL_LLM_PROTOCOL,
+                LOCAL_LLM_REASONING_EFFORT, LOCAL_LLM_MAX_TOKENS, LOCAL_LLM_CONTEXT_LENGTH].join('|');
+        }
+
+        /** 发送前确保后端配置与前端一致（配置变更后才真正发请求，避免每轮都写盘）。
+         *
+         *  覆盖的竞态：用户刚切换接入层/模型（或刚在设置里改完）就立刻发消息——
+         *  此时 `saveModelProfiles()` 里的同步可能尚未落定，后端仍用旧 key → 401。
+         *  @returns {Promise<boolean>} 后端是否已具备可用的最新配置
+         */
+        async function ensureLlmConfigSynced() {
+            if (_llmConfigFingerprint() === _llmSyncedFingerprint) return true;
+            return await syncLlmConfigToBackend();
         }
         function compileIgnorePatterns(patterns) {
             const rules = [];
@@ -25983,6 +26243,16 @@
                 await window.__TAURI__.core.invoke('kb_set_indexing_enabled', { enabled });
             } catch (e) {
                 console.warn('[watcher] 同步索引开关失败:', e);
+            }
+            // 代码文件索引开关（默认关）：只落配置，不做清理（清理只发生在用户手动关闭时）
+            const codeEnabled = safeLocalStorageGet('KB_CODE_INDEX_ENABLED') === 'true';
+            try {
+                await window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', {
+                    enabled: codeEnabled,
+                    dirPath: null,
+                });
+            } catch (e) {
+                console.warn('[watcher] 同步代码文件索引开关失败:', e);
             }
         }
 
@@ -27947,6 +28217,10 @@
                 if (estTokens > 0) {
                     updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
                 }
+                // 发送前确保后端 LLM 配置最新（同 agent 路径）
+                if (typeof ensureLlmConfigSynced === 'function') {
+                    await ensureLlmConfigSynced();
+                }
                 await window.__TAURI__.core.invoke('kb_llm_query', {
                     messages,
                     requestId,
@@ -28541,6 +28815,59 @@
                 await window.__TAURI__.core.invoke('kb_set_indexing_enabled', { enabled });
             } catch (e) {
                 console.warn('[watcher] 设置索引开关失败:', e);
+            }
+        }
+
+        /** 代码文件索引开关（默认关）：开启后代码文件参与索引入库；关闭时只索引文档类文件 */
+        async function toggleCodeIndexing(enabled) {
+            const cb = document.getElementById('kb-code-index-checkbox');
+            const label = cb ? cb.closest('.ai-result-sw-lark') : null;
+            // 后台处理期间置灰并屏蔽点击：关闭时要清理库内代码文档，可能耗时，
+            // 避免用户连续点击导致多次并发清理
+            if (cb) cb.disabled = true;
+            if (label) {
+                label.style.pointerEvents = 'none';
+                label.setAttribute('aria-busy', 'true');
+            }
+            const restore = () => {
+                if (cb) cb.disabled = false;
+                if (label) {
+                    label.style.pointerEvents = '';
+                    label.removeAttribute('aria-busy');
+                }
+            };
+            if (!isTauriVisit()) {
+                safeLocalStorageSet('KB_CODE_INDEX_ENABLED', enabled ? 'true' : 'false');
+                restore();
+                return;
+            }
+            const handle = getRootHandle();
+            const path = handle ? getDirPath(handle) : null;
+            try {
+                const removed = await window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', {
+                    enabled,
+                    dirPath: path || null,
+                });
+                safeLocalStorageSet('KB_CODE_INDEX_ENABLED', enabled ? 'true' : 'false');
+                if (enabled) {
+                    showNotification('✓ 已开启代码文件索引，请手动执行「增量索引」后代码文件入库', 'success');
+                } else {
+                    showNotification(
+                        Number(removed) > 0
+                            ? `✓ 已关闭代码文件索引，移除 ${removed} 个代码文档`
+                            : '✓ 已关闭代码文件索引，仅索引文档类文件',
+                        'success'
+                    );
+                    if (typeof refreshKnowledgeStatus === 'function') refreshKnowledgeStatus();
+                }
+            } catch (e) {
+                console.warn('[kb] 设置代码文件索引开关失败:', e);
+                showNotification('✗ 设置代码文件索引失败：' + (e?.message || e), 'error');
+                // 后端未生效 → 回滚 UI 与持久化状态，避免前后端口径不一致
+                safeLocalStorageSet('KB_CODE_INDEX_ENABLED', enabled ? 'false' : 'true');
+                if (cb) cb.checked = !enabled;
+            } finally {
+                restore();
             }
         }
         /** select 索引选项变更 */
@@ -29214,6 +29541,36 @@
                 // 原始 rejection 必须打出来：命令未注册/参数不匹配时，这是唯一线索
                 // （后端此时不会写任何日志，因为请求根本没进命令体）。
                 console.error('[llm-catalog] ✗ 后端探测失败，原始错误 =', raw);
+                throw new Error(llmErrorWithHint(llmErrorMessage(raw)));
+            }
+        }
+
+        /** 经 Rust 后端完成一次单轮对话（AI 面板 / 选区改写等的主路径）。
+         *
+         *  与 `llmProbeViaBackend` 同理：浏览器 `fetch` 受同源策略约束，provider 不返回
+         *  CORS 头时预检直接失败（`net::ERR_FAILED`）；Rust 侧原生 HTTP 不受此限，
+         *  且 API Key 不经过 WebView 网络层。
+         *
+         *  @returns {Promise<string>} 模型返回的纯文本 */
+        async function llmChatViaBackend(cfg, systemText, userText) {
+            const payload = {
+                baseUrl: cfg.baseURL || '',
+                apiKey: cfg.apiKey || '',
+                protocol: cfg.protocol || 'openai',
+                model: cfg.model || '',
+                system: systemText || '',
+                user: userText || '',
+                maxTokens: cfg.maxTokens || null,
+                temperature: (typeof cfg.temperature === 'number') ? cfg.temperature : null,
+            };
+            console.info('[llm-chat] → invoke llm_chat_complete',
+                { ...payload, apiKey: payload.apiKey ? '已配置' : '未配置', system: undefined, user: undefined });
+            try {
+                const res = await window.__TAURI__.core.invoke('llm_chat_complete', payload);
+                if (res && typeof res.text === 'string') return res.text;
+                throw new Error('后端未返回文本内容');
+            } catch (raw) {
+                console.error('[llm-chat] ✗ 后端对话失败，原始错误 =', raw);
                 throw new Error(llmErrorWithHint(llmErrorMessage(raw)));
             }
         }

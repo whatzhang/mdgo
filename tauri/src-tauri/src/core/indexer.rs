@@ -247,6 +247,15 @@ fn stale_kinds_from_snapshot(
     out
 }
 
+/// 库内文档名是否属于「代码文件」（关闭代码文件索引时按此口径清理）。
+///
+/// 与 [crate::core::config::allows_file_with] 使用同一注册表能力位，避免两套口径漂移。
+fn is_code_doc_name(rel: &str) -> bool {
+    filekind::lookup(rel)
+        .map(|k| k.caps.is_code)
+        .unwrap_or(false)
+}
+
 /// 从相对路径列表提取去重的 `source_kind` 集合
 fn source_kinds_of_paths(paths: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -393,9 +402,13 @@ pub struct Indexer {
     lance_cache: Mutex<Option<(String, Arc<LanceStore>)>>,
     /// 对话 LanceStore 缓存（table_name = "chat_vectors"）
     chat_lance_cache: Mutex<Option<(String, Arc<LanceStore>)>>,
-    /// 文档 BM25 缓存（目录 = bm25）
-    bm25_cache: Mutex<Option<(String, Arc<Bm25Index>)>>,
-    /// 全量索引互斥锁（防止并发 kb_index）
+    /// 文档 BM25 缓存（按目录缓存，目录 = bm25）
+    ///
+    /// 必须以 **目录为 key 保留实例**：BM25 内部持有长驻 Index/Writer（单实例才能
+    /// 保证单一 `.managed.json` 视图）。旧实现用单槽缓存，知识库切换时旧实例仍可能
+    /// 被后台任务持有，切回来就会新建第二个实例 → 两套 writer 写同一目录。
+    bm25_cache: Mutex<std::collections::HashMap<String, Arc<Bm25Index>>>,
+    /// 全量索引互斥锁（**所有**索引写操作共用：全量/增量/按类型重建/watcher 批处理/单文件删除）
     indexing_lock: Mutex<()>,
     /// 全量索引进行中标记（用于 watcher 路径检查，避免元数据竞态）
     reindex_in_progress: std::sync::atomic::AtomicBool,
@@ -409,7 +422,7 @@ impl Indexer {
             config_store,
             lance_cache: Mutex::new(None),
             chat_lance_cache: Mutex::new(None),
-            bm25_cache: Mutex::new(None),
+            bm25_cache: Mutex::new(std::collections::HashMap::new()),
             indexing_lock: Mutex::new(()),
             reindex_in_progress: std::sync::atomic::AtomicBool::new(false),
             last_timings: Mutex::new(None),
@@ -445,20 +458,42 @@ impl Indexer {
     }
 
     /// 获取或创建缓存的文档 Bm25Index（目录 = bm25）
+    ///
+    /// 按目录保留实例（不再单槽替换）：同一知识库任意时刻只有一个 `Arc<Bm25Index>`，
+    /// 从根上避免「两个实例各自持有 writer / ManagedDirectory」的并发写。
+    /// 缓存超过上限时只淘汰「无外部引用」（`Arc::strong_count == 1`）的实例，
+    /// 在途任务持有的实例不会被提前丢弃。
     async fn get_bm25_index(&self, dir_path: &str) -> Result<Arc<Bm25Index>, String> {
+        const MAX_CACHED_INDICES: usize = 4;
         let mut cache = self.bm25_cache.lock().await;
-        if let Some((ref cached_dir, ref store)) = *cache {
-            if cached_dir == dir_path {
-                return Ok(Arc::clone(store));
-            }
+        if let Some(index) = cache.get(dir_path) {
+            return Ok(Arc::clone(index));
         }
         let bm25_dir = utils::get_bm25_dir(dir_path);
         let index = if Path::new(&bm25_dir).exists() {
-            Arc::new(Bm25Index::open(&bm25_dir)?)
+            match Bm25Index::open(&bm25_dir) {
+                Ok(i) => Arc::new(i),
+                Err(e) => {
+                    // 索引目录损坏/被外部占用时，「重建」比「整个索引流程失败」更有用：
+                    // 数据仍可从源文件重新灌入（`index_all` 会全量重写）。
+                    log::warn!(
+                        "[indexer] 打开 BM25 索引失败，删除后重建: {} ({})",
+                        bm25_dir,
+                        e
+                    );
+                    std::fs::remove_dir_all(&bm25_dir).map_err(|e2| {
+                        format!("重建 BM25 索引失败（无法删除旧目录）: {} / 原错误: {}", e2, e)
+                    })?;
+                    Arc::new(Bm25Index::create(&bm25_dir)?)
+                }
+            }
         } else {
             Arc::new(Bm25Index::create(&bm25_dir)?)
         };
-        *cache = Some((dir_path.to_string(), Arc::clone(&index)));
+        cache.insert(dir_path.to_string(), Arc::clone(&index));
+        if cache.len() > MAX_CACHED_INDICES {
+            cache.retain(|k, v| k == dir_path || Arc::strong_count(v) > 1);
+        }
         Ok(index)
     }
 
@@ -479,7 +514,12 @@ impl Indexer {
     /// 使文档缓存失效（clear 或 index_all 后调用）
     async fn invalidate_cache(&self) {
         *self.lance_cache.lock().await = None;
-        *self.bm25_cache.lock().await = None;
+        // 只丢弃「无外部引用」的 BM25 实例：在途任务（watcher 批处理）仍持有的实例
+        // 继续有效，且不会被新实例顶替（同一目录始终复用同一实例）。
+        // 注意：这里**不能**整体 clear——那会让仍在途的实例变成「缓存外实例」，
+        // 下次 get 又会新建一个，重新出现两个实例写同一目录。
+        let mut cache = self.bm25_cache.lock().await;
+        cache.retain(|_, v| Arc::strong_count(v) > 1);
     }
 
     /// ─── 全量索引（清空旧数据后重建）───
@@ -527,6 +567,19 @@ impl Indexer {
         msg(0, "正在扫描目录...");
         let ignore = IgnoreMatcher::new(&config.dir_blacklist, &config.file_blacklist);
         let files = scan_directory(base_dir, &ignore)?;
+        // 代码文件索引开关：关闭时只保留文档类文件（进度与计数同口径）
+        let files: Vec<std::path::PathBuf> = files
+            .into_iter()
+            .filter(|p| {
+                let rel = p
+                    .strip_prefix(base_dir)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_string()
+                    .replace('\\', "/");
+                config.allows_file(&rel)
+            })
+            .collect();
         let total = files.len() as u32;
         if total == 0 {
             return Err("目录中没有可索引的文件".into());
@@ -821,9 +874,15 @@ impl Indexer {
     }
 
     pub async fn index_file(&self, dir_path: &str, rel_path: &str, abs_path: &str) -> Result<(), String> {
+        // 统一写入门：与全量/批量/watcher 的写操作互斥（避免两个写入队列同时改库）
+        let _gate = self.indexing_lock.lock().await;
         // D3：watcher 增量路径必须与全量扫描同口径（filekind 白名单）。旧实现无过滤，导致
         // ① 增量入库的非白名单格式在全量重建后静默消失；② 二进制文件被反复 UTF-8 读取刷警告。
         if !filekind::is_indexable(rel_path) {
+            return Ok(());
+        }
+        // 代码文件索引开关：关闭时代码文件不入库（watcher 单文件路径同样适用）
+        if !self.config_store.read().allows_file(rel_path) {
             return Ok(());
         }
         // 🟠 M13：分块参数版本不一致 → 跳过 watcher 单文件增量（防止新旧参数混库）
@@ -914,6 +973,10 @@ impl Indexer {
         if files.is_empty() {
             return Ok(());
         }
+        // 统一写入门：watcher 批处理与手动索引（全量/增量/按类型重建）互斥。
+        // 旧实现只在命令层 pause watcher，但**已在执行中的批处理不会被打断**，
+        // 与手动索引并发写 Lance/BM25。
+        let _gate = self.indexing_lock.lock().await;
         // 🟠 M13：分块参数版本不一致 → 跳过 watcher 批量增量（防止新旧参数混库）
         if self.params_version_mismatch(dir_path) {
             return Ok(());
@@ -927,6 +990,7 @@ impl Indexer {
         let cfg = self.config_store.read();
         let chunk_size = cfg.chunk_size;
         let chunk_overlap = cfg.chunk_overlap;
+        let index_code_files = cfg.index_code_files;
         drop(cfg);
         let html_matcher = html_render_matcher(dir_path);
 
@@ -948,6 +1012,10 @@ impl Indexer {
             for (rel, abs) in files_chunk {
                 // D3：与全量扫描同口径，避免"增量入库 → 全量重建后消失"的不对称
                 if !filekind::is_indexable(rel) {
+                    continue;
+                }
+                // 代码文件索引开关：关闭时代码文件不进批量增量
+                if !crate::core::config::allows_file_with(rel, index_code_files) {
                     continue;
                 }
                 // Phase 0C：仅跳过「本文件所属类型已过期」的文件
@@ -998,19 +1066,19 @@ impl Indexer {
                     if let Err(e) = store.delete_document(rel).await {
                         log::warn!("[indexer] 批量索引删除旧 LanceDB 数据失败 ({}): {}", rel, e);
                     }
-                    if let Err(e) = bm25.delete_document(rel) {
-                        log::warn!("[indexer] 批量索引删除 BM25 旧数据失败 ({}): {}", rel, e);
-                    }
                     for slice in chunks.chunks(chunk_limit) {
                         let vectors = pipeline::embed_chunks(slice, None, &utils::get_cache_dir(dir_path)).await?;
                         store.add_chunks(slice, &vectors).await.map_err(|e| {
                             log::error!("[indexer] 批量索引写入 LanceDB 失败 ({}): {}", rel, e);
                             e
                         })?;
-                        bm25.add_documents(slice).map_err(|e| {
-                            log::error!("[indexer] 批量索引写入 BM25 失败 ({}): {}", rel, e);
-                            e
-                        })?;
+                    }
+                    // BM25：整篇一次替换（不是每片一次 commit）
+                    if let Err(e) = bm25.replace_documents(rel, chunks) {
+                        log::error!("[indexer] 批量索引写入 BM25 失败 ({}): {}", rel, e);
+                        // 回滚 Lance：让该文件回到「未索引」，下次增量可自愈
+                        let _ = store.delete_document(rel).await;
+                        return Err(e);
                     }
                     chunk_delta += chunks.len() as i32 - old_chunks as i32;
                     if old_chunks == 0 {
@@ -1032,24 +1100,46 @@ impl Indexer {
                     .collect();
                 let vectors = pipeline::embed_chunks(&batch_chunks, None, &utils::get_cache_dir(dir_path)).await?;
 
-                // ── index_stage：逐文件先删后写（统一入口），元数据用差值累加 ──
+                // ── index_stage：Lance 逐文件先删后写；BM25 本子批**合并为 1 次提交** ──
+                //
+                // 旧实现每文件 2 次 BM25 commit（delete + add）→ 一批 50 个文件 = 100 次
+                // commit/merge，Windows 上文件锁竞争被放大。现在整批只 1 次 commit。
+                let mut bm25_items: Vec<(String, Vec<DocumentChunk>)> = Vec::new();
+                let mut written: Vec<(String, usize, usize)> = Vec::new(); // (rel, new, old)
                 let mut offset = 0usize;
                 for (rel, doc_chunks) in &groups[start..end] {
                     let n = doc_chunks.len();
                     let vs = &vectors[offset..offset + n];
                     offset += n;
 
-                    let old_chunks =
-                        match self.replace_document_chunks(&store, Some(bm25.as_ref()), rel, doc_chunks, vs).await
-                        {
-                            Ok(n) => n,
-                            Err(e) => {
-                                log::error!("[indexer] 批量索引写入失败 ({}): {}", rel, e);
-                                continue;
+                    match self.sync_lance_chunks(&store, rel, doc_chunks, vs).await {
+                        Ok((old_chunks, changed)) => {
+                            written.push((rel.clone(), n, old_chunks));
+                            // chunk 完全没变时不重写 BM25（省一次 commit）
+                            if changed {
+                                bm25_items.push((rel.clone(), doc_chunks.clone()));
                             }
-                        };
-                    chunk_delta += n as i32 - old_chunks as i32;
-                    if old_chunks == 0 {
+                        }
+                        Err(e) => {
+                            log::error!("[indexer] 批量索引写入 LanceDB 失败 ({}): {}", rel, e);
+                            continue;
+                        }
+                    }
+                }
+                if !bm25_items.is_empty() {
+                    if let Err(e) = bm25.replace_documents_batch(&bm25_items) {
+                        // 回滚本子批的 Lance 写入：文件回到「未索引」，下次增量重建，
+                        // 避免 Lance 有数据而 BM25 缺失的永久不一致
+                        log::error!("[indexer] 批量索引写入 BM25 失败（回滚本批 Lance 数据）: {}", e);
+                        for (rel, _) in &bm25_items {
+                            let _ = store.delete_document(rel).await;
+                        }
+                        return Err(e);
+                    }
+                }
+                for (rel, n, old_chunks) in &written {
+                    chunk_delta += *n as i32 - *old_chunks as i32;
+                    if *old_chunks == 0 {
                         file_delta += 1;
                     }
                     if let Some(k) = filekind::lookup(rel).map(|k| k.caps.source_kind) {
@@ -1092,6 +1182,8 @@ impl Indexer {
     /// ─── 单文件删除（增量）───
 
     pub async fn remove_file(&self, dir_path: &str, rel_path: &str) -> Result<(), String> {
+        // 统一写入门：删除与批量/全量写入互斥，避免同一目录并发写
+        let _gate = self.indexing_lock.lock().await;
         let store = self.get_lance_store(dir_path).await;
         let mut deleted_chunks = 0u32;
         let mut bm25_deleted = 0usize;
@@ -1123,6 +1215,42 @@ impl Indexer {
         }
 
         Ok(())
+    }
+
+    /// 关闭「代码文件索引」时，清理索引里**已有**的代码文档。
+    ///
+    /// 只针对库里已有记录的文件（不重新扫盘），文档类文件完全不受影响；
+    /// 返回实际移除的文档数。逐个走 `remove_file`（其内部取写入门），
+    /// 因此与 watcher 批量写、手动全量/增量天然串行。
+    pub async fn remove_code_documents(&self, dir_path: &str) -> Result<u32, String> {
+        let store = self.get_lance_store(dir_path).await;
+        let names = match store.list_document_names().await {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("[indexer] 读取已索引文档列表失败，跳过代码文档清理: {}", e);
+                return Ok(0);
+            }
+        };
+        let mut code_docs: Vec<String> = names
+            .into_iter()
+            .filter(|rel| is_code_doc_name(rel))
+            .collect();
+        if code_docs.is_empty() {
+            return Ok(0);
+        }
+        code_docs.sort();
+        let mut removed = 0u32;
+        for rel in code_docs {
+            match self.remove_file(dir_path, &rel).await {
+                Ok(()) => removed += 1,
+                Err(e) => log::warn!("[indexer] 清理代码文档失败 {}: {}", rel, e),
+            }
+        }
+        if removed > 0 {
+            self.invalidate_cache().await;
+            log::info!("[indexer] 代码文件索引已关闭，清理代码文档 {} 个", removed);
+        }
+        Ok(removed)
     }
 
     /// 收集源文件/目录下需要清理索引的相对路径列表（磁盘删除前调用，目录可遍历）
@@ -1167,6 +1295,8 @@ impl Indexer {
     // ─── 清除全部索引 ───
 
     pub async fn clear(&self, dir_path: &str) -> Result<(), String> {
+        // 统一写入门：避免「清理索引」与在途的全量/增量/watcher 写入并发
+        let _gate = self.indexing_lock.lock().await;
         self.clear_inner(dir_path).await
     }
 
@@ -1179,13 +1309,20 @@ impl Indexer {
             store.drop_table_only().await?;
         }
 
-        // 使用缓存的 BM25 实例执行 clear（clear 内部会 invalidate reader）
-        if let Ok(bm25) = self.get_bm25_index(dir_path).await {
-            let _ = bm25.clear();
-        }
-
+        // 元数据先删：若后续 BM25 清理失败而中止，状态应显示「未索引」而不是
+        // 旧计数（旧计数 + 空表会误导用户以为索引还在）。
         let meta_path = Path::new(&data_dir).join("index_meta.json");
         let _ = std::fs::remove_file(&meta_path);
+
+        // 使用缓存的 BM25 实例执行 clear（clear 内部会 invalidate reader 并等待 merge 收敛）
+        //
+        // **必须传播错误**：旧实现 `let _ = bm25.clear();` 吞掉失败，残留旧索引会被
+        // 后续 add 叠加 → 同一文件重复入库（全量重建后检索结果重复）。
+        if let Ok(bm25) = self.get_bm25_index(dir_path).await {
+            bm25.clear().map_err(|e| {
+                format!("清空 BM25 索引失败（全量重建已中止，避免新旧数据叠加）: {}", e)
+            })?;
+        }
 
         // P0-5：清空索引时同步清空 embedding 缓存（数据/模型变更场景）
         if let Ok(cache) =
@@ -2034,6 +2171,9 @@ impl Indexer {
             return Err("kinds 不能为空（只重建受影响类型时至少要给出一个类型）".into());
         }
         let _guard = self.indexing_lock.lock().await;
+        let _reindex_guard = ReindexGuard(&self.reindex_in_progress);
+        self.reindex_in_progress
+            .store(true, std::sync::atomic::Ordering::Release);
         // 与全量/增量同口径的全局守卫：分块参数版本不一致时必须先全量重建。
         // 否则会在旧分块口径的库里**混入**新粒度的 chunk（新旧参数混库），
         // 也对旧 schema 表直接写新列 batch（旧表五列不存在，写入中途才失败）。
@@ -2064,6 +2204,10 @@ impl Indexer {
                 .to_string()
                 .replace('\\', "/");
             if let Some(k) = filekind::lookup(&rel) {
+                // 代码文件索引关闭时，不重建代码文件（避免重建又把代码写回库）
+                if !config.allows_file(&rel) {
+                    continue;
+                }
                 if kinds.iter().any(|want| want == k.caps.source_kind) {
                     targets.push((rel, p.clone()));
                 }
@@ -2291,11 +2435,12 @@ impl Indexer {
     /// ─── 先删后写统一入口（LanceDB + BM25）───
     ///
     /// 删除 `rel_path` 的旧 chunk 并写入新数据，返回旧 chunk 数（供元数据差值计算）。
-    /// 供 `index_file`（单文件增量）与 `index_files_batch`（Watcher 批量）共用，
-    /// 消除两处六步"先删后写"的重复编排与行为分歧（A1）。
     ///
-    /// - 删除旧数据失败仅告警：新数据写入后幂等覆盖，不阻断本次写入
-    /// - `bm25` 为 None 时跳过 BM25（单文件索引场景允许 BM25 索引缺失）
+    /// 分层（便于批量路径复用）：
+    /// - [`Self::sync_lance_chunks`]：只写 LanceDB（按 chunk id 差集增量写）
+    /// - [`Self::replace_document_chunks`]：LanceDB + 单文档 BM25 整篇替换
+    /// - 批量路径（`index_files_batch`）用 Lance 写入 + [`Bm25Index::replace_documents_batch`]
+    ///   把一批文件合成 **1 次** BM25 commit。
     async fn replace_document_chunks(
         &self,
         store: &LanceStore,
@@ -2304,19 +2449,37 @@ impl Indexer {
         doc_chunks: &[DocumentChunk],
         vectors: &[Vec<f32>],
     ) -> Result<usize, String> {
-        // ── 增量写入（P3）：按 chunk id 差集只重写变化块 ──
-        //
-        // chunk id = 文档路径 + 内容哈希（稳定），因此「id 集合差」= 新增/删除的块。
-        // 旧实现每次 save 都 delete_document + add_chunks 整篇重写：495KB 文档（~230 块）
-        // 每次编辑都会重写全部行 + 重建 BM25。现在只：
-        //   1) 没有任何变化（id 集合相同）→ 直接返回，连 BM25/元数据都不动；
-        //   2) 有变化 → 按 id 删除消失的块、只追加新块（未变化块原地保留）。
-        // BM25 是「按文档」粒度的倒排（tantivy 无按行更新），仍整篇 delete+add。
-        //
-        // 失败处理：`list_chunk_ids` 读失败时**不能**当成"该文档没有块"——那样会把
-        // 全部块重新 add 一遍，旧行仍在 → 同一文档出现重复 chunk（检索结果重复、
-        // 分数失真）。此时回退到"整篇删除 + 重写"的自愈路径（旧行为），
-        // 既不丢数据也不会产生重复。
+        let old = self.sync_lance_chunks(store, rel_path, doc_chunks, vectors).await?;
+        // changed == false 表示 chunk 完全没变：BM25 不需要重写（省一次 commit）
+        if old.1 {
+            if let Some(bm25) = bm25 {
+                // 整篇替换（delete + add + 一次 commit），幂等且无「删完未加」空窗
+                if let Err(e) = bm25.replace_documents(rel_path, doc_chunks) {
+                    log::error!("[indexer] 写入 BM25 失败 ({}): {}", rel_path, e);
+                    // 回滚 Lance：让该文件回到「未索引」，下次增量重建，
+                    // 避免「Lance 有新内容、BM25 还是旧内容」的永久不一致
+                    if let Err(e2) = store.delete_document(rel_path).await {
+                        log::warn!("[indexer] 回滚 LanceDB 失败 ({}): {}", rel_path, e2);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(old.0)
+    }
+
+    /// 只同步 LanceDB（按 chunk id 差集增量写），返回 `(旧 chunk 数, 是否发生变化)`。
+    ///
+    /// 失败处理：`list_chunk_ids` 读失败时**不能**当成"该文档没有块"——那样会把
+    /// 全部块重新 add 一遍，旧行仍在 → 同一文档出现重复 chunk（检索结果重复、
+    /// 分数失真）。此时回退到"整篇删除 + 重写"的自愈路径。
+    async fn sync_lance_chunks(
+        &self,
+        store: &LanceStore,
+        rel_path: &str,
+        doc_chunks: &[DocumentChunk],
+        vectors: &[Vec<f32>],
+    ) -> Result<(usize, bool), String> {
         let existing = match store.list_chunk_ids(rel_path).await {
             Ok(ids) => ids,
             Err(e) => {
@@ -2325,7 +2488,7 @@ impl Indexer {
                     rel_path,
                     e
                 );
-                return self.rewrite_document_chunks(store, bm25, rel_path, doc_chunks, vectors).await;
+                return self.rewrite_lance_chunks(store, rel_path, doc_chunks, vectors).await;
             }
         };
         let new_ids: std::collections::HashSet<&String> =
@@ -2352,10 +2515,10 @@ impl Indexer {
                 vectors.len(),
                 rel_path
             );
-            return self.rewrite_document_chunks(store, bm25, rel_path, doc_chunks, vectors).await;
+            return self.rewrite_lance_chunks(store, rel_path, doc_chunks, vectors).await;
         }
         if to_add.is_empty() && to_delete.is_empty() {
-            return Ok(existing.len() as usize);
+            return Ok((existing.len(), false));
         }
 
         if let Err(e) = store.delete_chunks_by_ids(&to_delete).await {
@@ -2368,30 +2531,17 @@ impl Indexer {
                 e
             })?;
         }
-        if let Some(bm25) = bm25 {
-            if let Err(e) = bm25.delete_document(rel_path) {
-                log::warn!("[indexer] 删除 BM25 旧数据失败 ({}): {}", rel_path, e);
-            }
-            bm25.add_documents(doc_chunks).map_err(|e| {
-                log::error!("[indexer] 写入 BM25 失败 ({}): {}", rel_path, e);
-                e
-            })?;
-        }
-        Ok(existing.len() as usize)
+        Ok((existing.len(), true))
     }
 
-    /// 整篇重写（旧行为）：先删除该文档全部块再写入。
-    ///
-    /// 作为增量路径的自愈回退：增量信息不可信时（读旧 id 失败/块与向量数量不一致），
-    /// 用它保证"内容正确"优先于"省 I/O"。
-    async fn rewrite_document_chunks(
+    /// 整篇重写 LanceDB（先删该文档全部行，再写新行）。
+    async fn rewrite_lance_chunks(
         &self,
         store: &LanceStore,
-        bm25: Option<&Bm25Index>,
         rel_path: &str,
         doc_chunks: &[DocumentChunk],
         vectors: &[Vec<f32>],
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, bool), String> {
         let old = self.count_document_chunks(store, rel_path).await;
         if let Err(e) = store.delete_document(rel_path).await {
             log::warn!("[indexer] 删除旧 LanceDB 数据失败 ({}): {}", rel_path, e);
@@ -2400,16 +2550,7 @@ impl Indexer {
             log::error!("[indexer] 写入 LanceDB 失败 ({}): {}", rel_path, e);
             e
         })?;
-        if let Some(bm25) = bm25 {
-            if let Err(e) = bm25.delete_document(rel_path) {
-                log::warn!("[indexer] 删除 BM25 旧数据失败 ({}): {}", rel_path, e);
-            }
-            bm25.add_documents(doc_chunks).map_err(|e| {
-                log::error!("[indexer] 写入 BM25 失败 ({}): {}", rel_path, e);
-                e
-            })?;
-        }
-        Ok(old as usize)
+        Ok((old as usize, true))
     }
 
     /// 统计某个 doc_name 下的 chunk 数量
@@ -2695,6 +2836,11 @@ impl Indexer {
         progress: impl Fn(u8, &str) + Send + Sync,
     ) -> Result<KbIndexResult, String> {
         let _guard = self.indexing_lock.lock().await;
+        // 手动增量同样置位 reindex 标记：watcher 即便在 pause 之前已进入 tick，
+        // 也会在下一轮看到标记而跳过；配合写入门保证串行。
+        let _reindex_guard = ReindexGuard(&self.reindex_in_progress);
+        self.reindex_in_progress
+            .store(true, std::sync::atomic::Ordering::Release);
 
         // 🟠 M13：分块参数版本不一致 → 拒绝手动增量（返回错误信息提示全量重建）
         if self.params_version_mismatch(dir_path) {
@@ -2750,6 +2896,10 @@ impl Indexer {
                 .to_string_lossy()
                 .to_string()
                 .replace('\\', "/");
+            // 代码文件索引开关：关闭时不参与增量扫描
+            if !config.allows_file(&rel) {
+                continue;
+            }
             if existing_docs.contains(&rel) {
                 continue;
             }
@@ -2774,14 +2924,24 @@ impl Indexer {
         }
         log::info!("[indexer] [增量索引] 共发现 {} 个未索引文件, 共 {} 个文件", unindexed_count, total);
 
-        // 先读取 + 分块所有未索引文件，合并 DocumentChunk
+        // 流式分批：读一批 → 分块 → 向量化 → 写库 → 释放。
+        //
+        // 旧实现把所有未索引文件的 chunk/向量全部放进内存再写，首次增量为几千
+        // 文件时内存峰值不可控（几 GB）。这里与 `index_all` 同构，把峰值限制在
+        // 一个 chunk 批次内。
         progress(15, &format!("正在读取 {} 个未索引文件...", unindexed_count));
         let cfg = self.config_store.read();
         let html_matcher = html_render_matcher(dir_path);
-        let mut all_file_data: Vec<(String, Vec<DocumentChunk>)> = Vec::new(); // (rel_path, chunks)
+        let batch_limit = batch_chunk_limit();
+        let bm25 = self.get_bm25_index(dir_path).await?;
+
+        let mut processed_paths: Vec<String> = Vec::new(); // 实际参与写入的文件（元数据/诊断口径）
         let mut total_new_chunks: u32 = 0;
         let mut file_count: u32 = 0;
+        let mut batch_chunks: Vec<DocumentChunk> = Vec::with_capacity(batch_limit);
+        let mut batch_paths: Vec<String> = Vec::new(); // 当前批含哪些文件
 
+        let total_unindexed = unindexed_paths.len().max(1);
         for (idx, (rel, abs)) in unindexed_paths.iter().enumerate() {
             // Phase 0C：过期类型的新文件本次不增量
             if !stale_kinds.is_empty() {
@@ -2802,16 +2962,55 @@ impl Indexer {
             if doc_chunks.is_empty() {
                 continue;
             }
-            let n = doc_chunks.len() as u32;
-            total_new_chunks += n;
+            total_new_chunks += doc_chunks.len() as u32;
             file_count += 1;
-            all_file_data.push((rel.clone(), doc_chunks));
+            batch_chunks.extend(doc_chunks);
+            batch_paths.push(rel.clone());
 
-            let read_pct = 15 + ((idx + 1) * 5 / unindexed_paths.len().max(1)) as u8;
-            progress(read_pct.min(19), &format!("读取文件 {}/{} (累积 {} 个文本块)", idx + 1, unindexed_paths.len(), total_new_chunks));
+            let read_pct = 15 + ((idx + 1) * 5 / total_unindexed) as u8;
+            progress(
+                read_pct.min(19),
+                &format!("读取文件 {}/{} (累积 {} 个文本块)", idx + 1, unindexed_paths.len(), total_new_chunks),
+            );
+
+            // 未达批次上限且不是最后一个文件：继续攒批
+            // （`idx + 1 < len` 否则最后一个文件会永远滞留在 batch 里不被写入）
+            if batch_chunks.len() < batch_limit && idx + 1 < unindexed_paths.len() {
+                continue;
+            }
+
+            // 本批：向量化 + 一次写入（Lance 批量追加 + BM25 一次 commit）
+            progress(
+                20 + ((idx + 1) * 40 / total_unindexed) as u8,
+                &format!("正在向量化并写入 {}/{} 文件...", idx + 1, unindexed_paths.len()),
+            );
+            let vectors = pipeline::embed_chunks(
+                &batch_chunks,
+                None,
+                &utils::get_cache_dir(dir_path),
+            )
+            .await?;
+            if let Err(e) = pipeline::write_chunks(&store, &bm25, &batch_chunks, &vectors).await {
+                log::error!("[indexer] [增量索引] 写入数据库失败: {}", e);
+                // 回滚本批 Lance：文件回到「未索引」，下次增量会重建（避免 BM25 缺失）
+                for rel in &batch_paths {
+                    let _ = store.delete_document(rel).await;
+                }
+                return Err(e);
+            }
+            // 只把真正写入的文件计入元数据（读取失败的已在上面 continue）
+            processed_paths.extend(batch_paths.drain(..));
+            batch_chunks.clear();
+            batch_chunks.shrink_to_fit();
+            progress(
+                (62 + ((idx + 1) * 33 / total_unindexed)) as u8,
+                &format!("已写入 {}/{} 文件", idx + 1, unindexed_paths.len()),
+            );
         }
+        drop(cfg);
 
-        if all_file_data.is_empty() {
+        // 全部文件都被跳过（读取失败/空内容/类型过期）
+        if file_count == 0 {
             progress(100, "增量索引完成（无有效内容）");
             let (_, skip_details) = pipeline::skip_stats();
             let (_, partial_details) = pipeline::partial_stats();
@@ -2827,46 +3026,12 @@ impl Indexer {
             });
         }
 
-        // 合并所有 chunks，一次性批量 Embedding
-        let all_chunks: Vec<DocumentChunk> = all_file_data.iter()
-            .flat_map(|(_, chunks)| chunks.iter().cloned())
-            .collect();
-
-        progress(20, &format!("正在向量化 {} 个文本块（单批推理）...", all_chunks.len()));
-        let embed_progress = |done: usize, total_groups: usize, msg: &str| {
-            let embed_pct = 20 + (done * 60 / total_groups.max(1)) as u8;
-            progress(embed_pct.min(80), msg);
-        };
-        let all_vectors = pipeline::embed_chunks(&all_chunks, Some(&embed_progress), &utils::get_cache_dir(dir_path)).await?;
-
-        // 分批写入 LanceDB + BM25
-        progress(82, "正在写入数据库...");
-        let batch_limit = batch_chunk_limit();
-        let bm25 = self.get_bm25_index(dir_path).await?;
-        for batch_idx in (0..all_chunks.len()).step_by(batch_limit) {
-            let end = (batch_idx + batch_limit).min(all_chunks.len());
-            let batch_chunks = &all_chunks[batch_idx..end];
-            let batch_vectors = &all_vectors[batch_idx..end];
-
-            pipeline::write_chunks(&store, &bm25, batch_chunks, batch_vectors)
-                .await
-                .map_err(|e| {
-                    log::error!("[indexer] [增量索引] 写入数据库失败: {}", e);
-                    e
-                })?;
-
-            let write_pct = 82 + ((batch_idx + batch_limit) * 13 / all_chunks.len().max(1)) as u8;
-            progress(write_pct.min(95), &format!("写入数据库 {}/{} 文本块", end, all_chunks.len()));
-        }
-
         // 批量更新元数据
         // Phase 0C：刷新本次实际写入类型的转换器快照
-        let processed_paths: Vec<String> =
-            all_file_data.iter().map(|(r, _)| r.clone()).collect();
         let touched_kinds = source_kinds_of_paths(&processed_paths);
         // §5.3：按路径合并诊断（本次处理过的文件刷新记录；未处理的保留）
-        // 注意用 `unindexed_paths` 而非 `all_file_data`：后者不含"读取失败/空内容"的文件，
-        // 而那些恰恰需要进 `skipped_files`。
+        // 注意用 `unindexed_paths` 而非实际写入列表：读取失败/空内容的文件也要进
+        // `skipped_files`（"为什么没进库"的可解释性）。
         let processed_all: Vec<String> =
             unindexed_paths.iter().map(|(rel, _)| rel.clone()).collect();
         let (_, skip_details) = pipeline::skip_stats();
@@ -2875,7 +3040,7 @@ impl Indexer {
             dir_path,
             file_count as i32,
             total_new_chunks as i32,
-            all_vectors.len() as i32,
+            total_new_chunks as i32,
             &touched_kinds,
             &processed_all,
             &skip_details,
@@ -2884,7 +3049,7 @@ impl Indexer {
         .await;
 
         progress(100, &format!("增量索引完成: {} 文件, {} 文本块", file_count, total_new_chunks));
-        log::info!("[indexer] [增量索引] 共索引 {} 个文件, {} 个文本块, {} 个向量", file_count, total_new_chunks, all_vectors.len() as u32);
+        log::info!("[indexer] [增量索引] 共索引 {} 个文件, {} 个文本块, {} 个向量", file_count, total_new_chunks, total_new_chunks);
 
         // P0-1：统计窗口结束，透传截断/重切计数
         let (truncated_chunks, resplit_chunks) = pipeline::budget_stats();
@@ -2898,7 +3063,7 @@ impl Indexer {
         Ok(KbIndexResult {
             file_count,
             chunk_count: total_new_chunks,
-            vector_count: all_vectors.len() as u32,
+            vector_count: total_new_chunks,
             indexed_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
             truncated_chunks: truncated_chunks as u32,
             resplit_chunks: resplit_chunks as u32,
@@ -2984,11 +3149,40 @@ pub(crate) fn scan_directory(base_dir: &Path, ignore: &IgnoreMatcher) -> Result<
 }
 
 /// 保存索引元数据到 {data_dir}/index_meta.json
+///
+/// 原子写（同目录临时文件 + rename）：直接 `fs::write` 在写入中途失败/断电时
+/// 会留下半截 JSON，`load_metadata` 解析失败 → 状态异常、甚至触发误重建。
+/// Windows 上 rename 可能被扫描/同步盘短暂占用，按退避重试。
 fn save_metadata(data_dir: &str, meta: &IndexMeta) {
-    let path = Path::new(data_dir).join("index_meta.json");
-    if let Ok(json) = serde_json::to_string(meta) {
-        if let Err(e) = std::fs::write(&path, &json) {
-            log::error!("[indexer] 保存元数据失败 ({}): {}", path.display(), e);
+    let dir = Path::new(data_dir);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::error!("[indexer] 创建元数据目录失败 ({}): {}", dir.display(), e);
+        return;
+    }
+    let json = match serde_json::to_string(meta) {
+        Ok(j) => j,
+        Err(e) => {
+            log::error!("[indexer] 序列化元数据失败: {}", e);
+            return;
+        }
+    };
+    let path = dir.join("index_meta.json");
+    let tmp = dir.join("index_meta.json.tmp");
+    if let Err(e) = std::fs::write(&tmp, &json) {
+        log::error!("[indexer] 写入元数据临时文件失败 ({}): {}", tmp.display(), e);
+        return;
+    }
+    for attempt in 0..5u32 {
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return,
+            Err(e) => {
+                if attempt == 4 {
+                    let _ = std::fs::remove_file(&tmp);
+                    log::error!("[indexer] 保存元数据失败 ({}): {}", path.display(), e);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50 * (1 << attempt)));
+            }
         }
     }
 }
@@ -3062,6 +3256,24 @@ fn trigger_reranker_download_background() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── 代码文件索引开关：清理口径 ───
+
+    /// 关闭「代码文件索引」时清理的是**库内代码文档**：
+    /// 代码 / 配置文件命中，文档、PDF 等不得误删。
+    #[test]
+    fn code_doc_name_matches_only_code_files() {
+        assert!(is_code_doc_name("src/main.rs"));
+        assert!(is_code_doc_name("web/app.ts"));
+        assert!(is_code_doc_name("config.yaml"));
+        assert!(is_code_doc_name("Cargo.toml"));
+        assert!(!is_code_doc_name("docs/readme.md"));
+        assert!(!is_code_doc_name("paper.pdf"));
+        assert!(!is_code_doc_name("outline.opml"));
+        assert!(!is_code_doc_name("Makefile"));
+        // 未登记格式不入清理名单（它们本就不该在库里）
+        assert!(!is_code_doc_name("weird.unknown-ext"));
+    }
 
     // ─── Plan B v2 §5.3：诊断清单的按路径合并 ───
 

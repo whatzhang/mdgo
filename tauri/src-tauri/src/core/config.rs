@@ -35,9 +35,37 @@ pub struct IndexerConfig {
     /// C2：是否启用证据校验（默认关——开启时回答尾部标注无证据断言，增加一次规则计算）
     #[serde(default)]
     pub evidence_check_enabled: bool,
+    /// 是否把**代码文件**纳入索引（默认关）。
+    ///
+    /// 关闭时只索引文档类文件（Markdown / PDF / Office / 大纲等），代码文件
+    /// 既不参与扫描入库，也不参与 watcher 增量（口径见 [`allows_file_with`]）。
+    #[serde(default)]
+    pub index_code_files: bool,
+}
+
+/// 代码文件索引开关的**唯一判定口径**。
+///
+/// `index_code_enabled = false` 时，注册表里 `caps.is_code == true` 的文件
+/// （`source_kind = "code"` 的语言文件 + `yaml/toml/conf` 等配置文件）一律不进索引；
+/// 文档、PDF、Office、EPUB、大纲/思维导图等 `is_code == false` 的文件不受影响。
+///
+/// 未登记格式（`lookup` 返回 `None`）不在此处拦截——它们的拒绝理由由装载侧
+/// 的 `Unsupported` 给出，保持"什么没进库、为什么"的可解释性单点。
+pub fn allows_file_with(rel_path: &str, index_code_enabled: bool) -> bool {
+    if index_code_enabled {
+        return true;
+    }
+    crate::core::document::filekind::lookup(rel_path)
+        .map(|k| !k.caps.is_code)
+        .unwrap_or(true)
 }
 
 impl IndexerConfig {
+    /// 该相对路径是否允许进索引（代码文件索引关闭时代码类文件被排除）
+    pub fn allows_file(&self, rel_path: &str) -> bool {
+        allows_file_with(rel_path, self.index_code_files)
+    }
+
     /// 分块参数版本（P0-4 配置版本化）：任何影响分块输出的参数变化都会改变该值。
     ///
     /// 用途：写入 `IndexMeta.chunk_params_version`；`status()` 比对当前配置，
@@ -88,6 +116,7 @@ impl Default for IndexerConfig {
             bm25_msm_ratio: 0.6,
             reranker_enabled: true,
             evidence_check_enabled: false,
+            index_code_files: false,
         }
     }
 }
@@ -115,5 +144,45 @@ impl ConfigStore {
 
     pub fn clone_inner(&self) -> Arc<RwLock<IndexerConfig>> {
         self.inner.clone()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 「代码文件索引」默认关闭：代码/配置文件被排除，文档类文件不受影响。
+    #[test]
+    fn code_files_are_excluded_when_switch_is_off() {
+        // 代码（source_kind = code）
+        assert!(!allows_file_with("src/main.rs", false), "rs 应被排除");
+        assert!(!allows_file_with("web/app.ts", false), "ts 应被排除");
+        // 配置文件（is_code = true，source_kind = data）
+        assert!(!allows_file_with("config.yaml", false), "yaml 应被排除");
+        assert!(!allows_file_with("Cargo.toml", false), "toml 应被排除");
+
+        // 文档类：不受开关影响
+        assert!(allows_file_with("docs/readme.md", false), "markdown 不应受影响");
+        assert!(allows_file_with("paper.pdf", false), "pdf 不应受影响");
+        assert!(allows_file_with("outline.opml", false), "opml 不应受影响");
+        assert!(allows_file_with("Makefile", false), "文件名规则不应受影响");
+
+        // 未登记格式交给装载侧给出 Unsupported，本处不拦截
+        assert!(allows_file_with("weird.unknown-ext", false));
+    }
+
+    /// 开关打开后，代码文件与文档文件一律放行。
+    #[test]
+    fn code_files_are_allowed_when_switch_is_on() {
+        assert!(allows_file_with("src/main.rs", true));
+        assert!(allows_file_with("config.yaml", true));
+        assert!(allows_file_with("docs/readme.md", true));
+    }
+
+    /// 默认配置必须是「关闭」——需求要求代码文件索引默认关。
+    #[test]
+    fn default_config_disables_code_indexing() {
+        assert!(!IndexerConfig::default().index_code_files);
+        assert!(!IndexerConfig::default().allows_file("src/main.rs"));
+        assert!(IndexerConfig::default().allows_file("docs/readme.md"));
     }
 }

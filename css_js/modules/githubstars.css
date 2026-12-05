@@ -515,7 +515,6 @@
 .gs-fp-section:last-child { border-bottom: 0; }
 .gs-fp-title { font-size: 11px; font-weight: 700; color: var(--color-text-secondary, #8b949e); margin-bottom: 6px; }
 .gs-fp-opts { display: flex; flex-wrap: wrap; gap: 4px 12px; max-height: 132px; overflow-y: auto; }
-.gs-fp-opts.gs-fp-radios { flex-direction: row; gap: 4px 14px; }
 .gs-view .gs-check {
     display: inline-flex; align-items: center; gap: 5px;
     font-size: 12px; color: var(--color-text, #1d1d1f);
@@ -528,7 +527,6 @@
     border-top: 1px solid var(--color-border-light, #eee);
     background: var(--color-bg-panel, #f8f9fa);
 }
-.gs-fp-radios label { white-space: nowrap; }
 
 /* ---------- 抽屉 ---------- */
 .gs-overlay {

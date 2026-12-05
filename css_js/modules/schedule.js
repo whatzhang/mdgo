@@ -225,6 +225,7 @@ let todoSelectedColor = 'blue';
 let todoMiniCalendarDate = new Date();
 todoMiniCalendarDate.setDate(1); // 迷你日历初始化为当月第一天
 let todoEventSource = null; // SSE 连接实例
+let _todoGanttOpen = false; // 甘特图视图是否打开（与日历视图互斥）
 let _todoEventsCache = null; // 按日期排序的事件缓存
 let todoLastCheckTime = 0; // 上次检查时间（用于去重）
 const _remindedEventIds = new Set(); // 已提醒的事件 ID（防止重复弹窗）
@@ -449,6 +450,11 @@ function todoDestroy() {
 }
 
 function todoRenderAll() {
+    // 甘特图打开时只重绘甘特图（与日历视图互斥）
+    if (typeof _todoGanttOpen !== 'undefined' && _todoGanttOpen) {
+        todoRenderGantt();
+        return;
+    }
     // 重渲染会移除旧的事件节点，悬浮面板的锚点随之失效 → 先收起
     if (typeof _todoPopoverHide === 'function') _todoPopoverHide(true);
     todoUpdateHeader();
@@ -462,12 +468,26 @@ function todoRenderAll() {
     todoRenderCurrentTimeLine();
 }
 
-// 更新顶部日期显示
+/** 时段标题：月=2026年12月；周=12月1日 – 12月7日；日=2026年12月5日 周六
+ *  日历顶栏与甘特图共用同一套表现形式 */
+function todoPeriodTitle(date, scale) {
+    const d = date instanceof Date ? new Date(date) : new Date(date);
+    if (scale === 'week') {
+        const offset = (d.getDay() + 6) % 7; // 周一=0
+        const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - offset);
+        const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6);
+        return `${start.getMonth() + 1}月${start.getDate()}日 – ${end.getMonth() + 1}月${end.getDate()}日`;
+    }
+    if (scale === 'day') {
+        return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 周${'日一二三四五六'[d.getDay()]}`;
+    }
+    return `${d.getFullYear()}年${d.getMonth() + 1}月`;
+}
+
+// 更新顶部日期显示（按当前视图显示精确到月/周/日）
 function todoUpdateHeader() {
-    const year = todoCurrentDate.getFullYear();
-    const month = todoCurrentDate.getMonth() + 1;
     const el = todo$('todo-currentDate');
-    if (el) el.textContent = `${year}年${month}月`;
+    if (el) el.textContent = todoPeriodTitle(todoCurrentDate, todoCurrentView);
 }
 
 function _monOffset(date) {
@@ -1116,6 +1136,11 @@ function todoFormatDateTimeLocal(date) {
 }
 // 视图切换
 function todoSwitchView(view, todoEv) {
+    // 甘特图打开时：月/周/日改为切换甘特图刻度（不退出甘特图）
+    if (typeof _todoGanttOpen !== 'undefined' && _todoGanttOpen) {
+        _todoGanttSetScale(view);
+        return;
+    }
     todoCurrentView = view;
     document.querySelectorAll('.todo-view-btn').forEach(btn => btn.classList.remove('todo-active'));
     if (todoEv && todoEv.target) todoEv.target.classList.add('todo-active');
@@ -1129,6 +1154,11 @@ function todoSwitchView(view, todoEv) {
 }
 // 日期导航
 function todoChangeDate(delta) {
+    // 甘特图：前后翻页 = 时间轴横向翻页（两种视图下都生效）
+    if (typeof _todoGanttOpen !== 'undefined' && _todoGanttOpen) {
+        todoGanttShift(delta);
+        return;
+    }
     if (todoCurrentView === 'month') {
         const newMonth = todoCurrentDate.getMonth() + delta;
         const dd = new Date(todoCurrentDate);
@@ -1155,6 +1185,11 @@ function todoChangeMiniMonth(delta) {
 }
 // 跳转到今天
 function todoGoToToday() {
+    // 甘特图：滚动到今日线（两种视图下都生效）
+    if (typeof _todoGanttOpen !== 'undefined' && _todoGanttOpen) {
+        todoGanttGoToday();
+        return;
+    }
     todoCurrentDate = new Date();
     todoSelectedDate = new Date();
     todoMiniCalendarDate = new Date();
@@ -1898,7 +1933,7 @@ let _todoPopoverShowTimer = null;
 let _todoPopoverHideTimer = null;
 let _todoPopoverBound = false;
 
-const _TODO_POPOVER_SELECTOR = '.todo-month-event, .todo-week-event, .todo-event-item';
+const _TODO_POPOVER_SELECTOR = '.todo-month-event, .todo-week-event, .todo-event-item, .todo-gantt-bar, .todo-gantt-diamond, .todo-gantt-row';
 const _TODO_POPOVER_GAP = 10;
 const _TODO_POPOVER_PAD = 8;
 const _TODO_COLOR_HEX = {
@@ -1987,8 +2022,26 @@ function _todoTimeRangeText(start, end, isReminder) {
     return `${day} ${t1}–${_todoHM(end)} · ${_todoDurationText(minutes)}`;
 }
 
+/** 悬浮面板用 SVG 图标（统一 24 网格、描边风格） */
+const _TODO_POPOVER_ICONS = {
+    clock: '<circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path>',
+    repeat: '<path d="m17 2 4 4-4 4"></path><path d="M3 11v-1a4 4 0 0 1 4-4h14"></path><path d="m7 22-4-4 4-4"></path><path d="M21 13v1a4 4 0 0 1-4 4H3"></path>',
+    bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>',
+    bellOff: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path><path d="m3 3 18 18"></path>',
+    alarm: '<circle cx="12" cy="13" r="8"></circle><path d="M12 9v4l2 2"></path><path d="M5 3 2 6"></path><path d="m22 6-3-3"></path><path d="M6.38 18.7 4 21"></path><path d="m17.64 18.67 2.36 2.36"></path>',
+    sparkles: '<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8L12 3z"></path><path d="M19 15l.9 2.3L22 18l-2.1.7L19 21l-.9-2.3L16 18l2.1-.7L19 15z"></path>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6"></path>',
+    check: '<rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="m9 12 2 2 4-4"></path>',
+    branch: '<path d="M6 3v12"></path><circle cx="18" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M18 9a9 9 0 0 1-9 9"></path>'
+};
+
+function _todoPopoverIcon(name) {
+    const body = _TODO_POPOVER_ICONS[name] || '';
+    return `<svg class="todo-popover-ico-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
+
 function _todoPopoverRow(icon, text) {
-    return `<div class="todo-popover-row"><span class="todo-popover-ico">${icon}</span><span class="todo-popover-txt">${escapeHtml(String(text))}</span></div>`;
+    return `<div class="todo-popover-row"><span class="todo-popover-ico">${_todoPopoverIcon(icon)}</span><span class="todo-popover-txt">${escapeHtml(String(text))}</span></div>`;
 }
 
 /** 渲染面板内容（信息优先级：类型/优先级/状态 → 标题 → 时间 → 重复/提醒 → 描述 → 关联/AI → 元信息） */
@@ -2002,19 +2055,19 @@ function _todoPopoverRender(ctx) {
     const st = _todoStatusChip(start, end, virtual);
     if (st) chips.push(`<span class="todo-popover-chip ${st.cls}">${st.text}</span>`);
 
-    const rows = [_todoPopoverRow('🕐', _todoTimeRangeText(start, end, ev.event_type === 'reminder'))];
+    const rows = [_todoPopoverRow('clock', _todoTimeRangeText(start, end, ev.event_type === 'reminder'))];
     if (ev.cron) {
         const next = _findNextCronTime(ev, Date.now());
         const nextText = Number.isFinite(next) ? ` · 下次 ${_todoShortDateTime(new Date(next))}` : '';
-        rows.push(_todoPopoverRow('🔁', `${todoParseCron(ev.cron)}${nextText}`));
+        rows.push(_todoPopoverRow('repeat', `${todoParseCron(ev.cron)}${nextText}`));
     }
     if (ev.event_type === 'reminder') {
-        rows.push(_todoPopoverRow('🔔', '到点弹窗提醒'));
+        rows.push(_todoPopoverRow('bell', '到点弹窗提醒'));
     } else if (ev.notify === false) {
-        rows.push(_todoPopoverRow('🔕', '不提醒'));
+        rows.push(_todoPopoverRow('bellOff', '不提醒'));
     } else {
         const before = Number(ev.notify_before) || 0;
-        rows.push(_todoPopoverRow('⏰', before > 0 ? `提前 ${before} 分钟提醒` : '开始时提醒'));
+        rows.push(_todoPopoverRow('alarm', before > 0 ? `提前 ${before} 分钟提醒` : '开始时提醒'));
     }
 
     let html = `<div class="todo-popover-head"><span class="todo-popover-dot" style="background:${color}"></span>${chips.join('')}</div>`;
@@ -2041,20 +2094,20 @@ function _todoPopoverRender(ctx) {
     if (docs.length || tasks.length || git.length) {
         const tags = [];
         docs.slice(0, 3).forEach(d => {
-            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(d))}">📄 ${escapeHtml(_todoBaseName(d))}</span>`);
+            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(d))}">${_todoPopoverIcon('file')}${escapeHtml(_todoBaseName(d))}</span>`);
         });
         tasks.slice(0, 3).forEach(t => {
-            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(t))}">✅ ${escapeHtml(String(t))}</span>`);
+            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(t))}">${_todoPopoverIcon('check')}${escapeHtml(String(t))}</span>`);
         });
         git.slice(0, 2).forEach(g => {
-            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(g))}">🔀 ${escapeHtml(String(g))}</span>`);
+            tags.push(`<span class="todo-popover-tag" title="${escapeHtml(String(g))}">${_todoPopoverIcon('branch')}${escapeHtml(String(g))}</span>`);
         });
         const more = docs.length + tasks.length + git.length - tags.length;
         if (more > 0) tags.push(`<span class="todo-popover-tag">+${more}</span>`);
         html += `<div class="todo-popover-tags">${tags.join('')}</div>`;
     }
     if (aiBits.length) {
-        html += _todoPopoverRow('🧠', aiBits.join(' · '));
+        html += _todoPopoverRow('sparkles', aiBits.join(' · '));
     }
     const stamp = ev.updated_at || ev.created_at;
     if (stamp) {
@@ -2128,6 +2181,11 @@ function _todoPopoverPlace(chip) {
 }
 
 function _todoPopoverShow(chip) {
+    // 在日程之间移动时取消待执行的隐藏，避免面板闪退
+    if (_todoPopoverHideTimer) {
+        clearTimeout(_todoPopoverHideTimer);
+        _todoPopoverHideTimer = null;
+    }
     const ctx = _todoPopoverResolve(chip);
     if (!ctx) return;
     const el = _todoPopoverEnsure();
@@ -2218,3 +2276,549 @@ function _todoPopoverBind() {
 }
 
 _todoPopoverBind();
+
+/* ══════════════════════════════════════════════════════════
+   甘特图视图（窗口式时间轴，与日历视图互斥）
+   - 开关：顶栏「甘特图」左右滑动开关：关=日历，开=甘特图
+   - X 轴只显示当前时段：
+       日视图 = 当天 00:00–24:00
+       周视图 = 周一 00:00–周日 24:00
+       月视图 = 月初 00:00–月末 24:00
+   - 月/周/日按钮在甘特图下切换时段粒度；‹ › 前后翻页；今天回到今天
+   - 悬停统一复用日历信息面板；左侧行 ↔ 右侧节点双向高亮
+   - 单击编辑；不做拖拽
+   ══════════════════════════════════════════════════════════ */
+let _todoGanttScale = 'day';
+let _todoGanttSearch = '';
+let _todoGanttCtx = null;
+let _todoGanttDate = new Date();
+let _todoGanttResizeTimer = null;
+let _todoGanttSearchTimer = null;
+
+const _TODO_GANTT_ROW_H = 34;
+
+function _todoGanttStartOfDay(d) {
+    const x = new Date(d);
+    x.setHours(0, 0, 0, 0);
+    return x;
+}
+function _todoGanttFmtHM(d) {
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+function _todoGanttEscape(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+}
+function _todoGanttIsReminder(todoE) {
+    return !!todoE && todoE.event_type === 'reminder';
+}
+function _todoGanttScaleLabel() {
+    return { day: '日', week: '周', month: '月' }[_todoGanttScale] || '日';
+}
+
+/** 当前时段窗口：日=当天 0–24；周=周一 0 点–周日 24 点；月=月初–月末 */
+function _todoGanttWindow() {
+    const scale = _todoGanttScale;
+    const d = new Date(_todoGanttDate);
+    let start;
+    let end;
+    let title;
+    if (scale === 'day') {
+        start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+        end = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 0, 0);
+    } else if (scale === 'week') {
+        const offset = (d.getDay() + 6) % 7; // 周一=0
+        start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - offset, 0, 0, 0, 0);
+        end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 7, 0, 0, 0, 0);
+    } else {
+        start = new Date(d.getFullYear(), d.getMonth(), 1, 0, 0, 0, 0);
+        end = new Date(d.getFullYear(), d.getMonth() + 1, 1, 0, 0, 0, 0);
+    }
+    title = todoPeriodTitle(start, scale);
+    return { start, end, title, scale };
+}
+
+/** cron 日程在当前窗口内的每次发生 */
+function _todoGanttOccurrences(todoE, win) {
+    if (!todoE.cron) return [];
+    const out = [];
+    // cron 的 start/end 是重复区间，不是单次时长；单次按 30 分钟展示（与日历悬浮面板一致）
+    const duration = 30 * 60000;
+    const from = _todoGanttStartOfDay(new Date(win.start));
+    for (let day = new Date(from); day < win.end; day.setDate(day.getDate() + 1)) {
+        const occ = _expandCronEventsForDate(todoE, new Date(day));
+        occ.forEach((item) => {
+            const t = item._cronTime instanceof Date ? item._cronTime : new Date(item._cronTime);
+            if (t >= win.start && t < win.end) {
+                out.push({ start: t, end: new Date(t.getTime() + duration) });
+            }
+        });
+        if (out.length >= 300) break;
+    }
+    return out;
+}
+
+/** 当前窗口内需要展示的日程行 */
+function _todoGanttRows(win) {
+    const rows = [];
+    todoEvents.forEach((todoE) => {
+        if (_isSnoozeReminderEvent(todoE) || !todoE.start || !todoE.end) return;
+        const start = new Date(todoE.start);
+        const end = new Date(todoE.end);
+        if (todoE.cron) {
+            const occ = _todoGanttOccurrences(todoE, win);
+            if (occ.length) rows.push({ ev: todoE, occ });
+        } else if (end > win.start && start < win.end) {
+            rows.push({ ev: todoE, occ: null });
+        }
+    });
+    return rows.sort((a, b) => new Date(a.ev.start) - new Date(b.ev.start));
+}
+
+function _todoGanttHideTip() {
+    _todoPopoverHide(true);
+}
+
+/** 让顶栏「月/周/日」按钮反映当前甘特图时段粒度 */
+function _todoGanttSyncViewButtons() {
+    document.querySelectorAll('.todo-view-btn').forEach((b) => {
+        b.classList.toggle('todo-active', b.dataset.view === _todoGanttScale);
+    });
+}
+
+/** 切换甘特图时段粒度：日 / 周 / 月（保持当前定位日期） */
+function _todoGanttSetScale(scale) {
+    if (!['day', 'week', 'month'].includes(scale)) return;
+    _todoGanttHideTip();
+    _todoGanttScale = scale;
+    _todoGanttSyncViewButtons();
+    todoRenderGantt();
+}
+
+/** 甘特图前后翻页：日 ±1 天，周 ±7 天，月 ±1 月 */
+function todoGanttShift(delta) {
+    const d = new Date(_todoGanttDate);
+    if (_todoGanttScale === 'day') {
+        d.setDate(d.getDate() + delta);
+    } else if (_todoGanttScale === 'week') {
+        d.setDate(d.getDate() + delta * 7);
+    } else {
+        d.setDate(1);
+        d.setMonth(d.getMonth() + delta);
+    }
+    _todoGanttDate = d;
+    todoRenderGantt();
+}
+
+function todoGanttGoToday() {
+    _todoGanttDate = new Date();
+    todoRenderGantt();
+}
+
+/** 打开 / 关闭甘特图（force=true 打开，false 关闭） */
+function todoToggleGantt(force) {
+    const next = typeof force === 'boolean' ? force : !_todoGanttOpen;
+    const main = todo$('todo-ganttMain');
+    const cal = todo$('todo-calendarMain');
+    const side = todo$('todo-sidebar');
+    const btn = todo$('todo-ganttBtn');
+    if (!main || !cal || !side) return;
+    _todoGanttOpen = next;
+    if (next) {
+        cal.style.display = 'none';
+        side.style.display = 'none';
+        main.style.display = 'grid';
+        if (btn) { btn.classList.add('todo-active'); btn.setAttribute('aria-checked', 'true'); }
+        _todoGanttScale = 'day'; // 进入甘特图默认「日」
+        _todoGanttDate = new Date();
+        _todoGanttSearch = '';
+        _todoGanttSyncViewButtons();
+        todoRenderGantt();
+    } else {
+        main.style.display = 'none';
+        main.innerHTML = '';
+        if (_todoGanttSearchTimer) { clearTimeout(_todoGanttSearchTimer); _todoGanttSearchTimer = null; }
+        _todoGanttCtx = null;
+        cal.style.display = '';
+        side.style.display = '';
+        if (btn) { btn.classList.remove('todo-active'); btn.setAttribute('aria-checked', 'false'); }
+        _todoGanttHideTip();
+        // 日历视图默认回到「月」
+        const monthBtn = document.querySelector('.todo-view-btn[data-view="month"]');
+        todoSwitchView('month', monthBtn ? { target: monthBtn } : undefined);
+    }
+}
+
+function todoRenderGantt() {
+    const host = todo$('todo-ganttMain');
+    if (!host) return;
+    _todoGanttHideTip();
+    const win = _todoGanttWindow();
+    const allRows = _todoGanttRows(win);
+    const keyword = _todoGanttSearch.trim().toLowerCase();
+    const rows = allRows.filter((r) => !keyword
+        || String(r.ev.title || '').toLowerCase().includes(keyword)
+        || String(r.ev.desc || '').toLowerCase().includes(keyword));
+
+    host.innerHTML = `
+        <div class="todo-gantt-toolbar">
+            <span class="todo-gantt-range" id="todo-ganttRange"></span>
+            <span class="todo-gantt-spacer"></span>
+            <input class="todo-gantt-search" id="todo-ganttSearch" placeholder="搜索日程…" value="${_todoGanttEscape(_todoGanttSearch)}">
+        </div>
+        <div class="todo-gantt-board">
+            <div class="todo-gantt-list">
+                <div class="todo-gantt-listhead"><span>日程</span><span class="todo-gantt-listhead-time">时间</span></div>
+                <div class="todo-gantt-rows" id="todo-ganttRows"></div>
+            </div>
+            <div class="todo-gantt-time">
+                <div class="todo-gantt-axiswrap">
+                    <div class="todo-gantt-axis" id="todo-ganttAxis"></div>
+                </div>
+                <div class="todo-gantt-scroll" id="todo-ganttScroll">
+                    <div class="todo-gantt-canvas" id="todo-ganttCanvas"></div>
+                </div>
+                <div class="todo-gantt-legend">
+                    <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.blue.monthBg};border:1px solid ${TODO_COLORS.blue.monthText};"></span>蓝</span>
+                    <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.purple.monthBg};border:1px solid ${TODO_COLORS.purple.monthText};"></span>紫</span>
+                    <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.green.monthBg};border:1px solid ${TODO_COLORS.green.monthText};"></span>绿</span>
+                    <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.orange.monthBg};border:1px solid ${TODO_COLORS.orange.monthText};"></span>橙</span>
+                    <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.red.monthBg};border:1px solid ${TODO_COLORS.red.monthText};"></span>红</span>
+                    <span class="todo-gantt-legend-k">
+                        <svg class="todo-gantt-legend-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m17 2 4 4-4 4"></path>
+                            <path d="M3 11v-1a4 4 0 0 1 4-4h14"></path>
+                            <path d="m7 22-4-4 4-4"></path>
+                            <path d="M21 13v1a4 4 0 0 1-4 4H3"></path>
+                        </svg>cron定时
+                    </span>
+                    <span class="todo-gantt-legend-k">
+                        <svg class="todo-gantt-legend-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path>
+                            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>
+                        </svg>提醒
+                    </span>
+                </div>
+            </div>
+        </div>`;
+
+    const scroll = todo$('todo-ganttScroll');
+    const axis = todo$('todo-ganttAxis');
+    const canvas = todo$('todo-ganttCanvas');
+    const rowsEl = todo$('todo-ganttRows');
+    if (!scroll || !axis || !canvas || !rowsEl) return;
+
+    const width = Math.max(320, scroll.clientWidth);
+    const pxPerMs = width / Math.max(1, win.end - win.start);
+    const ctx = {
+        win, rows, allRows, scroll, axis, canvas, rowsEl,
+        width, rowH: _TODO_GANTT_ROW_H, pxPerMs,
+        xOf: (t) => (t - win.start) * pxPerMs
+    };
+    _todoGanttCtx = ctx;
+
+    // 工具栏文案
+    const rangeEl = todo$('todo-ganttRange');
+    if (rangeEl) {
+        const countText = keyword
+            ? `匹配 ${rows.length} / 共 ${allRows.length}`
+            : `共 ${allRows.length}`;
+        rangeEl.innerHTML = `范围 <b>${win.title}</b> · ${countText} 个日程`;
+    }
+    const headerEl = todo$('todo-currentDate');
+    if (headerEl) headerEl.textContent = win.title;
+
+    // 左侧行
+    _todoGanttRenderRows(ctx);
+
+    _todoGanttDrawAxis(ctx);
+    _todoGanttDrawBars(ctx);
+
+    // 滚动同步（垂直）
+    scroll.addEventListener('scroll', () => {
+        rowsEl.scrollTop = scroll.scrollTop;
+        _todoGanttHideTip();
+    });
+    rowsEl.addEventListener('scroll', () => {
+        scroll.scrollTop = rowsEl.scrollTop;
+    });
+
+    const searchInput = todo$('todo-ganttSearch');
+    if (searchInput) {
+        searchInput.addEventListener('input', () => {
+            if (_todoGanttSearchTimer) clearTimeout(_todoGanttSearchTimer);
+            _todoGanttSearchTimer = setTimeout(() => {
+                _todoGanttSearchTimer = null;
+                const key = searchInput.value;
+                if (key === _todoGanttSearch) return;
+                _todoGanttSearch = key;
+                _todoGanttApplySearch();
+            }, 220);
+        });
+    }
+}
+
+/** 画时间轴：日=24 小时刻度；周=周一~周日；月=1~月末 */
+function _todoGanttDrawAxis(ctx) {
+    const { win, axis, width, xOf } = ctx;
+    axis.innerHTML = '';
+    axis.style.width = width + 'px';
+
+    const band = document.createElement('div');
+    band.className = 'todo-gantt-monthband';
+    const month = document.createElement('div');
+    month.className = 'todo-gantt-month';
+    month.textContent = win.title;
+    month.style.width = width + 'px';
+    band.appendChild(month);
+    axis.appendChild(band);
+
+    const ticks = document.createElement('div');
+    ticks.className = 'todo-gantt-ticks';
+    const tickList = [];
+
+    if (win.scale === 'day') {
+        const pxHour = width / 24;
+        const step = pxHour >= 40 ? 1 : (pxHour >= 22 ? 2 : (pxHour >= 12 ? 3 : 6));
+        for (let h = 0; h < 24; h += step) {
+            tickList.push({ x: (h / 24) * width, label: `${h}:00` });
+        }
+    } else if (win.scale === 'week') {
+        const names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+        for (let i = 0; i < 7; i++) {
+            const d = new Date(win.start);
+            d.setDate(d.getDate() + i);
+            tickList.push({ x: (i / 7) * width, label: `${names[i]} ${d.getMonth() + 1}/${d.getDate()}` });
+        }
+    } else {
+        const days = Math.round((win.end - win.start) / 86400000);
+        const pxDay = width / days;
+        const step = pxDay >= 44 ? 1 : (pxDay >= 22 ? 2 : (pxDay >= 12 ? 5 : 7));
+        for (let i = 0; i < days; i += step) {
+            tickList.push({ x: (i / days) * width, label: String(i + 1) });
+        }
+    }
+    ctx.ticks = tickList;
+
+    tickList.forEach((t) => {
+        const node = document.createElement('div');
+        node.className = 'todo-gantt-tick';
+        node.style.left = t.x + 'px';
+        node.textContent = t.label;
+        ticks.appendChild(node);
+    });
+    axis.appendChild(ticks);
+
+    const now = new Date();
+    if (now >= win.start && now < win.end) {
+        const pill = document.createElement('div');
+        pill.className = 'todo-gantt-today-pill';
+        pill.textContent = '今天';
+        pill.style.left = xOf(now) + 'px';
+        axis.appendChild(pill);
+    }
+}
+
+/** 画网格与条形 */
+function _todoGanttDrawBars(ctx) {
+    const { win, canvas, rows, width, xOf, rowH } = ctx;
+    const height = Math.max(rows.length * rowH, ctx.scroll.clientHeight);
+    canvas.innerHTML = '';
+    canvas.style.width = width + 'px';
+    canvas.style.height = height + 'px';
+
+    // 周末底色 + 网格线
+    for (let d = new Date(win.start); d < win.end; d.setDate(d.getDate() + 1)) {
+        const dayEnd = new Date(d);
+        dayEnd.setDate(dayEnd.getDate() + 1);
+        const left = xOf(d);
+        const right = Math.min(width, xOf(dayEnd));
+        if (d.getDay() === 0 || d.getDay() === 6) {
+            const w = document.createElement('div');
+            w.className = 'todo-gantt-weekend';
+            w.style.left = left + 'px';
+            w.style.width = Math.max(0, right - left) + 'px';
+            canvas.appendChild(w);
+        }
+        const line = document.createElement('div');
+        line.className = 'todo-gantt-gridline';
+        line.style.left = left + 'px';
+        canvas.appendChild(line);
+    }
+    if (win.scale === 'day') {
+        for (let h = 1; h < 24; h++) {
+            const line = document.createElement('div');
+            line.className = 'todo-gantt-gridline todo-gantt-hourline';
+            line.style.left = (h / 24) * width + 'px';
+            canvas.appendChild(line);
+        }
+    }
+    for (let r = 0; r <= rows.length; r++) {
+        const rl = document.createElement('div');
+        rl.className = 'todo-gantt-rowline';
+        rl.style.top = r * rowH + 'px';
+        canvas.appendChild(rl);
+    }
+    const now = new Date();
+    if (now >= win.start && now < win.end) {
+        const line = document.createElement('div');
+        line.className = 'todo-gantt-today-line';
+        line.style.left = xOf(now) + 'px';
+        canvas.appendChild(line);
+    }
+
+    const bindBar = (node, todoE) => {
+        node.dataset.eventId = todoE.id;
+        node.addEventListener('mouseenter', () => {
+            ctx.rowsEl.querySelectorAll('.todo-gantt-row').forEach((r) => {
+                r.classList.toggle('todo-gantt-row-sel', r.dataset.id === todoE.id);
+            });
+            canvas.querySelectorAll(`[data-event-id="${todoE.id}"]`).forEach((n) => n.classList.add('todo-gantt-node-active'));
+        });
+        node.addEventListener('mouseleave', () => {
+            ctx.rowsEl.querySelectorAll('.todo-gantt-row').forEach((r) => r.classList.remove('todo-gantt-row-sel'));
+            canvas.querySelectorAll(`[data-event-id="${todoE.id}"]`).forEach((n) => n.classList.remove('todo-gantt-node-active'));
+        });
+        node.addEventListener('click', () => { _todoGanttHideTip(); todoEditEvent(todoE.id); });
+    };
+
+    rows.forEach((row, idx) => {
+        const todoE = row.ev;
+        const y = idx * rowH + 7;
+        const colorKey = TODO_COLORS[todoE.color] ? todoE.color : 'blue';
+
+        // 提醒：菱形
+        if (_todoGanttIsReminder(todoE) && !todoE.cron) {
+            const t = new Date(todoE.start);
+            if (t < win.start || t >= win.end) return;
+            const x = xOf(t);
+            const dia = document.createElement('div');
+            dia.className = 'todo-gantt-diamond';
+            dia.style.left = (x - 6) + 'px';
+            dia.style.top = (y + 4) + 'px';
+            dia.style.background = TODO_COLORS[colorKey].monthText;
+            bindBar(dia, todoE);
+            canvas.appendChild(dia);
+            const label = document.createElement('div');
+            label.className = 'todo-gantt-diamond-label';
+            label.textContent = `${todoE.title}（${_todoGanttFmtHM(t)}）`;
+            label.style.left = (x + 12) + 'px';
+            label.style.top = y + 'px';
+            canvas.appendChild(label);
+            return;
+        }
+
+        // 重复：窗口内每次发生
+        if (todoE.cron) {
+            (row.occ || []).forEach((occ) => {
+                const s = occ.start < win.start ? win.start : occ.start;
+                const e = occ.end > win.end ? win.end : occ.end;
+                const left = xOf(s);
+                const w = Math.max(3, xOf(e) - left);
+                const bar = document.createElement('div');
+                bar.className = `todo-gantt-bar todo-month-event todo-${colorKey} todo-cron-event`;
+                bar.style.left = left + 'px';
+                bar.style.top = y + 'px';
+                bar.style.width = w + 'px';
+                bar.dataset.cronTime = String(occ.start.getTime());
+                bindBar(bar, todoE);
+                canvas.appendChild(bar);
+            });
+            return;
+        }
+
+        const s = new Date(todoE.start) < win.start ? win.start : new Date(todoE.start);
+        const e = new Date(todoE.end) > win.end ? win.end : new Date(todoE.end);
+        const left = xOf(s);
+        const w = Math.max(2, xOf(e) - left);
+        const bar = document.createElement('div');
+        bar.className = `todo-gantt-bar todo-month-event todo-${colorKey}`;
+        bar.style.left = left + 'px';
+        bar.style.top = y + 'px';
+        bar.style.width = w + 'px';
+        if (w >= 84) {
+            const span = document.createElement('span');
+            span.textContent = todoE.title;
+            bar.appendChild(span);
+        }
+        bindBar(bar, todoE);
+        canvas.appendChild(bar);
+    });
+}
+
+/** 渲染左侧日程行（初次渲染与搜索过滤共用，避免整块重绘导致输入框失焦） */
+function _todoGanttRenderRows(ctx) {
+    const { rows, rowsEl, canvas } = ctx;
+    rowsEl.innerHTML = '';
+    if (!rows.length) {
+        rowsEl.innerHTML = '<div class="todo-gantt-empty-rows">本时段没有日程</div>';
+        return;
+    }
+    rows.forEach((row) => {
+        const todoE = row.ev;
+        const el = document.createElement('div');
+        el.className = 'todo-gantt-row';
+        el.dataset.id = todoE.id;
+        el.dataset.eventId = todoE.id;
+        const s = new Date(todoE.start);
+        const en = new Date(todoE.end);
+        const sameDay = s.toDateString() === en.toDateString();
+        const timeText = sameDay
+            ? `${_todoGanttFmtHM(s)}–${_todoGanttFmtHM(en)}`
+            : `${s.getMonth() + 1}/${s.getDate()}–${en.getMonth() + 1}/${en.getDate()}`;
+        const isReminder = _todoGanttIsReminder(todoE);
+        // 行尾：重复/提醒用图标；普通日程保留时间文字
+        const icon = isReminder
+            ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path></svg>'
+            : (todoE.cron
+                ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"></path><path d="M3 11v-1a4 4 0 0 1 4-4h14"></path><path d="m7 22-4-4 4-4"></path><path d="M21 13v1a4 4 0 0 1-4 4H3"></path></svg>'
+                : _todoGanttEscape(timeText));
+        const subTitle = isReminder ? `提醒 ${_todoGanttFmtHM(s)}` : (todoE.cron ? '重复日程' : timeText);
+        el.innerHTML = `<span class="todo-gantt-row-dot" style="background:${(TODO_COLORS[todoE.color] || TODO_COLORS.blue).monthText};"></span>
+            <span class="todo-gantt-row-name">${_todoGanttEscape(todoE.title)}</span>
+            <span class="todo-gantt-row-sub" title="${_todoGanttEscape(subTitle)}">${icon}</span>`;
+        el.addEventListener('click', () => { _todoGanttHideTip(); todoEditEvent(todoE.id); });
+        el.addEventListener('mouseenter', () => {
+            el.classList.add('todo-gantt-row-sel');
+            canvas.querySelectorAll(`[data-event-id="${todoE.id}"]`).forEach((n) => n.classList.add('todo-gantt-node-active'));
+        });
+        el.addEventListener('mouseleave', () => {
+            el.classList.remove('todo-gantt-row-sel');
+            canvas.querySelectorAll(`[data-event-id="${todoE.id}"]`).forEach((n) => n.classList.remove('todo-gantt-node-active'));
+        });
+        rowsEl.appendChild(el);
+    });
+}
+
+/** 搜索过滤：只更新行与条形，不重建工具栏（输入框保持焦点） */
+function _todoGanttApplySearch() {
+    const ctx = _todoGanttCtx;
+    if (!ctx) return;
+    const keyword = _todoGanttSearch.trim().toLowerCase();
+    ctx.rows = ctx.allRows.filter((r) => !keyword
+        || String(r.ev.title || '').toLowerCase().includes(keyword)
+        || String(r.ev.desc || '').toLowerCase().includes(keyword));
+    _todoGanttHideTip();
+    _todoGanttRenderRows(ctx);
+    _todoGanttDrawBars(ctx);
+    const rangeEl = todo$('todo-ganttRange');
+    if (rangeEl) {
+        const countText = keyword
+            ? `匹配 ${ctx.rows.length} / 共 ${ctx.allRows.length}`
+            : `共 ${ctx.allRows.length}`;
+        rangeEl.innerHTML = `范围 <b>${ctx.win.title}</b> · ${countText} 个日程`;
+    }
+}
+
+// 窗口尺寸变化：重新按宽度铺满当前时段
+window.addEventListener('resize', () => {
+    if (!_todoGanttOpen) return;
+    if (_todoGanttResizeTimer) clearTimeout(_todoGanttResizeTimer);
+    _todoGanttResizeTimer = setTimeout(() => {
+        _todoGanttResizeTimer = null;
+        const host = todo$('todo-ganttMain');
+        if (!host || host.style.display === 'none') return;
+        todoRenderGantt();
+    }, 150);
+});

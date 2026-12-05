@@ -67,7 +67,7 @@
         order: 'desc',
         view: 'grid',                 // grid | list
         page: 1,
-        filters: { langs: [], lics: [], plats: [], stars: '', status: '', time: '' },
+        filters: { langs: [], lics: [], stars: '', time: '' },
         filterOpen: false,
         drawerId: null,
         // 详情抽屉内的进行态
@@ -622,19 +622,11 @@
                 '<div class="gs-fp-body">' +
                     '<div class="gs-fp-section"><div class="gs-fp-title">语言</div><div class="gs-fp-opts" id="gs-fp-langs"></div></div>' +
                     '<div class="gs-fp-section"><div class="gs-fp-title">License</div><div class="gs-fp-opts" id="gs-fp-lics"></div></div>' +
-                    '<div class="gs-fp-section" id="gs-fp-plats-wrap"><div class="gs-fp-title">平台</div><div class="gs-fp-opts" id="gs-fp-plats"></div></div>' +
                     '<div class="gs-fp-section"><div class="gs-fp-title">Star 数</div>' +
                         '<select class="setting-text" id="gs-fp-stars">' +
                             '<option value="">不限</option><option value="100">≥ 100</option>' +
                             '<option value="1000">≥ 1K</option><option value="10000">≥ 10K</option>' +
                         '</select></div>' +
-                    '<div class="gs-fp-section"><div class="gs-fp-title">富化状态</div>' +
-                        '<div class="gs-fp-opts gs-fp-radios">' +
-                            '<label><input type="radio" name="gs-fp-status" value=""> 全部</label>' +
-                            '<label><input type="radio" name="gs-fp-status" value="ready"> 已分析</label>' +
-                            '<label><input type="radio" name="gs-fp-status" value="pending"> 待整理</label>' +
-                            '<label><input type="radio" name="gs-fp-status" value="failed"> 失败</label>' +
-                        '</div></div>' +
                     '<div class="gs-fp-section"><div class="gs-fp-title">加星时间</div>' +
                         '<select class="setting-text" id="gs-fp-time">' +
                             '<option value="">不限</option><option value="7">近 7 天</option>' +
@@ -806,9 +798,7 @@
         scopedRepos().forEach((r) => {
             if (f.langs.length && f.langs.indexOf(r.language) < 0) return;
             if (f.lics.length && f.lics.indexOf(r.license) < 0) return;
-            if (f.plats.length && !r.platforms.some((p) => f.plats.indexOf(p) >= 0)) return;
             if (f.stars && r.stars < num(f.stars)) return;
-            if (f.status && r.status !== f.status) return;
             if (f.time && r.starredDays > num(f.time)) return;
             const c = r.category || UNSET_CATEGORY;
             counts[c] = (counts[c] || 0) + 1;
@@ -823,9 +813,7 @@
             if (state.category !== 'all' && cat !== state.category) return false;
             if (f.langs.length && f.langs.indexOf(r.language) < 0) return false;
             if (f.lics.length && f.lics.indexOf(r.license) < 0) return false;
-            if (f.plats.length && !r.platforms.some((p) => f.plats.indexOf(p) >= 0)) return false;
             if (f.stars && r.stars < num(f.stars)) return false;
-            if (f.status && r.status !== f.status) return false;
             if (f.time && r.starredDays > num(f.time)) return false;
             // 后端检索结果不再做本地子串过滤（否则 README 级命中会被误杀）
             if (state.q && !state.serverSearch) {
@@ -939,12 +927,7 @@
         const chips = [];
         f.langs.forEach((v) => chips.push({ label: '语言:' + v, g: 'langs', v: v }));
         f.lics.forEach((v) => chips.push({ label: 'License:' + v, g: 'lics', v: v }));
-        f.plats.forEach((v) => chips.push({ label: '平台:' + v, g: 'plats', v: v }));
         if (f.stars) chips.push({ label: 'Star ≥ ' + f.stars, g: 'stars', v: '' });
-        if (f.status) {
-            const map = { ready: '已分析', pending: '待整理', failed: '失败' };
-            chips.push({ label: '状态:' + (map[f.status] || f.status), g: 'status', v: '' });
-        }
         if (f.time) chips.push({ label: '近 ' + f.time + ' 天加星', g: 'time', v: '' });
         return chips;
     }
@@ -1238,14 +1221,14 @@
 
     function removeFilter(g, v) {
         const f = state.filters;
-        if (g === 'langs' || g === 'lics' || g === 'plats') f[g] = f[g].filter((x) => x !== v);
-        else if (g === 'stars' || g === 'status' || g === 'time') f[g] = '';
+        if (g === 'langs' || g === 'lics') f[g] = f[g].filter((x) => x !== v);
+        else if (g === 'stars' || g === 'time') f[g] = '';
         state.page = 1;
         renderList();
     }
 
     function resetFilters() {
-        state.filters = { langs: [], lics: [], plats: [], stars: '', status: '', time: '' };
+        state.filters = { langs: [], lics: [], stars: '', time: '' };
         state.category = 'all';
         state.page = 1;
         renderList();
@@ -1347,32 +1330,18 @@
                     (f.lics.indexOf(l) >= 0 ? ' checked' : '') + '><span>' + esc(l) + '</span></label>').join('')
                 : '<span class="gs-empty-hint">暂无可选 License</span>';
         }
-        const platBox = q('#gs-fp-plats');
-        const plats = uniq([].concat.apply([], scopedRepos().map((r) => r.platforms)));
-        if (platBox) {
-            platBox.innerHTML = plats.length
-                ? plats.map((p) => '<label class="gs-check"><input type="checkbox" data-g="plats" value="' + esc(p) + '"' +
-                    (f.plats.indexOf(p) >= 0 ? ' checked' : '') + '><span>' + esc(p) + '</span></label>').join('')
-                : '<span class="gs-empty-hint">暂无可选平台</span>';
-        }
-        const wrap = q('#gs-fp-plats-wrap');
-        if (wrap) wrap.style.display = plats.length ? '' : 'none';
         const starsSel = q('#gs-fp-stars');
         if (starsSel) starsSel.value = f.stars;
         const timeSel = q('#gs-fp-time');
         if (timeSel) timeSel.value = f.time;
-        qa('input[name="gs-fp-status"]').forEach((radio) => { radio.checked = radio.value === f.status; });
     }
 
     function applyFilters() {
         const f = state.filters;
         f.langs = qa('#gs-fp-langs input:checked').map((i) => i.value);
         f.lics = qa('#gs-fp-lics input:checked').map((i) => i.value);
-        f.plats = qa('#gs-fp-plats input:checked').map((i) => i.value);
         const starsSel = q('#gs-fp-stars');
         f.stars = starsSel ? starsSel.value : '';
-        const statusRadio = q('input[name="gs-fp-status"]:checked');
-        f.status = statusRadio ? statusRadio.value : '';
         const timeSel = q('#gs-fp-time');
         f.time = timeSel ? timeSel.value : '';
         state.page = 1;

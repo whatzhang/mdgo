@@ -25,12 +25,16 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 fn build() -> reqwest::Client {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(TCP_KEEPALIVE)
-        .build()
-        .expect("共享 reqwest client 构建失败")
+        .tcp_keepalive(TCP_KEEPALIVE);
+    // 测试环境禁用系统代理：本机回环 mock 服务（127.0.0.1）若走系统代理（Clash 等）
+    // 会被代理返回 502，导致 HTTP 往返测试与机器环境耦合、时好时坏。
+    // 生产环境保持系统代理（部分用户的 LLM 端点需要代理才能访问）。
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder.build().expect("共享 reqwest client 构建失败")
 }
 
 /// 取共享客户端（`Client` 内部是 `Arc`，clone 极廉价）。

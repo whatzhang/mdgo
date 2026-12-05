@@ -439,15 +439,18 @@
                         // 目录变更后自动启动 watcher（静默运行），索引开关默认关闭
                         setTimeout(startWatcherIfNeeded, 500);
                         safeLocalStorageSet('KB_WATCHER_ENABLED', 'false');
+                        safeLocalStorageSet('KB_CODE_INDEX_ENABLED', 'false');
                         setTimeout(() => {
                             window.__TAURI__.core.invoke('kb_set_indexing_enabled', { enabled: false }).catch(() => { });
+                            window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', { enabled: false, dirPath: null }).catch(() => { });
                         }, 800);
                     }
                     GRAPHQL_ENDPOINT = graphqlVal;
                     NGINX_CONF_PATH = document.getElementById(inputId('nginx')).value.trim();
-                    // 模型接入：由模型管理区（+新增模型模态）实时保存，此处将活跃模型同步到全局镜像与后端
+                    // 模型接入：由模型管理区（+新增模型模态）实时保存，此处将活跃模型同步到全局镜像与后端。
+                    // 顺序重要：先等后端配置落定，再写 setting.json，避免两个命令并发覆盖内存配置。
                     applyActiveProfileToGlobals();
-                    syncLlmConfigToBackend();
+                    await syncLlmConfigToBackend();
                     // AI 内联建议设置（V1.1：延迟/长度/语言/风格/开关；开关读取 vpn-switch 的 on 状态）
                     if (typeof MdInlineSuggest !== 'undefined') {
                         const inlineSwitchOn = (id) => {
@@ -490,6 +493,8 @@
                         localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                         localLlmToken: LOCAL_LLM_TOKEN,
                         localLlmModel: LOCAL_LLM_MODEL,
+                        // 协议必须随配置一起落盘：缺失会让后端把 Anthropic 接入层回落成 OpenAI
+                        localLlmProtocol: LOCAL_LLM_PROTOCOL,
                         localLlmReasoningEffort: LOCAL_LLM_REASONING_EFFORT,
                         localLlmContextLength: LOCAL_LLM_CONTEXT_LENGTH,
                         localLlmMaxTokens: LOCAL_LLM_MAX_TOKENS,
@@ -576,8 +581,8 @@
                 compileAllRules();
                 // 初始化模型配置（含旧单配置迁移），再同步后端
                 initModelProfiles();
-                // 加载配置后同步 LLM 配置到后端
-                syncLlmConfigToBackend();
+                // 加载配置后同步 LLM 配置到后端（等落定再继续，避免后续请求用到未同步的配置）
+                await syncLlmConfigToBackend();
                 // AI 内联建议设置（V1.1：持久化于 setting.json 的 inlineSuggest 字段）
                 if (setting.inlineSuggest && typeof MdInlineSuggest !== 'undefined') {
                     MdInlineSuggest.configure(setting.inlineSuggest);
@@ -609,6 +614,7 @@
                 localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                 localLlmToken: LOCAL_LLM_TOKEN,
                 localLlmModel: LOCAL_LLM_MODEL,
+                localLlmProtocol: LOCAL_LLM_PROTOCOL,
                 localLlmReasoningEffort: LOCAL_LLM_REASONING_EFFORT,
                 localLlmContextLength: LOCAL_LLM_CONTEXT_LENGTH,
                 localLlmMaxTokens: LOCAL_LLM_MAX_TOKENS,

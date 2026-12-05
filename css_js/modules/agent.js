@@ -1244,6 +1244,11 @@ async function sendRagQuery(text) {
         if (estTokens > 0) {
             updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
         }
+        // 发送前确保后端 LLM 配置最新：刚切换接入层/模型时，异步同步可能尚未落定，
+        // 否则后端仍用旧 key（典型表现：界面测试通过，首条消息 401）。
+        if (typeof ensureLlmConfigSynced === 'function') {
+            await ensureLlmConfigSynced();
+        }
         await window.__TAURI__.core.invoke('agent_query', {
             dirPath: path,
             query: text,

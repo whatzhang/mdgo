@@ -576,7 +576,13 @@ pub fn run() {
                 ai_history_stores: Mutex::new(HashMap::new()),
                 ai_summary_stores: Mutex::new(HashMap::new()),
                 usage_stores: Mutex::new(HashMap::new()),
-                llm_config: RwLock::new(LlmConfig::default()),
+                llm_config: RwLock::new(
+                    // 启动时从应用数据目录恢复上次保存的 LLM 配置。
+                    // 旧实现固定用 LlmConfig::default()（全空），导致重启后第一个对话请求
+                    // 只能用空配置（401 / "LLM 未配置"），直到前端某次保存把值推上来。
+                    crate::commands::config::load_persisted_llm_config(app.handle())
+                        .unwrap_or_default(),
+                ),
                 llm_client_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                 inline_completion: Default::default(),
                 inline_suggest_stores: std::sync::Mutex::new(HashMap::new()),
@@ -753,9 +759,11 @@ pub fn run() {
             commands::config::kb_update_llm_config,
             commands::config::kb_save_setting,
             commands::config::kb_load_setting,
+            commands::config::kb_get_llm_config,
             commands::fs_watcher::kb_start_watcher,
             commands::fs_watcher::kb_stop_watcher,
             commands::fs_watcher::kb_set_indexing_enabled,
+            commands::fs_watcher::kb_set_code_indexing_enabled,
             // 书签知识资产命令（UI 入口：导入/列表/搜索/统计/管理）
             commands::bookmark::bookmark_import,
             commands::bookmark::bookmark_list,
@@ -823,6 +831,10 @@ pub fn run() {
             commands::llm::agent_task_get,
             // LLM 端点探测（模型列表 / 连通性测试；绕开浏览器 CORS，见 commands/model_catalog.rs）
             commands::model_catalog::llm_catalog_probe,
+            // LLM 单轮对话（AI 面板 / 选区改写等；绕开浏览器 CORS，见 commands/llm_chat.rs）
+            commands::llm_chat::llm_chat_complete,
+            // PlantUML 渲染（外部服务此前由 WebView 直连，受同源策略拦截）
+            commands::plantuml::plantuml_render,
             commands::approval::approval_respond,
             commands::approval::approval_get_mode,
             commands::approval::approval_set_mode,

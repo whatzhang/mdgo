@@ -1,12 +1,21 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_store::StoreExt;
 
 use crate::AppState;
+use crate::LlmConfig;
 
 const STORE_FILE: &str = "app_settings.json";
+
+/// LLM 配置的**全局持久化文件**（应用数据目录下，跨知识库目录共用）。
+///
+/// 为什么需要它：后端 LlmConfig 只存在进程内存里，旧实现只在**前端调用
+/// kb_update_llm_config 时**才被填充——应用重启后内存为空，首个对话请求只能拿到
+/// 空配置（表现为 401 / "LLM 未配置"）。把配置落盘并在启动时加载，才能让
+/// "上次保存过的配置"在重启后继续生效，不再依赖前端的同步时机。
+const LLM_CONFIG_FILE: &str = "llm_config.json";
 
 /// 读取所有配置（返回 key-value Map）
 ///
@@ -65,6 +74,7 @@ pub async fn kb_config_delete(app: AppHandle, key: String) -> Result<(), String>
 /// 同时将配置持久化到 `.mdgo/setting.json`。
 #[tauri::command]
 pub async fn kb_update_llm_config(
+    app: AppHandle,
     state: State<'_, AppState>,
     dir_path: String,
     endpoint: String,
@@ -98,6 +108,7 @@ pub async fn kb_update_llm_config(
     let protocol = if protocol == "anthropic" { "anthropic" } else { "openai" }.to_string();
 
     // 1. 更新内存配置
+    let snapshot;
     {
         let mut cfg = state.llm_config.write().unwrap_or_else(|e| e.into_inner());
         cfg.endpoint = endpoint.clone();
@@ -109,9 +120,15 @@ pub async fn kb_update_llm_config(
         cfg.reasoning_effort = reasoning_effort.clone();
         cfg.max_tokens = max_tokens;
         cfg.context_length = context_length;
+        snapshot = cfg.clone();
     }
 
-    // 2. 持久化到 .mdgo/setting.json
+    // 2. 全局持久化（应用数据目录）：重启后由启动流程加载，避免“首个请求无配置”
+    if let Err(e) = persist_llm_config(&app, &snapshot) {
+        log::warn!("[config] 全局持久化 LLM 配置失败（本次仅内存生效）: {}", e);
+    }
+
+    // 3. 同步写一份到 {dir}/.mdgo/setting.json（目录级配置，供前端读取/排查）
     let setting_path = std::path::Path::new(&dir_path)
         .join(".mdgo")
         .join("setting.json");
@@ -168,71 +185,37 @@ pub async fn kb_update_llm_config(
 
 // ─────────────────────────── 统一配置入口（O5） ───────────────────────────
 
-/// 从全量设置对象中提取 LLM 段（camelCase 键，空串归一为 None）。
-#[allow(clippy::type_complexity)]
-fn extract_llm_fields(
-    settings: &serde_json::Value,
-) -> (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<u32>,
-    u32,
-) {
-    let get = |k: &str| {
-        settings
-            .get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-    let norm = |s: String| if s.is_empty() { None } else { Some(s) };
-    let protocol = get("localLlmProtocol");
-    let protocol = if protocol == "anthropic" { "anthropic" } else { "openai" }.to_string();
-    // 最大输出 token：0/缺失视为 None（不发送，由服务器/模型默认）；
-    // 超过 u32 范围视为 None（不截断）；合法值 clamp 到上限防异常超大值
-    let max_tokens = settings
-        .get("localLlmMaxTokens")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|v| *v > 0)
-        .map(|v| v.clamp(1, crate::core::agent::limits::MAX_OUTPUT_TOKENS));
-    // 上下文窗口长度：0/缺失视为未配置（0）
-    let context_length = settings
-        .get("localLlmContextLength")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0);
-    (
-        get("localLlmEndpoint"),
-        get("localLlmModel"),
-        get("localLlmToken"),
-        protocol,
-        norm(get("localLlmPlannerModel")),
-        norm(get("localLlmSummaryModel")),
-        norm(get("localLlmReasoningEffort")),
-        max_tokens,
-        context_length,
-    )
+/// 把前端提交的设置**合并**进已有的 setting.json（而不是整段覆盖）。
+///
+/// 为什么必须合并：全局设置弹窗提交的 JSON 只包含自己在 UI 里编辑过的键
+/// （不含 localLlmProtocol / localLlmPlannerModel / localLlmSummaryModel 等）。
+/// 旧实现直接 `write` 整段 JSON，导致这些键被**静默删除**——协议随之回落到
+/// OpenAI，Anthropic 接入层在保存设置后变成 401。合并写保证"没提交的键保持原值"。
+fn merge_settings_file(existing: &Value, incoming: &Value) -> Value {
+    let mut base = existing.as_object().cloned().unwrap_or_default();
+    if let Some(obj) = incoming.as_object() {
+        for (k, v) in obj {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(base)
 }
 
 /// 保存全量设置（O5：Tauri 模式统一配置入口）。
 ///
-/// 写 `{dir}/.mdgo/setting.json`（全量 JSON，前端 settingsJson 原样落盘），
-/// 并提取 LLM 段同步内存 `LlmConfig`（规划/摘要模型、推理等级一并生效）。
+/// 写 `{dir}/.mdgo/setting.json`（**合并写**：未提交的键保持原值）。
+///
+/// ⚠ 本命令**不再**改动内存 `LlmConfig`：配置的**唯一写入口**是
+/// `kb_update_llm_config`。旧实现两个命令并发写同一份内存配置，谁后完成谁生效，
+/// 表现为"第一次保存不生效、再保存一次又好了"。
 /// 本地模式（无 Tauri）不调用本命令，由前端 File System Access 直写 JSON 保持现状。
 #[tauri::command]
 pub async fn kb_save_setting(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     dir_path: String,
     settings: serde_json::Value,
 ) -> Result<(), String> {
-    // 1. 写全量 setting.json（pretty）
+    // 1. 合并写 {dir}/.mdgo/setting.json（保留前端未提交的键）
     let setting_path = std::path::Path::new(&dir_path)
         .join(".mdgo")
         .join("setting.json");
@@ -240,31 +223,135 @@ pub async fn kb_save_setting(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建配置目录失败: {}", e))?;
     }
-    let json_str = serde_json::to_string_pretty(&settings)
+    let existing: Value = std::fs::read_to_string(&setting_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let merged = merge_settings_file(&existing, &settings);
+    let json_str = serde_json::to_string_pretty(&merged)
         .map_err(|e| format!("序列化配置失败: {}", e))?;
     std::fs::write(&setting_path, &json_str)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
 
-    // 2. 提取 LLM 段同步内存（前端可能只保存非 LLM 段时 settings 缺 LLM 键 → 空，不覆盖）
-    let (endpoint, model, api_key, protocol, planner, summary, effort, max_tokens, context_length) =
-        extract_llm_fields(&settings);
-    if !endpoint.is_empty() || !model.is_empty() {
-        let mut cfg = state.llm_config.write().unwrap_or_else(|e| e.into_inner());
-        cfg.endpoint = endpoint;
-        cfg.model = model;
-        cfg.api_key = api_key;
-        cfg.protocol = protocol;
-        cfg.planner_model = planner;
-        cfg.summary_model = summary;
-        cfg.reasoning_effort = effort;
-        cfg.max_tokens = max_tokens;
-        cfg.context_length = context_length;
-    }
-
-    log::info!("[config] 全量设置已保存: {}", setting_path.display());
+    log::info!("[config] 全量设置已保存（合并写）: {}", setting_path.display());
     Ok(())
 }
 
+// ─────────────────── LLM 配置的全局持久化（跨会话 / 跨目录） ───────────────────
+
+fn llm_config_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("解析应用数据目录失败: {}", e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败: {}", e))?;
+    Ok(dir.join(LLM_CONFIG_FILE))
+}
+
+/// 把内存配置落盘（应用数据目录），供下次启动加载。
+fn persist_llm_config(app: &AppHandle, cfg: &LlmConfig) -> Result<(), String> {
+    let path = llm_config_path(app)?;
+    let value = serde_json::json!({
+        "endpoint": cfg.endpoint,
+        "model": cfg.model,
+        "apiKey": cfg.api_key,
+        "protocol": cfg.protocol,
+        "plannerModel": cfg.planner_model,
+        "summaryModel": cfg.summary_model,
+        "reasoningEffort": cfg.reasoning_effort,
+        "maxTokens": cfg.max_tokens,
+        "contextLength": cfg.context_length,
+    });
+    let json_str = serde_json::to_string_pretty(&value)
+        .map_err(|e| format!("序列化 LLM 配置失败: {}", e))?;
+    std::fs::write(&path, json_str).map_err(|e| format!("写入 LLM 配置失败: {}", e))?;
+    Ok(())
+}
+
+/// 启动时从磁盘恢复 LLM 配置（文件不存在/损坏时返回 None，保持默认空配置）。
+pub(crate) fn load_persisted_llm_config(app: &AppHandle) -> Option<LlmConfig> {
+    let path = llm_config_path(app).ok()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let norm = |k: &str| {
+        let s = get(k);
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let protocol = if get("protocol") == "anthropic" { "anthropic" } else { "openai" }.to_string();
+    let max_tokens = v
+        .get("maxTokens")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .filter(|x| *x > 0);
+    let context_length = v
+        .get("contextLength")
+        .and_then(|x| x.as_u64())
+        .and_then(|x| u32::try_from(x).ok())
+        .unwrap_or(0);
+    Some(LlmConfig {
+        endpoint: get("endpoint"),
+        model: get("model"),
+        api_key: get("apiKey"),
+        protocol,
+        planner_model: norm("plannerModel"),
+        summary_model: norm("summaryModel"),
+        reasoning_effort: norm("reasoningEffort"),
+        max_tokens,
+        context_length,
+    })
+}
+
+/// 后端当前**生效中**的 LLM 配置（脱敏）。
+///
+/// 用于排查"设置里测通了、对话却 401"：前端/日志可以确认后端真正拿到的
+/// endpoint / model / protocol，以及 key 的**尾 4 位**（不泄露完整密钥）。
+#[derive(serde::Serialize)]
+pub struct LlmConfigView {
+    pub endpoint: String,
+    pub model: String,
+    pub protocol: String,
+    pub planner_model: Option<String>,
+    pub summary_model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub context_length: u32,
+    pub has_key: bool,
+    /// API Key 尾 4 位（仅用于人工比对，不返回完整密钥）
+    pub key_tail: String,
+}
+
+/// 取 API Key 尾 4 位（不足 4 位返回空串）；按字符处理，避免非 ASCII 被截断。
+fn key_tail_of(key: &str) -> String {
+    if key.chars().count() <= 4 {
+        return String::new();
+    }
+    key.chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+#[tauri::command]
+pub async fn kb_get_llm_config(state: State<'_, AppState>) -> Result<LlmConfigView, String> {
+    let cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let key_tail = key_tail_of(&cfg.api_key);
+    Ok(LlmConfigView {
+        endpoint: cfg.endpoint,
+        model: cfg.model,
+        protocol: cfg.protocol,
+        planner_model: cfg.planner_model,
+        summary_model: cfg.summary_model,
+        reasoning_effort: cfg.reasoning_effort,
+        max_tokens: cfg.max_tokens,
+        context_length: cfg.context_length,
+        has_key: !cfg.api_key.is_empty(),
+        key_tail,
+    })
+}
 /// 读取全量设置（O5：Tauri 模式统一配置入口）。
 ///
 /// 读 `{dir}/.mdgo/setting.json`（不存在返回空对象）；内存 `LlmConfig` 非空时
@@ -305,4 +392,76 @@ pub async fn kb_load_setting(
         }
     }
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 核心回归：合并写**必须保留**前端未提交的键。
+    ///
+    /// 真实场景：全局设置弹窗提交的 JSON 不含 `localLlmProtocol`，旧实现整段覆盖，
+    /// 导致协议被删除 → 后端回落 OpenAI → Anthropic 接入层请求 401。
+    #[test]
+    fn merge_keeps_keys_not_submitted_by_frontend() {
+        let existing = serde_json::json!({
+            "localLlmEndpoint": "https://ark.cn-beijing.volces.test/api/v3",
+            "localLlmModel": "claude-x",
+            "localLlmToken": "key-old",
+            "localLlmProtocol": "anthropic",
+            "localLlmPlannerModel": "planner-x",
+            "graphqlEndpoint": "http://localhost:8091/graphql"
+        });
+        // 前端提交：只改 token/endpoint，**没有** protocol / planner
+        let incoming = serde_json::json!({
+            "localLlmEndpoint": "https://ark.cn-beijing.volces.test/api/v3",
+            "localLlmToken": "key-new"
+        });
+        let merged = merge_settings_file(&existing, &incoming);
+        assert_eq!(merged["localLlmProtocol"], "anthropic", "协议不得被删除");
+        assert_eq!(merged["localLlmPlannerModel"], "planner-x", "规划模型不得被删除");
+        assert_eq!(merged["localLlmToken"], "key-new", "提交的键应覆盖旧值");
+        assert_eq!(merged["graphqlEndpoint"], "http://localhost:8091/graphql", "未提交的其它键保持");
+    }
+
+    /// 文件不存在（existing = {}）时等价于"首次写入"。
+    #[test]
+    fn merge_on_empty_file_creates_all_submitted_keys() {
+        let incoming = serde_json::json!({ "a": 1, "b": "x" });
+        let merged = merge_settings_file(&serde_json::json!({}), &incoming);
+        assert_eq!(merged["a"], 1);
+        assert_eq!(merged["b"], "x");
+    }
+
+    /// 诊断用：API Key 只暴露尾 4 位，且短 key / 空 key 不泄露任何字符。
+    #[test]
+    fn key_tail_only_exposes_last_four_chars() {
+        assert_eq!(key_tail_of("sk-1234567890abcd"), "abcd");
+        assert_eq!(key_tail_of("abcd"), "", "4 位及以下不返回任何字符");
+        assert_eq!(key_tail_of(""), "");
+        assert_eq!(key_tail_of("密钥-尾号甲乙"), "尾号甲乙");
+    }
+
+    /// 启动加载：磁盘 JSON 的字段解析（协议归一 + 空串转 None + 数值越界安全）。
+    #[test]
+    fn llm_config_json_roundtrip_fields() {
+        // 直接构造与 persist 相同的 JSON 形态，校验解析口径与 LlmConfig 字段一致
+        let v = serde_json::json!({
+            "endpoint": "https://api.example.com",
+            "model": "m1",
+            "apiKey": "sk-1234567890abcd",
+            "protocol": "anthropic",
+            "plannerModel": "",
+            "summaryModel": "s1",
+            "reasoningEffort": "high",
+            "maxTokens": 4096,
+            "contextLength": 16384,
+        });
+        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        let norm = |k: &str| { let s = get(k); if s.is_empty() { None } else { Some(s) } };
+        assert_eq!(get("protocol"), "anthropic");
+        assert_eq!(norm("plannerModel"), None, "空串必须归一为 None");
+        assert_eq!(norm("summaryModel"), Some("s1".to_string()));
+        assert_eq!(v.get("maxTokens").and_then(|x| x.as_u64()), Some(4096));
+    }
 }

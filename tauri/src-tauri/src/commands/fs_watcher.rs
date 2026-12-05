@@ -59,3 +59,35 @@ pub async fn kb_set_indexing_enabled(app: AppHandle, enabled: bool) -> Result<()
     state.watcher.set_indexing_enabled(enabled);
     Ok(())
 }
+
+/// 设置「代码文件索引」开关（true = 代码文件参与入库；false = 只索引文档类文件）
+///
+/// 关闭时立即清理索引里已有的代码文档，让「不索引、不入库」即时生效；
+/// 文档 / PDF / Office / 大纲等文档类文件不受影响。
+/// 返回被清理的代码文档数（开启时恒为 0）。
+#[tauri::command]
+pub async fn kb_set_code_indexing_enabled(
+    app: AppHandle,
+    enabled: bool,
+    dir_path: Option<String>,
+) -> Result<u32, String> {
+    let state = app.state::<AppState>();
+
+    // 先落配置：后续任何索引入口（全量/增量/watcher）都按同一口径过滤
+    let mut cfg = state.config_store.read();
+    if enabled && cfg.index_code_files {
+        return Ok(0); // 已开启且无需重复处理
+    }
+    cfg.index_code_files = enabled;
+    state.config_store.update(cfg);
+
+    if enabled {
+        return Ok(0);
+    }
+
+    let dir = match dir_path {
+        Some(d) if !d.trim().is_empty() => d,
+        _ => return Ok(0),
+    };
+    state.indexer.remove_code_documents(&dir).await
+}
