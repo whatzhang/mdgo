@@ -3823,6 +3823,13 @@
         // 它们已有原生渲染器：pdf.js 查看器 / SheetJS 表格）。
         // 命中此集合的文件**绝不走 getFileText()**（Blob.text() 固定 UTF-8 解码 → 必然乱码）。
         const CONVERTED_DOC_EXT_SET = new Set(['doc', 'docx', 'docm', 'ppt', 'pps', 'pot', 'pptx', 'pptm', 'ppsx', 'ppsm', 'xlsm', 'xlsb', 'odt', 'ods', 'odp', 'rtf', 'epub']);
+        // PPT 渲染预览（pptx-preview.mjs）：只读渲染 `.pptx` 等演示格式。
+        // 必须是 `CONVERTED_DOC_EXT_SET` 的**子集**——渲染失败/超大文件仍要能回落到
+        // `document_preview` 的文本预览，所以这些扩展名同时保留在转换集合里。
+        // 为什么没有 potx/ppsm：它们当前不在 DOC_EXT_SET/CONVERTED_DOC_EXT_SET（打开会被
+        // checkFileExt 拒），要支持得同时改注册表/索引/测试，属于独立扩展。
+        const PPT_RENDER_ENABLED = true; // 回滚开关：false 时全部走文本预览
+        const PPT_RENDER_EXT_SET = new Set(['pptx', 'pptm', 'ppsx', 'ppt']);
         const CODE_EXT_SET = new Set(['html', 'htm', 'xhtml', 'iml', 'ghostty', 'dockerfile', 'makefile', 'gnumakefile', 'groovy', 'js', 'jsx', 'ts', 'tsx', 'vue', 'css', 'scss', 'less', 'sass', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rust', 'rb', 'php', 'swift',
             'kt', 'scala', 'sh', 'bat', 'cmd', 'ps1', 'json', 'jsonl', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'env', 'sql', 'rst', 'log', 'properties', 'gradle', 'gitignore', 'jsm', 'mjs',
             'cjs', 'tsm', 'mts', 'cts', 'svelte', 'astro', 'styl', 'pcss', 'postcss', 'graphql', 'gql', 'prisma', 'proto', 'thrift', 'idl', 'asm', 's', 'asmx', 'fs', 'fsx', 'fsi', 'fsscript',
@@ -4637,6 +4644,20 @@
                 _startBrowsingTimer(relativePath);
                 return;
             }
+            // PPT 渲染预览：只传相对路径；字节由 `pptx-preview.mjs` 走 asset 协议自己取，
+            // 不读进 JS 再回传（避免大文件双倍搬运）。必须在 CONVERTED_DOC_EXT_SET 分支之前。
+            if (PPT_RENDER_ENABLED && PPT_RENDER_EXT_SET.has(getExt(relativePath).toLowerCase())) {
+                const pptName = basename(relativePath);
+                currentFileName = pptName;
+                await cleanupCommonIframe();
+                topRightBtnDisplay(pptName);
+                previewFileText = '';
+                originalContent = '';
+                await renderPptxFile(relativePath);
+                recordView(relativePath, pptName);
+                _startBrowsingTimer(relativePath);
+                return;
+            }
             // 缺口 G5：**转换类**文件（Office/ODF/RTF/EPUB）只需路径就够——后端
             // `document_preview` 自己读盘并走同一个 DocumentLoader。旧写法在这里无条件
             // `getFile()`，而 Tauri 适配层的 getFile 会把**整个文件读进 JS**再包 Blob，
@@ -4760,6 +4781,9 @@
                 await renderCanvasFile(fileText, contentMain);
             } else if (fileName.endsWith('.excalidraw')) {
                 await renderExcalidrawFile(fileText, contentMain);
+            } else if (PPT_RENDER_ENABLED && PPT_RENDER_EXT_SET.has(getExt(fileName).toLowerCase())) {
+                // 防御性：PPT 正常不可编辑，走不到这里；但两条分发链保持一致。
+                await renderPptxFile(currentActiveItem ? currentActiveItem.dataset.filePath : '');
             } else if (CONVERTED_DOC_EXT_SET.has(getExt(fileName).toLowerCase())) {
                 // Plan B v2 / Phase 2：第二条分发链必须同步（否则"编辑→预览"仍会乱码）
                 await renderConvertedDocFile(currentActiveItem ? currentActiveItem.dataset.filePath : '');
@@ -4770,6 +4794,72 @@
                     renderTextFile(fileText);
                 }
             }
+        }
+
+        /**
+         * PPT 只读渲染预览：拼绝对路径，交给 `pptx-preview.mjs`。
+         *
+         * 设计约束：
+         * - **只传路径**：模块自己用 `get_file_meta` 预检 + asset 协议 fetch，前端不搬字节；
+         * - 模块负责 viewer 生命周期、顶栏、导出与错误面板；本函数只做路由与控制态；
+         * - `onTextFallback` 复用现有 anydoc 文本预览，渲染失败/超大文件不至于「打不开」。
+         */
+        function waitForPptxModule(timeout = 2000) {
+            return new Promise((resolve) => {
+                const started = Date.now();
+                const tick = () => {
+                    if (window.MdPptxPreview && typeof window.MdPptxPreview.mount === 'function') {
+                        resolve(true);
+                        return;
+                    }
+                    if (Date.now() - started >= timeout) {
+                        resolve(false);
+                        return;
+                    }
+                    setTimeout(tick, 50);
+                };
+                tick();
+            });
+        }
+
+        async function renderPptxFile(relativePath = '') {
+            const fileName = basename(relativePath);
+            currentFileName = fileName;
+            await cleanupCommonIframe();
+            topRightBtnDisplay(fileName);
+            previewFileText = '';
+            originalContent = '';
+            setControlsState({
+                topControls: false,
+                commonToolControls: false,
+                editBtn: false, previewBtn: false, saveBtn: false,
+                copyBtn: false, livePreviewBtn: false, formatBtn: false,
+                mdImageBtn: false, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: false,
+                demoBtn: false, demoPPTBtn: false,
+            });
+
+            const rootPath = normalizePath(currentRootPath || '');
+            const absPath = relativePath ? joinPath(rootPath, relativePath) : '';
+            // module 脚本是 deferred：若应用启动时立刻恢复了一个 PPT（早于模块执行），
+            // 这里短暂等模块注册，避免误判为「渲染器不可用」而直接降级。
+            if (!window.MdPptxPreview) await waitForPptxModule();
+            // 等待期间用户可能已经切到别的视图；不要再把 viewer 挂到隐藏容器上。
+            if (contentMain.style.display === 'none') return;
+            if (!absPath || !window.MdPptxPreview || typeof window.MdPptxPreview.mount !== 'function') {
+                await renderConvertedDocFile(relativePath);
+                return;
+            }
+
+            await window.MdPptxPreview.mount({
+                container: contentMain,
+                absPath,
+                fileName,
+                relPath: relativePath,
+                onTextFallback: async (reason) => {
+                    if (reason) showNotification(reason, 'warning');
+                    await renderConvertedDocFile(relativePath);
+                },
+            });
         }
 
         /**
@@ -4853,6 +4943,22 @@
                 tip.setAttribute('style', noticeStyle);
                 tip.textContent = notice;
                 contentMain.prepend(tip);
+            }
+            // PPT 的文本视图：给一个回到幻灯片模式的入口（渲染失败时用户也能再试）。
+            if (PPT_RENDER_ENABLED && PPT_RENDER_EXT_SET.has(getExt(relativePath).toLowerCase())) {
+                const switchBar = document.createElement('div');
+                switchBar.className = 'pptx-text-switch';
+                const label = document.createElement('span');
+                label.textContent = '当前为文本视图';
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-sm';
+                btn.textContent = '幻灯片视图';
+                btn.addEventListener('click', () => {
+                    renderPptxFile(relativePath);
+                });
+                switchBar.append(label, btn);
+                contentMain.prepend(switchBar);
             }
         }
 
@@ -5862,6 +5968,7 @@
                 Promise.resolve(cleanupKanban()),
                 Promise.resolve(window.MdToolbox?.swagger?.destroy?.()),
                 Promise.resolve(cleanupCommonIframe()),
+                Promise.resolve().then(() => window.MdPptxPreview?.destroy?.()),
                 skipVpn ? Promise.resolve() : Promise.resolve(destroyVpnPage()),
                 skipSync ? Promise.resolve() : Promise.resolve(destroySyncPage()),
                 Promise.resolve(destroyGithubStarsPage()),
@@ -30928,5 +31035,7 @@
     <script src="./css_js/modules/excalidraw-viewer.js"></script>
     <script src="./css_js/modules/settings-view.js"></script>
     <script src="./css_js/modules/knowledge-dashboard.js"></script>
+    <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
+    <script type="module" src="./css_js/modules/pptx-preview.mjs"></script>
 </body>
 

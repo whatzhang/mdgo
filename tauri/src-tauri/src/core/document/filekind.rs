@@ -1000,6 +1000,23 @@ mod tests {
 
         let doc_set = js_set(&html, "DOC_EXT_SET");
         let converted = js_set(&html, "CONVERTED_DOC_EXT_SET");
+        let ppt_render = js_set(&html, "PPT_RENDER_EXT_SET");
+
+        // 0) PPT 渲染集合必须是「可打开」且「可文本兜底」的子集：
+        //    渲染失败/超大文件要能回落到 document_preview，所以不能出现仅渲染、不可转换的扩展名。
+        assert!(!ppt_render.is_empty(), "PPT_RENDER_EXT_SET 不应为空");
+        for ext in &ppt_render {
+            assert!(
+                doc_set.contains(ext),
+                "{} 在 PPT_RENDER_EXT_SET 却不在 DOC_EXT_SET → checkFileExt 会拒开",
+                ext
+            );
+            assert!(
+                converted.contains(ext),
+                "{} 在 PPT_RENDER_EXT_SET 却不在 CONVERTED_DOC_EXT_SET → 渲染失败无法文本兜底",
+                ext
+            );
+        }
 
         // 1) 需转换预览集合必须被 `DOC_EXT_SET` 覆盖（否则 checkFileExt 直接拒开）
         for ext in &converted {

@@ -149,6 +149,35 @@ body {
     background: transparent !important;
 }
 
+html,
+body,
+body * {
+    -webkit-user-select: none !important;
+    -moz-user-select: none !important;
+    -ms-user-select: none !important;
+    user-select: none !important;
+}
+
+input,
+textarea,
+select,
+.markdown-body *,
+[contenteditable]:not([contenteditable="false"]),
+[contenteditable]:not([contenteditable="false"]) *,
+.monaco-editor,
+.monaco-editor *,
+.ace_editor,
+.ace_editor *,
+.CodeMirror,
+.CodeMirror *,
+.cm-editor,
+.cm-editor * {
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
+}
+
 select {
     appearance: auto;
     line-height: normal !important;
@@ -211,36 +240,6 @@ button {
     color: var(--t3);
     -webkit-app-region: no-drag;
     background: var(--window-header-bg);
-}
-
-#app-header,
-#app-header * {
-    -webkit-user-select: none;
-    -moz-user-select: none;
-    -ms-user-select: none;
-    user-select: none;
-    cursor: default;
-}
-
-.chat-toolbar-popup,
-.skill-layout,
-.knowledge-panel,
-.git-detail-area,
-.git-left-panel,
-.bookmark-empty,
-.bookmark-toolbar,
-.pomodoro-container,
-.dashboard-container,
-#sidebar,
-#graph-view-container,
-.regex-viz-area,
-.timeline-app-container,
-.urlEncoder-container,
-.video-view-container {
-    -webkit-user-select: none;
-    -moz-user-select: none;
-    -ms-user-select: none;
-    user-select: none;
 }
 
 #main-container {
@@ -15059,4 +15058,319 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .doc-qa-diff-new {
     background: rgba(0, 180, 130, 0.07);
     border: 1px solid rgba(0, 180, 130, 0.25);
+}
+/* ===== PPT 渲染预览（pptx-preview.mjs） ===== */
+.pptx-preview-root {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--color-bg-secondary, #f5f5f5);
+    overflow: hidden;
+}
+
+.pptx-preview-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--color-border, #ddd);
+    background: var(--color-bg-primary, #fff);
+}
+
+.pptx-preview-nav,
+.pptx-preview-zoom,
+.pptx-preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.pptx-preview-counter {
+    min-width: 64px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--color-text-secondary, #666);
+    font-variant-numeric: tabular-nums;
+}
+
+.pptx-preview-zoom-label {
+    min-width: 44px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--color-text-secondary, #666);
+    font-variant-numeric: tabular-nums;
+}
+
+.pptx-preview-spacer {
+    flex: 1;
+}
+
+.pptx-preview-menu-wrap {
+    position: relative;
+    display: inline-flex;
+}
+
+.pptx-preview-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 168px;
+    padding: 4px;
+    background: var(--color-bg-primary, #fff);
+    border: 1px solid var(--color-border, #ddd);
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .12);
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.pptx-preview-menu[hidden] {
+    display: none;
+}
+
+.pptx-preview-menu button {
+    text-align: left;
+    padding: 4px 8px;
+    border: 0;
+    background: transparent;
+    border-radius: 6px;
+    font-size: 0.8125rem;
+    color: var(--color-text, #333);
+    cursor: pointer;
+}
+
+.pptx-preview-menu button:hover {
+    background: var(--color-bg-secondary, #f2f2f2);
+}
+
+.pptx-preview-menu button:disabled {
+    opacity: .5;
+    cursor: default;
+}
+
+.pptx-preview-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.pptx-preview-loading,
+.pptx-preview-error {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 10px;
+    padding: 24px;
+    text-align: center;
+    background: rgba(255, 255, 255, .92);
+    z-index: 40;
+}
+
+/* 导出遮罩必须覆盖整个应用（含左侧栏/顶部栏），不能只盖正文区 */
+.pptx-preview-export-mask {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 10px;
+    padding: 24px;
+    text-align: center;
+    background: rgba(17, 24, 39, .28);
+    backdrop-filter: blur(1px);
+    z-index: 2147483000;
+}
+
+.pptx-preview-loading[hidden],
+.pptx-preview-error[hidden],
+.pptx-preview-export-mask[hidden] {
+    display: none;
+}
+
+.pptx-preview-spinner {
+    width: 26px;
+    height: 26px;
+    border: 3px solid rgba(0, 0, 0, .15);
+    border-top-color: var(--color-primary, #c2410c);
+    border-radius: 50%;
+    animation: pptx-preview-spin .8s linear infinite;
+}
+
+@keyframes pptx-preview-spin {
+    to { transform: rotate(360deg); }
+}
+
+.pptx-preview-loading-text,
+.pptx-preview-error-msg {
+    max-width: 560px;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--color-text-secondary, #666);
+}
+
+.pptx-preview-error-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--color-text, #333);
+}
+
+.pptx-preview-error-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.pptx-preview-export-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 280px;
+    padding: 18px 20px;
+    background: #fff;
+    border: 1px solid var(--color-border, #ddd);
+    border-radius: 10px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .12);
+}
+
+.pptx-preview-export-text {
+    font-size: 13px;
+    color: var(--color-text, #333);
+}
+
+.pptx-preview-export-track {
+    height: 6px;
+    background: var(--color-bg-secondary, #eee);
+    border-radius: 3px;
+    overflow: hidden;
+}
+
+.pptx-preview-export-bar {
+    height: 100%;
+    width: 0;
+    background: var(--color-primary, #c2410c);
+    transition: width .2s ease;
+}
+
+.pptx-preview-export-cancel[hidden] {
+    display: none;
+}
+
+.pptx-text-switch {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--color-border, #eee);
+    background: var(--color-bg-primary, #fff);
+    font-size: 12px;
+    color: var(--color-text-secondary, #666);
+}
+
+.pptx-preview-menu-wrap[hidden] {
+    display: none;
+}
+
+/* 顶栏按钮统一复用系统 .btn / .btn-primary / .btn-orange，不再自定义颜色 */
+
+/* 导出成功提示：在右侧正文区居中（root 覆盖正文区域），不抢侧栏位置 */
+.pptx-preview-success {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 60;
+}
+
+.pptx-preview-success[hidden] {
+    display: none;
+}
+
+.pptx-preview-success-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 80%;
+    padding: 12px 20px;
+    border-radius: 10px;
+    background: rgba(17, 24, 39, .92);
+    color: #fff;
+    font-size: 14px;
+    line-height: 1.5;
+    word-break: break-all;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .2);
+}
+
+.pptx-preview-success-icon {
+    color: #22c55e;
+    font-weight: 700;
+}
+
+/* PPT 放映模式：演示者视图按钮在 pptx-ui-present-toolbar 的 Shadow DOM 内，
+   页面 CSS 选不到，由 pptx-preview.mjs 的 ensurePresentToolbarPatch() 注入隐藏规则。 */
+
+.pptx-preview-success-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* 库自带的进度浮层会与我们的全屏导出遮罩重叠，隐藏它，只保留我们的遮罩 */
+pptx-ui-export-progress {
+    display: none !important;
+}
+
+/* 导出期间隐藏库自带的 modal / 进度元素，避免和全屏遮罩重叠 */
+body.pptx-exporting .pptxv-modal-backdrop,
+body.pptx-exporting pptx-ui-export-progress {
+    display: none !important;
+}
+
+/* 顶栏 SVG 图标尺寸：覆盖全局 .btn svg 的 18px，避免撑满 btn-sm */
+.pptx-preview-bar .btn svg {
+    width: 12px;
+    height: 12px;
+    display: block;
+    flex: 0 0 auto;
+}
+
+.pptx-preview-bar [data-act="prev"] svg,
+.pptx-preview-bar [data-act="next"] svg {
+    width: 10px;
+    height: 10px;
+    stroke-width: 2.4;
+}
+
+/* 加减号是描边图标：currentColor 在 14px 下抗锯齿发灰，显式白色并加粗描边 */
+.pptx-preview-bar [data-act="zoom-in"] svg,
+.pptx-preview-bar [data-act="zoom-out"] svg {
+    stroke-width: 2.8;
+}
+
+/* viewer 的“保留墨迹标注”等弹窗挂在 body 上，不在 .pptxv 内，
+   拿不到 viewer 的 --_pptx-* 主题变量；这里用应用主题做兜底映射。 */
+body {
+    --_pptx-background: var(--color-bg);
+    --_pptx-foreground: var(--color-text);
+    --_pptx-border: var(--color-border);
+    --_pptx-muted: var(--color-bg-secondary);
+    --_pptx-muted-foreground: var(--color-text-secondary);
+    --_pptx-primary: var(--color-primary);
+    --_pptx-ring: var(--color-primary);
+    --_pptx-radius: 6px;
+}
+
+/* 保留墨迹标注弹窗的 h2 直接挂在 dialog 下，库样式没有给它内边距 */
+.pptxv-parity-dialog > h2 {
+    margin: 0;
+    padding: 16px 16px 0;
+    font-size: 14px;
 }

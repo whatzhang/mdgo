@@ -6,14 +6,49 @@ export default defineConfig({
     clearScreen: false,
     base: './',
     root: '..',
+    resolve: {
+        // 源码在仓库根目录，依赖装在 tauri/node_modules。Vite 默认从 importer 向上找
+        // node_modules，找不到，因此把 PPT 相关包/子路径精确指到文件。
+        alias: [
+            {
+                // ooxml-core 的 add-ins 用 Node 向 CJS @xmldom/xmldom；浏览器侧换成原生 DOM。
+                find: /^@xmldom\/xmldom\/lib\/grammar\.js$/,
+                replacement: fileURLToPath(new URL('./pptx-shims/xmldom-grammar.mjs', import.meta.url)),
+            },
+            {
+                find: /^@xmldom\/xmldom$/,
+                replacement: fileURLToPath(new URL('./pptx-shims/xmldom.mjs', import.meta.url)),
+            },
+            {
+                find: /^pptx-vanilla-viewer\/styles\.css$/,
+                replacement: fileURLToPath(new URL('./node_modules/pptx-vanilla-viewer/dist/styles.css', import.meta.url)),
+            },
+            {
+                find: /^pptx-vanilla-viewer\/i18n\/zh-CN$/,
+                replacement: fileURLToPath(new URL('./node_modules/pptx-vanilla-viewer/dist/i18n/zh-CN.mjs', import.meta.url)),
+            },
+            {
+                find: /^pptx-vanilla-viewer$/,
+                replacement: fileURLToPath(new URL('./node_modules/pptx-vanilla-viewer/dist/index.js', import.meta.url)),
+            },
+        ],
+    },
     plugins: [
         viteStaticCopy({
             targets: [
                 {
-                    // Tauri 只用 Rust 后端，isomorphic-git 不再打包进桌面端
-                    src: ['css_js/**', '!css_js/snipaste.png', '!index_cdn.html', '!css_js/cdn/isomorphic-git.min.js'],
+                    // Tauri 只用 Rust 后端，isomorphic-git 不打包进桌面端。
+                    // PPT 的两个 .mjs 交给 Vite 处理：若被 static-copy 收集，dev 中间件会
+                    // 直接返回源码，裸 import 不会被 Vite 重写。
+                    src: [
+                        'css_js/**',
+                        '!css_js/snipaste.png',
+                        '!css_js/modules/pptx-preview*.mjs',
+                        '!index_cdn.html',
+                        '!css_js/cdn/isomorphic-git.min.js',
+                    ],
                     dest: '.',
-                }
+                },
             ],
         }),
     ],
@@ -43,10 +78,14 @@ export default defineConfig({
         target: ['es2021', 'chrome105', 'safari13'],
         minify: !process.env.TAURI_DEBUG ? 'esbuild' : false,
         sourcemap: !!process.env.TAURI_DEBUG,
+        // PPT 引擎是单独懒加载 chunk，体积大属预期。
+        chunkSizeWarningLimit: 16000,
         rollupOptions: {
             input: {
                 main: fileURLToPath(new URL('../main.html', import.meta.url)),
             },
+            // 未启用的可选能力：协作、3D、AI。导出依赖 jspdf/html2canvas-pro 必须打包。
+            external: ['yjs', 'y-websocket', 'y-webrtc', 'three', 'ai'],
         },
     },
 });

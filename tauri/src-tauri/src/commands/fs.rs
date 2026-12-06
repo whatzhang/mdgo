@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
 use tauri::{AppHandle, Manager};
 
@@ -257,6 +258,26 @@ pub fn write_file_binary(path: String, content: Vec<u8>) -> Result<(), String> {
         let _ = canonicalize_safe(&parent.to_string_lossy());
     }
     fs::write(p, &content).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
+}
+
+/// 写入 base64 编码的二进制文件（导出 PDF/PNG 专用）。
+///
+/// 为什么不用 `write_file_binary`：后者参数是 `Vec<u8>`，经 serde/JSON 会变成
+/// 数字数组；20MB PDF 约 70MB 字符串。base64 只约 27MB，且 `base64` crate 已是依赖。
+#[tauri::command]
+pub fn write_file_base64(path: String, content: String) -> Result<(), String> {
+    if !is_path_safe(Path::new(&path)) {
+        return Err("路径不安全".into());
+    }
+    let p = Path::new(&path);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let _ = canonicalize_safe(&parent.to_string_lossy());
+    }
+    let bytes = STANDARD
+        .decode(content.as_bytes())
+        .map_err(|e| format!("base64 解码失败: {}", e))?;
+    fs::write(p, bytes).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
 }
 
 /// 原子写入文件内容（文本，P0-6）：同目录临时文件 + rename 原子替换。
@@ -647,4 +668,41 @@ pub fn get_file_meta(path: String) -> Result<FileMeta, String> {
         is_file: metadata.is_file(),
         is_dir: metadata.is_dir(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_base64_decodes_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sub").join("slide.pdf");
+        let bytes = b"%PDF-1.4 test";
+        let content = STANDARD.encode(bytes);
+
+        write_file_base64(target.to_string_lossy().to_string(), content).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_file_base64_rejects_bad_base64() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("bad.bin");
+
+        let err = write_file_base64(
+            target.to_string_lossy().to_string(),
+            "not-base64!!".to_string(),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("base64"), "错误应说明 base64 解码失败: {err}");
+    }
+
+    #[test]
+    fn write_file_base64_rejects_parent_dir() {
+        let err = write_file_base64("../evil.bin".to_string(), STANDARD.encode(b"x")).unwrap_err();
+        assert!(err.contains("路径不安全"), "错误应拒绝 .. 路径: {err}");
+    }
 }
