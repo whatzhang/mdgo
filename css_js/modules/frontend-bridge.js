@@ -44,10 +44,12 @@ const FrontendBridge = {
             setTimeout(() => this._getPortAndConnect(), 500);
             return;
         }
-        window.__TAURI__.core.invoke('get_bridge_port')
-            .then(port => {
+        Promise.all([
+            window.__TAURI__.core.invoke('get_bridge_port'),
+            window.__TAURI__.core.invoke('get_bridge_token')
+        ]).then(([port, token]) => {
                 console.log('FrontendBridge WebSocket 端口:', port);
-                this._connect(port);
+                this._connect(port, token);
             })
             .catch(() => {
                 // 服务端尚未就绪，延迟重试
@@ -55,12 +57,12 @@ const FrontendBridge = {
             });
     },
 
-    _connect(port) {
+    _connect(port, token) {
         if (this._ws) {
             try { this._ws.close(); } catch (_) { }
             this._ws = null;
         }
-        const url = `ws://127.0.0.1:${port}`;
+        const url = `ws://127.0.0.1:${port}?token=${encodeURIComponent(token || '')}`;
         console.log('FrontendBridge 连接 WebSocket:', url);
         const ws = new WebSocket(url);
         ws.onopen = () => {
@@ -81,7 +83,7 @@ const FrontendBridge = {
         ws.onclose = () => {
             console.log('FrontendBridge WebSocket 断开，将重连');
             this._ws = null;
-            this._scheduleReconnect(port);
+            this._scheduleReconnect(port, token);
         };
         ws.onerror = (e) => {
             console.error('FrontendBridge WebSocket 错误:', e);
@@ -89,12 +91,12 @@ const FrontendBridge = {
         this._ws = ws;
     },
 
-    _scheduleReconnect(port) {
+    _scheduleReconnect(port, token) {
         if (this._reconnectTimer) return;
         this._reconnectDelay = Math.min(this._reconnectDelay * 2, 5000);
         this._reconnectTimer = setTimeout(() => {
             this._reconnectTimer = null;
-            this._connect(port);
+            this._connect(port, token);
         }, this._reconnectDelay);
     },
 

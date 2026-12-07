@@ -1,3 +1,4 @@
+pub mod agent_console;
 pub mod approval;
 pub mod ai_history;
 pub mod ai_summary;
@@ -21,6 +22,7 @@ pub mod mcp;
 pub mod model_catalog;
 pub mod open_url;
 pub mod plan;
+pub mod provider;
 pub mod plantuml;
 pub mod prompt;
 pub mod question;

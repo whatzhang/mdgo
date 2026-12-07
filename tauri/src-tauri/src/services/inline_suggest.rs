@@ -233,6 +233,18 @@ impl InlineSuggestStore {
                 .map_err(|e| format!("写入内联建议统计失败: {}", e))?;
                 applied += 1;
             }
+            // 保守保留：1 年 / 最多 10 万条；原始埋点只用于统计，不参与业务回放。
+            let cutoff = now - 365 * 86_400 * 1000;
+            let _ = conn.execute(
+                "DELETE FROM inline_suggest_events WHERE ts < ?1",
+                params![cutoff],
+            );
+            let _ = conn.execute(
+                "DELETE FROM inline_suggest_events WHERE id NOT IN (
+                    SELECT id FROM inline_suggest_events ORDER BY ts DESC LIMIT 100000
+                 )",
+                [],
+            );
             Ok(())
         })?;
         Ok(applied)
@@ -694,7 +706,7 @@ mod tests {
                     error_category  TEXT
                 );
                 INSERT INTO inline_suggest_events (ts, day, kind, latency_ms)
-                    VALUES (1, '2026-12-01', 'suggestion_shown', 120);",
+                    VALUES (strftime('%s','now') * 1000, '2026-12-01', 'suggestion_shown', 120);",
             )
             .expect("写入旧库");
         }

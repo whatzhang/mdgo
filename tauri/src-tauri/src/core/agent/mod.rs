@@ -21,6 +21,8 @@ use crate::core::skill::SkillRegistry;
 pub mod planner;
 /// AI Agent 指标参数集中配置（单一来源）
 pub mod limits;
+pub mod goal;
+pub mod workflow;
 /// Agent 后台任务状态中心（切出页面任务继续、切回恢复视图）
 pub mod task_store;
 
@@ -138,10 +140,14 @@ pub mod search_providers;
 /// 下一轮激活后重试，而非整个流式请求失败。
 pub const BASE_TOOLS: &[&str] = &[
     "activate_skill", "deactivate_skill", "read", "read_document", "ls", "glob", "grep", "write", "edit", "multi_edit", "delete",
+    "read_tool_output",
     // 大文档结构工具：先看结构、按章节/行区间读写（模型必须可见，否则等于没加）
     "md_outline", "read_section", "replace_section", "insert_after_heading", "read_relevant", "apply_patch",
     "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search", "deep_research", "read_subagent_result",
     "remember", "forget", "search_memory", "todo_write", "spawn_subagent", "parallel_research", "self_review",
+    "subagent_followup", "subagent_list", "subagent_interrupt",
+    "goal_create", "goal_status", "goal_complete",
+    "workflow_run",
     "doc_agent", "parallel_doc_agent", "ask_user_question",
 ];
 
@@ -331,6 +337,8 @@ pub struct KbSearchConfig {
     pub default_top_k: u32,
     /// 当前请求 ID（用于工具调用轨迹的事件关联）
     pub request_id: String,
+    /// 当前会话 ID（todo 等跨轮状态按会话隔离；无会话时回退 request_id）
+    pub session_id: String,
     /// 聚合绝对阈值（融合分数低于此值的命中不进入上下文；RRF 域）
     pub min_score: f32,
     /// 精排 sigmoid 阈值（`score_rerank` 非空的命中按此阈值裁决；与 pipeline 内精排阈值同语义）

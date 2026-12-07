@@ -776,10 +776,18 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(ForgetTool::new(cfg.clone())));
     reg.register(Arc::new(SearchMemoryTool::new(cfg.clone())));
     reg.register(Arc::new(TodoWriteTool::new(cfg.clone())));
+    reg.register(Arc::new(GoalTool::new(cfg.clone(), GoalAction::Create)));
+    reg.register(Arc::new(GoalTool::new(cfg.clone(), GoalAction::Status)));
+    reg.register(Arc::new(GoalTool::new(cfg.clone(), GoalAction::Complete)));
+    reg.register(Arc::new(WorkflowRunTool::new(cfg.clone())));
+    reg.register(Arc::new(ReadToolOutputTool));
     // 子代理 + 网络（多代理/Web 能力）
     reg.register(Arc::new(DeepResearchTool::new(cfg.clone())));
     reg.register(Arc::new(ReadSubagentResultTool::new(cfg.clone())));
     reg.register(Arc::new(SpawnSubagentTool::new(cfg.clone())));
+    reg.register(Arc::new(SubagentFollowupTool::new(cfg.clone())));
+    reg.register(Arc::new(SubagentListTool));
+    reg.register(Arc::new(SubagentInterruptTool));
     reg.register(Arc::new(ParallelResearchTool::new(cfg.clone())));
     reg.register(Arc::new(DocAgentTool::new(cfg.clone())));
     reg.register(Arc::new(ParallelDocAgentTool::new(cfg.clone())));
@@ -1321,6 +1329,142 @@ impl Tool for SpawnSubagentTool {
                 ctx.sink.on_result(ctx.call_id, "spawn_subagent", false, &e, Some(&e));
                 Err(ToolError::Failed(e))
             }
+        }
+    }
+}
+
+/// subagent_followup：给已有子代理追加指令并续跑（P1-3）。
+pub struct SubagentFollowupTool {
+    cfg: KbSearchConfig,
+}
+
+impl SubagentFollowupTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for SubagentFollowupTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            read_only_spec(
+                "subagent_followup",
+                "给已有子代理追加指令并续跑。子代理会带上原任务与上一轮摘要继续工作，适合长调研分段纠偏；返回新的 subagent_id 与摘要。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "subagent_id": { "type": "string", "description": "spawn_subagent / deep_research 返回的 subagent_id" },
+                        "message": { "type": "string", "minLength": 1, "description": "新增指令/纠偏内容" },
+                        "max_turns": { "type": "integer", "minimum": 1, "maximum": 30, "description": "本次续跑轮次上限（默认 12）" }
+                    },
+                    "required": ["subagent_id", "message"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let id = args.get("subagent_id").and_then(|s| s.as_str()).unwrap_or_default().trim().to_string();
+        let message = args.get("message").and_then(|s| s.as_str()).unwrap_or_default().trim().to_string();
+        let max_turns = args.get("max_turns").and_then(|m| m.as_u64()).map(|v| v as usize).unwrap_or(12);
+        ctx.sink.on_call(ctx.call_id, "subagent_followup", &format!("{id} max_turns={max_turns}"), &args);
+        if id.is_empty() || message.is_empty() {
+            let e = "subagent_id/message 不能为空".to_string();
+            ctx.sink.on_result(ctx.call_id, "subagent_followup", false, &e, Some(&e));
+            return Err(ToolError::InvalidArgs(e));
+        }
+        match super::tools::followup_subagent_impl(&self.cfg, &id, &message, max_turns).await {
+            Ok((new_id, outcome)) => {
+                let out = format!(
+                    "子代理续跑完成(new_subagent_id={new_id}, failed={})\n\n{}",
+                    outcome.failed, outcome.summary
+                );
+                ctx.sink.on_result(ctx.call_id, "subagent_followup", !outcome.failed, &format!("{} 字符摘要", outcome.summary.chars().count()), Some(&out));
+                Ok(Value::String(out))
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "subagent_followup", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
+/// subagent_list：列出当前进程内的可续跑子代理。
+pub struct SubagentListTool;
+
+#[async_trait]
+impl Tool for SubagentListTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            read_only_spec(
+                "subagent_list",
+                "列出当前进程内保存的可续跑子代理（id、模式、状态、轮次、原任务摘要）。用于长任务中找回子代理并续跑/中断。",
+                json!({"type":"object","properties":{}}),
+            )
+        })
+    }
+
+    async fn execute(&self, _args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let all = crate::core::subagent::list_records();
+        ctx.sink.on_call(ctx.call_id, "subagent_list", &format!("{} 条", all.len()), &Value::Null);
+        if all.is_empty() {
+            return Ok(Value::String("当前没有可续跑的子代理".into()));
+        }
+        let mut out = String::from("可续跑子代理：\n");
+        for (i, r) in all.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. id={} mode={} status={} turns={} task={}\n",
+                i + 1,
+                r.id,
+                r.mode,
+                r.status,
+                r.turns_used,
+                truncate_text(&r.task, 120)
+            ));
+        }
+        ctx.sink.on_result(ctx.call_id, "subagent_list", true, &format!("{} 条", all.len()), Some(&out));
+        Ok(Value::String(out))
+    }
+}
+
+/// subagent_interrupt：标记子代理中断，阻止后续续跑。
+pub struct SubagentInterruptTool;
+
+#[async_trait]
+impl Tool for SubagentInterruptTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            read_only_spec(
+                "subagent_interrupt",
+                "中断一个可续跑子代理，阻止后续续跑。已完成的输出仍可用 read_subagent_result 读取。",
+                json!({
+                    "type": "object",
+                    "properties": { "subagent_id": { "type": "string" } },
+                    "required": ["subagent_id"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let id = args.get("subagent_id").and_then(|s| s.as_str()).unwrap_or_default().trim();
+        ctx.sink.on_call(ctx.call_id, "subagent_interrupt", id, &args);
+        if id.is_empty() {
+            return Err(ToolError::InvalidArgs("subagent_id 不能为空".into()));
+        }
+        if crate::core::subagent::mark_interrupted(id) {
+            let msg = format!("子代理 {id} 已标记中断");
+            ctx.sink.on_result(ctx.call_id, "subagent_interrupt", true, &msg, Some(&msg));
+            Ok(Value::String(msg))
+        } else {
+            let msg = format!("subagent_id 不存在: {id}");
+            ctx.sink.on_result(ctx.call_id, "subagent_interrupt", false, &msg, Some(&msg));
+            Err(ToolError::Failed(msg))
         }
     }
 }
@@ -3298,8 +3442,255 @@ impl Tool for TodoWriteTool {
     }
 }
 
+/// goal_create / goal_status / goal_complete：会话级有界目标（P1-9）。
+pub struct GoalTool {
+    cfg: KbSearchConfig,
+    action: GoalAction,
+}
+
+#[derive(Clone, Copy)]
+pub enum GoalAction {
+    Create,
+    Status,
+    Complete,
+}
+
+impl GoalTool {
+    pub fn new(cfg: KbSearchConfig, action: GoalAction) -> Self {
+        Self { cfg, action }
+    }
+}
+
+#[async_trait]
+impl Tool for GoalTool {
+    fn spec(&self) -> &ToolSpec {
+        static CREATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static STATUS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static COMPLETE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        match self.action {
+            GoalAction::Create => CREATE.get_or_init(|| read_only_spec(
+                "goal_create",
+                "为当前会话创建一个有界长期目标。goal 会在每轮开始计数，达到 max_rounds 后停止并提示；适合跨多轮的长文档/调研任务。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "objective": { "type": "string", "minLength": 1, "description": "目标（可验收）" },
+                        "max_rounds": { "type": "integer", "minimum": 1, "maximum": 100, "description": "最大轮次（默认 10）" }
+                    },
+                    "required": ["objective"]
+                }),
+            )),
+            GoalAction::Status => STATUS.get_or_init(|| read_only_spec(
+                "goal_status",
+                "查看当前会话 goal 的目标、状态、已用轮次与剩余轮次。",
+                json!({"type":"object","properties":{}}),
+            )),
+            GoalAction::Complete => COMPLETE.get_or_init(|| read_only_spec(
+                "goal_complete",
+                "把当前会话 goal 标记为完成；完成会停止后续轮次计数。",
+                json!({"type":"object","properties":{}}),
+            )),
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let sid = &self.cfg.session_id;
+        let action = match self.action {
+            GoalAction::Create => "goal_create",
+            GoalAction::Status => "goal_status",
+            GoalAction::Complete => "goal_complete",
+        };
+        ctx.sink.on_call(ctx.call_id, action, "", &args);
+        let out = match self.action {
+            GoalAction::Create => {
+                let objective = args
+                    .get("objective")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if objective.is_empty() {
+                    return Err(ToolError::InvalidArgs("objective 不能为空".into()));
+                }
+                let max_rounds = args
+                    .get("max_rounds")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10) as u32;
+                let g = crate::core::agent::goal::create(sid, &objective, max_rounds);
+                format!(
+                    "goal 已创建：id={} objective={} max_rounds={}",
+                    g.id, g.objective, g.max_rounds
+                )
+            }
+            GoalAction::Status => match crate::core::agent::goal::get(sid) {
+                Some(g) => format!(
+                    "goal id={} status={} rounds={}/{} objective={}",
+                    g.id, g.status, g.rounds_used, g.max_rounds, g.objective
+                ),
+                None => "当前会话没有 goal；可用 goal_create 创建".to_string(),
+            },
+            GoalAction::Complete => match crate::core::agent::goal::complete(sid) {
+                Some(g) => format!("goal 已标记完成：id={} objective={}", g.id, g.objective),
+                None => "当前会话没有 goal 可完成".to_string(),
+            },
+        };
+        ctx.sink.on_result(ctx.call_id, action, true, &out, Some(&out));
+        Ok(Value::String(out))
+    }
+}
+
+/// workflow_run：声明式 phase 编排（P1-9）：phase 顺序执行，phase 内 task 并行。
+pub struct WorkflowRunTool {
+    cfg: KbSearchConfig,
+}
+
+impl WorkflowRunTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for WorkflowRunTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            read_only_spec(
+                "workflow_run",
+                "运行声明式 workflow：phases 按顺序执行，每个 phase 内的 tasks 并行（每个 task 是一个只读子代理）。适合“先并行收集几路资料、再汇总”的多阶段任务。最多 5 个 phase、每 phase 最多 4 个 task。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "workflow 名称" },
+                        "phases": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 5,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "tasks": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 4,
+                                        "items": { "type": "string" }
+                                    }
+                                },
+                                "required": ["tasks"]
+                            }
+                        }
+                    },
+                    "required": ["phases"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let spec = crate::core::agent::workflow::WorkflowSpec::parse(&args)
+            .map_err(ToolError::InvalidArgs)?;
+        ctx.sink.on_call(
+            ctx.call_id,
+            "workflow_run",
+            &format!("{} phases / {} tasks", spec.phases.len(), spec.task_count()),
+            &args,
+        );
+        let mut out = format!("workflow 完成：{}（{} phases）\n", spec.name, spec.phases.len());
+        for phase in &spec.phases {
+            let cfg = self.cfg.clone();
+            let futs = phase.tasks.iter().map(|task| {
+                let cfg = cfg.clone();
+                let task = task.clone();
+                async move {
+                    super::tools::run_subagent_impl(
+                        &cfg,
+                        task.clone(),
+                        crate::core::subagent::SubagentMode::ReadOnly,
+                        12,
+                    )
+                    .await
+                    .map(|(id, outcome)| (task, id, outcome))
+                }
+            });
+            out.push_str(&format!("\n## phase: {}\n", phase.name));
+            let results = futures::future::join_all(futs).await;
+            for result in results {
+                match result {
+                    Ok((task, id, outcome)) => {
+                        out.push_str(&format!(
+                            "- task={} subagent_id={} failed={}\n  {}\n",
+                            truncate_text(&task, 120),
+                            id,
+                            outcome.failed,
+                            outcome.summary.replace('\n', "\n  ")
+                        ));
+                    }
+                    Err(e) => out.push_str(&format!("- task 失败: {e}\n")),
+                }
+            }
+        }
+        ctx.sink.on_result(ctx.call_id, "workflow_run", true, &format!("{} phases", spec.phases.len()), Some(&out));
+        Ok(Value::String(out))
+    }
+}
+
+/// 读取被上下文预算截断的完整工具输出（P1-1 spill）。
+pub struct ReadToolOutputTool;
+
+#[async_trait]
+impl Tool for ReadToolOutputTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            read_only_spec(
+                "read_tool_output",
+                "读取之前某个工具调用的完整输出（当结果被上下文预算截断时使用）。用 call_id 定位，offset/limit 按字符分页；工具结果里会提示可用的 call_id。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "call_id": { "type": "string", "description": "被截断工具调用的 call_id" },
+                        "offset": { "type": "integer", "minimum": 0, "description": "起始字符偏移，默认 0" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50000, "description": "最多返回字符数，默认 12000" }
+                    },
+                    "required": ["call_id"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let call_id = args.get("call_id").and_then(|v| v.as_str()).unwrap_or_default().trim();
+        if call_id.is_empty() {
+            return Err(ToolError::InvalidArgs("call_id 不能为空".into()));
+        }
+        let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(12_000)
+            .clamp(1, 50_000) as usize;
+        let Some(full) = crate::core::r#loop::spill::get(call_id) else {
+            return Ok(Value::String(format!(
+                "未找到 call_id={} 的完整输出（可能已过期或未超过截断阈值）",
+                call_id
+            )));
+        };
+        let total = full.chars().count();
+        let page: String = full.chars().skip(offset).take(limit).collect();
+        let end = offset.saturating_add(page.chars().count());
+        let text = format!(
+            "完整输出（call_id={}，共 {} 字符，本次 {}..{}）：\n{}",
+            call_id, total, offset, end, page
+        );
+        ctx.sink.on_call(ctx.call_id, "read_tool_output", call_id, &args);
+        ctx.sink.on_result(ctx.call_id, "read_tool_output", true, &format!("{} 字符", page.chars().count()), Some(&text));
+        Ok(Value::String(text))
+    }
+}
+
 /// 按协议选择 LlmAdapter（OpenAI 兼容 / Anthropic Messages）——LlmAdapter seam 统一入口。
-/// Anthropic 适配器暂不含工具协议面（Agent 模式下等同纯对话语义；工具映射后续扩展）。
+/// 两条协议都支持工具协议面；Anthropic 侧映射 `tool_use`/`tool_result` 与 `stop_reason`。
 pub fn build_loop_adapter(
     llm_cfg: &crate::LlmConfig,
 ) -> Arc<dyn crate::core::r#loop::LlmAdapter> {

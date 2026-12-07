@@ -33,7 +33,8 @@ pub const THINK_BUDGET_MAX: u32 = 16384;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnthropicMessage {
     pub role: String,
-    pub content: String,
+    /// string 或 [{type:"text"|"tool_use"|"tool_result",...}]
+    pub content: serde_json::Value,
 }
 
 /// 流式过程事件（命令层据此转发 llm:delta / llm:usage）。
@@ -41,6 +42,10 @@ pub struct AnthropicMessage {
 pub enum AnthropicEvent {
     /// 增量文本
     Delta(String),
+    /// 模型发起的完整工具调用（content_block_stop 时解析完成）
+    ToolUse { id: String, name: String, input: serde_json::Value },
+    /// Anthropic 的 stop_reason（end_turn/tool_use/max_tokens/...）
+    Finish(String),
     /// 用量（message_start / message_delta 的 usage）
     Usage {
         input_tokens: u32,
@@ -70,7 +75,11 @@ struct SseEvent {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
     delta: Option<SseDelta>,
+    #[serde(default)]
+    content_block: Option<SseContentBlock>,
     #[serde(default)]
     message: Option<SseMessageMeta>,
     /// message_delta 事件的 usage 位于顶层（message_start 的在 message 内）
@@ -87,6 +96,20 @@ struct SseDelta {
     delta_type: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    partial_json: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseContentBlock {
+    #[serde(rename = "type", default)]
+    block_type: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,6 +241,7 @@ impl AnthropicStreamClient {
         &self,
         system: Option<&str>,
         body_messages: Vec<serde_json::Value>,
+        tools: &[serde_json::Value],
     ) -> serde_json::Value {
         let mut body = serde_json::json!({
             "model": self.model,
@@ -246,6 +270,12 @@ impl AnthropicStreamClient {
                 body["system"] = serde_json::json!(blocks);
             }
         }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
         if let Some(budget) = self.thinking_budget {
             // thinking 开启时 max_tokens 必须大于 budget_tokens
             let max_tokens = self.max_tokens.max(budget + 1024);
@@ -265,6 +295,7 @@ impl AnthropicStreamClient {
         &self,
         system: Option<&str>,
         messages: &[AnthropicMessage],
+        tools: &[serde_json::Value],
     ) -> Result<AnthropicEventStream, AnthropicError> {
         if !self.is_configured() {
             return Err(AnthropicError::new(
@@ -285,7 +316,7 @@ impl AnthropicStreamClient {
             return Err(AnthropicError::new(None, "消息列表为空"));
         }
 
-        let body = self.build_request_body(system, body_messages);
+        let body = self.build_request_body(system, body_messages, tools);
 
         // 共享客户端（连接池/TLS 跨 step、跨轮复用）；reqwest 总超时覆盖流式 body 读取：
         // 300s 会掐断慢模型的长流式生成（表现为"error decoding response body"），
@@ -330,7 +361,7 @@ impl AnthropicStreamClient {
         cancel: CancellationToken,
         on_event: impl Fn(AnthropicEvent),
     ) -> Result<String, AnthropicError> {
-        let stream = self.open_stream(system, messages).await?;
+        let stream = self.open_stream(system, messages, &[]).await?;
         stream.pump(cancel, on_event).await
     }
 }
@@ -355,6 +386,8 @@ impl AnthropicEventStream {
         let mut output_tokens: u32 = 0;
         let mut cache_read_input_tokens: u32 = 0;
         let mut cache_creation_input_tokens: u32 = 0;
+        let mut tool_blocks: std::collections::HashMap<usize, PendingToolUse> =
+            std::collections::HashMap::new();
 
         loop {
             tokio::select! {
@@ -381,13 +414,14 @@ impl AnthropicEventStream {
                                     buf.drain(..1);
                                 }
                                 if let Some(line) = parse_data_line(&frame) {
-                                    handle_sse_line(
+                                    handle_sse_line_with_tools(
                                         &line,
                                         &mut full_content,
                                         &mut input_tokens,
                                         &mut output_tokens,
                                         &mut cache_read_input_tokens,
                                         &mut cache_creation_input_tokens,
+                                        &mut tool_blocks,
                                         &on_event,
                                     );
                                 }
@@ -464,7 +498,8 @@ fn parse_data_line(frame: &[u8]) -> Option<String> {
     Some(data.to_string())
 }
 
-/// 处理单条 SSE data（JSON 事件），更新累积文本与用量，并回调事件。
+/// 兼容纯文本测试/旧调用方：不收集工具事件。
+#[allow(dead_code)]
 fn handle_sse_line(
     line: &str,
     full_content: &mut String,
@@ -474,11 +509,52 @@ fn handle_sse_line(
     cache_creation_input_tokens: &mut u32,
     on_event: &impl Fn(AnthropicEvent),
 ) {
+    let mut tools = std::collections::HashMap::new();
+    handle_sse_line_with_tools(
+        line,
+        full_content,
+        input_tokens,
+        output_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+        &mut tools,
+        on_event,
+    );
+}
+
+#[derive(Debug, Default)]
+struct PendingToolUse {
+    id: String,
+    name: String,
+    json: String,
+}
+
+fn handle_sse_line_with_tools(
+    line: &str,
+    full_content: &mut String,
+    input_tokens: &mut u32,
+    output_tokens: &mut u32,
+    cache_read_input_tokens: &mut u32,
+    cache_creation_input_tokens: &mut u32,
+    tools: &mut std::collections::HashMap<usize, PendingToolUse>,
+    on_event: &impl Fn(AnthropicEvent),
+) {
     let event: SseEvent = match serde_json::from_str(line) {
         Ok(e) => e,
         Err(_) => return, // 未知/非事件行忽略
     };
     match event.kind.as_str() {
+        "content_block_start" => {
+            if let (Some(index), Some(block)) = (event.index, event.content_block) {
+                if block.block_type == "tool_use" {
+                    tools.insert(index, PendingToolUse {
+                        id: block.id.unwrap_or_default(),
+                        name: block.name.unwrap_or_default(),
+                        json: String::new(),
+                    });
+                }
+            }
+        }
         "content_block_delta" => {
             if let Some(d) = event.delta {
                 match d.delta_type.as_str() {
@@ -490,12 +566,34 @@ fn handle_sse_line(
                             }
                         }
                     }
+                    "input_json_delta" => {
+                        if let (Some(index), Some(partial)) = (event.index, d.partial_json) {
+                            if let Some(tool) = tools.get_mut(&index) {
+                                tool.json.push_str(&partial);
+                            }
+                        }
+                    }
                     // thinking_delta / signature_delta：思考过程，不进入正文
                     _ => {}
                 }
             }
         }
+        "content_block_stop" => {
+            if let Some(index) = event.index {
+                if let Some(tool) = tools.remove(&index) {
+                    let input = if tool.json.trim().is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::from_str(&tool.json).unwrap_or_else(|_| serde_json::json!({}))
+                    };
+                    on_event(AnthropicEvent::ToolUse { id: tool.id, name: tool.name, input });
+                }
+            }
+        }
         "message_start" | "message_delta" => {
+            if let Some(reason) = event.delta.as_ref().and_then(|d| d.stop_reason.clone()) {
+                on_event(AnthropicEvent::Finish(reason));
+            }
             let usage = event.message.and_then(|m| m.usage).or(event.usage);
             if let Some(usage) = usage {
                 if usage.input_tokens > 0 {
@@ -581,6 +679,7 @@ mod tests {
         let body = c.build_request_body(
             Some("你是助手"),
             vec![serde_json::json!({"role":"user","content":"hi"})],
+            &[],
         );
         assert_eq!(body["system"][0]["type"], "text");
         assert_eq!(body["system"][0]["text"], "你是助手");
@@ -589,7 +688,7 @@ mod tests {
             "system 必须带 prompt caching 断点"
         );
         // 无 system 时不写该字段（避免空块）
-        let empty = c.build_request_body(None, vec![serde_json::json!({"role":"user","content":"hi"})]);
+        let empty = c.build_request_body(None, vec![serde_json::json!({"role":"user","content":"hi"})], &[]);
         assert!(empty.get("system").is_none());
     }
 
@@ -602,7 +701,7 @@ mod tests {
             4096,
             Some(8000),
         );
-        let body = c.build_request_body(None, vec![serde_json::json!({"role":"user","content":"hi"})]);
+        let body = c.build_request_body(None, vec![serde_json::json!({"role":"user","content":"hi"})], &[]);
         assert_eq!(body["thinking"]["budget_tokens"], 8000);
         assert!(
             body["max_tokens"].as_u64().unwrap() > 8000,
@@ -622,7 +721,7 @@ mod tests {
             None,
         );
         let system = "你是助手，遵守规约。\n\n[当前时间] 本地时间 2026-11-05 21:00（星期四，+08:00）。";
-        let body = c.build_request_body(Some(system), vec![serde_json::json!({"role":"user","content":"hi"})]);
+        let body = c.build_request_body(Some(system), vec![serde_json::json!({"role":"user","content":"hi"})], &[]);
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["system"][0]["text"], "你是助手，遵守规约。");
         assert_eq!(body["system"][1]["type"], "text");
@@ -643,6 +742,66 @@ mod tests {
     }
 
     /// 只有 400 + "prompt is too long" 才算溢出；401/403 不可重试；429/5xx/529 可重试。
+    #[test]
+    fn build_body_includes_tools_for_agent_mode() {
+        let c = AnthropicStreamClient::new(
+            "https://api.anthropic.com".into(),
+            "k".into(),
+            "claude-sonnet-4-5".into(),
+            4096,
+            None,
+        );
+        let tools = vec![serde_json::json!({
+            "name": "read",
+            "description": "read a file",
+            "input_schema": {"type":"object"}
+        })];
+        let body = c.build_request_body(
+            None,
+            vec![serde_json::json!({"role":"user","content":"hi"})],
+            &tools,
+        );
+        assert_eq!(body["tools"][0]["name"], "read");
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    }
+
+    #[test]
+    fn sse_tool_use_and_stop_reason_are_parsed() {
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let mut tools = std::collections::HashMap::new();
+        let mut full = String::new();
+        let (mut input, mut output, mut cache_read, mut cache_create) = (0u32, 0u32, 0u32, 0u32);
+        let lines = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a.md\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+        ];
+        for line in lines {
+            handle_sse_line_with_tools(
+                line,
+                &mut full,
+                &mut input,
+                &mut output,
+                &mut cache_read,
+                &mut cache_create,
+                &mut tools,
+                &|ev| match ev {
+                    AnthropicEvent::ToolUse { id, name, input } => {
+                        events.borrow_mut().push(format!("tool:{id}:{name}:{input}"));
+                    }
+                    AnthropicEvent::Finish(reason) => {
+                        events.borrow_mut().push(format!("finish:{reason}"));
+                    }
+                    _ => {}
+                },
+            );
+        }
+        let got = events.into_inner();
+        assert_eq!(got[0], r#"tool:toolu_1:read:{"path":"a.md"}"#);
+        assert_eq!(got[1], "finish:tool_use");
+    }
+
     #[test]
     fn error_classification_keeps_status_and_retryability() {
         let overflow = AnthropicError::new(

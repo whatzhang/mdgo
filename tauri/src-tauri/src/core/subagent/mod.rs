@@ -85,11 +85,155 @@ pub struct SubagentSpec {
     pub max_turns: usize,
     /// 返回父链的摘要字符预算
     pub summary_chars: usize,
+    /// 墙钟上限（秒）；超时按失败收尾，避免子代理无限挂起
+    pub timeout_secs: u64,
+    /// token 预算（累计 completion tokens；超限标记失败并提示）
+    pub max_total_tokens: u32,
     /// 执行模式：只读调研 / 写型执行（写型强制审批门）
     pub mode: SubagentMode,
 }
 
 /// 子代理执行结果
+/// 可续跑子代理的轻量记录（P1-3）。
+///
+/// 完整输出仍在 `AppState.subagent_results`；这里保存续跑所需的原任务、上一轮摘要
+/// 与状态，避免把大段输出重复塞进内存。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SubagentRecord {
+    pub id: String,
+    pub task: String,
+    pub mode: String,
+    pub summary: String,
+    pub turns_used: u32,
+    pub status: String,
+    pub updated_at: u64,
+}
+
+static SUBAGENT_RECORDS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, SubagentRecord>>,
+> = std::sync::OnceLock::new();
+
+fn records() -> &'static std::sync::Mutex<std::collections::HashMap<String, SubagentRecord>> {
+    SUBAGENT_RECORDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+static SUBAGENT_EVENTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<crate::core::r#loop::PersistedEvent>>>,
+> = std::sync::OnceLock::new();
+
+static SUBAGENT_CANCELS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, CancellationToken>>,
+> = std::sync::OnceLock::new();
+
+fn cancels() -> &'static std::sync::Mutex<std::collections::HashMap<String, CancellationToken>> {
+    SUBAGENT_CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 注册运行中子代理的取消令牌；控制台“中断”据此真正停止执行。
+pub fn register_cancel(id: &str, token: CancellationToken) {
+    if let Ok(mut map) = cancels().lock() {
+        map.insert(id.to_string(), token);
+    }
+}
+
+pub fn unregister_cancel(id: &str) {
+    if let Ok(mut map) = cancels().lock() {
+        map.remove(id);
+    }
+}
+
+fn event_store(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<crate::core::r#loop::PersistedEvent>>>
+{
+    SUBAGENT_EVENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 保存事件日志（与 record 同生命周期；最多 32 条）。
+/// 保守上限：单条事件日志 >64MB 不存（续跑自动回退摘要），总内存也受 256MB 约束。
+pub fn remember_events(id: &str, events: Vec<crate::core::r#loop::PersistedEvent>) {
+    const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+    let size = format!("{events:?}").len();
+    if size > MAX_EVENT_BYTES {
+        log::warn!(
+            "[subagent] 事件日志过大，跳过事件级续跑 id={} approx_bytes={}",
+            id,
+            size
+        );
+        return;
+    }
+    let mut map = event_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut total: usize = map.values().map(|v| format!("{v:?}").len()).sum();
+    while (map.len() >= 32 && !map.contains_key(id)) || total.saturating_add(size) > MAX_TOTAL_BYTES {
+        if let Some(oldest) = map.keys().next().cloned() {
+            if let Some(removed) = map.remove(&oldest) {
+                total = total.saturating_sub(format!("{removed:?}").len());
+            }
+        } else {
+            break;
+        }
+    }
+    map.insert(id.to_string(), events);
+}
+
+pub fn get_events(id: &str) -> Option<Vec<crate::core::r#loop::PersistedEvent>> {
+    event_store().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
+
+/// 保存/更新子代理记录（最多 32 条，超限淘汰最旧）。
+pub fn remember(record: SubagentRecord) {
+    let mut map = records().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 32 && !map.contains_key(&record.id) {
+        if let Some(oldest) = map.values().min_by_key(|r| r.updated_at).map(|r| r.id.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(record.id.clone(), record);
+}
+
+pub fn get_record(id: &str) -> Option<SubagentRecord> {
+    records().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
+
+pub fn list_records() -> Vec<SubagentRecord> {
+    let mut all: Vec<_> = records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    all.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    all
+}
+
+/// 标记中断；续跑时拒绝已中断的记录。
+pub fn mark_interrupted(id: &str) -> bool {
+    let found = {
+        let mut map = records().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = map.get_mut(id) {
+            record.status = "interrupted".into();
+            record.updated_at = now_secs();
+            true
+        } else {
+            false
+        }
+    };
+    if found {
+        if let Ok(map) = cancels().lock() {
+            if let Some(token) = map.get(id) {
+                token.cancel();
+            }
+        }
+    }
+    found
+}
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub struct SubagentOutcome {
     /// 有界摘要（≤ summary_chars，父链直接消费）
     pub summary: String,
@@ -97,6 +241,12 @@ pub struct SubagentOutcome {
     pub full_output: String,
     /// 流是否失败
     pub failed: bool,
+    /// 实际消耗轮次（用于续跑预算）
+    pub turns_used: u32,
+    /// 累计 token 用量（用于 per-agent 预算）
+    pub usage: Option<crate::core::r#loop::TokenUsage>,
+    /// 本次子代理的完整事件日志（用于事件级续跑）
+    pub events: Vec<crate::core::r#loop::PersistedEvent>,
 }
 
 /// RAII 清理：确保子代理结束后（无论正常返回还是被父链取消级联 drop）
@@ -136,6 +286,27 @@ impl SubagentRunner {
         search_config: KbSearchConfig,
         base_rules: String,
         spec: &SubagentSpec,
+    ) -> SubagentOutcome {
+        Self::run_inner(adapter, search_config, base_rules, spec, None).await
+    }
+
+    /// P1-3：事件级续跑——把上次子代理的完整事件日志装回新 Agent，再追加 followup turn。
+    pub async fn run_continued(
+        adapter: Arc<dyn crate::core::r#loop::LlmAdapter>,
+        search_config: KbSearchConfig,
+        base_rules: String,
+        spec: &SubagentSpec,
+        prior_events: Vec<crate::core::r#loop::PersistedEvent>,
+    ) -> SubagentOutcome {
+        Self::run_inner(adapter, search_config, base_rules, spec, Some(prior_events)).await
+    }
+
+    async fn run_inner(
+        adapter: Arc<dyn crate::core::r#loop::LlmAdapter>,
+        search_config: KbSearchConfig,
+        base_rules: String,
+        spec: &SubagentSpec,
+        prior_events: Option<Vec<crate::core::r#loop::PersistedEvent>>,
     ) -> SubagentOutcome {
         // 独立上下文：新的 request_id、空技能激活态、独立检索命中收集器
         let mut sub_cfg = search_config;
@@ -192,6 +363,12 @@ impl SubagentRunner {
             crate::core::agent::loop_tools::filter_registry(&full_registry, &effective_whitelist);
         let config = crate::core::r#loop::LoopConfig::new(spec.max_turns, base_rules);
         let mut agent = crate::core::r#loop::LoopAgent::new(adapter, config, &spec.request_id);
+        if let Some(prior) = prior_events {
+            agent.replace_session(crate::core::r#loop::Session::from_events(
+                &spec.request_id,
+                prior,
+            ));
+        }
         agent.set_tools(Arc::new(registry));
         agent.set_sink(Arc::new(crate::core::agent::loop_tools::BusToolEventSink::new(
             sub_cfg.clone(),
@@ -215,21 +392,49 @@ impl SubagentRunner {
 
         let mut full = String::new();
         let mut failed = false;
-        let outcome = agent
-            .turn(
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(spec.timeout_secs.max(1)));
+        tokio::pin!(timeout);
+        let mut on_event = |ev| {
+            if let crate::core::r#loop::LoopEvent::Delta(t) = ev {
+                full.push_str(&t);
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = agent.turn(
                 &spec.request_id,
                 crate::core::r#loop::LlmMessage::text(
                     crate::core::r#loop::LlmRole::User,
                     spec.task.clone(),
                 ),
                 cancel,
-                &mut |ev| {
-                    if let crate::core::r#loop::LoopEvent::Delta(t) = ev {
-                        full.push_str(&t);
-                    }
-                },
-            )
-            .await;
+                &mut on_event,
+            ) => outcome,
+            _ = &mut timeout => {
+                failed = true;
+                log::warn!("[subagent] 超时 request_id={} timeout_secs={}", spec.request_id, spec.timeout_secs);
+                crate::core::r#loop::TurnOutcome::Failed {
+                    content: full.clone(),
+                    usage: None,
+                    turns_used: 0,
+                    err: crate::core::r#loop::LoopError::Internal(format!(
+                        "子代理超时（>{}s）", spec.timeout_secs
+                    )),
+                }
+            }
+        };
+        let over_token_budget = outcome
+            .usage()
+            .map(|u| u.completion_tokens > spec.max_total_tokens)
+            .unwrap_or(false);
+        if over_token_budget {
+            failed = true;
+            log::warn!(
+                "[subagent] token 预算超限 request_id={} used={:?} budget={}",
+                spec.request_id,
+                outcome.usage().map(|u| u.completion_tokens),
+                spec.max_total_tokens
+            );
+        }
         match &outcome {
             crate::core::r#loop::TurnOutcome::Failed { err, .. } => {
                 failed = true;
@@ -262,7 +467,14 @@ impl SubagentRunner {
         };
         // P1-13：子代理输出（可能源自不可信文档）回传父链前做提示注入防护，
         // 命中可疑指令时包裹并提示忽略（不裁剪，可审计）
-        let summary = crate::core::security::wrap_suspicious(&summary);
+        let mut summary = crate::core::security::wrap_suspicious(&summary);
+        if over_token_budget {
+            summary.push_str(&format!(
+                "\n\n（子代理 token 预算已超限：{} / {}，结果可能不完整）",
+                outcome.usage().map(|u| u.completion_tokens).unwrap_or(0),
+                spec.max_total_tokens
+            ));
+        }
         crate::core::trace::stage_end(
             &spec.request_id,
             "subagent",
@@ -281,10 +493,14 @@ impl SubagentRunner {
             failed
         );
 
+        let events = agent.session().events().to_vec();
         SubagentOutcome {
             summary,
             full_output: full,
             failed,
+            turns_used: outcome.turns_used(),
+            usage: outcome.usage().cloned(),
+            events,
         }
     }
 }
@@ -362,6 +578,53 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_registry_remembers_and_interrupts() {
+        let id = format!("sub-test-{}", std::process::id());
+        remember(SubagentRecord {
+            id: id.clone(),
+            task: "调研 X".into(),
+            mode: "readonly".into(),
+            summary: "已完成一半".into(),
+            turns_used: 3,
+            status: "completed".into(),
+            updated_at: now_secs(),
+        });
+        let got = get_record(&id).expect("记录应存在");
+        assert_eq!(got.turns_used, 3);
+        assert!(list_records().iter().any(|r| r.id == id));
+        assert!(mark_interrupted(&id));
+        assert_eq!(get_record(&id).unwrap().status, "interrupted");
+        remember_events(
+            &id,
+            vec![crate::core::r#loop::PersistedEvent {
+                seq: 0,
+                event: crate::core::r#loop::SessionEvent::TurnStart { turn: 1 },
+            }],
+        );
+        assert_eq!(get_events(&id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupt_cancels_running_token() {
+        let id = format!("sub-cancel-{}", std::process::id());
+        remember(SubagentRecord {
+            id: id.clone(),
+            task: "running".into(),
+            mode: "readonly".into(),
+            summary: String::new(),
+            turns_used: 0,
+            status: "running".into(),
+            updated_at: now_secs(),
+        });
+        let token = CancellationToken::new();
+        register_cancel(&id, token.clone());
+        assert!(mark_interrupted(&id));
+        assert!(token.is_cancelled(), "中断必须取消运行中的子代理");
+        assert_eq!(get_record(&id).unwrap().status, "interrupted");
+        unregister_cancel(&id);
+    }
 
     #[test]
     fn read_only_tool_set_excludes_writes_and_recursion() {

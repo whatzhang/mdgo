@@ -160,6 +160,22 @@ enum Ctl {
 /// `npx.cmd`（CreateProcess 不解析 PATHEXT 的 `.cmd/.bat`），直接 spawn 必然
 /// `program not found`。因此：Windows 下先按原样尝试（exe），失败则回退
 /// `cmd /C` 包装整条命令（覆盖 npx.cmd / uvx / 各类脚本启动器）。
+/// MCP 子进程最小环境：不继承父进程的 API Key/Token 等敏感变量，只保留
+/// 启动命令必需的系统变量，再叠加 MCP 配置显式声明的 env。
+fn apply_mcp_env(c: &mut std::process::Command, env: &HashMap<String, String>) {
+    c.env_clear();
+    for key in [
+        "PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP",
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            c.env(key, v);
+        }
+    }
+    for (k, v) in env {
+        c.env(k, v);
+    }
+}
 fn spawn_stdio_command(
     command: &str,
     args: &[String],
@@ -178,9 +194,7 @@ fn spawn_stdio_command(
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            for (k, v) in env {
-                c.env(k, v);
-            }
+            apply_mcp_env(&mut c, env);
             if let Ok(child) = c.spawn() {
                 return Ok(child);
             }
@@ -205,9 +219,7 @@ fn spawn_stdio_command(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in env {
-            c.env(k, v);
-        }
+        apply_mcp_env(&mut c, env);
         c.spawn().map_err(|e| format!("启动进程失败 ({}): {}", command, e))
     }
     #[cfg(not(windows))]
@@ -217,9 +229,7 @@ fn spawn_stdio_command(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (k, v) in env {
-            c.env(k, v);
-        }
+        apply_mcp_env(&mut c, env);
         c.spawn().map_err(|e| format!("启动进程失败 ({}): {}", command, e))
     }
 }

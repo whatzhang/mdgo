@@ -83,6 +83,20 @@ pub struct ChatSessionSearchResult {
     pub matched_content: String,
 }
 
+/// 会话树节点（P1-5）：parent_id/branch_point 由 fork 写入，供前端树视图渲染。
+#[derive(Debug, Serialize, Clone)]
+pub struct SessionTreeNode {
+    pub id: String,
+    pub title: String,
+    pub parent_id: String,
+    pub branch_point: u32,
+    pub updated_at: u64,
+    pub message_count: u32,
+    /// 分支点处的消息摘要（根节点取首条消息），供树视图显示“从哪条消息分叉”。
+    #[serde(default)]
+    pub branch_summary: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatMessageSource {
     pub id: String,

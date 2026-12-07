@@ -19,7 +19,14 @@ pub async fn usage_record(
     prune_before: Option<String>,
 ) -> Result<UsageRecordResult, String> {
     let store = state.get_usage_store(&dir_path)?;
-    let prune = prune_before.unwrap_or_default();
+    let prune = prune_before
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            (chrono::Local::now().date_naive() - chrono::Duration::days(400))
+                .format("%Y-%m-%d")
+                .to_string()
+        });
     tokio::task::spawn_blocking(move || {
         crate::core::db::with_busy_retry(3, || {
             store.record(&events, if prune.is_empty() { None } else { Some(prune.as_str()) })

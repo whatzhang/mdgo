@@ -924,6 +924,7 @@ async function sendRagQuery(text) {
     showChatTyping();
 
     const requestId = crypto.randomUUID();
+    _chatActiveRequestId = requestId; // P1-2：流式期间 agent_steer 使用
     // Phase 2：快照会话 ID——视图切换后 cleanupChatState 会清空全局 currentSessionId，
     // 但后台任务完成（rag:done）时仍需按原会话落库，故固化到局部变量。
     const ragSessionId = currentSessionId;
@@ -1228,6 +1229,7 @@ async function sendRagQuery(text) {
         chatStreaming = false;
         updateChatSendButton();
         chatAbortController = null;
+        _chatActiveRequestId = null;
         _chatStreamingDiv = null;
         _chatStreamingSources = null;
         _chatStreamingStatusMsg = '';
@@ -1282,7 +1284,12 @@ async function sendRagQuery(text) {
         }
         chatStreaming = false;
         updateChatSendButton();
+        // P1-2：正常完成也要回收未消费引导（例如最后一段生成期间追加的消息）
+        if (typeof drainSteeringToInput === 'function') {
+            await drainSteeringToInput();
+        }
         chatAbortController = null;
+        _chatActiveRequestId = null;
         _chatStreamingDiv = null;
         _chatStreamingSources = null;
         _chatStreamingFullContent = '';
@@ -1383,13 +1390,47 @@ async function AgentInit() {
         try {
             const { listen } = window.__TAURI__.event;
             listen('agent:max-turns', (e) => {
-                const maxTurns = (e && e.payload && e.payload.max_turns) || 20;
+                const maxTurns = (e && e.payload && e.payload.max_turns) || 30;
                 if (typeof showNotification === 'function') {
                     showNotification(
                         `⚠ 本轮工具调用已达上限（${maxTurns} 轮），回答可能不完整。回复“继续”可让我接着做。`,
                         'warning',
                         8000
                     );
+                }
+            });
+            // P1-9：goal 轮次预算用尽；与工具 MaxTurns 分开提示，避免误导。
+            listen('agent:goal-limit', (e) => {
+                const p = (e && e.payload) || {};
+                const rounds = p.max_rounds || 0;
+                if (typeof showNotification === 'function') {
+                    showNotification(
+                        `⚠ 目标轮次预算已用尽（${rounds} 轮），任务已收口。可新建 goal 或放宽轮次后继续。`,
+                        'warning',
+                        8000
+                    );
+                }
+            });
+            // P1-2：引导消息真正被注入模型时，投影成一条 user 消息并落库（避免刷新后消失）。
+            listen('agent:steer-consumed', async (e) => {
+                const p = (e && e.payload) || {};
+                const content = p.content || '';
+                const sid = p.session_id || '';
+                if (!content || !sid) return;
+                // 说明：当前 UI 一轮只维护一个 assistant 气泡，流式中插 user 气泡会打乱
+                // “assistant 上文 → user 引导 → assistant 下文”的顺序；这里只落库并提示，
+                // 重新打开会话后从 chat_messages 投影出来。
+                if (sid === currentSessionId && typeof showNotification === 'function') {
+                    showNotification('引导已生效', 'success', 2500);
+                }
+                if (sid && currentRootPath && typeof saveChatMessageWithRetry === 'function') {
+                    saveChatMessageWithRetry({
+                        dirPath: currentRootPath,
+                        sessionId: sid,
+                        role: 'user',
+                        content,
+                        tokenCount: 0,
+                    }).catch(err => console.warn('[steer] 保存引导消息失败:', err));
                 }
             });
         } catch (e) {

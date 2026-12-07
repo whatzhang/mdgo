@@ -26,13 +26,10 @@ use super::llm_seam::{CompletionRequest, LlmAdapter, ToolSchema};
 use super::session::{truncate_tool_result, Session, SessionEvent, ToolResultLimits, TurnEndReason};
 use super::tool::{canonical_call_key, NullSink, ToolEventSink, ToolRegistry, ToolResult};
 use super::tool_calls::{execute_tool_calls, ToolExecution};
-use super::types::{ContentBlock, LlmError, LlmMessage, LlmRole, StreamEvent, TokenUsage, ToolCall};
+use super::types::{ContentBlock, FinishReason, LlmError, LlmMessage, LlmRole, StreamEvent, TokenUsage, ToolCall};
 
 #[cfg(test)]
 use super::tool::ToolError;
-
-#[cfg(test)]
-use super::types::FinishReason;
 
 /// 循环配置。
 pub struct LoopConfig {
@@ -85,6 +82,8 @@ pub enum LoopEvent {
     ToolCall { call: ToolCall },
     ToolResult { call: ToolCall, result: ToolResult },
     Usage(TokenUsage),
+    /// 用户引导消息在 step 边界被真正注入（命令层转 `agent:steer-consumed`，前端投影到会话）。
+    Steer { content: String },
     /// 上下文压力释放（无模型压缩：遮最旧 step / 收紧工具结果预算）。
     ///
     /// 命令层据此写 `trace:event`（阶段 `context`），前端"过程时间线"可见；
@@ -95,9 +94,10 @@ pub enum LoopEvent {
 /// turn 结果。
 #[derive(Debug, Clone)]
 pub enum TurnOutcome {
-    Completed { content: String, usage: Option<TokenUsage>, turns_used: u32 },
+    Completed { content: String, usage: Option<TokenUsage>, turns_used: u32, finish_reason: Option<FinishReason> },
     Cancelled { content: String, usage: Option<TokenUsage>, turns_used: u32 },
     MaxTurns { content: String, usage: Option<TokenUsage>, turns_used: u32 },
+    GoalLimit { content: String, usage: Option<TokenUsage>, turns_used: u32 },
     Failed { content: String, usage: Option<TokenUsage>, turns_used: u32, err: LoopError },
 }
 
@@ -107,6 +107,7 @@ impl TurnOutcome {
             TurnOutcome::Completed { content, .. }
             | TurnOutcome::Cancelled { content, .. }
             | TurnOutcome::MaxTurns { content, .. }
+            | TurnOutcome::GoalLimit { content, .. }
             | TurnOutcome::Failed { content, .. } => content,
         }
     }
@@ -116,7 +117,16 @@ impl TurnOutcome {
             TurnOutcome::Completed { usage, .. }
             | TurnOutcome::Cancelled { usage, .. }
             | TurnOutcome::MaxTurns { usage, .. }
+            | TurnOutcome::GoalLimit { usage, .. }
             | TurnOutcome::Failed { usage, .. } => usage.as_ref(),
+        }
+    }
+
+    /// 模型/协议给出的最后一步 finish reason；仅 `Completed` 有值。
+    pub fn finish_reason(&self) -> Option<&FinishReason> {
+        match self {
+            TurnOutcome::Completed { finish_reason, .. } => finish_reason.as_ref(),
+            _ => None,
         }
     }
 
@@ -125,6 +135,7 @@ impl TurnOutcome {
             TurnOutcome::Completed { turns_used, .. }
             | TurnOutcome::Cancelled { turns_used, .. }
             | TurnOutcome::MaxTurns { turns_used, .. }
+            | TurnOutcome::GoalLimit { turns_used, .. }
             | TurnOutcome::Failed { turns_used, .. } => *turns_used,
         }
     }
@@ -271,6 +282,11 @@ impl LoopAgent {
         &self.session
     }
 
+    /// 可变会话（命令层在 turn 后追加 plan/todo 等会话级事件）。
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     /// 替换会话（命令层跨请求恢复会话用）。
     pub fn replace_session(&mut self, session: Session) {
         self.session = session;
@@ -333,6 +349,21 @@ impl LoopAgent {
         let turn = self.session.current_turn() + 1;
         self.session.append(SessionEvent::TurnStart { turn });
 
+        // P1-9：goal 轮次 cap。到上限直接收口，不再发模型请求。
+        if matches!(
+            crate::core::agent::goal::begin_round(self.session.id()),
+            crate::core::agent::goal::RoundState::Exhausted
+        ) {
+            let content = "（goal 已达到最大轮次预算，任务收口；可新建 goal 或放宽轮次后继续）".to_string();
+            self.session.append(SessionEvent::UserMessage {
+                id: format!("goal_cap_{turn}"),
+                content: content.clone(),
+                source: "goal".into(),
+            });
+            self.finish_turn(turn, TurnEndReason::GoalLimit);
+            return TurnOutcome::GoalLimit { content, usage: None, turns_used: 0 };
+        }
+
         // 本轮易变上下文：时间块 + 命令层注入的检索/记忆/技能目录等。
         // 位置固定在**本轮用户问题之前**，且整个 turn 只插一次 → 多 step 之间字节完全一致，
         // provider 的前缀缓存（system + 历史 + 这段上下文）才能命中；system 则保持稳定。
@@ -368,6 +399,7 @@ impl LoopAgent {
         let mut replay_counts: HashMap<String, u8> = HashMap::new();
         // 工具 schema 超预算告警：每个 turn 只打一次
         let mut schema_oversize_logged = false;
+        let mut finish_reason: Option<FinishReason> = None;
 
         // 一轮 turn 内的请求失败重试（对齐 DSH request-error：仅当 retry_prepare 推进时重发）
         loop {
@@ -375,9 +407,18 @@ impl LoopAgent {
                 self.finish_turn(turn, TurnEndReason::Aborted);
                 return TurnOutcome::Cancelled { content, usage, turns_used: steps };
             }
+            // P1-2：上一个 step 期间排队的引导消息，在下一个 step 边界注入。
+            for (i, steer) in crate::core::r#loop::steer::take_all(request_id).into_iter().enumerate() {
+                self.session.append(SessionEvent::UserMessage {
+                    id: format!("steer_{turn}_{}", steps + i as u32),
+                    content: steer.clone(),
+                    source: "steer".into(),
+                });
+                on_event(LoopEvent::Steer { content: steer });
+            }
             steps += 1;
             if steps as usize > self.config.max_turns {
-                self.finish_turn(turn, TurnEndReason::MaxTokens);
+                self.finish_turn(turn, TurnEndReason::MaxTurns);
                 return TurnOutcome::MaxTurns { content, usage, turns_used: steps - 1 };
             }
             self.session.append(SessionEvent::StepStart { turn, step: steps });
@@ -460,7 +501,7 @@ impl LoopAgent {
                 Ok(s) => s,
                 Err(err) => {
                     match self.try_recover(&hook_ctx, &err, &mut retries).await {
-                        Some(true) => continue, // retry_prepare 已推进，重发
+                        Some(true) => { self.append_step_end(turn, steps); continue; } // retry_prepare 已推进，重发
                         Some(false) | None => {
                             self.finish_turn(turn, TurnEndReason::Error);
                             return TurnOutcome::Failed {
@@ -525,7 +566,7 @@ impl LoopAgent {
                                     // 在 step 收尾统一回调一次，避免累加时重复计数。
                                     step_usage = Some(u);
                                 }
-                                StreamEvent::Finish(_reason) => { finished = true; }
+                                StreamEvent::Finish(reason) => { finish_reason = Some(reason); finished = true; }
                                 }
                             }
                             Some(Err(e)) => { step_failed = Some(LoopError::Llm(e)); break; }
@@ -557,10 +598,19 @@ impl LoopAgent {
             if cancelled {
                 self.session.append(SessionEvent::AssistantMessage {
                     content: step_content,
-                    tool_calls: step_tool_calls,
+                    tool_calls: step_tool_calls.clone(),
                     usage: step_usage,
                     interrupted: true,
                 });
+                // 流中途取消时，已流出的 tool_calls 没有执行；补合成结果，保证 call/result 配对。
+                for tc in &step_tool_calls {
+                    self.session.append(SessionEvent::ToolResult {
+                        call_id: tc.id.clone(),
+                        content: "（请求已取消，工具未执行）".to_string(),
+                        is_error: true,
+                    });
+                }
+                self.append_step_end(turn, steps);
                 self.finish_turn(turn, TurnEndReason::Aborted);
                 return TurnOutcome::Cancelled { content, usage, turns_used: steps };
             }
@@ -569,10 +619,11 @@ impl LoopAgent {
                 let retryable = step_content.is_empty() && step_tool_calls.is_empty();
                 if retryable {
                     match self.try_recover(&hook_ctx, &err, &mut retries).await {
-                        Some(true) => continue,
+                        Some(true) => { self.append_step_end(turn, steps); continue; }
                         _ => {}
                     }
                 }
+                self.append_step_end(turn, steps);
                 self.finish_turn(turn, TurnEndReason::Error);
                 return TurnOutcome::Failed { content, usage, turns_used: steps, err };
             }
@@ -586,6 +637,7 @@ impl LoopAgent {
 
             // ── 工具执行（若有）──
             if step_tool_calls.is_empty() {
+                self.append_step_end(turn, steps);
                 break; // 无工具调用 → turn 完成
             }
             for tc in &step_tool_calls {
@@ -684,11 +736,26 @@ impl LoopAgent {
                     replay_cache.insert(key, base);
                 }
             }
-            // 工具结果回填后，模型欠下一次请求 → 继续下一 step（'steps 循环顶部做 max_turns/取消检查）
+            // 工具结果回填后，模型欠下一次请求 → 继续下一 step（循环顶部做 max_turns/取消检查）
+            self.append_step_end(turn, steps);
         }
 
-        self.finish_turn(turn, TurnEndReason::Completed);
-        TurnOutcome::Completed { content, usage, turns_used: steps }
+        let final_reason = finish_reason.clone().unwrap_or(FinishReason::Stop);
+        let end_reason = match final_reason {
+            FinishReason::Length => TurnEndReason::MaxTokens,
+            FinishReason::ContentFilter => TurnEndReason::ContentFilter,
+            _ => TurnEndReason::Completed,
+        };
+        if matches!(final_reason, FinishReason::Length | FinishReason::ContentFilter) {
+            let notice = if matches!(final_reason, FinishReason::Length) {
+                "\n\n[输出达到模型长度上限，内容可能被截断]"
+            } else {
+                "\n\n[输出被内容过滤器截断]"
+            };
+            content.push_str(notice);
+        }
+        self.finish_turn(turn, end_reason);
+        TurnOutcome::Completed { content, usage, turns_used: steps, finish_reason: Some(final_reason) }
     }
 
     /// 组装每轮请求的 system（**只含静态内容**）、Hook patch 与尾部提示。
@@ -833,6 +900,10 @@ impl LoopAgent {
             }
         }
         None
+    }
+
+    fn append_step_end(&mut self, turn: u32, step: u32) {
+        self.session.append(SessionEvent::StepEnd { turn, step });
     }
 
     fn finish_turn(&mut self, turn: u32, reason: TurnEndReason) {
@@ -1073,6 +1144,55 @@ mod tests {
             .await;
         assert!(matches!(outcome, TurnOutcome::MaxTurns { .. }));
         assert_eq!(outcome.turns_used(), 2);
+        let events = agent.session().events();
+        assert!(
+            events.iter().any(|e| matches!(&e.event, SessionEvent::StepEnd { .. })),
+            "每个 step 都必须有 StepEnd"
+        );
+        assert!(
+            events.iter().any(|e| matches!(&e.event, SessionEvent::TurnEnd { reason: TurnEndReason::MaxTurns, .. })),
+            "MaxTurns 必须使用专用 TurnEndReason，不能记成 MaxTokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_round_cap_returns_goal_limit() {
+        let adapter = Arc::new(MockAdapter::new(vec![
+            vec![StreamEvent::TextDelta("第一轮".into()), StreamEvent::Finish(FinishReason::Stop)],
+            vec![StreamEvent::TextDelta("第二轮".into()), StreamEvent::Finish(FinishReason::Stop)],
+        ]));
+        let sid = format!("goal-loop-test-{}", std::process::id());
+        crate::core::agent::goal::create(&sid, "完成测试", 1);
+        let mut agent = LoopAgent::new(adapter, LoopConfig::new(3, "你是助手"), &sid);
+        let _ = agent
+            .turn("r1", LlmMessage::text(LlmRole::User, "q1"), CancellationToken::new(), &mut |_| {})
+            .await;
+        let outcome = agent
+            .turn("r2", LlmMessage::text(LlmRole::User, "q2"), CancellationToken::new(), &mut |_| {})
+            .await;
+        assert!(matches!(outcome, TurnOutcome::GoalLimit { .. }), "goal cap 应返回 GoalLimit: {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn length_finish_is_exposed_and_warned() {
+        let adapter = Arc::new(MockAdapter::new(vec![vec![
+            StreamEvent::TextDelta("半截回答".into()),
+            StreamEvent::Finish(FinishReason::Length),
+        ]]));
+        let mut agent = LoopAgent::new(adapter, LoopConfig::new(3, "你是助手"), "s1");
+        agent.set_tools(reg_with_read());
+        let outcome = agent
+            .turn("r1", LlmMessage::text(LlmRole::User, "q"), CancellationToken::new(), &mut |_| {})
+            .await;
+        assert_eq!(outcome.finish_reason(), Some(&FinishReason::Length));
+        assert!(outcome.content().contains("输出达到模型长度上限"));
+        assert!(
+            agent.session().events().iter().any(|e| matches!(
+                &e.event,
+                SessionEvent::TurnEnd { reason: TurnEndReason::MaxTokens, .. }
+            )),
+            "Length 必须落成 MaxTokens 的 TurnEnd"
+        );
     }
 
     #[tokio::test]
@@ -1376,7 +1496,7 @@ mod tests {
                 })
             }
             async fn execute(&self, _args: Value, _ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
-                Ok(Value::String("x".repeat(crate::core::r#loop::session::MAX_TOOL_RESULT_CHARS + 5_000)))
+                Ok(Value::String("x".repeat(120_000)))
             }
         }
 
@@ -1412,16 +1532,21 @@ mod tests {
                 _ => None,
             })
             .expect("应为 tool_result 块");
+        let item_cap = ContextBudget::default().tool_result_item_chars();
         assert!(
-            body.chars().count() <= 12_500,
-            "历史中的工具结果必须按预算剪枝（默认 item 上限 12k 字符），实际 {} 字符",
+            body.chars().count() <= item_cap + 500,
+            "历史中的工具结果必须按预算剪枝（默认 item 上限 {} 字符），实际 {} 字符",
+            item_cap,
             body.chars().count()
         );
         assert!(
-            body.contains("已按上下文预算剪枝"),
-            "剪枝标记必须在正文开头，模型才知道自己看到的是片段：{body}"
+            body.contains("已按上下文预算剪枝") || body.contains("工具结果过长已截断"),
+            "剪枝/截断标记必须出现在结果中，模型才知道自己看到的是片段：{body}"
         );
-        assert!(body.contains("如需更多"), "必须给出续读提示");
+        assert!(
+            body.contains("如需更多") || body.contains("如需完整内容"),
+            "必须给出续读提示"
+        );
     }
 
     /// 工具 schema 预算：超限时渐进截断描述，但**不丢工具**（丢工具会改能力边界）。

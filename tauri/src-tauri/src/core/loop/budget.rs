@@ -16,17 +16,22 @@
 /// 字符 → token 的保守折算系数（与 `core::context::ApproxTokenEstimator` 一致）。
 pub const CHARS_PER_TOKEN: usize = 2;
 
+/// 统一模型标准：1,024K 上下文、128K 最大输出。
+/// 这些常量只作为默认值；具体模型仍可通过 `LlmConfig` 覆盖。
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 1_048_576;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 131_072;
+
 /// 输出预留的上限：即使模型配置了更大的 `max_tokens`，也只从预算里预留这么多。
-pub const MAX_RESERVE_OUTPUT: u32 = 8_192;
+pub const MAX_RESERVE_OUTPUT: u32 = DEFAULT_MAX_OUTPUT_TOKENS;
 
 /// 历史预算下限（防呆：窗口很小时也不至于压到没有上下文）。
-pub const MIN_HISTORY_TOKENS: u32 = 4_000;
+pub const MIN_HISTORY_TOKENS: u32 = 8_192;
 
 /// 未配置上下文窗口（`context_length = 0`）时的历史预算兜底。
 ///
 /// 数值与 `core::agent::limits::MAX_MESSAGE_TOKENS` 保持一致；此处不直接引用该常量，
 /// 是因为 `core::loop` 不能反向依赖业务层（`core::agent`）。
-pub const DEFAULT_HISTORY_TOKENS: u32 = 15_000;
+pub const DEFAULT_HISTORY_TOKENS: u32 = 262_144;
 
 /// 上下文预算。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,15 +60,15 @@ pub struct ContextBudget {
 impl Default for ContextBudget {
     fn default() -> Self {
         Self {
-            window: 0,
+            window: DEFAULT_CONTEXT_WINDOW,
             reserve_output: MAX_RESERVE_OUTPUT,
-            safety_ratio: 0.6,
-            hard_cap_tokens: 32_000,
-            system_cap: 8_000,
-            tools_cap: 20_000,
-            context_cap: 6_000,
-            tool_result_item_cap: 10_000,
-            tool_result_total_cap: 24_000,
+            safety_ratio: 0.90,
+            hard_cap_tokens: 524_288,
+            system_cap: 32_768,
+            tools_cap: 65_536,
+            context_cap: 131_072,
+            tool_result_item_cap: 32_768,
+            tool_result_total_cap: 131_072,
         }
     }
 }
@@ -146,50 +151,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_window_is_capped_by_latency_budget_not_window() {
-        // 1M 窗口：旧口径会给 800k token 的历史预算（等于不设防）
-        let b = ContextBudget::from_window(1_000_000, Some(12_800));
-        assert_eq!(b.history_tokens(), 32_000, "历史预算必须被硬上限压住");
-        assert_eq!(b.reserve_output, MAX_RESERVE_OUTPUT);
-        assert!(b.history_tokens() < b.prompt_tokens() / 10);
+    fn large_window_uses_1m_standard_budget() {
+        let b = ContextBudget::from_window(1_048_576, Some(DEFAULT_MAX_OUTPUT_TOKENS));
+        assert_eq!(b.reserve_output, DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(b.history_tokens(), 524_288, "1M 窗口历史段由 512K 硬上限约束");
+        assert!(b.history_tokens() > b.prompt_tokens() / 3);
     }
 
     #[test]
-    fn medium_window_still_capped() {
+    fn medium_window_still_respects_window() {
         let b = ContextBudget::from_window(128_000, Some(4_096));
-        assert_eq!(b.history_tokens(), 32_000);
+        assert!(b.history_tokens() > 32_000, "128K 窗口应比旧 32K 硬顶更宽");
+        assert!(b.history_tokens() < b.prompt_tokens());
     }
 
     #[test]
     fn small_window_shrinks_fixed_segment_and_floors_history() {
         let b = ContextBudget::from_window(32_000, Some(4_096));
-        // 32k × 0.6 = 19.2k；固定段被压到 prompt/2 = 9.6k；历史 = 19.2k − 4.1k − 9.6k ≈ 5.5k
         let history = b.history_tokens();
         assert!(
-            (MIN_HISTORY_TOKENS..8_000).contains(&history),
+            (MIN_HISTORY_TOKENS..16_000).contains(&history),
             "小窗口下历史预算应被压缩但不低于下限，实际 {history}"
         );
         assert!(b.fixed_tokens() <= b.prompt_tokens() / 2);
     }
 
     #[test]
-    fn unconfigured_window_keeps_legacy_default() {
+    fn default_budget_matches_1m_standard() {
         let b = ContextBudget::default();
-        assert_eq!(b.history_tokens(), DEFAULT_HISTORY_TOKENS);
-        assert_eq!(b.history_chars(), DEFAULT_HISTORY_TOKENS as usize * CHARS_PER_TOKEN);
+        assert_eq!(b.window, DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(b.history_tokens(), 524_288);
     }
 
     #[test]
     fn tool_result_limits_are_tight_and_self_consistent() {
-        let b = ContextBudget::from_window(1_000_000, Some(12_800));
+        let b = ContextBudget::from_window(DEFAULT_CONTEXT_WINDOW, Some(DEFAULT_MAX_OUTPUT_TOKENS));
         let item = b.tool_result_item_chars();
         let total = b.tool_result_total_chars();
         assert!(item <= total, "单条上限不应超过累计上限");
-        // 旧实现是 24k / 120k 字符；新口径收紧但不至于把单条结果切得过碎
-        assert!(item <= 20_000, "item={item}");
-        assert!(item >= 10_000, "item 过小会让单条结果被剪得过碎：{item}");
-        assert!(total <= 48_000, "total={total}");
-        assert!(total >= 32_000, "total 过小会让多步任务过早清理旧结果：{total}");
+        assert!(item >= 20_000, "item 过小会让单条结果被剪得过碎：{item}");
+        assert!(total >= 100_000, "total 过小会让多步任务过早清理旧结果：{total}");
         // 压力水位在 85%
         assert_eq!(b.pressure_chars(), b.history_chars() / 100 * 85);
     }
@@ -197,7 +198,7 @@ mod tests {
     /// 当前工具集（日志实测 ~26.5k 字符）必须能通过 schema 预算，不再触发兜底截断。
     #[test]
     fn tools_budget_leaves_room_for_current_toolset() {
-        let b = ContextBudget::from_window(1_000_000, Some(12_800));
+        let b = ContextBudget::from_window(DEFAULT_CONTEXT_WINDOW, Some(DEFAULT_MAX_OUTPUT_TOKENS));
         assert!(
             b.tools_chars() >= 40_000,
             "tools 预算过小会把工具描述截断（实测工具集 ~26.5k 字符）：{}",

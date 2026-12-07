@@ -109,6 +109,9 @@ pub enum TurnEndReason {
     Aborted,
     Error,
     MaxTokens,
+    MaxTurns,
+    GoalLimit,
+    ContentFilter,
     Interrupted,
 }
 
@@ -133,6 +136,12 @@ pub enum SessionEvent {
     ToolCall { call_id: String, name: String, arguments: String },
     /// 工具执行结果（`call_id` 与 AssistantMessage.tool_calls 配对）
     ToolResult { call_id: String, content: String, is_error: bool },
+    /// 会话级任务清单快照（P1-4：跨轮恢复；内容为 JSON `[[done,text]]`）
+    TodoChanged { items_json: String },
+    /// 会话级 goal 快照（P1-9：跨轮/重启恢复）
+    GoalChanged { goal_json: String },
+    /// 已批准的计划快照（P1-4：随会话恢复；内容为 Plan JSON）
+    PlanChanged { plan_json: String },
     /// 压缩摘要（shadowed 为被遮蔽的事件 seq，供回放/统计）
     CompactionSummary { summary: String, shadowed_seqs: Vec<u64> },
 }
@@ -149,6 +158,9 @@ impl SessionEvent {
             SessionEvent::AssistantMessage { .. } => "assistant_message",
             SessionEvent::ToolCall { .. } => "tool_call",
             SessionEvent::ToolResult { .. } => "tool_result",
+            SessionEvent::TodoChanged { .. } => "todo_changed",
+            SessionEvent::GoalChanged { .. } => "goal_changed",
+            SessionEvent::PlanChanged { .. } => "plan_changed",
             SessionEvent::CompactionSummary { .. } => "compaction_summary",
         }
     }
@@ -191,13 +203,104 @@ impl Session {
         }
     }
 
+    /// 从持久化事件恢复会话（append-only 日志的读路径）。
+    ///
+    /// 恢复时做一次**语义修复**：补齐崩溃/取消留下的未配对 tool_call、未关闭的
+    /// step/turn。修复只追加 synthetic closer，不删除/改写历史，保证 replay 平衡。
+    pub fn from_events(id: impl Into<String>, mut events: Vec<PersistedEvent>) -> Self {
+        events.sort_by_key(|e| e.seq);
+
+        let mut pending_calls: HashSet<String> = HashSet::new();
+        let mut completed_calls: HashSet<String> = HashSet::new();
+        let mut step_open = false;
+        let mut turn_open = false;
+        for e in &events {
+            match &e.event {
+                SessionEvent::TurnStart { .. } => { turn_open = true; step_open = false; }
+                SessionEvent::TurnEnd { .. } => { turn_open = false; step_open = false; }
+                SessionEvent::StepStart { .. } => { step_open = true; }
+                SessionEvent::StepEnd { .. } => { step_open = false; }
+                SessionEvent::AssistantMessage { tool_calls, .. } => {
+                    for tc in tool_calls {
+                        pending_calls.insert(tc.id.clone());
+                    }
+                }
+                SessionEvent::ToolResult { call_id, .. } => {
+                    completed_calls.insert(call_id.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let mut next_seq = events.last().map(|e| e.seq + 1).unwrap_or(0);
+        for call_id in pending_calls.difference(&completed_calls) {
+            events.push(PersistedEvent {
+                seq: next_seq,
+                event: SessionEvent::ToolResult {
+                    call_id: call_id.clone(),
+                    content: "（会话恢复：工具执行在进程中断时未完成）".to_string(),
+                    is_error: true,
+                },
+            });
+            next_seq += 1;
+        }
+        if step_open {
+            let step = events.iter().rev().find_map(|e| match &e.event {
+                SessionEvent::StepStart { step, .. } => Some(*step),
+                _ => None,
+            }).unwrap_or(0);
+            let turn = events.iter().rev().find_map(|e| match &e.event {
+                SessionEvent::TurnStart { turn } => Some(*turn),
+                _ => None,
+            }).unwrap_or(1);
+            events.push(PersistedEvent {
+                seq: next_seq,
+                event: SessionEvent::StepEnd { turn, step },
+            });
+            next_seq += 1;
+        }
+        if turn_open {
+            let turn = events.iter().rev().find_map(|e| match &e.event {
+                SessionEvent::TurnStart { turn } => Some(*turn),
+                _ => None,
+            }).unwrap_or(1);
+            events.push(PersistedEvent {
+                seq: next_seq,
+                event: SessionEvent::TurnEnd { turn, reason: TurnEndReason::Interrupted },
+            });
+        }
+
+        let current_turn = events
+            .iter()
+            .filter(|e| matches!(&e.event, SessionEvent::TurnStart { .. }))
+            .count() as u32;
+        let current_step = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.event {
+                SessionEvent::StepStart { step, .. } => Some(*step),
+                SessionEvent::TurnStart { .. } => Some(0),
+                _ => None,
+            })
+            .unwrap_or(0);
+        Self {
+            id: id.into(),
+            events,
+            derived: Vec::new(),
+            derived_limits: ToolResultLimits::default(),
+            dirty: true,
+            current_turn,
+            current_step,
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
 
     /// 追加事件，返回其 seq。
     pub fn append(&mut self, ev: SessionEvent) -> u64 {
-        let seq = self.events.len() as u64;
+        let seq = self.events.last().map(|e| e.seq + 1).unwrap_or(0);
         if matches!(&ev, SessionEvent::StepStart { .. }) {
             self.current_step += 1;
         }
@@ -871,5 +974,36 @@ mod tests {
             joined.contains(first_summary.trim()) || joined.contains("更早的压缩摘要"),
             "旧摘要信息不应丢失：{joined}"
         );
+    }
+
+    #[test]
+    fn from_events_repairs_unbalanced_tail() {
+        let events = vec![
+            PersistedEvent { seq: 0, event: SessionEvent::TurnStart { turn: 1 } },
+            PersistedEvent { seq: 1, event: SessionEvent::StepStart { turn: 1, step: 1 } },
+            PersistedEvent {
+                seq: 2,
+                event: SessionEvent::AssistantMessage {
+                    content: "calling".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                    }],
+                    usage: None,
+                    interrupted: false,
+                },
+            },
+        ];
+        let mut s = Session::from_events("crash", events);
+        assert!(
+            s.events().iter().any(|e| matches!(&e.event, SessionEvent::ToolResult { call_id, .. } if call_id == "c1")),
+            "未配对 tool_call 必须补 synthetic result"
+        );
+        assert!(
+            s.events().iter().any(|e| matches!(&e.event, SessionEvent::TurnEnd { reason: TurnEndReason::Interrupted, .. })),
+            "崩溃的 turn 必须补 Interrupted closer"
+        );
+        assert!(!s.derive_history().is_empty());
     }
 }

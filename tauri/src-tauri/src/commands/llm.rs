@@ -952,8 +952,6 @@ pub async fn agent_query(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // 请求级任务清单（todo_write 工具）隔离：新请求开始时清空上次残留
-    crate::core::agent::tools::reset_todo(&request_id);
-
     log::info!("[agent_query] [0]: 开始 agent: request_id={} dir_path={} query_len={} msg_count={} top_k={}",
         request_id, dir_path, query.len(), messages.len(), top_k);
 
@@ -1935,6 +1933,7 @@ pub async fn agent_query(
         indexer: state.indexer.clone(),
         default_top_k: effective_top_k,
         request_id: request_id.clone(),
+        session_id: session_id.clone().unwrap_or_else(|| request_id.clone()),
         min_score: effective_min_score,
         rerank_min_score: effective_rerank_min_score,
         max_context_docs: effective_max_docs,
@@ -1971,6 +1970,7 @@ pub async fn agent_query(
         compressor,
         state.skill_metrics.clone(),
         skill_resolved.as_ref().map(|r| r.context.clone()),
+        task_plan.as_ref().and_then(|p| serde_json::to_string(p).ok()),
         cancel,
     )
     .await;
@@ -2116,6 +2116,55 @@ fn seed_session_from_messages(session: &mut Session, messages: &[ChatMessage]) {
     }
 }
 
+/// 优先从 append-only 事件日志恢复；日志为空/不可用时回退到 `chat_messages` 播种。
+///
+/// 恢复后 `seq` 与库内一致，下一次 `append_session_events` 只追加新事件，不会把
+/// 整个历史以 seq=0 重写一遍。
+fn restore_or_seed_session(
+    state: &crate::AppState,
+    dir_path: &str,
+    session_id: Option<&str>,
+    session: &mut Session,
+    messages: &[ChatMessage],
+) {
+    if let Some(sid) = session_id {
+        if let Ok(store) = state.get_chat_store(dir_path) {
+            if let Ok(events) = store.load_session_events(sid) {
+                if !events.is_empty() {
+                    let persisted: Vec<crate::core::r#loop::PersistedEvent> = events
+                        .into_iter()
+                        .map(|(seq, event)| crate::core::r#loop::PersistedEvent { seq, event })
+                        .collect();
+                    *session = Session::from_events(sid, persisted);
+                    if let Some(json) = session.events().iter().rev().find_map(|e| match &e.event {
+                        SessionEvent::TodoChanged { items_json } => Some(items_json.clone()),
+                        _ => None,
+                    }) {
+                        crate::core::agent::tools::restore_todo_json(sid, &json);
+                    }
+                    if let Some(json) = session.events().iter().rev().find_map(|e| match &e.event {
+                        SessionEvent::GoalChanged { goal_json } => Some(goal_json.clone()),
+                        _ => None,
+                    }) {
+                        if json.is_empty() {
+                            crate::core::agent::goal::clear(sid);
+                        } else {
+                            crate::core::agent::goal::restore_json(sid, &json);
+                        }
+                    }
+                    log::info!(
+                        "[session] restored from append-only log session={} events={}",
+                        sid,
+                        session.events().len()
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    seed_session_from_messages(session, messages);
+}
+
 /// 压缩产物 `ChatTurn` → 协议 `ChatMessage`（供压缩后播种会话；id 置空无影响）。
 fn chat_turn_to_message(t: crate::core::context::ChatTurn) -> ChatMessage {
     ChatMessage {
@@ -2208,7 +2257,7 @@ async fn kb_llm_query_loop_v2(
     .await;
     let history_messages: Vec<ChatMessage> =
         compressed.turns.into_iter().map(chat_turn_to_message).collect();
-    seed_session_from_messages(&mut session, &history_messages);
+    restore_or_seed_session(&state, &dir_path, session_id.as_deref(), &mut session, &history_messages);
     let prompt_content = prompt.last().map(|m| m.content.clone()).unwrap_or_default();
 
     // 3) LoopAgent（无工具纯对话；系统规约与 rig 版一致）
@@ -2218,7 +2267,11 @@ async fn kb_llm_query_loop_v2(
     let mut config = LoopConfig::new(crate::core::agent::DEFAULT_MAX_TURNS, system_prompt);
     config.max_tokens = llm_cfg.max_tokens;
     config.budget = context_budget(&llm_cfg);
+    config.retry_prepare = Some(Arc::new(
+        |session: &mut crate::core::r#loop::Session| session.emergency_compact(),
+    ));
     let mut agent = LoopAgent::new(adapter, config, &request_id);
+    agent.add_hook(Arc::new(crate::core::agent::loop_hooks::OverflowRetryHook));
     agent.replace_session(session);
     agent.set_turn_context(turn_context);
 
@@ -2264,6 +2317,16 @@ async fn kb_llm_query_loop_v2(
                         }),
                     );
                 }
+                LoopEvent::Steer { content } => {
+                    let _ = app_emit.emit(
+                        "agent:steer-consumed",
+                        serde_json::json!({
+                            "request_id": rid.clone(),
+                            "session_id": session_id,
+                            "content": content,
+                        }),
+                    );
+                }
                 LoopEvent::ContextPruned { dropped_chars, strategy } => {
                     crate::core::trace::stage_end(
                         &rid,
@@ -2281,13 +2344,18 @@ async fn kb_llm_query_loop_v2(
 
     // 4.5) 事件溯源写路径（B4）：与 RAG 对齐，chat 模式同样持久化本请求窗口事件
     if let (Some(sid), Ok(store)) = (session_id.as_deref(), state.get_chat_store(&dir_path)) {
+        let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
+            .unwrap_or_else(|| "[]".to_string());
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
+        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         let events: Vec<(u64, &crate::core::r#loop::SessionEvent)> = agent
             .session()
             .events()
             .iter()
             .map(|e| (e.seq, &e.event))
             .collect();
-        if let Err(e) = store.upsert_session_events(sid, &events) {
+        if let Err(e) = store.append_session_events(sid, &events) {
             log::warn!("[kb_llm_query_v3] 会话事件落库失败 session={} err={}", sid, e);
         }
     }
@@ -2549,7 +2617,7 @@ pub async fn doc_agent_query(
     .await;
     let history_messages: Vec<ChatMessage> =
         compressed.turns.into_iter().map(chat_turn_to_message).collect();
-    seed_session_from_messages(&mut session, &history_messages);
+    restore_or_seed_session(&state, &dir_path, session_id.as_deref(), &mut session, &history_messages);
     let prompt_content = prompt_m.last().map(|m| m.content.clone()).unwrap_or_default();
 
     // 系统提示 = doc_agent 规约 + 文档上下文（含引用锚点协议）
@@ -2614,8 +2682,12 @@ pub async fn doc_agent_query(
     );
     config.budget = context_budget(&llm_cfg);
     config.max_tokens = llm_cfg.max_tokens;
+    config.retry_prepare = Some(Arc::new(
+        |session: &mut crate::core::r#loop::Session| session.emergency_compact(),
+    ));
     let adapter: Arc<dyn LoopLlmAdapter> = build_adapter(&llm_cfg);
     let mut agent = LoopAgent::new(adapter, config, session_id.as_deref().unwrap_or(&request_id));
+    agent.add_hook(Arc::new(crate::core::agent::loop_hooks::OverflowRetryHook));
     // 只读取文工具（doc_outline / doc_search / doc_read_section）：
     // 预注入上下文受 token 预算裁剪，长文档只会带 Top 章节；有了这三个工具，
     // 模型对未注入章节可以"自己去取"，而不是只能回答"该章节未纳入上下文"。
@@ -2659,6 +2731,16 @@ pub async fn doc_agent_query(
                         }),
                     );
                 }
+                LoopEvent::Steer { content } => {
+                    let _ = app_emit.emit(
+                        "agent:steer-consumed",
+                        serde_json::json!({
+                            "request_id": rid.clone(),
+                            "session_id": session_id,
+                            "content": content,
+                        }),
+                    );
+                }
                 LoopEvent::ContextPruned { dropped_chars, strategy } => {
                     crate::core::trace::stage_end(
                         &rid,
@@ -2679,13 +2761,18 @@ pub async fn doc_agent_query(
 
     // 事件溯源写路径（doc 会话与 chat/rag 同库）
     if let (Some(sid), Ok(store)) = (session_id.as_deref(), state.get_chat_store(&dir_path)) {
+        let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
+            .unwrap_or_else(|| "[]".to_string());
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
+        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         let events: Vec<(u64, &SessionEvent)> = agent
             .session()
             .events()
             .iter()
             .map(|e| (e.seq, &e.event))
             .collect();
-        if let Err(e) = store.upsert_session_events(sid, &events) {
+        if let Err(e) = store.append_session_events(sid, &events) {
             log::warn!("[doc_agent_query] 会话事件落库失败 session={} err={}", sid, e);
         }
     }
@@ -2744,6 +2831,7 @@ async fn agent_generate_loop_v2(
     compressor: Arc<dyn ContextCompressor>,
     metrics: Arc<crate::core::skill::metrics::SkillMetrics>,
     skill_ctx: Option<crate::core::skill::context::SkillExecutionContext>,
+    plan_json: Option<String>,
     cancel: CancellationToken,
 ) -> Result<(), String> {
     // 1) LLM 适配器（OpenAI / Anthropic 按协议选择；transport 与业务解耦）
@@ -2793,7 +2881,22 @@ async fn agent_generate_loop_v2(
     }
     let history_messages: Vec<ChatMessage> =
         compressed.turns.into_iter().map(chat_turn_to_message).collect();
-    seed_session_from_messages(&mut session, &history_messages);
+    restore_or_seed_session(&state, &dir_path, session_id.as_deref(), &mut session, &history_messages);
+    if let Some(plan) = plan_json.as_ref() {
+        session.append(crate::core::r#loop::SessionEvent::PlanChanged { plan_json: plan.clone() });
+    }
+    // P1-4：当前请求没有新计划时，复用会话里最近一次已批准计划（跨轮生效）。
+    let mut context = context;
+    if plan_json.is_none() {
+        if let Some(saved) = session.events().iter().rev().find_map(|e| match &e.event {
+            crate::core::r#loop::SessionEvent::PlanChanged { plan_json } => Some(plan_json.clone()),
+            _ => None,
+        }) {
+            if let Ok(plan) = serde_json::from_str::<crate::core::agent::planner::Plan>(&saved) {
+                context = format!("{}\n\n{}", plan.to_preamble_text(), context);
+            }
+        }
+    }
     // 写回新检查点：仅摘要策略成功且消息带 id 时（可定位 cutoff）；失败静默（只是失去增量优化）
     if compressed.strategy == "summarize+window" {
         if let (Some(sid), Some(store)) = (session_id.as_deref(), state.get_chat_store(&dir_path).ok()) {
@@ -2984,6 +3087,16 @@ async fn agent_generate_loop_v2(
                     // 覆盖（非累加）：取最后一个 step 的输入规模作为上下文占用
                     context_tokens = u.prompt_tokens;
                 }
+                LoopEvent::Steer { content } => {
+                    let _ = app_emit.emit(
+                        "agent:steer-consumed",
+                        serde_json::json!({
+                            "request_id": rid.clone(),
+                            "session_id": session_id,
+                            "content": content,
+                        }),
+                    );
+                }
                 LoopEvent::ContextPruned { dropped_chars, strategy } => {
                     // 每 step 前的无模型压缩（遮最旧 step）：写一条 trace，前端时间线可见
                     crate::core::trace::stage_end(
@@ -3002,13 +3115,18 @@ async fn agent_generate_loop_v2(
 
     // 5) 事件溯源写路径：本轮事件落库（幂等 upsert；读路径/回放后续切换）
     if let (Some(sid), Ok(store)) = (session_id.as_deref(), state.get_chat_store(&dir_path)) {
+        let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
+            .unwrap_or_else(|| "[]".to_string());
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
+        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
+        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         let events: Vec<(u64, &crate::core::r#loop::SessionEvent)> = agent
             .session()
             .events()
             .iter()
             .map(|e| (e.seq, &e.event))
             .collect();
-        if let Err(e) = store.upsert_session_events(sid, &events) {
+        if let Err(e) = store.append_session_events(sid, &events) {
             log::warn!("[agent_query_v3] 会话事件落库失败 session={} err={}", sid, e);
         }
     }
@@ -3052,6 +3170,7 @@ async fn agent_generate_loop_v2(
     // MaxTurns 不是"成功"：内容可能只是半截。收尾按成功处理（保留已生成内容），
     // 但额外发一个事件让前端用既有提示框提醒"轮次用尽、可继续"。
     let hit_max_turns = matches!(&outcome, TurnOutcome::MaxTurns { .. });
+    let hit_goal_limit = matches!(&outcome, TurnOutcome::GoalLimit { .. });
     match &outcome {
         TurnOutcome::Failed { err, .. } if full_content.trim().is_empty() => {
             log::warn!("[agent_query_v3] 流式失败 request_id={} err={}", request_id, err);
@@ -3085,6 +3204,20 @@ async fn agent_generate_loop_v2(
             emit_pending_trace_events(app, &request_id);
             state.agent_tasks.finish(&request_id, AgentTaskStatus::Done);
             record_exec(true, None);
+            if hit_goal_limit {
+                let goal = session_id
+                    .as_deref()
+                    .and_then(crate::core::agent::goal::get);
+                let _ = app.emit(
+                    "agent:goal-limit",
+                    serde_json::json!({
+                        "request_id": request_id,
+                        "max_rounds": goal.as_ref().map(|g| g.max_rounds),
+                        "rounds_used": goal.as_ref().map(|g| g.rounds_used),
+                        "objective": goal.as_ref().map(|g| g.objective.clone()),
+                    }),
+                );
+            }
             if hit_max_turns {
                 // 前端用既有 showNotification 提示"轮次用尽，可回复继续"
                 let _ = app.emit(
@@ -3205,7 +3338,7 @@ async fn kb_llm_query_anthropic(
                 system_parts.push(m.content);
             }
         } else if m.role == "user" || m.role == "assistant" {
-            body.push(AnthropicMessage { role: m.role, content: m.content });
+            body.push(AnthropicMessage { role: m.role, content: serde_json::Value::String(m.content) });
         }
     }
     if body.is_empty() {
@@ -3222,10 +3355,10 @@ async fn kb_llm_query_anthropic(
     if body.len() > MAX_BODY_MESSAGES {
         body = body.split_off(body.len() - MAX_BODY_MESSAGES);
     }
-    let mut total_chars: usize = body.iter().map(|m| m.content.chars().count()).sum();
+    let mut total_chars: usize = body.iter().map(|m| m.content.as_str().map(|s| s.chars().count()).unwrap_or(0)).sum();
     while body.len() > 1 && total_chars > MAX_BODY_CHARS {
         if let Some(removed) = body.first() {
-            total_chars = total_chars.saturating_sub(removed.content.chars().count());
+            total_chars = total_chars.saturating_sub(removed.content.as_str().map(|s| s.chars().count()).unwrap_or(0));
         }
         body.remove(0);
     }
@@ -3243,6 +3376,7 @@ async fn kb_llm_query_anthropic(
                     },
                 );
             }
+            AnthropicEvent::ToolUse { .. } | AnthropicEvent::Finish(_) => {}
             AnthropicEvent::Usage {
                 input_tokens,
                 output_tokens,
@@ -3303,6 +3437,70 @@ async fn kb_llm_query_anthropic(
     }
     task_registry.unregister(&request_id).await;
     Ok(())
+}
+
+/// 向正在运行的 Agent 请求追加一条引导消息（P1-2）。
+///
+/// 消息在下一个 step 边界注入；若请求已结束则留在队列中由取消/下一轮清理。
+#[tauri::command]
+pub fn agent_steer(request_id: String, message: String) -> Result<(), String> {
+    if request_id.trim().is_empty() {
+        return Err("request_id 不能为空".into());
+    }
+    crate::core::r#loop::steer::push(&request_id, &message);
+    Ok(())
+}
+
+/// 对已记录会话执行内置评测场景（P1-10 内部 Rust 执行器；不调用 LLM）。
+#[tauri::command]
+pub async fn agent_eval_session(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    dir_path: String,
+    scenario: Option<String>,
+) -> Result<crate::core::eval::EvalReport, String> {
+    let store = state.get_chat_store(&dir_path)?;
+    let events = store.load_session_events(&session_id)?;
+    if events.is_empty() {
+        return Err(format!("会话 {session_id} 没有可评测的事件"));
+    }
+    let scenarios: Vec<_> = crate::core::eval::builtin_scenarios()
+        .into_iter()
+        .filter(|s| scenario.as_deref().map(|name| name == s.name).unwrap_or(true))
+        .collect();
+    if scenarios.is_empty() {
+        return Err(format!("未找到评测场景: {}", scenario.unwrap_or_default()));
+    }
+    let mut outcomes = Vec::with_capacity(scenarios.len());
+    for s in &scenarios {
+        let outcome = crate::core::eval::evaluate_session_events(
+            s,
+            &events.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
+        );
+        // 落库失败不阻断评测返回；质量趋势可后续补写。
+        if let Err(e) = store.save_eval_outcome(&session_id, &outcome.name, outcome.passed, &outcome.detail) {
+            log::warn!("[eval] 评测结果落库失败 session={} err={}", session_id, e);
+        }
+        outcomes.push(outcome);
+    }
+    let passed = outcomes.iter().filter(|o| o.passed).count();
+    Ok(crate::core::eval::EvalReport {
+        total: outcomes.len(),
+        passed,
+        outcomes,
+    })
+}
+
+/// 取消/结束时取回未消费的引导消息（P1-2：abort 返回队列）。
+#[tauri::command]
+pub fn agent_steer_drain(request_id: String) -> Vec<String> {
+    crate::core::r#loop::steer::drain(&request_id)
+}
+
+/// 读取最近的结构化 trace 事件（P1-10 JSONL 持久化）。
+#[tauri::command]
+pub fn trace_recent(limit: Option<usize>) -> Vec<serde_json::Value> {
+    crate::core::trace::recent_events(limit.unwrap_or(200).clamp(1, 1000))
 }
 
 #[cfg(test)]

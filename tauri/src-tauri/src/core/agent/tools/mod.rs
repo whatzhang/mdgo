@@ -3309,9 +3309,54 @@ fn todo_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, V
 }
 
 /// 清空指定请求的任务清单（agent_query 开始时调用，保证请求级隔离）。
+#[allow(dead_code)]
 pub fn reset_todo(request_id: &str) {
     if let Ok(mut store) = todo_store().lock() {
         store.remove(request_id);
+    }
+}
+
+/// 会话删除时清理 todo（todo 现按 session_id 存储）。
+pub fn clear_session_todo(session_id: &str) {
+    if let Ok(mut store) = todo_store().lock() {
+        store.remove(session_id);
+    }
+}
+
+/// 读取会话级 todo 快照（JSON `[[done,text]]`），供会话事件持久化。
+pub fn todo_snapshot_json(session_id: &str) -> Option<String> {
+    let store = todo_store().lock().ok()?;
+    let list = store.get(session_id)?;
+    if list.is_empty() {
+        return None;
+    }
+    let arr: Vec<[serde_json::Value; 2]> = list
+        .iter()
+        .map(|it| [serde_json::Value::Bool(it.done), serde_json::Value::String(it.text.clone())])
+        .collect();
+    serde_json::to_string(&arr).ok()
+}
+
+/// 从会话事件恢复 todo 快照（进程重启/跨轮恢复用）。
+pub fn restore_todo_json(session_id: &str, json: &str) {
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let list: Vec<TodoItem> = rows
+        .iter()
+        .filter_map(|row| {
+            let arr = row.as_array()?;
+            let done = arr.first()?.as_bool()?;
+            let text = arr.get(1)?.as_str()?.to_string();
+            Some(TodoItem { done, text })
+        })
+        .collect();
+    if let Ok(mut store) = todo_store().lock() {
+        if list.is_empty() {
+            store.remove(session_id);
+        } else {
+            store.insert(session_id.to_string(), list);
+        }
     }
 }
 
@@ -3323,12 +3368,12 @@ pub async fn todo_write(
 ) -> Result<String, String> {
     let mut store = todo_store().lock().unwrap_or_else(|e| e.into_inner());
     // 容量上限：新请求进入且已满时淘汰最旧请求的清单（防泄漏）
-    if store.len() >= MAX_TODO_REQUESTS && !store.contains_key(&cfg.request_id) {
+    if store.len() >= MAX_TODO_REQUESTS && !store.contains_key(&cfg.session_id) {
         if let Some(oldest) = store.keys().next().cloned() {
             store.remove(&oldest);
         }
     }
-    let list = store.entry(cfg.request_id.clone()).or_default();
+    let list = store.entry(cfg.session_id.clone()).or_default();
     match action {
         "add" => {
             for it in items {
@@ -3427,6 +3472,16 @@ pub(crate) async fn run_subagent_impl(
     mode: SubagentMode,
     max_turns: usize,
 ) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
+    run_subagent_with_prior(cfg, task, mode, max_turns, None).await
+}
+
+async fn run_subagent_with_prior(
+    cfg: &KbSearchConfig,
+    task: String,
+    mode: SubagentMode,
+    max_turns: usize,
+    prior_events: Option<Vec<crate::core::r#loop::PersistedEvent>>,
+) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
     let state = cfg.app_handle.state::<crate::AppState>();
     let llm_cfg = state
         .llm_config
@@ -3446,16 +3501,117 @@ pub(crate) async fn run_subagent_impl(
         task,
         max_turns: max_turns.clamp(1, 30),
         summary_chars: SUBAGENT_SUMMARY_CHARS,
+        timeout_secs: 300,
+        max_total_tokens: 131_072,
         mode,
     };
-    let outcome =
-        crate::core::subagent::SubagentRunner::run(adapter, cfg.clone(), base_rules, &spec).await;
+    let mut run_cfg = cfg.clone();
+    let child_cancel = cfg
+        .cancel
+        .as_ref()
+        .map(|parent| parent.child_token())
+        .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+    run_cfg.cancel = Some(child_cancel.clone());
+    crate::core::subagent::register_cancel(&sub_request_id, child_cancel.clone());
+    crate::core::subagent::remember(crate::core::subagent::SubagentRecord {
+        id: sub_request_id.clone(),
+        task: spec.task.clone(),
+        mode: match spec.mode {
+            SubagentMode::ReadOnly => "readonly".into(),
+            SubagentMode::Write => "write".into(),
+        },
+        summary: String::new(),
+        turns_used: 0,
+        status: "running".into(),
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    let outcome = if let Some(prior) = prior_events {
+        crate::core::subagent::SubagentRunner::run_continued(
+            adapter,
+            run_cfg,
+            base_rules,
+            &spec,
+            prior,
+        )
+        .await
+    } else {
+        crate::core::subagent::SubagentRunner::run(adapter, run_cfg, base_rules, &spec).await
+    };
+    crate::core::subagent::unregister_cancel(&sub_request_id);
+    let interrupted = crate::core::subagent::get_record(&sub_request_id)
+        .map(|r| r.status == "interrupted")
+        .unwrap_or(false);
+    // P1-3：保存事件日志，支持事件级续跑。
+    crate::core::subagent::remember_events(&sub_request_id, outcome.events.clone());
+    // P1-3：保存可续跑记录（原任务 + 上一轮摘要 + 状态），完整输出仍走 LRU。
+    if let Some(usage) = outcome.usage.as_ref() {
+        log::info!(
+            "[subagent] token 用量 request_id={} prompt={} completion={}",
+            sub_request_id,
+            usage.prompt_tokens,
+            usage.completion_tokens
+        );
+    }
+    crate::core::subagent::remember(crate::core::subagent::SubagentRecord {
+        id: sub_request_id.clone(),
+        task: spec.task.clone(),
+        mode: match spec.mode {
+            SubagentMode::ReadOnly => "readonly".into(),
+            SubagentMode::Write => "write".into(),
+        },
+        summary: outcome.summary.clone(),
+        turns_used: outcome.turns_used,
+        status: if interrupted { "interrupted" } else if outcome.failed { "failed" } else { "completed" }.into(),
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
 
     // 完整输出入存储（LRU 有界：最多保留 16 条，按最近访问淘汰）
     state
         .subagent_results
         .insert(sub_request_id.clone(), outcome.full_output.clone());
     Ok((sub_request_id, outcome))
+}
+
+/// P1-3：续跑子代理。当前实现把「原任务 + 上一轮摘要」作为新任务上下文，
+/// 保留子代理隔离性；完整事件级续跑留给后续内核增强。
+pub(crate) async fn followup_subagent_impl(
+    cfg: &KbSearchConfig,
+    subagent_id: &str,
+    message: &str,
+    max_turns: usize,
+) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
+    let record = crate::core::subagent::get_record(subagent_id)
+        .ok_or_else(|| format!("subagent_id 不存在或已过期: {subagent_id}"))?;
+    if record.status == "interrupted" {
+        return Err(format!("子代理 {subagent_id} 已被中断，不能续跑"));
+    }
+    if record.status == "running" {
+        return Err(format!("子代理 {subagent_id} 仍在运行，请等待完成或先中断"));
+    }
+    let prior_events = crate::core::subagent::get_events(subagent_id);
+    let task = if prior_events.is_some() {
+        format!(
+            "【继续之前的子代理任务】\n新增指令：{}\n请基于已有上下文继续推进，不要重复已完成的工作。",
+            message
+        )
+    } else {
+        format!(
+            "【继续之前的子代理任务】\n原任务：{}\n上一轮摘要：{}\n\n新增指令：{}\n请基于已完成部分继续推进，不要重复已完成的工作。",
+            record.task, record.summary, message
+        )
+    };
+    let mode = if record.mode == "write" {
+        SubagentMode::Write
+    } else {
+        SubagentMode::ReadOnly
+    };
+    run_subagent_with_prior(cfg, task, mode, max_turns.clamp(1, 30), prior_events).await
 }
 
 /// `read_document` / 二进制文档守卫的测试。

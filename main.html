@@ -2351,6 +2351,14 @@
                                                 d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z" />
                                         </svg>
                                     </button>
+                                    <button id="agent-console-btn" class="rag-settings-btn active" onclick="openAgentConsole()"
+                                        title="Agent 控制台：目标、任务与 Workflow">
+                                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                                            <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                                            <line x1="12" y1="22.08" x2="12" y2="12"></line>
+                                        </svg>
+                                    </button>
                                 </div>
                             </div>
                             <div id="chat-header-actions">
@@ -2360,6 +2368,20 @@
                                     title="新建对话">新建对话</button>
                                 <button class="btn btn-primary btn-sm" id="toggle-history-btn"
                                     onclick="toggleChatHistory()" title="展开历史面板">对话历史</button>
+                            </div>
+                        </div>
+                        <div id="agent-goal-bar" class="agent-goal-bar" style="display:none;">
+                            <div class="agent-goal-main">
+                                <span class="agent-goal-label">目标</span>
+                                <span class="agent-goal-objective" id="agent-goal-objective"></span>
+                                <span class="agent-goal-status" id="agent-goal-status"></span>
+                                <span class="agent-goal-progress" id="agent-goal-progress"></span>
+                            </div>
+                            <div class="agent-goal-track"><div class="agent-goal-fill" id="agent-goal-fill"></div></div>
+                            <div class="agent-goal-actions">
+                                <button id="agent-goal-toggle" onclick="agentGoalBarToggle()">暂停</button>
+                                <button onclick="agentGoalBarEdit()">编辑</button>
+                                <button onclick="agentGoalBarComplete()">完成</button>
                             </div>
                         </div>
                         <!-- RAG 设置面板 -->
@@ -2389,7 +2411,7 @@
                                         <input type="number" id="rag-setting-chunk-size" min="64" max="4000" step="50"
                                             value="448">
                                         <span class="setting-help"
-                                            data-tippy-content="文档被切分成索引块时的目标 token 数（P0-2 起按 token 预算计，而非字符）。默认值按本地嵌入模型的 token 窗口自动对齐（512 窗口 → 448 token）。最终硬上限由 TokenBudgetValidator 按模型窗口裁决：超限块自动重切，无法重切的原子块（如超宽表格）会显式计数告警，不再静默截断。">ⓘ</span>
+                                            data-tippy-content="文档被切分成索引块时的目标 token 数默认值按本地嵌入模型的 token 窗口自动对齐（512 窗口 → 448 token）。最终硬上限由 TokenBudgetValidator 按模型窗口裁决：超限块自动重切，无法重切的原子块（如超宽表格）会显式计数告警，不再静默截断。">ⓘ</span>
                                         <span id="rag-setting-window-hint"
                                             style="display:block;font-size:11px;color:#8a8a8a;margin-top:2px;width:100%">正在读取
                                             embedding 模型窗口…</span>
@@ -2464,7 +2486,6 @@
                                         <span class="setting-help"
                                             data-tippy-content="启用本地 bge-reranker Cross-Encoder 对候选结果精排。首次启用会自动后台下载模型（约 1.1GB），下载完成前自动降级为 RRF 排序，检索永不阻断。">ⓘ</span>
                                     </div>
-                                    <!-- M23：证据校验开关（仅 Tauri/main.html 有，浏览器版 index.html/index_cdn.html 不加） -->
                                     <div class="rag-settings-row">
                                         <label>证据校验（回答尾部标注无证据断言）</label>
                                         <input type="checkbox" id="rag-setting-evidence-check"
@@ -2513,7 +2534,7 @@
                                     </div>
                                     <div class="chat-toolbar-icon" id="chat-approval-picker">
                                         <button class="chat-toolbar-btn chat-model-select-btn"
-                                            id="chat-approval-trigger" title="权限审批模式"
+                                            id="chat-approval-trigger" title="权限审批模式" style="gap: 2px;"
                                             onclick="toggleApprovalPicker(event)">
                                             <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" width="16"
                                                 height="16">
@@ -2593,7 +2614,7 @@
                     <div class="chat-history-panel collapsed" id="chat-history-panel">
                         <div class="chat-history-header">
                             <button class="new-chat-btn" onclick="createNewChatSession()">+ 新对话</button>
-                            <input class="chat-history-search" id="chat-history-search" type="text"
+                                                        <input class="chat-history-search" id="chat-history-search" type="text"
                                 placeholder="搜索历史对话..." oninput="onChatHistorySearch(this.value)">
                         </div>
                         <div class="chat-history-body" id="chat-history-body">
@@ -3384,36 +3405,36 @@
          * （kb_get_indexer_config 等）下发覆盖。新增指标参数一律在此定义，避免散落硬编码。
          */
         const AGENT_LIMITS = {
-            // 模型调用预算（对齐后端 limits）
-            defaultMaxTurns: 10,
-            maxMessageChars: 30000,
-            maxMessageTokens: 15000,
-            summaryMaxChars: 6000,
+            // 模型标准：1024K 上下文 / 128K 最大输出（与后端 ContextBudget 对齐）
+            defaultMaxTurns: 30,
+            maxMessageChars: 262144,
+            maxMessageTokens: 131072,
+            summaryMaxChars: 32000,
             // 对话上下文
-            contextLength: 10000,
-            // 最大输出 token（P3：默认 8192，主流中档；UI 可调 256-32000）
-            maxTokens: 8192,
-            historyBudgetRatio: 0.6,
-            aiHistoryMax: 10,
+            contextLength: 1048576,
+            // 最大输出 token（128K；UI 可调 256-131072）
+            maxTokens: 131072,
+            historyBudgetRatio: 0.9,
+            aiHistoryMax: 20,
             // 检索
-            kbTopKMax: 50,
+            kbTopKMax: 100,
             // 文件工具
-            maxFileReadChars: 8192,
-            maxListItems: 60,
-            maxGrepFiles: 20,
-            maxGrepOutputChars: 60000,
-            maxMultiEdits: 10,
-            readPathsMax: 10,
+            maxFileReadChars: 32768,
+            maxListItems: 100,
+            maxGrepFiles: 30,
+            maxGrepOutputChars: 200000,
+            maxMultiEdits: 20,
+            readPathsMax: 20,
             grepContextMax: 5,
-            maxEditFileBytes: 1024 * 1024,
+            maxEditFileBytes: 4 * 1024 * 1024,
             // 子代理
-            subagentMaxTurns: 12,
-            subagentSummaryChars: 4000,
-            subagentMaxTurnsLimit: 30,
+            subagentMaxTurns: 20,
+            subagentSummaryChars: 24000,
+            subagentMaxTurnsLimit: 40,
             parallelTasksMin: 2,
             parallelTasksMax: 5,
             // 外部工具
-            maxExternalResponseChars: 100000,
+            maxExternalResponseChars: 200000,
             externalTimeoutSecs: 30,
             // pomodoro
             pomodoroMinutesMax: 180,
@@ -25163,6 +25184,7 @@
         let chatSessionLoading = false;   // 切换会话期间禁止发送，避免旧请求覆盖新消息
         let chatSessionLoadSeq = 0;       // 会话加载令牌：旧请求不得清除新请求的 loading 状态
         let chatAbortController = null;
+        let _chatActiveRequestId = null; // P1-2：流式期间用于 agent_steer 定位请求
         let chatStreaming = false;
         let _chatStreamingDiv = null;       // 当前正在生成的 assistant 消息 DOM
         let _chatStreamingSources = null;   // RAG 模式下正在生成的消息的 sources
@@ -26191,7 +26213,7 @@
             // L34：仅当工具栏当前隐藏时才重置为 0，避免覆盖已有会话的真实用量显示。
             const ctxUsageEl = document.getElementById('chat-context-usage');
             if (ctxUsageEl && ctxUsageEl.style.display === 'none') {
-                updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
             }
             const lastMode = chatMode;
             let activeTasks = [];
@@ -26228,6 +26250,7 @@
                         resetChatRenderState();
                         chatAttachedSkills = [];
                         await renderSkillChips();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
                         updateTurnCounter();
                     }
                 } else if (last && last.sessionId && chatSessions.some(s => s.id === last.sessionId && s.type !== 'rag')) {
@@ -26384,6 +26407,7 @@
             // 刷新技能 chips（仅 RAG 模式显示）
             chatAttachedSkills = [];
             await renderSkillChips();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
             // 3. 查找是否有对应类型的最近会话
             const targetType = mode === 'rag' ? 'rag' : 'regular';
             const sessionOfType = chatSessions.find(s => s.type === targetType);
@@ -26403,7 +26427,7 @@
                 resetChatRenderState();
                 updateTurnCounter();
                 // 重置上下文使用率，避免残留上个模式（如 Agent/RAG）的用量显示
-                updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 // 切换模式：渲染目标模式各自的缓存命中率（不清空另一模式记录）
                 renderCacheRate();
                 renderChatSessionList();
@@ -26597,6 +26621,12 @@
             }
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
+                // P1-2：流式期间 Enter 与发送按钮一致——有文本则加入引导，无文本不动作。
+                if (chatStreaming) {
+                    const input = document.getElementById('chat-input');
+                    if (input && input.value.trim()) steerCurrentChat();
+                    return;
+                }
                 sendChatMessage();
             }
         }
@@ -26684,7 +26714,7 @@
             if (action === 'followUp') {
                 const input = document.getElementById('chat-input');
                 if (!input) return;
-                input.value = text;
+                input.value = '“'+ text +'”';
                 input.focus();
                 input.setSelectionRange(text.length, text.length);
                 updateChatSendButton();
@@ -26737,10 +26767,13 @@
             if (modelBtn) { modelBtn.style.opacity = chatStreaming ? '0.4' : ''; modelBtn.style.cursor = chatStreaming ? 'not-allowed' : ''; }
             if (thinkBtn) { thinkBtn.style.opacity = chatStreaming ? '0.4' : ''; thinkBtn.style.cursor = chatStreaming ? 'not-allowed' : ''; }
             if (chatStreaming) {
-                // 流式响应中 → 显示方块停止图标，始终可用
+                // 流式响应中：有输入 → 引导；无输入 → 停止
+                const hasText = input.value.trim().length > 0;
                 btn.disabled = false;
-                btn.title = '停止生成';
-                icon.innerHTML = '<rect x="5" y="5" width="14" height="14" rx="2"/>';
+                btn.title = hasText ? '加入引导（下一步生效）' : '停止生成';
+                icon.innerHTML = hasText
+                    ? '<path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>'
+                    : '<rect x="5" y="5" width="14" height="14" rx="2"/>';
             } else {
                 // 正常状态 → 根据输入内容决定是否可用
                 const hasText = input.value.trim().length > 0;
@@ -26753,10 +26786,37 @@
         /** 发送按钮点击事件：发送或停止 */
         function handleChatSendClick() {
             if (chatStreaming) {
-                stopChatGeneration();
+                const input = document.getElementById('chat-input');
+                if (input && input.value.trim().length > 0) {
+                    steerCurrentChat();
+                } else {
+                    stopChatGeneration();
+                }
                 return;
             }
             sendChatMessage();
+        }
+
+        /** P1-2：流式期间把输入作为引导消息排队，在下一个 step 边界注入。 */
+        async function steerCurrentChat() {
+            const input = document.getElementById('chat-input');
+            const text = input ? input.value.trim() : '';
+            if (!text) return;
+            if (!_chatActiveRequestId) {
+                showNotification('当前请求不支持引导，请等待结束后发送', 'warning');
+                return;
+            }
+            try {
+                await window.__TAURI__.core.invoke('agent_steer', {
+                    requestId: _chatActiveRequestId,
+                    message: text,
+                });
+                input.value = '';
+                updateChatSendButton();
+                showNotification('已加入引导，将在下一步生效', 'success');
+            } catch (e) {
+                showNotification('加入引导失败: ' + e, 'error');
+            }
         }
 
         /**
@@ -26768,6 +26828,21 @@
          * 现在点击后立即复位按钮与流式状态（即时反馈），已生成内容异步落库，
          * 后端任务在下一个取消检查点停止（同会话新请求也会替换旧任务兜底）。
          */
+        /** P1-2：把当前请求尚未消费的引导消息退回输入框（停止/正常结束时调用）。 */
+        async function drainSteeringToInput() {
+            if (!_chatActiveRequestId) return;
+            try {
+                const pending = await window.__TAURI__.core.invoke('agent_steer_drain', {
+                    requestId: _chatActiveRequestId,
+                });
+                if (pending && pending.length) {
+                    const input = document.getElementById('chat-input');
+                    if (input) input.value = pending.join('\n');
+                    showNotification(`已退回 ${pending.length} 条未生效引导`, 'warning');
+                }
+            } catch (_) { /* 忽略 */ }
+        }
+
         async function stopChatGeneration() {
             // 1. 通知后端取消（立即发起，不等待结果；失败静默，后端取消检查点兜底）
             const controller = chatAbortController;
@@ -26776,6 +26851,8 @@
             //    故必须先于状态复位调用）；_partialAutoSaved 置位后 query finally 不会重复入库
             const savePromise = savePartialAssistantMessage()
                 .catch(e => console.warn('停止生成时保存半截消息失败:', e));
+            // P1-2：把未消费的引导消息退回输入框
+            await drainSteeringToInput();
             // 3. 立即复位按钮与流式状态（点击即有反馈）
             chatStreaming = false;
             updateChatSendButton();
@@ -26909,6 +26986,8 @@
                 });
                 chatSessions.unshift(newSession);
                 renderChatSessionList();
+                await refreshBranchMarks();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
                 await switchChatSession(newSession.id);
                 showNotification('已创建分支会话（从此处改写重发）', 'success');
             } catch (e) {
@@ -26996,7 +27075,7 @@
 
             // 5. 收尾：轮次/用量/会话列表刷新
             updateTurnCounter();
-            updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+            updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
             // 删除消息仅清空当前模式的缓存命中率记录
             updateCacheRate(null, cacheRateModeKey());
             renderChatSessionList();
@@ -28082,6 +28161,7 @@
             showChatTyping();
 
             const requestId = crypto.randomUUID();
+            _chatActiveRequestId = requestId; // P1-2：流式期间 agent_steer 使用
             let usageData = null;
             let llmDone = false;
             let partialSaved = false; // 防止错误/断联路径重复保存半截消息
@@ -28276,7 +28356,7 @@
                                 removeChatTyping();
                                 // 更新上下文使用率（模型上下文窗口占用率）
                                 if (usageData && usageData.prompt_tokens) {
-                                    updateContextUsage(usageData.prompt_tokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                                    updateContextUsage(usageData.prompt_tokens, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                                 }
                                 // 更新缓存命中率（DSH 口径；provider 未上报缓存字段时显示占位）
                                 updateCacheRate(usageData, 'normal');
@@ -28308,6 +28388,7 @@
                 chatStreaming = false;
                 updateChatSendButton();
                 chatAbortController = null;
+                _chatActiveRequestId = null;
                 _chatStreamingDiv = null;
                 _chatStreamingSources = null;
                 _chatStreamingFullContent = '';
@@ -28322,7 +28403,7 @@
                 // 发送前使用裁剪后的消息估算 token，展示实际发送给 LLM 的上下文占比
                 const estTokens = estimateMessagesTokens(messages);
                 if (estTokens > 0) {
-                    updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                    updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 }
                 // 发送前确保后端 LLM 配置最新（同 agent 路径）
                 if (typeof ensureLlmConfigSynced === 'function') {
@@ -28358,7 +28439,10 @@
                 }
                 chatStreaming = false;
                 updateChatSendButton();
+                // P1-2：正常完成也要回收未消费引导（例如最后一段生成期间追加的消息）
+                await drainSteeringToInput();
                 chatAbortController = null;
+                _chatActiveRequestId = null;
                 _chatStreamingDiv = null;
                 _chatStreamingSources = null;
                 _chatStreamingFullContent = '';
@@ -28367,13 +28451,48 @@
             }
         }
 
-        // ─── 聊天历史会话管理 ───
+        let chatSessionBranches = new Map();
+
+        /** P1-5：加载 fork 关系，供普通列表项显示“从哪个会话/哪条消息分支”。 */
+        async function loadChatBranches() {
+            if (!currentRootPath) {
+                chatSessionBranches = new Map();
+                return;
+            }
+            try {
+                const nodes = await window.__TAURI__.core.invoke('chat_session_tree', {
+                    dirPath: currentRootPath,
+                });
+                const titles = new Map((nodes || []).map(n => [n.id, n.title]));
+                const map = new Map();
+                (nodes || []).forEach(n => {
+                    if (n.parent_id && n.branch_point > 0) {
+                        map.set(n.id, {
+                            parentId: n.parent_id,
+                            parentTitle: titles.get(n.parent_id) || '',
+                            branchPoint: n.branch_point,
+                            summary: n.branch_summary || '',
+                        });
+                    }
+                });
+                chatSessionBranches = map;
+            } catch (e) {
+                console.warn('加载会话分支信息失败:', e);
+                chatSessionBranches = new Map();
+            }
+        }
+
+        async function refreshBranchMarks() {
+            await loadChatBranches();
+            renderChatSessionList();
+        }
 
         async function loadChatSessions() {
             if (!currentRootPath) return;
             try {
                 const sessions = await window.__TAURI__.core.invoke('chat_session_list', { dirPath: currentRootPath });
                 chatSessions = sessions;
+                await loadChatBranches();
                 renderChatSessionList();
             } catch (e) {
                 console.warn('加载会话列表失败:', e);
@@ -28403,6 +28522,8 @@
                     }
                 }
                 renderChatSessionList();
+                await refreshBranchMarks();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
             } catch (e) {
                 console.warn('刷新会话列表失败:', e);
             }
@@ -28467,9 +28588,13 @@
             const favIcon = session.favorite ? '★' : '';
             const count = session.message_count || 0;
             const typeBadge = session.type === 'rag' ? '<span class="rag-indicator">agent</span>' : '<span class="rag-indicator chat">chat</span>';
+            const branch = chatSessionBranches.get(session.id);
+            const forkIcon = branch
+                ? `<span class="chat-history-fork-icon" title="从《${escapeHtml(branch.parentTitle || '会话')}》第 ${branch.branchPoint} 条消息分支${branch.summary ? '：' + escapeHtml(branch.summary) : ''}"><svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="4" cy="3" r="1.4"/><circle cx="4" cy="13" r="1.4"/><circle cx="12" cy="6" r="1.4"/><path d="M4 4.4v7.2M4 7.5h5.4A2.5 2.5 0 0 0 12 5v-.4"/></svg></span>`
+                : '';
 
             return `<div class="chat-history-item${activeClass}" data-session-id="${session.id}">
-                <div class="chat-history-item-title" onclick="switchChatSession('${session.id}')">${favIcon} ${typeBadge} ${title}</div>
+                <div class="chat-history-item-title" onclick="switchChatSession('${session.id}')">${favIcon} ${typeBadge} ${forkIcon} ${title}</div>
                 <span class="chat-history-item-date">${dateStr}<span style="width: 0.8rem;margin-left: 0.25rem;">(${count})</span></span>
                 <button class="chat-history-item-more" onclick="toggleSessionMenu(event, '${session.id}')">⋮</button>
                 <div class="chat-history-item-more-menu" id="menu-${session.id}">
@@ -28517,6 +28642,8 @@
                 chatMessages = [];
                 resetChatRenderState();
                 renderChatSessionList();
+                await refreshBranchMarks();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
                 await rememberLastChatSession();
                 document.getElementById('chat-input')?.focus();
             } catch (e) {
@@ -28600,12 +28727,12 @@
                 // 加载后立即显示上下文使用率（token_usage 已持久化在 chat_sessions 中）
                 const sessionTokenUsage = session ? session.token_usage || 0 : 0;
                 if (sessionTokenUsage > 0) {
-                    updateContextUsage(sessionTokenUsage, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                    updateContextUsage(sessionTokenUsage, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 } else if (chatMessages.length > 0) {
-                    updateContextUsage(estimateMessagesTokens(chatMessages), LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                    updateContextUsage(estimateMessagesTokens(chatMessages), LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 } else {
                     // 空会话：重置为 0，避免残留上个模式/会话的用量显示
-                    updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                    updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 }
                 renderChatSessionList();
                 // 6. 记录最后会话
@@ -28613,6 +28740,7 @@
                 // 7. 刷新技能 chips（加载当前会话挂载的技能）
                 chatAttachedSkills = [];
                 await renderSkillChips();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
             } catch (e) {
                 console.error('加载会话消息失败:', e);
             } finally {
@@ -28645,6 +28773,8 @@
                     }
                 }
                 renderChatSessionList();
+                await refreshBranchMarks();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
                 await rememberLastChatSession();
             } catch (e) {
                 console.error('删除会话失败:', e);
@@ -28694,6 +28824,8 @@
                 const session = chatSessions.find(s => s.id === sessionId);
                 if (session) session.title = newTitle.trim();
                 renderChatSessionList();
+                await refreshBranchMarks();
+                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
             } catch (e) {
                 console.error('重命名失败:', e);
             }
@@ -29272,7 +29404,7 @@
                                 </div>
                                 <div class="setting-row">
                                     <label>最大输出 Token</label>
-                                    <input class="setting-number" id="mpp-maxtokens" type="number" min="256" max="32000" step="256" value="${AGENT_LIMITS.maxTokens}" autocomplete="off">
+                                    <input class="setting-number" id="mpp-maxtokens" type="number" min="256" max="131072" step="1024" value="${AGENT_LIMITS.maxTokens}" autocomplete="off">
                                 </div>
                                 <div class="setting-row">
                                     <label></label>
@@ -30647,7 +30779,7 @@
                         }
                     }
                 }
-                if (this.openHistory.length >= 20) {
+                if (this.openHistory.length >= 50) {
                     this.openHistory.pop();
                     openHistoryContainer.removeChild(openHistoryContainer.lastChild);
                 }
@@ -30998,6 +31130,7 @@
     <script src="./css_js/modules/prompt.js"></script>
     <script src="./css_js/modules/mcp.js"></script>
     <script src="./css_js/modules/agent.js"></script>
+    <script src="./css_js/modules/agent_console.js"></script>
     <script src="./css_js/modules/agent_global.js"></script>
     <script src="./css_js/modules/frontend-bridge.js"></script>
     <script src="./css_js/modules/schedule.js"></script>

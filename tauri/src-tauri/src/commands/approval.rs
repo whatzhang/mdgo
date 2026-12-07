@@ -130,8 +130,26 @@ const WRITE_TOOL_NAMES: &[&str] = &[
     "replace_section", "insert_after_heading", "apply_patch",
 ];
 
+/// 只读模式下除写工具外，还必须禁止可能把本地内容外发的网络/子进程工具。
+/// 这不是“工具不可用”的产品限制，而是“只读承诺”的安全边界。
+const NETWORK_OR_SUBPROCESS_TOOL_NAMES: &[&str] = &[
+    "webfetch",
+    "web_search",
+    "deep_research",
+    "spawn_subagent",
+    "parallel_research",
+    "parallel_doc_agent",
+    "doc_agent",
+];
+
 fn is_write_tool(tool: &str) -> bool {
     WRITE_TOOL_NAMES.contains(&tool) || tool.starts_with("mcp_")
+}
+
+fn is_read_only_denied(tool: &str) -> bool {
+    is_write_tool(tool)
+        || NETWORK_OR_SUBPROCESS_TOOL_NAMES.contains(&tool)
+        || tool == "schedule"
 }
 
 /// 按模式构建策略集合（对齐 lib.rs 启动时的组装：默认策略 + 配置策略叠加）。
@@ -179,8 +197,8 @@ impl ApprovalPolicy for ReadOnlyPolicy {
     }
 
     fn deny(&self, tool: &str, _args: &serde_json::Value) -> Option<String> {
-        if is_write_tool(tool) {
-            Some(format!("只读模式已禁止写操作: {tool}"))
+        if is_read_only_denied(tool) {
+            Some(format!("只读模式已禁止写操作/网络外发/子进程调用: {tool}"))
         } else {
             None
         }

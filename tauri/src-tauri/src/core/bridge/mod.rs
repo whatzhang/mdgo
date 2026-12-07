@@ -95,6 +95,8 @@ struct FrontendBridgeState {
     ws_tx: tokio::sync::Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// 服务端端口（启动后写入一次）
     port: TokioOnceCell<u16>,
+    /// 启动时生成的随机 token；前端 WS URL 必须携带。
+    token: std::sync::OnceLock<String>,
 }
 
 static BRIDGE: OnceLock<FrontendBridgeState> = OnceLock::new();
@@ -105,6 +107,7 @@ fn bridge() -> &'static FrontendBridgeState {
         ready: AtomicBool::new(false),
         ws_tx: tokio::sync::Mutex::new(None),
         port: TokioOnceCell::new(),
+        token: std::sync::OnceLock::new(),
     })
 }
 
@@ -113,6 +116,11 @@ fn bridge() -> &'static FrontendBridgeState {
 /// 获取 WebSocket 服务端端口（供前端连接）。
 pub fn get_port() -> Option<u16> {
     bridge().port.get().copied()
+}
+
+/// 获取 WebSocket 访问 token（仅前端通过 Tauri invoke 取得）。
+pub fn get_token() -> Option<String> {
+    bridge().token.get().cloned()
 }
 
 /// 启动 WebSocket 服务端，返回监听端口。
@@ -132,6 +140,10 @@ pub async fn start_server() -> Result<u16, String> {
         .port
         .set(port)
         .map_err(|_| "端口已设置".to_string())?;
+    bridge()
+        .token
+        .set(Uuid::new_v4().to_string())
+        .map_err(|_| "token 已设置".to_string())?;
 
     log::info!("[bridge] WebSocket 服务端已启动: 127.0.0.1:{}", port);
 
@@ -268,7 +280,29 @@ pub fn set_ready(ready: bool) {
 // ── WebSocket 连接处理 ──
 
 async fn handle_connection(stream: tokio::net::TcpStream) {
-    let ws_stream = match tokio_tungstenite::accept_async(stream).await {
+    let expected = bridge().token.get().cloned().unwrap_or_default();
+    let ws_stream = match tokio_tungstenite::accept_hdr_async(
+        stream,
+        move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+              resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            let query = req.uri().query().unwrap_or("");
+            let ok = query.split("&").any(|part| {
+                part.strip_prefix("token=")
+                    .map(|v| v == expected)
+                    .unwrap_or(false)
+            });
+            if ok {
+                Ok(resp)
+            } else {
+                Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(401)
+                    .body(None)
+                    .expect("401 response"))
+            }
+        },
+    )
+    .await
+    {
         Ok(ws) => ws,
         Err(e) => {
             log::error!("[bridge] WebSocket 握手失败: {}", e);

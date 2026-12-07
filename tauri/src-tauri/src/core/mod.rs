@@ -7,6 +7,7 @@ pub mod skill;
 pub mod bridge;
 pub mod search;
 pub mod approval;
+pub mod provider;
 pub mod context;
 pub mod eval;
 pub mod evidence;
@@ -35,7 +36,7 @@ pub(crate) mod model_download;
 pub(crate) mod pipeline;
 mod watcher;
 
-pub use chat_types::{ChatMessage, ChatMessageSource, ChatSession, ChatSessionSearchResult, ToolCallDto};
+pub use chat_types::{ChatMessage, ChatMessageSource, ChatSession, ChatSessionSearchResult, SessionTreeNode, ToolCallDto};
 pub use config::{ConfigStore, IndexerConfig};
 pub use db::lance::{QuerySource, SearchHit};
 pub use db::utils::{call_embedding_query, call_embedding_queries, KbProgress};

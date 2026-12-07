@@ -180,6 +180,34 @@ pub fn builtin_scenarios() -> Vec<EvalScenario> {
     ]
 }
 
+/// 从已记录会话事件中执行一次场景断言（P1-10 内部 Rust 执行器）。
+///
+/// 不调用模型、不依赖前端：工具序列取 `SessionEvent::ToolCall`，输出取最后一条
+/// `AssistantMessage`。适合对“已经跑完的真实会话”做离线回归/质量抽样。
+pub fn evaluate_session_events(
+    scenario: &EvalScenario,
+    events: &[crate::core::r#loop::SessionEvent],
+) -> EvalOutcome {
+    let tools: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            crate::core::r#loop::SessionEvent::ToolCall { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let output = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            crate::core::r#loop::SessionEvent::AssistantMessage { content, .. } => {
+                Some(content.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    evaluate_scenario(scenario, &tools, &output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +291,36 @@ mod tests {
         })
         .await;
         assert_eq!(bad.passed, 0);
+    }
+
+    #[test]
+    fn session_event_replay_evaluates_tools_and_output() {
+        use crate::core::r#loop::SessionEvent;
+        let scenario = EvalScenario {
+            name: "replay".into(),
+            query: "q".into(),
+            expected_tools: vec!["kb_search".into(), "read".into()],
+            expected_outcome_regex: Some("总结".into()),
+        };
+        let events = vec![
+            SessionEvent::ToolCall {
+                call_id: "1".into(),
+                name: "kb_search".into(),
+                arguments: "{}".into(),
+            },
+            SessionEvent::ToolCall {
+                call_id: "2".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+            SessionEvent::AssistantMessage {
+                content: "总结：完成".into(),
+                tool_calls: vec![],
+                usage: None,
+                interrupted: false,
+            },
+        ];
+        let outcome = evaluate_session_events(&scenario, &events);
+        assert!(outcome.passed, "{}", outcome.detail);
     }
 }

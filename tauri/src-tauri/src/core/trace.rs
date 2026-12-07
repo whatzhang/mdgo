@@ -5,11 +5,95 @@
 //! 命令层经 `trace:event` 转发前端按 request_id 渲染（可折叠阶段列表）。
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+
+/// trace JSONL 落盘路径（P1-10）；未设置时仅内存。
+static TRACE_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// 保守轮转：单文件 32MB，保留 5 个历史文件（约 192MB 上限）。
+const TRACE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const TRACE_KEEP_FILES: usize = 5;
+static TRACE_ROTATE_LOCK: Mutex<()> = Mutex::new(());
+
+fn trace_rotated_path(path: &std::path::Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{}", path.display(), index))
+}
+
+/// 返回是否发生轮转。调用方应持有 `TRACE_ROTATE_LOCK`。
+fn rotate_trace_if_needed(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if meta.len() < TRACE_MAX_BYTES {
+        return false;
+    }
+    for i in (1..TRACE_KEEP_FILES).rev() {
+        let src = trace_rotated_path(path, i);
+        let dst = trace_rotated_path(path, i + 1);
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        if src.exists() {
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+    let first = trace_rotated_path(path, 1);
+    if first.exists() {
+        let _ = std::fs::remove_file(&first);
+    }
+    std::fs::rename(path, &first).is_ok()
+}
+
+/// 设置 trace 持久化文件（启动时调用；重复调用忽略）。
+pub fn set_persist_path(path: PathBuf) {
+    let _ = TRACE_FILE.set(path);
+}
+
+fn persist_event(request_id: &str, event: &TraceEvent) {
+    let Some(path) = TRACE_FILE.get() else { return };
+    let line = serde_json::json!({
+        "request_id": request_id,
+        "event": event,
+    });
+    let _guard = TRACE_ROTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    rotate_trace_if_needed(path);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+/// 读取最近的 trace 事件（JSONL 倒序输入、正序返回）。
+pub fn recent_events(limit: usize) -> Vec<serde_json::Value> {
+    let Some(path) = TRACE_FILE.get() else { return Vec::new() };
+    let _guard = TRACE_ROTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut lines: Vec<String> = Vec::new();
+    // 旧 → 新；只保留最后 limit 行，避免解析整段历史。
+    for i in (1..=TRACE_KEEP_FILES).rev() {
+        if let Ok(text) = std::fs::read_to_string(trace_rotated_path(path, i)) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                lines.push(line.to_string());
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            lines.push(line.to_string());
+        }
+    }
+    let start = lines.len().saturating_sub(limit);
+    lines.drain(..start);
+    lines
+        .into_iter()
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect()
+}
 
 /// 全局总线跟踪的并发请求桶上限：超过后清空最旧（trace 是辅助展示，丢失无害）。
 const MAX_TRACKED_TRACES: usize = 64;
@@ -66,16 +150,19 @@ impl TraceBus {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            let event = TraceEvent {
+                seq,
+                stage: stage.into(),
+                status: status.into(),
+                duration_ms,
+                detail: detail.into(),
+                ts_ms,
+            };
             map.entry(request_id.to_string())
                 .or_default()
-                .push(TraceEvent {
-                    seq,
-                    stage: stage.into(),
-                    status: status.into(),
-                    duration_ms,
-                    detail: detail.into(),
-                    ts_ms,
-                });
+                .push(event.clone());
+            drop(map);
+            persist_event(request_id, &event);
         }
     }
 

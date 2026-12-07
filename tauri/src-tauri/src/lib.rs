@@ -530,6 +530,11 @@ pub fn run() {
         .manage(SystemMonitorState::new())
         .manage(TaskRegistry::new())
         .setup(move |app| {
+            // P1-10：trace 事件追加落盘（JSONL），便于崩溃后回看；失败不影响启动。
+            if let Ok(dir) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                crate::core::trace::set_persist_path(dir.join("agent_trace.jsonl"));
+            }
             // ── 组装工具审批门（破坏性操作确认，需 AppHandle 以走前端桥）──
             // 权限模式（ask/read-only/allow-all，持久化于 approval_mode 文件）
             // 决定默认策略；配置驱动规则（approval.yaml）始终叠加。
@@ -805,6 +810,7 @@ pub fn run() {
             commands::chat::chat_session_toggle_favorite,
             commands::chat::chat_session_messages,
             commands::chat::chat_history_search,
+            commands::chat::chat_session_tree,
             commands::chat::chat_message_save,
             commands::chat::chat_session_clear_messages,
             commands::chat::chat_messages_delete,
@@ -826,6 +832,27 @@ pub fn run() {
             commands::llm::doc_agent_query,
             // LLM 命令
             commands::llm::agent_query,
+            commands::llm::agent_steer,
+            commands::llm::agent_steer_drain,
+            commands::llm::agent_eval_session,
+            commands::llm::trace_recent,
+            commands::provider::provider_registry,
+            commands::provider::provider_for_protocol,
+            commands::provider::provider_oauth_authorize,
+            commands::agent_console::goal_get,
+            commands::agent_console::goal_create,
+            commands::agent_console::goal_complete,
+            commands::agent_console::goal_pause,
+            commands::agent_console::goal_resume,
+            commands::agent_console::goal_update,
+            commands::agent_console::todo_get,
+            commands::agent_console::plan_get,
+            commands::agent_console::subagent_list,
+            commands::agent_console::subagent_interrupt,
+            commands::agent_console::subagent_followup,
+            commands::agent_console::workflow_run_console,
+            commands::agent_console::workflow_cancel,
+            commands::agent_console::agent_eval_history,
             commands::llm::kb_llm_query,
             commands::llm::kb_cancel_task,
             commands::llm::agent_task_list,
@@ -844,6 +871,7 @@ pub fn run() {
             commands::plan::plan_respond,
             // 前端通信桥命令（WebSocket）
             commands::bridge::get_bridge_port,
+            commands::bridge::get_bridge_token,
             // Skill 管理命令
             commands::skill::skill_allowed_tools,
             commands::skill::skill_list,
@@ -1081,6 +1109,94 @@ mod log_policy_tests {
 ///
 /// 新增收益：rig 内部的 tracing span/event 进入同一输出（此前 100% 丢失）；
 /// 现有 `log::` 宏经 `tracing_log::LogTracer` 桥接继续工作。
+/// 保守日志轮转：单文件 20MB，保留 5 个历史文件。
+const LOG_MAX_BYTES: u64 = 20 * 1024 * 1024;
+const LOG_KEEP_FILES: usize = 5;
+
+struct RotatingLogWriter {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+}
+
+impl RotatingLogWriter {
+    fn new(path: std::path::PathBuf) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut writer = Self {
+            path,
+            file: Some(file),
+            written,
+        };
+        if writer.written >= LOG_MAX_BYTES {
+            let _ = writer.rotate();
+        }
+        Ok(writer)
+    }
+
+    fn reopen(&mut self) -> std::io::Result<()> {
+        self.file = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?,
+        );
+        self.written = self.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        // 关闭当前文件句柄，Windows 下才能重命名。
+        self.file.take();
+        for i in (1..LOG_KEEP_FILES).rev() {
+            let src = std::path::PathBuf::from(format!("{}.{}", self.path.display(), i));
+            let dst = std::path::PathBuf::from(format!("{}.{}", self.path.display(), i + 1));
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            if src.exists() {
+                let _ = std::fs::rename(&src, &dst);
+            }
+        }
+        let first = std::path::PathBuf::from(format!("{}.1", self.path.display()));
+        if first.exists() {
+            let _ = std::fs::remove_file(&first);
+        }
+        std::fs::rename(&self.path, &first)?;
+        self.reopen()
+    }
+}
+
+impl std::io::Write for RotatingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            self.reopen()?;
+        }
+        if self.written + buf.len() as u64 > LOG_MAX_BYTES {
+            let _ = self.rotate();
+        }
+        let file = self.file.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "log file unavailable")
+        })?;
+        let n = file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
 fn init_logging() {
     let log_dir = log_dir_global();
     let log_path = log_dir.join("mdgo.log");
@@ -1107,15 +1223,14 @@ fn init_logging() {
 
     // 文件输出（Mutex<Box<dyn Write>> 实现 MakeWriter；创建失败降级为 sink，仅终端输出）
     let mut has_file_logger = false;
-    let file_writer: Mutex<Box<dyn std::io::Write + Send + Sync>> = match std::fs::create_dir_all(&log_dir)
-        .and_then(|_| std::fs::File::create(&log_path))
-    {
-        Ok(file) => {
-            has_file_logger = true;
-            Mutex::new(Box::new(file))
-        }
-        Err(_) => Mutex::new(Box::new(std::io::sink())),
-    };
+    let file_writer: Mutex<Box<dyn std::io::Write + Send + Sync>> =
+        match RotatingLogWriter::new(log_path.clone()) {
+            Ok(writer) => {
+                has_file_logger = true;
+                Mutex::new(Box::new(writer))
+            }
+            Err(_) => Mutex::new(Box::new(std::io::sink())),
+        };
     let file_layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_thread_names(true)

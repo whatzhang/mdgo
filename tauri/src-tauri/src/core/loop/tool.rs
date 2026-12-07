@@ -33,6 +33,10 @@ pub struct ToolSpec {
     pub concurrency_safe: bool,
 }
 
+/// 工具默认超时（毫秒）：未显式声明的工具也不能无限挂起。
+/// 300s 覆盖文档解析、子代理启动等长操作；具体工具可按需覆盖。
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 300_000;
+
 impl ToolSpec {
     pub fn new(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
         Self {
@@ -40,7 +44,7 @@ impl ToolSpec {
             description: description.into(),
             parameters,
             output_schema: None,
-            timeout_ms: None,
+            timeout_ms: Some(DEFAULT_TOOL_TIMEOUT_MS),
             concurrency_safe: false,
         }
     }

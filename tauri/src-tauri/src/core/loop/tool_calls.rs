@@ -18,7 +18,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::hooks::{HookCtx, LoopHook, ToolDecision};
-use super::tool::{ToolError, ToolEventSink, ToolRegistry, ToolResult, ToolRunContext};
+use super::tool::{ToolError, ToolEventSink, ToolRegistry, ToolResult, ToolRunContext, ToolSpec, DEFAULT_TOOL_TIMEOUT_MS};
+use crate::core::validation::JsonSchemaValidator;
 use super::types::ToolCall;
 
 /// 一次工具执行的完整记录（调用 + 结果，模型序）。
@@ -153,8 +154,21 @@ async fn run_one(
 
     match outcome {
         Ok(v) => {
+            if let Err(msg) = validate_tool_output(spec, &v) {
+                let call_id = call.id.clone();
+                let content = format!("工具输出不符合 output_schema: {msg}");
+                sink.on_result(&call_id, &call.name, false, &content, Some(&content));
+                return ToolExecution { call, result: ToolResult { call_id, content, is_error: true } };
+            }
             let call_id = call.id.clone();
-            let content = value_to_content(&v);
+            let mut content = value_to_content(&v);
+            if content.chars().count() > crate::core::r#loop::session::MAX_TOOL_RESULT_CHARS {
+                crate::core::r#loop::spill::put(&call_id, &content);
+                content.push_str(&format!(
+                    "\n\n（完整输出可用 read_tool_output 读取，call_id=\"{}\"）",
+                    call_id
+                ));
+            }
             let summary = preview(&v);
             sink.on_result(&call_id, &call.name, true, &summary, Some(&content));
             ToolExecution {
@@ -172,6 +186,12 @@ async fn run_one(
             }
         }
     }
+}
+
+fn validate_tool_output(spec: &ToolSpec, value: &Value) -> Result<(), String> {
+    let Some(schema) = spec.output_schema.clone() else { return Ok(()); };
+    let validator = JsonSchemaValidator::new(schema)?;
+    validator.validate(value).map_err(|errors| errors.join("; "))
 }
 
 fn parse_args(arguments: &str) -> Value {

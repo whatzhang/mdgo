@@ -60,6 +60,11 @@ impl Drop for WriteTimer {
 
 /// 每类对话（regular / rag）最多保留的非收藏会话数量
 const MAX_SESSIONS_PER_TYPE: i64 = 100;
+/// 保守策略：会话是用户数据，过期会话由用户手动删除；不在后台自动淘汰。
+const AUTO_PRUNE_SESSIONS: bool = false;
+/// 评测结果是派生观测数据：保留 2 年 / 最多 5 万行。
+const EVAL_RETENTION_DAYS: i64 = 730;
+const EVAL_MAX_ROWS: i64 = 50_000;
 
 // ─── 存储服务 ───
 
@@ -183,11 +188,59 @@ impl ChatStore {
             );
             CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id);
 
+            -- Agent 评测报告（P1-10：内部 Rust 执行器落库，供质量趋势查询）
+            CREATE TABLE IF NOT EXISTS agent_eval_runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                scenario TEXT NOT NULL,
+                passed INTEGER NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_eval_runs_created ON agent_eval_runs(created_at);
+
             -- 消息按会话查询（增量索引、幂等筛查、消息读取）高频执行，必须走索引避免全表扫描
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
             ",
         )
         .map_err(|e| format!("建表失败: {}", e))?;
+
+        // 清理历史遗留的孤儿派生数据（旧版本删除会话时未清 session_events/agent_eval_runs）。
+        // 只删“会话已不存在”的行，不动任何现存会话内容；用 chat_config 标记只做一次，避免每次启动全表扫描。
+        let orphan_cleaned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chat_config WHERE key = 'orphan_cleanup_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if orphan_cleaned == 0 {
+            let _ = conn.execute(
+                "DELETE FROM session_events WHERE session_id NOT IN (SELECT id FROM chat_sessions)",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM agent_eval_runs WHERE session_id NOT IN (SELECT id FROM chat_sessions)",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO chat_config (key, value) VALUES ('orphan_cleanup_v1', '1')",
+                [],
+            );
+        }
+        // 启动时也执行一次评测 TTL，避免只有再次评测才清理。
+        let eval_cutoff = unix_timestamp_now()
+            .saturating_sub((EVAL_RETENTION_DAYS * 86_400) as u64 * 1000);
+        let _ = conn.execute(
+            "DELETE FROM agent_eval_runs WHERE created_at < ?1",
+            rusqlite::params![eval_cutoff],
+        );
+        let _ = conn.execute(
+            "DELETE FROM agent_eval_runs WHERE id NOT IN (
+                SELECT id FROM agent_eval_runs ORDER BY created_at DESC LIMIT ?1
+             )",
+            rusqlite::params![EVAL_MAX_ROWS],
+        );
 
         // 兼容旧表：添加 path_json 列（如果不存在）
         let has_path_json: bool = conn
@@ -293,17 +346,20 @@ impl ChatStore {
             }
 
             // 统计同类型非收藏会话数量
-            let count: i64 = conn
-                .query_row(
+            let count: i64 = if AUTO_PRUNE_SESSIONS {
+                conn.query_row(
                     "SELECT COUNT(*) FROM chat_sessions WHERE type = ?1 AND favorite = 0",
                     rusqlite::params![session_type],
                     |row| row.get(0),
                 )
-                .map_err(|e| format!("统计会话数失败: {}", e))?;
+                .map_err(|e| format!("统计会话数失败: {}", e))?
+            } else {
+                0
+            };
 
             // 超出上限时删除最旧的（按 updated_at ASC 排序）
             let mut deleted_ids: Vec<String> = Vec::new();
-            if count > MAX_SESSIONS_PER_TYPE {
+            if AUTO_PRUNE_SESSIONS && count > MAX_SESSIONS_PER_TYPE {
                 let excess = count - MAX_SESSIONS_PER_TYPE;
 
                 let mut stmt = conn
@@ -353,6 +409,19 @@ impl ChatStore {
             if affected == 0 {
                 return Err("会话不存在".to_string());
             }
+
+            // 会话删除必须清理所有派生数据：事件日志、评测结果。
+            //（chat_messages / sources / chat_session_skills 由外键 CASCADE 清理）
+            conn.execute(
+                "DELETE FROM session_events WHERE session_id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理会话事件失败: {}", e))?;
+            conn.execute(
+                "DELETE FROM agent_eval_runs WHERE session_id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理会话评测结果失败: {}", e))?;
 
             // 清理 chat_config 中该会话的索引计数条目
             let indexed_key = format!("indexed_msg_count_{}", id);
@@ -956,6 +1025,111 @@ impl ChatStore {
         })
     }
 
+    /// 追加会话事件（append-only）：只写比库内最大 seq 更新的事件，绝不删除历史。
+    /// 这是 v3 事件日志的正式写路径；`upsert_session_events` 仅保留给旧数据迁移/测试。
+    pub fn append_session_events(
+        &self,
+        session_id: &str,
+        events: &[(u64, &crate::core::r#loop::SessionEvent)],
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let now = unix_timestamp_now();
+        self.pool.with_write_txn(|conn| {
+            let max_seq: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), -1) FROM session_events WHERE session_id = ?1",
+                    rusqlite::params![session_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("读取会话事件最大 seq 失败: {}", e))?;
+            let mut stmt = conn
+                .prepare(
+                    "INSERT OR IGNORE INTO session_events (session_id, seq, event_type, payload, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| format!("准备会话事件追加失败: {}", e))?;
+            for (seq, ev) in events {
+                if (*seq as i64) <= max_seq {
+                    continue;
+                }
+                let payload =
+                    serde_json::to_string(ev).map_err(|e| format!("序列化会话事件失败: {}", e))?;
+                stmt.execute(rusqlite::params![
+                    session_id,
+                    seq,
+                    ev.type_name(),
+                    payload,
+                    now
+                ])
+                .map_err(|e| format!("追加会话事件失败: {}", e))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 保存一条 Agent 评测结果（P1-10；失败不应影响主流程，调用方可忽略错误）。
+    pub fn save_eval_outcome(
+        &self,
+        session_id: &str,
+        scenario: &str,
+        passed: bool,
+        detail: &str,
+    ) -> Result<(), String> {
+        let now = unix_timestamp_now();
+        let id = Uuid::new_v4().to_string();
+        self.pool.with_write_txn(|conn| {
+            conn.execute(
+                "INSERT INTO agent_eval_runs (id, session_id, scenario, passed, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![id, session_id, scenario, passed as i32, detail, now],
+            )
+            .map_err(|e| format!("写入评测结果失败: {}", e))?;
+            // 保守 TTL：2 年 / 5 万行，避免评测历史无限增长。
+            let cutoff = now.saturating_sub((EVAL_RETENTION_DAYS * 86_400) as u64 * 1000) as i64;
+            let _ = conn.execute(
+                "DELETE FROM agent_eval_runs WHERE created_at < ?1",
+                rusqlite::params![cutoff],
+            );
+            let _ = conn.execute(
+                "DELETE FROM agent_eval_runs WHERE id NOT IN (
+                    SELECT id FROM agent_eval_runs ORDER BY created_at DESC LIMIT ?1
+                 )",
+                rusqlite::params![EVAL_MAX_ROWS],
+            );
+            Ok(())
+        })
+    }
+
+    /// 最近的评测结果（时间倒序）。
+    pub fn recent_eval_outcomes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(String, String, bool, String, i64)>, String> {
+        self.pool.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT session_id, scenario, passed, detail, created_at
+                     FROM agent_eval_runs ORDER BY created_at DESC LIMIT ?1",
+                )
+                .map_err(|e| format!("准备评测查询失败: {}", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![limit as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| format!("查询评测结果失败: {}", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取评测结果失败: {}", e))
+        })
+    }
+
     /// 读取会话事件日志（按 seq 升序；无记录返回空）。
     pub fn load_session_events(
         &self,
@@ -1231,6 +1405,51 @@ impl ChatStore {
     /// 本方法负责 SQL LIKE 文本匹配 + 根据 Indexer 返回的 session_id 组装最终结果。
     ///
     /// - `indexer_hits`: Indexer 向量检索返回的 `(session_id, score, matched_text)` 列表
+    /// 会话树（P1-5）：返回所有会话的 parent/branch 关系与消息数。
+    pub fn session_tree(&self) -> Result<Vec<crate::core::SessionTreeNode>, String> {
+        self.pool.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, COALESCE(parent_id, ''), COALESCE(branch_point, 0),
+                            updated_at, message_count
+                     FROM chat_sessions ORDER BY updated_at DESC",
+                )
+                .map_err(|e| format!("准备会话树查询失败: {}", e))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(crate::core::SessionTreeNode {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        parent_id: row.get(2)?,
+                        branch_point: row.get::<_, i64>(3)? as u32,
+                        updated_at: row.get(4)?,
+                        message_count: row.get(5)?,
+                        branch_summary: String::new(),
+                    })
+                })
+                .map_err(|e| format!("查询会话树失败: {}", e))?;
+            let mut nodes = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取会话树失败: {}", e))?;
+            let mut msg_stmt = conn
+                .prepare(
+                    "SELECT substr(content, 1, 240) FROM chat_messages
+                     WHERE session_id = ?1
+                     ORDER BY created_at ASC, rowid ASC
+                     LIMIT 1 OFFSET ?2",
+                )
+                .map_err(|e| format!("准备分支摘要查询失败: {}", e))?;
+            for node in &mut nodes {
+                let offset = node.branch_point.saturating_sub(1) as i64;
+                node.branch_summary = msg_stmt
+                    .query_row(rusqlite::params![node.id, offset], |row| row.get(0))
+                    .unwrap_or_default();
+            }
+            Ok(nodes)
+        })
+    }
+
+    /// 搜索会话（关键词 LIKE + Indexer 向量命中混合）。
     pub fn search_sessions(
         &self,
         query_text: &str,
@@ -1845,5 +2064,30 @@ mod session_events_tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].1.type_name(), "turn_start");
         assert_eq!(loaded[1].1.type_name(), "user_message");
+    }
+
+    #[test]
+    fn session_tree_reports_branch_summary() {
+        let (s, _dir) = store();
+        let (session, _) = s.create_session("t", "regular").expect("create");
+        s.save_message(&session.id, "user", "first question", 0, None, None).expect("m1");
+        s.save_message(&session.id, "assistant", "first answer", 0, None, None).expect("m2");
+        let tree = s.session_tree().expect("tree");
+        let node = tree.iter().find(|n| n.id == session.id).expect("node");
+        assert_eq!(node.branch_summary, "first question");
+    }
+
+    #[test]
+    fn delete_session_clears_events_and_eval_runs() {
+        let (s, _dir) = store();
+        let (session, _deleted) = s.create_session("t", "regular").expect("create");
+        let events = sample_events();
+        let refs: Vec<(u64, &SessionEvent)> = events.iter().map(|(seq, ev)| (*seq, ev)).collect();
+        s.append_session_events(&session.id, &refs).expect("append");
+        s.save_eval_outcome(&session.id, "multi_tool_task", true, "ok")
+            .expect("eval");
+        s.delete_session(&session.id).expect("delete");
+        assert!(s.load_session_events(&session.id).expect("load").is_empty());
+        assert!(s.recent_eval_outcomes(10).expect("eval list").is_empty());
     }
 }

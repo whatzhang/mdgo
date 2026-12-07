@@ -296,7 +296,9 @@ pub async fn chat_session_delete(
     .await
     .map_err(|e| format!("任务执行失败: {}", e))??;
 
-    // 2. 从对话索引中删除（向量 + BM25）
+    // 2. 清理会话级内存状态（goal / todo），再清理对话索引
+    crate::core::agent::goal::clear(&id_for_index);
+    crate::core::agent::tools::clear_session_todo(&id_for_index);
     if let Err(e) = indexer.remove_chat_session(&dir_path, &id_for_index).await {
         log::warn!("[chat] 删除对话索引失败: {}", e);
     }
@@ -341,6 +343,18 @@ pub async fn chat_session_messages(
 ) -> Result<Vec<ChatMessage>, String> {
     let store = state.get_chat_store(&dir_path)?;
     tokio::task::spawn_blocking(move || store.get_session_messages(&session_id))
+        .await
+        .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+/// 会话树（P1-5）：返回 parent/branch 关系，供前端渲染分支视图。
+#[tauri::command]
+pub async fn chat_session_tree(
+    state: tauri::State<'_, AppState>,
+    dir_path: String,
+) -> Result<Vec<crate::core::SessionTreeNode>, String> {
+    let store = state.get_chat_store(&dir_path)?;
+    tokio::task::spawn_blocking(move || store.session_tree())
         .await
         .map_err(|e| format!("任务执行失败: {}", e))?
 }

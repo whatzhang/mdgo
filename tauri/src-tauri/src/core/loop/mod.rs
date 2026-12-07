@@ -24,6 +24,8 @@
 
 pub mod anthropic;
 pub mod budget;
+pub mod spill;
+pub mod steer;
 pub mod error;
 pub mod hooks;
 pub mod llm_seam;
@@ -44,7 +46,7 @@ pub use hooks::{HookCtx, LoopHook, RequestPatch, RetryAction, ToolDecision};
 pub use llm_seam::{CompletionRequest, CompletionResponse, LlmAdapter, ToolSchema};
 pub use openai::OpenAiAdapter;
 pub use r#loop::{LoopAgent, LoopConfig, LoopEvent, TurnOutcome};
-pub use session::{Session, SessionEvent, TurnEndReason};
+pub use session::{PersistedEvent, Session, SessionEvent, TurnEndReason};
 pub use tool::{HashMapToolRegistry, NullSink, Tool, ToolError, ToolEventSink, ToolRegistry, ToolResult, ToolRunContext, ToolSpec};
 pub use tool_calls::{execute_tool_calls, ToolExecution};
 pub use types::{ContentBlock, FinishReason, LlmError, LlmMessage, LlmRole, StreamEvent, TokenUsage, ToolCall};

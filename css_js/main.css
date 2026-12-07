@@ -4678,6 +4678,7 @@ summary:hover .file-item-more-btn {
     color: var(--accent, #4a90d9);
 }
 
+/* P1-5：会话树视图 */
 .chat-history-search {
     width: 100%;
     height: 26px;
@@ -5225,12 +5226,6 @@ summary:hover .file-item-more-btn {
     color: var(--color-primary);
 }
 
-/* 先注释掉，后面会有用 */
-/* .chat-message.user .chat-message-body {
-            max-height: 10rem;
-            overflow-y: auto;
-        } */
-
 .chat-message.assistant {
     align-self: flex-start;
     color: var(--color-text);
@@ -5257,7 +5252,7 @@ summary:hover .file-item-more-btn {
 .chat-toolbar-icons {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 0.5rem;
     flex: 1;
     position: relative;
 }
@@ -5291,7 +5286,6 @@ summary:hover .file-item-more-btn {
 .chat-toolbar-btn {
     display: inline-flex;
     align-items: center;
-    gap: 0.25rem;
     font-size: 0.75rem;
     font-weight: 500;
     cursor: pointer;
@@ -5324,7 +5318,7 @@ summary:hover .file-item-more-btn {
 }
 
 .chat-toolbar-badge {
-    font-size: 0.65rem;
+    font-size: 0.75rem;
     opacity: 0.85;
     margin-left: 0.125rem;
 }

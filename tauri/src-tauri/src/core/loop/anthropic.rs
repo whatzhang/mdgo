@@ -40,25 +40,103 @@ impl AnthropicAdapter {
     }
 }
 
-/// 把 [`LlmMessage`] 转为 Anthropic 消息 + system（Anthropic 的 system 是顶层字段，
-/// 消息仅 user/assistant；忽略 tool 消息——本适配器暂不含工具协议面）。
+/// 把 [`LlmMessage`] 转为 Anthropic Messages 内容块。
+///
+/// 关键映射：
+/// - assistant `ToolCall` → `{type:"tool_use", id, name, input}`
+/// - tool/user `ToolResult` → user `{type:"tool_result", tool_use_id, content, is_error}`
+/// - system 仍是顶层字段，不进入 messages。
 fn split_system(req: &CompletionRequest) -> (Option<String>, Vec<AnthropicMessage>) {
-    let system = req
-        .messages
-        .iter()
-        .find(|m| m.role == LlmRole::System)
-        .map(|m| m.plain_text())
-        .filter(|s| !s.trim().is_empty());
-    let messages: Vec<AnthropicMessage> = req
-        .messages
-        .iter()
-        .filter(|m| m.role != LlmRole::System)
-        .map(|m| AnthropicMessage {
-            role: m.role.as_str().to_string(),
-            content: m.plain_text(),
-        })
-        .collect();
+    let system = {
+        let mut parts = Vec::new();
+        for m in req.messages.iter().filter(|m| m.role == LlmRole::System) {
+            let text = m.plain_text();
+            if !text.trim().is_empty() {
+                parts.push(text);
+            }
+        }
+        if parts.is_empty() { None } else { Some(parts.join("\n\n")) }
+    };
+
+    let mut messages: Vec<AnthropicMessage> = Vec::new();
+    for m in req.messages.iter().filter(|m| m.role != LlmRole::System) {
+        let mut blocks: Vec<serde_json::Value> = Vec::new();
+        for block in &m.content {
+            match block {
+                crate::core::r#loop::ContentBlock::Text(text) => {
+                    if !text.is_empty() {
+                        blocks.push(serde_json::json!({"type": "text", "text": text}));
+                    }
+                }
+                crate::core::r#loop::ContentBlock::ToolCall(tc) => {
+                    let input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": input,
+                    }));
+                }
+                crate::core::r#loop::ContentBlock::ToolResult {
+                    tool_call_id,
+                    content,
+                    is_error,
+                } => {
+                    blocks.push(serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": tool_call_id,
+                        "content": content,
+                        "is_error": is_error,
+                    }));
+                }
+            }
+        }
+        if blocks.is_empty() {
+            continue;
+        }
+        // Anthropic 只接受 user / assistant；tool 结果必须放进 user 消息。
+        // 连续的 tool 消息合并成一个 user 消息，避免出现空 role 或连续 user 被拒。
+        let role = if m.role == LlmRole::Assistant { "assistant" } else { "user" };
+        let content = serde_json::Value::Array(blocks);
+        if role == "user" {
+            if let Some(last) = messages.last_mut() {
+                if last.role == "user" {
+                    if let (Some(arr), serde_json::Value::Array(next)) =
+                        (last.content.as_array_mut(), &content)
+                    {
+                        arr.extend(next.iter().cloned());
+                        continue;
+                    }
+                }
+            }
+        }
+        messages.push(AnthropicMessage { role: role.to_string(), content });
+    }
     (system, messages)
+}
+
+fn anthropic_tools(req: &CompletionRequest) -> Vec<serde_json::Value> {
+    req.tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.parameters.clone(),
+            })
+        })
+        .collect()
+}
+
+fn map_stop_reason(reason: &str) -> FinishReason {
+    match reason {
+        "tool_use" => FinishReason::ToolCalls,
+        "max_tokens" => FinishReason::Length,
+        "refusal" => FinishReason::ContentFilter,
+        "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
+        other => FinishReason::Other(other.to_string()),
+    }
 }
 
 #[async_trait]
@@ -76,20 +154,23 @@ impl LlmAdapter for AnthropicAdapter {
         let mut stream = self.stream(req, cancel).await?;
         let mut content = String::new();
         let mut usage: Option<TokenUsage> = None;
+        let mut tool_calls = Vec::new();
+        let mut finish_reason = FinishReason::Stop;
         while let Some(item) = stream.next().await {
             match item {
                 Ok(StreamEvent::TextDelta(t)) => content.push_str(&t),
+                Ok(StreamEvent::ToolCall { call, .. }) => tool_calls.push(call),
                 Ok(StreamEvent::Usage(u)) => usage = Some(u),
-                Ok(StreamEvent::Finish(_)) => break,
+                Ok(StreamEvent::Finish(reason)) => { finish_reason = reason; break; }
                 Err(e) => return Err(e),
                 _ => {}
             }
         }
         Ok(CompletionResponse {
             content,
-            tool_calls: Vec::new(),
+            tool_calls,
             usage,
-            finish_reason: Some(FinishReason::Stop),
+            finish_reason: Some(finish_reason),
         })
     }
 
@@ -102,23 +183,38 @@ impl LlmAdapter for AnthropicAdapter {
         if messages.is_empty() {
             return Err(LlmError::InvalidRequest("消息列表为空".into()));
         }
+        let tools = anthropic_tools(&req);
         // **先发起请求再返回流**：启动阶段的 429/5xx/连接失败必须以 `Err` 从 stream()
         // 返回，loop 的 `stream_with_retry` 才能退避重试（旧实现在 spawn 内部发起，
         // 错误只能从流里冒出来，启动重试对 Anthropic 完全失效）。
         let opened = self
             .client
-            .open_stream(system.as_deref(), &messages)
+            .open_stream(system.as_deref(), &messages, &tools)
             .await
             .map_err(map_anthropic_error)?;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(64);
         let cancel2 = cancel.clone();
+        let tx_cb = tx.clone();
+        let tool_index = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // 回调 → 通道（Delta/Usage 实时转发）；结束后发送 Finish/错误并随任务结束关闭通道
         tokio::spawn(async move {
             let result = opened
                 .pump(cancel2, |ev| match ev {
                     AnthropicEvent::Delta(t) => {
-                        let _ = tx.try_send(Ok(StreamEvent::TextDelta(t)));
+                        let _ = tx_cb.try_send(Ok(StreamEvent::TextDelta(t)));
+                    }
+                    AnthropicEvent::ToolUse { id, name, input } => {
+                        let index = tool_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let call = crate::core::r#loop::ToolCall {
+                            id,
+                            name,
+                            arguments: input.to_string(),
+                        };
+                        let _ = tx_cb.try_send(Ok(StreamEvent::ToolCall { index, call }));
+                    }
+                    AnthropicEvent::Finish(reason) => {
+                        let _ = tx_cb.try_send(Ok(StreamEvent::Finish(map_stop_reason(&reason))));
                     }
                     AnthropicEvent::Usage {
                         input_tokens,
@@ -132,7 +228,7 @@ impl LlmAdapter for AnthropicAdapter {
                         let prompt_tokens = input_tokens
                             .saturating_add(cache_read_input_tokens)
                             .saturating_add(cache_creation_input_tokens);
-                        let _ = tx.try_send(Ok(StreamEvent::Usage(TokenUsage {
+                        let _ = tx_cb.try_send(Ok(StreamEvent::Usage(TokenUsage {
                             prompt_tokens,
                             completion_tokens: output_tokens,
                             total_tokens: prompt_tokens.saturating_add(output_tokens),
