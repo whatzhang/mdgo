@@ -810,7 +810,7 @@
                         kbCharts['kb-node-trend'].setOption({
                             tooltip: { trigger: 'axis', confine: true, textStyle: { fontSize: 11 } },
                             legend: { show: true, top: 0, right: 0, itemWidth: 8, itemHeight: 8, textStyle: { fontSize: 10 } },
-                            grid: { left: '3%', right: '3%', bottom: '1%', top: '16%', containLabel: true },
+                            grid: { left: '0.5%', right: '0.5%', bottom: '1%', top: '16%', containLabel: true },
                             xAxis: {
                                 type: 'category', boundaryGap: false,
                                 data: days.map((s) => { const p = s.split('-'); return p.length === 3 ? (Number(p[1]) + SLASH + Number(p[2])) : s; }),

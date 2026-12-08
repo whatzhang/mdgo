@@ -92,15 +92,14 @@ fn is_outline_doc(doc_name: &str) -> bool {
     lower.ends_with(".opml") || lower.ends_with(".mm")
 }
 
-/// 对检索结果做文件扩展名过滤（元数据过滤的内存实现）。
+/// 扩展名白名单过滤（`Vec<String>` 形态，供分面下推的用户过滤器使用）。
 ///
-/// 候选池规模为 top_k*10 级别，内存过滤成本可忽略，且不依赖
+/// 候选池规模为 top_k 级别，内存过滤成本可忽略，且不依赖
 /// LanceDB/Tantivy 的过滤器语法，避免版本兼容问题。
-fn filter_hits_by_ext(hits: Vec<SearchHit>, exts: &[&str]) -> Vec<SearchHit> {
+fn filter_hits_by_exts(hits: Vec<SearchHit>, exts: &[String]) -> Vec<SearchHit> {
     if exts.is_empty() {
         return hits;
     }
-    // 预构建小写后缀（如 ".rs"），避免闭包内对每个命中×每个扩展名重复分配
     let suffixes: Vec<String> = exts
         .iter()
         .map(|e| format!(".{}", e.to_lowercase()))
@@ -113,11 +112,22 @@ fn filter_hits_by_ext(hits: Vec<SearchHit>, exts: &[&str]) -> Vec<SearchHit> {
         .collect()
 }
 
-/// 构建扩展名白名单的 SQL 过滤条件（LanceDB `only_if` 预过滤，Filter 前置）。
-///
-/// 例：`["rs", "py"]` → `(LOWER(doc_name) LIKE '%.rs' OR LOWER(doc_name) LIKE '%.py')`
-/// 与 [`filter_hits_by_ext`] 保持同一份白名单语义；大小写不敏感（LOWER 归一）。
-fn ext_filter_sql(exts: &[&str]) -> String {
+/// 目录前缀过滤（内存侧，兼容 `\` 与 `/` 两种分隔符）。
+fn filter_hits_by_dir(hits: Vec<SearchHit>, dir_prefix: Option<&str>) -> Vec<SearchHit> {
+    let Some(prefix) = dir_prefix else {
+        return hits;
+    };
+    hits.into_iter()
+        .filter(|h| {
+            let normalized = h.doc_name.replace('\\', "/");
+            // 必须带路径边界，否则 `notes/sub` 会误匹配 `notes/subway/...`
+            normalized == prefix || normalized.starts_with(&format!("{}/", prefix))
+        })
+        .collect()
+}
+
+/// 扩展名白名单的 SQL 条件（`Vec<String>` 形态，与 [`filter_hits_by_exts`] 同语义）。
+fn ext_filter_sql_owned(exts: &[String]) -> String {
     let clauses: Vec<String> = exts
         .iter()
         .map(|e| format!("LOWER(doc_name) LIKE '%.{}'", e.to_lowercase()))
@@ -125,7 +135,42 @@ fn ext_filter_sql(exts: &[&str]) -> String {
     format!("({})", clauses.join(" OR "))
 }
 
-/// 构造 tags 列（JSON 数组字符串，如 `["redis","运维"]`）的 LIKE 过滤条件（🟠 M10）。
+/// 目录前缀的 SQL 条件：同时覆盖 `/` 与 `\` 两种分隔符（Windows 索引写盘用 `\`）。
+fn dir_prefix_sql(prefix: &str) -> String {
+    let escaped = escape_like(prefix);
+    let slash = format!("LOWER(doc_name) LIKE '{}/%' ESCAPE '\\'", escaped);
+    let backslash = format!("LOWER(doc_name) LIKE '{}\\\\%' ESCAPE '\\'", escaped);
+    format!("({} OR {})", slash, backslash)
+}
+
+/// LIKE 通配符转义（`%` / `_` / `\`），与 `ESCAPE '\'` 配套。
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for c in raw.to_lowercase().chars() {
+        match c {
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\'' => out.push_str("''"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 意图的可读标识（回传前端解释生效范围）。
+fn intent_label(intent: crate::core::search::query_plan::RetrievalIntent) -> &'static str {
+    use crate::core::search::query_plan::RetrievalIntent;
+    match intent {
+        RetrievalIntent::Code => "code",
+        RetrievalIntent::Document => "document",
+        RetrievalIntent::Outline => "outline",
+        RetrievalIntent::General => "general",
+    }
+}
+
+/// 构造 tags 列（JSON 数组字符串，如 `["redis","运维"]`）的 LIKE 过滤条件（M10）。
 ///
 /// - **JSON 元素精确匹配**：模式锚定 JSON 引号（`%"tag"%`），`tag:web` 不会误命中
 ///   "webdev" 等子串；
@@ -1417,39 +1462,115 @@ impl Indexer {
     /// RRF 融合 → 向量噪声过滤，**不含精排、多样性聚簇与上下文窗口**。
     /// 供预检索多查询路径使用：多查询候选合并为候选池后统一精排
     /// （[`rerank_pool`]），再经 [`finalize_hits`] 收尾。
+    /// 无过滤器的召回（保留原签名：预检索多查询路径与既有调用方行为不变）。
     pub async fn hybrid_recall(
         &self,
         dir_path: &str,
         query_vector: &[f32],
         query: &str,
         top_k: u32,
-    ) -> Result<Vec<SearchHit>, String> {
+) -> Result<Vec<SearchHit>, String> {
+        self.hybrid_recall_filtered(dir_path, query_vector, query, top_k, &Default::default())
+            .await
+            .map(|(hits, _)| hits)
+    }
+
+    /// 带过滤器的召回（[`hybrid_recall`] 的完整形态）。
+    ///
+    /// `filters` 归一化后进入：LanceDB `only_if` 预过滤、BM25/符号路内存过滤，
+    /// 以及 RRF 融合后的兜底过滤。返回 `(候选池, 实际生效的过滤条件)`，
+    /// 后者供命令层回传前端解释「为什么这批结果被限定」。
+    pub async fn hybrid_recall_filtered(
+        &self,
+        dir_path: &str,
+        query_vector: &[f32],
+        query: &str,
+        top_k: u32,
+        filters: &crate::core::search::filters::SearchFilters,
+) -> Result<(Vec<SearchHit>, crate::core::search::filters::AppliedSearchFilters), String> {
+
         let store = self.get_lance_store(dir_path).await;
         let config = self.config_store.read();
         let mut timings = crate::core::types::RetrievalTimings::default();
 
         // ── 0. 查询理解（SRP：RuleQueryPlanner 只负责把查询结构化为执行计划）──
         let planner_start = std::time::Instant::now();
-        let plan = RuleQueryPlanner.plan(query);
+        let mut plan = RuleQueryPlanner.plan(query);
+        // 用户显式过滤器：先归一化，再与查询意图合成"实际生效"的约束。
+        // `respect_intent=false` = 用户明确按类型筛选 → 放弃意图的扩展名收窄（
+        // 否则"意图=代码 + 类型=文档"的并集为空，用户会看到假性"没有结果"）。
+        let filters = filters.normalized();
+        if !filters.respect_intent {
+            plan.intent = RetrievalIntent::General;
+            plan.allowed_exts = None;
+            plan.symbols.clear();
+        }
+        let plan_exts: Option<Vec<String>> = plan
+            .allowed_exts
+            .map(|exts| exts.iter().map(|e| e.to_lowercase()).collect());
+        let effective_exts: Option<Vec<String>> = match (plan_exts, filters.exts.is_empty()) {
+            (Some(mut pe), false) => {
+                pe.retain(|e| filters.exts.iter().any(|f| f == e));
+                Some(pe)
+            }
+            (Some(pe), true) => Some(pe),
+            (None, false) => Some(filters.exts.clone()),
+            (None, true) => None,
+        };
+        let mut effective_tags: Vec<String> = plan.tags.clone();
+        effective_tags.extend(filters.tags.iter().cloned());
+        effective_tags.sort_by_key(|t| t.to_lowercase());
+        effective_tags.dedup_by_key(|t| t.to_lowercase());
+        let applied = crate::core::search::filters::AppliedSearchFilters {
+            intent: intent_label(plan.intent).to_string(),
+            exts: effective_exts.clone().unwrap_or_default(),
+            tags: effective_tags.clone(),
+            dir_prefix: filters.dir_prefix.clone(),
+            intent_applied: plan.allowed_exts.is_some() && filters.respect_intent,
+            filters_applied: !filters.is_empty(),
+        };
+        if matches!(&effective_exts, Some(v) if v.is_empty()) {
+            // 意图白名单与用户类型筛选无交集：直接返回空（带着 meta 让前端解释原因）。
+            log::info!(
+                "[indexer] [混合检索] 类型筛选与查询意图无交集，返回空: query='{}' intent={:?}",
+                query,
+                plan.intent
+            );
+            return Ok((Vec::new(), applied));
+        }
+
         timings.planner_ms = planner_start.elapsed().as_millis() as u64;
 
         // ── 1. Filter 前置（P0 架构修复）──
         // 向量路在 LanceDB 查询层用 only_if SQL 预过滤；BM25 路（tantivy 无 SQL 级
         // 过滤）在 msm 严格检索之后做内存过滤（召回损失有界）。
-        let mut filter_sql = plan.allowed_exts.map(ext_filter_sql);
+        let mut filter_clauses: Vec<String> = Vec::new();
+        if let Some(exts) = &effective_exts {
+            if !exts.is_empty() {
+                filter_clauses.push(ext_filter_sql_owned(exts));
+            }
+        }
+        if let Some(dir) = &filters.dir_prefix {
+            filter_clauses.push(dir_prefix_sql(dir));
+        }
+        let mut filter_sql: Option<String> = if filter_clauses.is_empty() {
+            None
+        } else {
+            Some(filter_clauses.join(" AND "))
+        };
         // A3/C1：显式标签过滤（`tag:rag` / `标签:redis`）下推到 LanceDB only_if。
         // 🟠 M10 修复：JSON 元素精确匹配（tags 列为 JSON 数组字符串，`%"tag"%` 锚定
         // 引号，`tag:web` 不再误命中 "webdev"）；LOWER 规避 DataFusion LIKE 大小写
         // 敏感（`tag:redis` 可命中 "Redis"）；转义 LIKE 通配符（% _ \）并声明
         // ESCAPE '\'；多标签按 AND 语义合并（M9 部分修复）。
-        if !plan.tags.is_empty() {
-            let tag_conds: Vec<String> = plan.tags.iter().map(|t| tag_like_condition(t)).collect();
+        if !effective_tags.is_empty() {
+            let tag_conds: Vec<String> = effective_tags.iter().map(|t| tag_like_condition(t)).collect();
             let tag_sql = tag_conds.join(" AND ");
             filter_sql = Some(match filter_sql {
-                Some(ext) => format!("({}) AND ({})", ext, tag_sql),
+                Some(prev) => format!("({}) AND ({})", prev, tag_sql),
                 None => tag_sql,
             });
-            log::info!("[indexer] [混合检索] 标签过滤下推: tags={:?}", plan.tags);
+            log::info!("[indexer] [混合检索] 标签过滤下推: tags={:?}", effective_tags);
         }
         // B2：自适应候选池（按意图收窄；尊重用户收紧的配置；不小于 top_k）
         let adaptive_k = match plan.intent {
@@ -1512,10 +1633,12 @@ impl Indexer {
         let mut bm25_hits = bm25_res;
 
         // BM25 路内存过滤（Filter 前置的 BM25 侧实现）
-        bm25_hits = match plan.allowed_exts {
-            Some(exts) => filter_hits_by_ext(bm25_hits, exts),
-            None => bm25_hits,
-        };
+        if let Some(exts) = &effective_exts {
+            bm25_hits = filter_hits_by_exts(bm25_hits, exts);
+        }
+        if filters.dir_prefix.is_some() {
+            bm25_hits = filter_hits_by_dir(bm25_hits, filters.dir_prefix.as_deref());
+        }
 
         // 符号路召回（Code 意图）：符号名精确/前缀匹配，独立于向量/BM25。
         // 多符号并行召回（join_all），符号路命中在步骤 4 通过 symbol_name 佐证放行。
@@ -1539,8 +1662,11 @@ impl Indexer {
                 }
             }
             // 符号路扩展名过滤（与 BM25 路一致：仅保留意图白名单内的文件类型）
-            if let Some(exts) = plan.allowed_exts {
-                symbol_hits = filter_hits_by_ext(symbol_hits, exts);
+            if let Some(exts) = &effective_exts {
+                symbol_hits = filter_hits_by_exts(symbol_hits, exts);
+            }
+            if filters.dir_prefix.is_some() {
+                symbol_hits = filter_hits_by_dir(symbol_hits, filters.dir_prefix.as_deref());
             }
         }
         timings.symbol_ms = symbol_start.elapsed().as_millis() as u64;
@@ -1571,7 +1697,7 @@ impl Indexer {
         // tags 字段为 JSON 数组字符串（frontmatter tags+aliases），按 AND 语义
         // （与向量路 only_if 一致）、大小写不敏感匹配。
         let mut fused = fused;
-        if !plan.tags.is_empty() {
+        if !effective_tags.is_empty() {
             let tag_filter_before = fused.len();
             fused.retain(|h| {
                 let tags: Vec<String> = h
@@ -1579,7 +1705,7 @@ impl Indexer {
                     .as_deref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or_default();
-                plan.tags
+                effective_tags
                     .iter()
                     .all(|t| tags.iter().any(|tag| tag.eq_ignore_ascii_case(t)))
             });
@@ -1588,9 +1714,14 @@ impl Indexer {
                     "[indexer] [混合检索] 融合后标签内存过滤: {} → {}（tags={:?}）",
                     tag_filter_before,
                     fused.len(),
-                    plan.tags
+                    effective_tags
                 );
             }
+        }
+
+        // 目录前缀兜底过滤：符号路可能绕过 SQL 预过滤，这里统一收口（幂等）。
+        if filters.dir_prefix.is_some() {
+            fused = filter_hits_by_dir(fused, filters.dir_prefix.as_deref());
         }
 
         // ── 4. 双阈值（一）：纯向量噪声过滤 ──
@@ -1622,7 +1753,7 @@ impl Indexer {
         // A2：写入召回+融合阶段耗时（hybrid_search 调用后补全 rerank/finalize/total）
         *self.last_timings.lock().await = Some(timings);
 
-        Ok(candidates)
+        Ok((candidates, applied))
     }
 
     /// 混合检索（五层检索管线：Filter → Multi-Recall → RRF → Rerank → Diversity → Context）。
@@ -1634,15 +1765,32 @@ impl Indexer {
     /// 旧"文件名/代码符号事后加分（min 1.0）"逻辑已移除：文件名信号由精排
     /// passage 前缀（feature 化）承载，符号信号由符号路 RRF 路由承载，
     /// 避免手工加分破坏分数可比性、污染排序。
+    /// 无过滤器的混合检索（保留原签名：Agent `kb_search` 工具与知识库检索沿用它）。
     pub async fn hybrid_search(
         &self,
         dir_path: &str,
         query_vector: &[f32],
         query: &str,
         top_k: u32,
-    ) -> Result<Vec<SearchHit>, String> {
+) -> Result<Vec<SearchHit>, String> {
+        self.hybrid_search_filtered(dir_path, query_vector, query, top_k, &Default::default())
+            .await
+            .map(|(hits, _)| hits)
+    }
+
+    /// 带过滤器的混合检索：过滤器在召回阶段生效（分面下推），并回传生效条件。
+    pub async fn hybrid_search_filtered(
+        &self,
+        dir_path: &str,
+        query_vector: &[f32],
+        query: &str,
+        top_k: u32,
+        filters: &crate::core::search::filters::SearchFilters,
+) -> Result<(Vec<SearchHit>, crate::core::search::filters::AppliedSearchFilters), String> {
         let search_all_start = std::time::Instant::now();
-        let candidates = self.hybrid_recall(dir_path, query_vector, query, top_k).await?;
+        let (candidates, applied) = self
+            .hybrid_recall_filtered(dir_path, query_vector, query, top_k, filters)
+            .await?;
 
         // ── 5. 双阈值（二）：精排（可选；模型未就绪/推理失败自动降级 RRF 排序）──
         let rerank_start = std::time::Instant::now();
@@ -1722,7 +1870,7 @@ impl Indexer {
                 *guard = Some(t);
             }
         }
-        Ok(out)
+        Ok((out, applied))
     }
 
     /// 混合检索管线的"收尾"阶段（P1-B 拆分）：多样性聚簇 + 上下文窗口填充。
@@ -3520,5 +3668,68 @@ mod tests {
         // 百分号标签
         let sql2 = tag_like_condition("50%off");
         assert!(sql2.contains("%\"50\\%off\"%"), "百分号应转义: {}", sql2);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn hit(doc: &str) -> SearchHit {
+        SearchHit {
+            text: String::new(),
+            doc_name: doc.to_string(),
+            chunk_index: 0,
+            score: 0.0,
+            score_vec: 0.0,
+            score_bm25: 0.0,
+            path_json: None,
+            sentence_window: None,
+            symbol_name: None,
+            symbol_kind: None,
+            chunk_type: None,
+            source_kind: None,
+            converter: None,
+            page_start: None,
+            page_end: None,
+            source_spans: None,
+            table_headers: None,
+            tags: None,
+            score_rerank: None,
+            query_sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dir_filter_matches_both_separators() {
+        let hits = vec![hit("notes/sub/a.md"), hit("notes\\sub\\b.md"), hit("notes/other/c.md")];
+        let kept = filter_hits_by_dir(hits, Some("notes/sub"));
+        assert_eq!(kept.len(), 2, "正/反斜杠都应命中");
+        assert!(kept.iter().all(|h| h.doc_name.to_lowercase().contains("sub")));
+    }
+
+    #[test]
+    fn dir_prefix_sql_escapes_wildcards_and_is_case_insensitive() {
+        let sql = dir_prefix_sql("Notes/100%_x");
+        assert!(sql.contains("LOWER(doc_name)"), "应大小写归一: {}", sql);
+        assert!(sql.contains("\\%"), "百分号必须转义: {}", sql);
+        assert!(sql.contains("\\_"), "下划线必须转义: {}", sql);
+        assert!(sql.contains("ESCAPE"), "必须声明 ESCAPE: {}", sql);
+        assert!(sql.contains("/%"), "应覆盖正斜杠分隔符: {}", sql);
+    }
+
+    #[test]
+    fn ext_filter_sql_groups_or_clauses() {
+        let sql = ext_filter_sql_owned(&["md".into(), "RS".into()]);
+        assert!(sql.starts_with("(") && sql.ends_with(")"), "{}", sql);
+        assert!(sql.contains("LIKE '%.md'"));
+        assert!(sql.contains("LIKE '%.rs'"), "扩展名应小写: {}", sql);
+        assert!(sql.contains(" OR "));
+    }
+
+    #[test]
+    fn escape_like_escapes_backslash_and_quote() {
+        let out = escape_like("a\\b'c%d_e");
+        assert_eq!(out, "a\\\\b''c\\%d\\_e");
     }
 }

@@ -73,7 +73,7 @@ pub async fn bookmark_search(
         &*s,
         &dir_path,
         &q,
-        limit.unwrap_or(10).clamp(1, 20),
+        limit.unwrap_or(10).clamp(1, 200),
         category.as_deref(),
         folder.as_deref(),
     )

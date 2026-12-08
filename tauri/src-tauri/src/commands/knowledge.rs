@@ -315,6 +315,45 @@ pub async fn kb_search_hybrid(
 }
 
 /// 获取索引状态
+/// 混合检索（带过滤器，分面下推）。
+///
+/// 与 [`kb_search_hybrid`] 的区别：
+/// - 接受 [`SearchFilters`]（扩展名 / 标签 / 目录前缀 / 是否尊重查询意图）
+/// - 过滤器在召回阶段生效，而不是在已返回的候选集内过滤
+/// - 回传 `applied`（实际生效的意图与过滤条件），供前端解释"为什么这批结果被限定"
+#[derive(Debug, serde::Serialize)]
+pub struct HybridSearchResult {
+    pub hits: Vec<SearchHit>,
+    pub applied: crate::core::search::filters::AppliedSearchFilters,
+}
+
+#[tauri::command]
+pub async fn kb_search_v2(
+    app: AppHandle,
+    dir_path: String,
+    query: String,
+    top_k: Option<u32>,
+    filters: Option<crate::core::search::filters::SearchFilters>,
+) -> Result<HybridSearchResult, String> {
+    let state = app.state::<AppState>();
+    let query_text = query.clone();
+    let query_embedding = tokio::task::spawn_blocking(move || call_embedding_query(&query_text))
+        .await
+        .map_err(|e| format!("Embedding 任务执行失败: {}", e))?
+        .map_err(|e| format!("生成查询向量失败: {}", e))?;
+    let query_vec = query_embedding
+        .into_iter()
+        .next()
+        .ok_or("Embedding 返回空向量")?;
+    let top_k = top_k.unwrap_or(60).clamp(1, 500);
+    let filters = filters.unwrap_or_default();
+    let (hits, applied) = state
+        .indexer
+        .hybrid_search_filtered(&dir_path, &query_vec, &query, top_k, &filters)
+        .await?;
+    Ok(HybridSearchResult { hits, applied })
+}
+
 #[tauri::command]
 pub async fn kb_status(app: AppHandle, dir_path: String) -> Result<KbStatus, String> {
     let state = app.state::<AppState>();

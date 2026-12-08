@@ -672,7 +672,7 @@ summary:hover {
 /* TOC link 样式 */
 #toc-link ul {
     list-style: none;
-    padding-left: 0;
+    padding: 2px;
     margin: 0;
 }
 
@@ -744,7 +744,7 @@ summary:hover {
     flex: 1;
     min-height: 0;
     overflow: hidden;
-    padding: 0.25rem 0;
+    padding: 0.25rem 0 0 0;
 }
 
 #toc-link .toc-tab-panel {
@@ -4736,6 +4736,9 @@ summary:hover .file-item-more-btn {
 
 .chat-history-item-title {
     flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
     font-size: 0.8125rem;
     color: var(--t1, #333);
     overflow: hidden;
@@ -4743,6 +4746,33 @@ summary:hover .file-item-more-btn {
     white-space: nowrap;
     line-height: 1.4;
     min-width: 0;
+}
+
+.chat-history-item-title-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.chat-history-item-title > .rag-indicator,
+.chat-history-item-title > .chat-history-fork-icon {
+    flex-shrink: 0;
+}
+
+.chat-history-fork-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1rem;
+    height: 1rem;
+    line-height: 1;
+    color: var(--t3, #999);
+}
+
+.chat-history-fork-icon svg {
+    display: block;
 }
 
 .chat-history-item-title .editing-input {

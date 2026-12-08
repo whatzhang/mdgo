@@ -318,7 +318,7 @@ pub async fn githubstars_search(
         category.as_deref(),
         language.as_deref(),
         status.as_deref(),
-        limit.unwrap_or(10).clamp(1, 50),
+        limit.unwrap_or(10).clamp(1, 200),
         offset.unwrap_or(0),
     )
     .await?)

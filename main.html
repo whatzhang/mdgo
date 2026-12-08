@@ -2412,9 +2412,6 @@
                                             value="448">
                                         <span class="setting-help"
                                             data-tippy-content="文档被切分成索引块时的目标 token 数默认值按本地嵌入模型的 token 窗口自动对齐（512 窗口 → 448 token）。最终硬上限由 TokenBudgetValidator 按模型窗口裁决：超限块自动重切，无法重切的原子块（如超宽表格）会显式计数告警，不再静默截断。">ⓘ</span>
-                                        <span id="rag-setting-window-hint"
-                                            style="display:block;font-size:11px;color:#8a8a8a;margin-top:2px;width:100%">正在读取
-                                            embedding 模型窗口…</span>
                                     </div>
                                     <div class="rag-settings-row">
                                         <label>分块重叠</label>
@@ -4378,7 +4375,7 @@
             // 排查"设置里测通了、对话却 401"时，这一行能直接对比 端点/模型/协议/key 尾号。
             if (window.__TAURI__ && window.__TAURI__.core) {
                 window.__TAURI__.core.invoke('kb_get_llm_config')
-                    .then((cfg) => console.info('[llm] 后端生效配置', cfg))
+                    .then((cfg) => console.info('[llm] 后端生效配置'))
                     .catch((e) => console.warn('[llm] 读取后端配置失败:', e));
             }
             await updateTimeAll();
@@ -12443,15 +12440,38 @@
                 ">${escapedText}</pre>`;
         }
 
-        async function renderPDFFile(file) {
+        // 当前 PDF 的 blob URL（供检索结果"跳到第 N 页"复用，不重新解析文件）
+        let _currentPdfUrl = '';
+
+        async function renderPDFFile(file, page) {
             const arrayBuffer = await file.arrayBuffer();
             const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
             const pdfUrl = URL.createObjectURL(blob);
             currentObjectUrls.push(pdfUrl);
-            contentMain.innerHTML = ` <iframe
-                    src="${pdfUrl}"
+            _currentPdfUrl = pdfUrl;
+            contentMain.innerHTML = ` <iframe id="pdf-viewer-frame"
+                    src="${pdfUrl}${pdfPageFragment(page)}"
                     style="width: 100%; height: calc(100vh - 20px); border: none;"
                 ></iframe> `;
+        }
+
+        /** Chromium 内置 PDF 阅读器支持 `#page=N` 片段；非法页号忽略。 */
+        function pdfPageFragment(page) {
+            const n = Number(page);
+            return Number.isInteger(n) && n > 0 ? `#page=${n}` : '';
+        }
+
+        /**
+         * 已打开 PDF 时跳到指定页（不重新加载文件，避免闪烁）。
+         * 返回是否定位成功：非 PDF 视图或页号非法时返回 false，由调用方回落。
+         */
+        function gotoPdfPage(page) {
+            const frame = document.getElementById('pdf-viewer-frame');
+            if (!frame || !_currentPdfUrl) return false;
+            const frag = pdfPageFragment(page);
+            if (!frag) return false;
+            frame.src = _currentPdfUrl + frag;
+            return true;
         }
 
         async function renderCSVFile(text) {
@@ -14656,9 +14676,9 @@
             const deletedDirHandle = await getOrCreateDirectory(dirHandle, DELETED_DIR_NAME);
             const now = new Date();
             const formattedTimestamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-            const deletedFileName = `${formattedTimestamp}_${entry.name}`;
-            const content = await getFileContent(entry);
-            const targetFileHandle = await writeFileByDirHandle(deletedDirHandle, deletedFileName, content);
+            const deletedFileName = await uniqueTrashName(deletedDirHandle, `${formattedTimestamp}_${entry.name}`);
+            // 必须走 arrayBuffer：PPTX 等二进制文件用 text() 会被 UTF-8 解码破坏。
+            const targetFileHandle = await copyFileHandleBinary(entry, deletedDirHandle, deletedFileName);
             await deleteFile(entry);
             const deletedRelativePath = joinPath(DELETED_DIR_NAME, deletedFileName);
             await addToDeletedIndex(deletedFileName, relativePath);
@@ -14747,8 +14767,10 @@
                         fileExists = false;
                     }
                     const doRestore = async (fileExists = false) => {
-                        const content = await getFileContent(entry);
-                        const restoredFileHandle = await writeFileByDirHandle(currentDir, fileName, content);
+                        // 从垃圾箱还原同样必须保持二进制；禁止 text() 往返。
+                        const restoredFileHandle = await copyFileHandleBinary(entry, currentDir, fileName, {
+                            cleanupOnFailure: !fileExists,
+                        });
                         await deleteFile(entry);
                         await removeFromDeletedIndex(entry.name);
                         if (fileSpan) fileSpan.remove();
@@ -18407,6 +18429,45 @@
         async function getFileByBuffer(fileHandle) {
             const file = await fileHandle.getFile();
             return await file.arrayBuffer();
+        }
+
+        /**
+         * 二进制安全复制文件句柄：PPTX/DOCX/PDF/图片等不能经过 text()。
+         * 复制后校验字节大小，失败时清理目标，避免把半截文件留在垃圾箱/原位置。
+         */
+        async function copyFileHandleBinary(srcHandle, dstDirHandle, dstName, options = {}) {
+            const { cleanupOnFailure = true } = options;
+            const srcFile = await srcHandle.getFile();
+            const buffer = await srcFile.arrayBuffer();
+            const dstHandle = await writeFileByDirHandle(dstDirHandle, dstName, buffer);
+            try {
+                const dstFile = await dstHandle.getFile();
+                if (dstFile.size !== srcFile.size) {
+                    throw new Error(`复制校验失败: ${srcFile.size} -> ${dstFile.size} bytes`);
+                }
+                return dstHandle;
+            } catch (e) {
+                if (cleanupOnFailure) {
+                    try { await deleteFile(dstHandle); } catch (_) { /* ignore */ }
+                }
+                throw e;
+            }
+        }
+
+        /** 同一日期重复删除同名文件时，生成不覆盖已有垃圾箱文件的名字。 */
+        async function uniqueTrashName(dirHandle, desiredName) {
+            const dot = desiredName.lastIndexOf('.');
+            const stem = dot > 0 ? desiredName.slice(0, dot) : desiredName;
+            const ext = dot > 0 ? desiredName.slice(dot) : '';
+            for (let i = 0; i < 1000; i++) {
+                const candidate = i === 0 ? desiredName : `${stem}_${i}${ext}`;
+                try {
+                    await getFileHandleByDirHandle(dirHandle, candidate);
+                } catch (_) {
+                    return candidate;
+                }
+            }
+            throw new Error('垃圾箱文件名冲突过多');
         }
 
         async function getFileHandleByDirHandle(dirHandle, fileName, options = null) {
@@ -27349,6 +27410,10 @@
             const snippet = (source.snippet || source.text || '').trim();
             const pathJson = source.path_json;
             const ext = getExt(docName).toLowerCase();
+            // PDF：页码由后端索引给出（page_start），优先按页定位；失败时继续走文本兜底。
+            if (ext === 'pdf' && source.page && gotoPdfPage(source.page)) {
+                return true;
+            }
             // 大纲类文档：按层级路径定位节点
             if ((ext === 'opml' || ext === 'mm') && pathJson) {
                 if (await locateOutlinePath(ext, pathJson)) return true;
@@ -28594,7 +28659,7 @@
                 : '';
 
             return `<div class="chat-history-item${activeClass}" data-session-id="${session.id}">
-                <div class="chat-history-item-title" onclick="switchChatSession('${session.id}')">${favIcon} ${typeBadge} ${forkIcon} ${title}</div>
+                <div class="chat-history-item-title" onclick="switchChatSession('${session.id}')">${favIcon}${typeBadge}${forkIcon}<span class="chat-history-item-title-text">${title}</span></div>
                 <span class="chat-history-item-date">${dateStr}<span style="width: 0.8rem;margin-left: 0.25rem;">(${count})</span></span>
                 <button class="chat-history-item-more" onclick="toggleSessionMenu(event, '${session.id}')">⋮</button>
                 <div class="chat-history-item-more-menu" id="menu-${session.id}">
@@ -28832,7 +28897,8 @@
         }
 
         function cancelRename(titleEl, originalTitle) {
-            titleEl.textContent = originalTitle;
+            // 重新渲染而不是只写 textContent：标题行还包含 agent/fork 图标，避免 Esc 后图标丢失。
+            renderChatSessionList();
         }
 
         function onChatHistorySearch(value) {
@@ -31046,6 +31112,73 @@
                 const p = getDirPath(getRootHandle());
                 return await window.__TAURI__.core.invoke('kb_status', { dirPath: p });
             },
+            /** 带过滤器的混合检索（分面下推 + 生效条件回传）。 */
+            searchFiltered: async (query, topK, filters) => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('kb_search_v2', {
+                    dirPath: p, query, topK: topK || 120, filters: filters || null,
+                });
+            },
+            /** 类型标签 → 扩展名集合（与 `fileType()` 同一份映射，避免两套口径漂移）。 */
+            extsForType: (label) => {
+                const out = [];
+                for (const [ext, type] of Object.entries(_EXT_TYPE_MAP)) {
+                    if (type === label) out.push(ext);
+                }
+                return out;
+            },
+            /** 打开文件并定位（复用引用溯源管线：Markdown/大纲/代码行/PDF 页）。 */
+            locateSource: async (source) => {
+                try { return await openSourceAndLocate(source || {}); } catch (e) { return false; }
+                },
+            /** 会话历史检索（词法 + 向量混合；由后端命令直接提供）。 */
+            /** 会话检索：LIKE + 向量混合（与历史面板搜索保持同一口径）。 */
+            chatSearch: async (query, limit) => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('chat_history_search', { dirPath: p, query });
+            },
+            bookmarkSearch: async (query, limit) => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('bookmark_search', {
+                    dirPath: p, query, limit: limit || 5, category: null, folder: null,
+                });
+            },
+            githubSearch: async (query, limit) => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('githubstars_search', {
+                    dirPath: p, query, category: null, language: null, status: null,
+                    limit: limit || 5, offset: 0,
+                });
+            },
+            promptList: async () => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('prompt_list', { dirPath: p });
+            },
+            skillList: async () => {
+                const p = getDirPath(getRootHandle());
+                return await window.__TAURI__.core.invoke('skill_list', { dirPath: p });
+            },
+            openChatSession: async (sessionId) => {
+                if (!sessionId) return false;
+                toggleFile('aiChat');
+                if (typeof switchChatSession === 'function') {
+                    await switchChatSession(sessionId);
+                    return true;
+                }
+                return false;
+            },
+            openExternalUrl: async (url) => {
+                if (!url) return false;
+                try {
+                    await window.__TAURI__.core.invoke('open_url', { url });
+                    return true;
+                } catch (e) { return false; }
+            },
+            openPromptView: () => { toggleFile('prompt'); },
+            openSkillView: () => { toggleFile('skill'); },
+            /** PDF 页码跳转（仅当前已打开 PDF 时生效）。 */
+            gotoPdfPage: (page) => gotoPdfPage(page),
+            copyText: (text) => { copyTextToClipboard(text); },
             searchHybrid: async (query, topK) => {
                 const p = getDirPath(getRootHandle());
                 return await window.__TAURI__.core.invoke('kb_search_hybrid', {

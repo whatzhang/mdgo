@@ -1,22 +1,28 @@
 /**
- * ===== 全局搜索页（css_js/modules/global-search.js） =====
+ * ===== 全局搜索页（css_js/modules/global-search.js）=====
  *
  * 【定位】Tauri 桌面端（main.html）主内容区的独立视图，入口：
- *   1. 仪表盘工具网格第一格「全局搜索」（DASHBOARD_BUTTON）
+ *   1. 仪表盘工具栏第一格「全局搜索」（DASHBOARD_BUTTON）；
  *   2. 全局快捷键 Ctrl/Cmd + K
  *
  * 【检索分层】渐进增强，避免"输入即卡"：
- *   L1 文件名/路径 —— 内存索引（getScanFileList），输入即出（<50ms）
- *   L2 全文 + 语义 —— kb_search_hybrid（向量+BM25+符号+RRF+精排），停顿 350ms 或回车触发
- *   L3 精确子串 —— 对 L2 结果做二次判定，供「精确」通道过滤（0 成本）
+ *   L1 文件名/路径 —— 内存索引（getScanFileList），输入即出（<50ms）；
+ *   L2 全文 + 语义 —— `kb_search_v2`（向量 + BM25 + 符号 + RRF + 精排），
+ *      过滤器（类型/标签/目录）在**召回阶段**生效（分面下推），停顿 350ms 或回车触发；
+ *   L3 精确子串 —— 对 L2 结果做二次判定，供「精确」通道过滤；
+ *   L4 跨域 —— 会话 / 书签 / GitHub 星标 / Prompt / 技能（按需开启，独立失败降级）。
  *
- * 【结果维度】文件（聚合）/ 命中（片段）× 类型（文档/代码/图表/媒体）× 通道（语义/BM25/符号/精确）
- *   × 目录 / 标签 / 时间 / 页码 / 符号名。左侧分面 + 中间分组卡片 + 右侧预览，另有「平铺」视图。
+ * 【结果维度】文件（聚合）× 命中（片段）× 类型 × 通道 × 目录 / 标签 / 时间 / 页码 / 符号。
+ * 左侧分面 + 中间分组卡片 + 右侧预览，另有「平铺」视图；结果分页（加载更多）。
  *
- * 【诚实边界】`kb_search_hybrid` 当前无过滤参数 → 分面只在"本次返回的候选集"内过滤（UI 明示）；
- *   索引里没有行号 → 打开后按文本定位（不是精确到行）。
+ * 【诚实的边界】
+ *   - 时间过滤在客户端生效：索引命中若不在当前扫描列表内（无 mtime），网页不静默丢弃，
+ *     而是放行并标注"时间未知"，避免"结果凭空消失"；
+ *   - `kb_search_v2` 未就绪（旧版本后端）时明确报错，不静默降级为文件名检索；
+ *   - 后端会按查询意图收窄文件类型（如"函数/LRUCache"→仅代码）。该收窄在页面顶部显式提示，
+ *     并提供「取消类型限定」一键关闭（分面选了类型时自动不生效，避免"意图∩类型=空"）。
  *
- * 【依赖宿主】main.html 注入的 window.__mdgoHost（见 main.html「全局搜索/反向链接宿主桥」）。
+ * 【依赖宿主】main.html 注入的 `window.__mdgoHost`（见 main.html「全局搜索/反向链接宿主桥」）。
  */
 (function () {
     'use strict';
@@ -24,37 +30,58 @@
     const H = () => window.__mdgoHost;
     const RECENT_KEY = 'mdgo_global_search_recent_v1';
     const DEBOUNCE_HYBRID = 350;
-    const TOP_K = 60;                 // 候选集（分面在其内过滤，UI 明示）
+    const DEBOUNCE_CROSS = 700;
+    const TOP_K = 120;                // 候选片段集（分面下推后仍是最终上限）
     const MAX_NAME_ROWS = 120;
-    const TYPE_ORDER = ['文档', '代码', '图表', '媒体', '其他'];
-    const TYPE_ICON = { 文档: 'MD', 代码: '{}', 图表: '图', 媒体: '▶', 其他: '·' };
-    const TYPE_CLS = { 文档: 'gs-ico-doc', 代码: 'gs-ico-code', 图表: 'gs-ico-chart', 媒体: 'gs-ico-media', 其他: 'gs-ico-other' };
+    const PAGE_FILES = 6;             // 分组视图：每个类型每页文件数（保证各类型都能露头）
+    const PAGE_FLAT = 80;             // 平铺视图每页行数
+    const CROSS_FETCH = 200;          // 每个跨域域的抓取上限（后端支持，不做 UI 硬上限）
+    const CROSS_PAGE = 5;             // 每次"加载更多其他来源"新增的每域展示条数
+    const TYPE_ORDER = ['文档', '前端', '后端', '脚本', '数据库', '图表', '媒体', '字体', '压缩文件', '其他'];
+    const TYPE_ICON = { 文档: 'MD', 前端: '<>', 后端: '{}', 脚本: '$', 数据库: 'DB', 图表: '图', 媒体: '▶', 字体: 'Aa', 压缩文件: 'ZIP', 其他: '·' };
+    const TYPE_CLS = {
+        文档: 'gs-ico-doc', 前端: 'gs-ico-code', 后端: 'gs-ico-code', 脚本: 'gs-ico-code',
+        数据库: 'gs-ico-chart', 图表: 'gs-ico-chart', 媒体: 'gs-ico-media',
+        字体: 'gs-ico-other', 压缩文件: 'gs-ico-other', 其他: 'gs-ico-other',
+    };
 
     // ─────────────────────────── 状态 ───────────────────────────
     const S = {
         q: '',
-        mode: 'auto',                 // auto | name | hybrid
+        mode: 'auto',                 // auto（文件名 + 语义）| name（仅文件名）| hybrid（仅语义）
         view: 'grouped',              // grouped | flat
         sort: 'relevance',            // relevance | time | name
         filters: { type: '', channel: '', dir: '', tag: '', time: 'any' },
-        name: [],                     // L1 结果
-        hits: [],                     // L2 结果（归一化后）
-        groups: [],                   // 分组后的最终展示数据
-        flat: [],                     // 平铺行
+        ignoreIntent: false,          // 用户主动关闭"查询意图的类型收窄"
+        cross: false,                 // 跨域检索开关
+        name: [],
+        hits: [],
+        groups: [],
+        flat: [],
+        applied: null,                // 后端回传的生效过滤条件
         status: 'idle',               // idle | loading | done | empty | error | noindex
         errorMsg: '',
         seq: 0,
-        sel: '',                      // 选中键 path#idx
+        sel: '',
         timings: { l1: 0, l2: 0 },
-        index: null,                  // kb_status
+        index: null,
         indexAt: 0,
         buildingIndex: false,
         fileIdx: null,
         fileIdxRoot: '',
-        pathMeta: null,               // lower(path) -> {mtime,size,type,ext,name}
+        pathMeta: null,
         recent: [],
         expanded: new Set(),
         hybridPending: false,
+        page: 1,
+        flatPage: 1,
+        unknownTime: 0,
+        crossRows: null,
+        crossLoading: false,
+        crossShown: 5,
+        baseGroups: [],
+        hybridError: '',
+        crossSeq: 0,
         shell: null,
     };
 
@@ -80,23 +107,25 @@
         const t = Number(sec) || 0;
         if (!t) return '';
         const d = new Date(t * 1000);
-        const now = Date.now();
-        const diff = now - d.getTime();
+        const diff = Date.now() - d.getTime();
         if (diff < 86400e3) return '今天 ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
         if (diff < 2 * 86400e3) return '昨天';
         if (diff < 7 * 86400e3) return Math.floor(diff / 86400e3) + ' 天前';
         return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
     }
 
+    /** 时间过滤（客户端）：`mtime` 未知（0）时放行并计数，避免索引命中凭空消失。 */
     function withinTime(sec) {
         const f = S.filters.time;
         if (f === 'any' || !f) return true;
         const days = Number(f);
         if (!days) return true;
-        return (Number(sec) || 0) * 1000 >= Date.now() - days * 86400e3;
+        const t = Number(sec) || 0;
+        if (!t) return true;
+        return t * 1000 >= Date.now() - days * 86400e3;
     }
 
-    /** 高亮：先转义再包 <mark>（顺序不能反，否则破坏 DOM） */
+    /** 高亮：先转义再包 <mark>（顺序不能反，否则破坏 DOM）。 */
     function markOrigin(text, q) {
         const safe = esc(text);
         const raw = String(q || '').trim();
@@ -111,14 +140,12 @@
         return out;
     }
 
-    // ─────────────────────── 本地文件索引（L1） ───────────────────────
-
+    // ─────────────────────────── 本地文件索引（L1）───────────────────────────
     function buildFileIndex() {
         const root = H().rootName();
         const files = H().files();
         if (S.fileIdx && S.fileIdxRoot === root && S.fileIdx.length === files.length) return;
         const idx = new Array(files.length);
-
         const meta = new Map();
         for (let i = 0; i < files.length; i++) {
             const f = files[i];
@@ -127,14 +154,8 @@
             const ext = String(f.ext || extOf(p)).toLowerCase();
             const type = H().fileType(ext);
             idx[i] = {
-                p,
-                name,
-                n: name.toLowerCase(),
-                l: p.toLowerCase(),
-                ext,
-                type,
-                mt: Number(f.mtime) || 0,
-                sz: Number(f.size) || 0,
+                p, name, n: name.toLowerCase(), l: p.toLowerCase(), ext, type,
+                mt: Number(f.mtime) || 0, sz: Number(f.size) || 0,
             };
             meta.set(lower(p), { mtime: idx[i].mt, size: idx[i].sz, type, ext, name });
         }
@@ -156,7 +177,6 @@
             else if (f.n.includes(nq)) sc = 84;
             else if (f.l.includes(nq)) sc = 52;
             else continue;
-            // 扩展名相等 / 词首匹配略加分（"rs" 优先 rust 文件）
             if (f.ext && nq === f.ext) sc += 6;
             out.push({ kind: 'name', path: f.p, name: f.name, ext: f.ext, type: f.type, mtime: f.mt, size: f.sz, sc });
         }
@@ -164,8 +184,7 @@
         return out.slice(0, MAX_NAME_ROWS);
     }
 
-    // ─────────────────────── 混合检索（L2） ───────────────────────
-
+    // ─────────────────────────── 混合检索（L2）───────────────────────────
     function parseTagList(raw) {
         if (!raw) return [];
         try {
@@ -195,13 +214,13 @@
             const meta = (S.pathMeta && S.pathMeta.get(lower(path))) || {};
             const text = String(h.text || '');
             const ch = channelsOf(h);
-            // 精确通道：查询串在片段中真出现（不是语义漂移）
             const q = S.q.trim().toLowerCase();
             const exact = q.length >= 2 && text.toLowerCase().includes(q);
             if (exact) ch.push('exact');
             out.push({
                 kind: 'hit',
                 uid: i,
+                chunkIndex: Number(h.chunk_index) || 0,
                 path,
                 name: meta.name || baseOf(path),
                 ext,
@@ -209,9 +228,11 @@
                 mtime: meta.mtime || 0,
                 size: meta.size || 0,
                 text,
+                pathJson: h.path_json || null,
                 ch,
                 exact,
                 score: typeof h.score_rerank === 'number' ? h.score_rerank : (Number(h.score) || 0),
+                pageStart: h.page_start || 0,
                 page: h.page_start
                     ? (h.page_end && h.page_end !== h.page_start ? h.page_start + '-' + h.page_end : String(h.page_start))
                     : '',
@@ -224,6 +245,19 @@
         return out;
     }
 
+    /** 用户显式过滤 → 后端过滤对象（分面下推）。 */
+    function buildFilters() {
+        const f = {};
+        if (S.filters.type && H().extsForType) {
+            f.exts = H().extsForType(S.filters.type) || [];
+        }
+        if (S.filters.tag) f.tags = [S.filters.tag];
+        if (S.filters.dir) f.dir_prefix = S.filters.dir.replace(/^\/+/, '').replace(/\/+$/, '');
+        // 选了类型 = 用户显式指定范围，放弃查询意图的类型收窄（否则意图∩类型可能为空）
+        f.respect_intent = !S.ignoreIntent && !S.filters.type;
+        return f;
+    }
+
     async function runHybrid() {
         if (!hybridReady()) return;
         const q = S.q.trim();
@@ -233,17 +267,22 @@
         renderMeta();
         const t0 = performance.now();
         try {
-            const raw = await H().searchHybrid(q, TOP_K);
+            if (!H().searchFiltered) throw new Error('当前宿主未提供分面检索（kb_search_v2）');
+            const resp = await H().searchFiltered(q, TOP_K, buildFilters());
             if (seq !== S.seq) return;                  // 旧响应丢弃
-            S.hits = normalizeHits(Array.isArray(raw) ? raw : []);
+            S.applied = (resp && resp.applied) || null;
+            S.hybridError = '';
+            S.hits = normalizeHits((resp && resp.hits) || []);
             S.timings.l2 = Math.round(performance.now() - t0);
             S.status = 'done';
         } catch (e) {
             if (seq !== S.seq) return;
             S.hits = [];
+            S.applied = null;
             S.timings.l2 = Math.round(performance.now() - t0);
             S.status = 'error';
-            S.errorMsg = (e && (e.message || e)) + '';
+            S.hybridError = (e && (e.message || e)) + '';
+            S.errorMsg = S.hybridError;
         } finally {
             if (seq === S.seq) {
                 S.hybridPending = false;
@@ -280,29 +319,83 @@
         return S.index;
     }
 
-    // ─────────────────────── 聚合 / 分面 ───────────────────────
+    // ─────────────────────────── 跨域检索（L4）───────────────────────────
+    function textOfPrompt(p) {
+        return ((p && (p.name || '')) + '\n' + (p && (p.prompt || '')) + '\n' + (p && (p.keywords || ''))).toLowerCase();
+    }
+    function textOfSkill(s) {
+        return ((s && (s.name || s.id || '')) + '\n' + (s && (s.description || '')) + '\n' + (s && (s.scope || ''))).toLowerCase();
+    }
 
+    async function runCross() {
+        if (!S.cross) { S.crossRows = null; return; }
+        if (!S.shell) return;
+        const q = S.q.trim();
+        if (q.length < 2) return;
+        const seq = ++S.crossSeq;
+        const lq = q.toLowerCase();
+        S.crossLoading = true;
+        renderResults();
+        renderMeta();
+        const safe = (fn) => Promise.resolve().then(fn).catch(() => null);
+        const [sessions, bookmarks, github, prompts, skills] = await Promise.all([
+            safe(() => H().chatSearch(q)).then((r) => (r || [])),
+            safe(() => H().bookmarkSearch(q, CROSS_FETCH)),
+            safe(() => H().githubSearch(q, CROSS_FETCH)),
+            safe(() => H().promptList()).then((r) => (r || []).filter((p) => p && p.display !== false && textOfPrompt(p).includes(lq))),
+            safe(() => H().skillList()).then((r) => (r || []).filter((s) => textOfSkill(s).includes(lq))),
+        ]);
+        if (seq !== S.crossSeq) return;
+        S.crossLoading = false;
+        S.crossRows = {
+            sessions: sessions || [],
+            bookmarks: bookmarks || [],
+            github: github || [],
+            prompts: prompts || [],
+            skills: skills || [],
+        };
+        renderResults();
+        renderMeta();
+    }
+
+    let _crossTimer = null;
+    function scheduleCross() {
+        if (!S.shell) return;
+        clearTimeout(_crossTimer);
+        if (!S.cross) { S.crossRows = null; renderResults(); renderMeta(); return; }
+        const q = S.q.trim();
+        if (q.length < 2) { S.crossRows = null; return; }
+        _crossTimer = setTimeout(runCross, DEBOUNCE_CROSS);
+    }
+
+    // ─────────────────────────── 聚合 / 分面 ───────────────────────────
     function rebuildResults() {
+        S.unknownTime = 0;
+        const tagActive = !!S.filters.tag;
         // 1) 合并：文件名命中（L1）+ 片段命中（L2）
-        const nameRows = S.name.filter((n) => withinTime(n.mtime));
-        const hitRows = S.hits.filter((h) => withinTime(h.mtime));
+        //    hybrid 模式 = 仅语义（深度），不混入文件名命中；auto = 两者渐进合并。
+        const nameRows = S.mode === 'hybrid' ? [] : S.name;
+        const hitRows = S.hits;
 
         const groups = new Map();
         for (const n of nameRows) {
+            if (!withinTime(n.mtime)) continue;
             if (!groups.has(n.path)) {
                 groups.set(n.path, {
                     path: n.path, name: n.name, ext: n.ext, type: n.type,
-                    mtime: n.mtime, size: n.size, hits: [], best: 120,
+                    mtime: n.mtime, size: n.size, hits: [], best: 0, nameScore: n.sc,
                     channels: new Set(['name']), nameHit: true,
                 });
             }
         }
         for (const h of hitRows) {
+            if (h.mtime === 0 && S.filters.time !== 'any') S.unknownTime++;
+            if (!withinTime(h.mtime)) continue;
             let g = groups.get(h.path);
             if (!g) {
                 g = {
                     path: h.path, name: h.name, ext: h.ext, type: h.type,
-                    mtime: h.mtime, size: h.size, hits: [], best: h.score,
+                    mtime: h.mtime, size: h.size, hits: [], best: h.score, nameScore: 0,
                     channels: new Set(), nameHit: false,
                 };
                 groups.set(h.path, g);
@@ -312,27 +405,28 @@
             for (const c of h.ch) g.channels.add(c);
         }
 
-        // 2) 过滤
-        const { type, channel, dir, tag } = S.filters;
+        // 分面统计以"本次查询的全集"为基准（不随已选分面收窄），
+        // 否则选中一个类型后其他类型的计数消失，用户无法改选。
+        S.baseGroups = [...groups.values()];
+
+        // 2) 过滤（后端已下推 exts/tags/dir_prefix；这里是"同源兜底 + UI 维度"过滤）
+        const { type, channel, dir } = S.filters;
         let arr = [...groups.values()];
         if (type) arr = arr.filter((g) => g.type === type);
         if (channel) {
-            arr = arr.filter((g) => {
-                if (channel === 'name') return g.nameHit;
-                return g.hits.some((h) => h.ch.includes(channel));
-            });
-            if (channel !== 'name') {
+            if (channel === 'name') {
+                arr = arr.filter((g) => g.nameHit);
+            } else {
+                arr = arr.filter((g) => g.hits.some((h) => h.ch.includes(channel)));
                 arr = arr.map((g) => ({ ...g, hits: g.hits.filter((h) => h.ch.includes(channel)) }));
             }
         }
-        if (dir) arr = arr.filter((g) => dirOf(g.path) === dir);
-        if (tag) arr = arr.filter((g) => g.hits.some((h) => h.tags.includes(tag)) || (g.tagHit && g.tagHit.includes(tag)));
+        if (dir) arr = arr.filter((g) => g.path.startsWith(dir));
+        // 标签是索引侧元数据：纯文件名命中无法证明带标签，不能放行（否则误报）
+        if (tagActive) arr = arr.filter((g) => g.hits.length > 0);
 
         // 3) 排序
-        if (S.sort === 'time') arr.sort((a, b) => b.mtime - a.mtime);
-        else if (S.sort === 'name') arr.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
-        else if (channel === 'name') arr.sort((a, b) => (b.hits.length + (b.nameHit ? 1 : 0)) - (a.hits.length + (a.nameHit ? 1 : 0)) || b.best - a.best);
-        else arr.sort((a, b) => b.best - a.best || b.hits.length - a.hits.length);
+        sortGroups(arr, channel);
 
         // 4) 类型分区（分组视图）
         const sections = new Map(TYPE_ORDER.map((t) => [t, []]));
@@ -345,18 +439,19 @@
         // 5) 平铺行
         const flat = [];
         for (const g of arr) {
-            if (g.nameHit) flat.push({ path: g.path, name: g.name, type: g.type, mtime: g.mtime, kind: 'name', text: '', tags: [] });
+            if (g.nameHit && S.mode !== 'hybrid') {
+                flat.push({ kind: 'name', path: g.path, name: g.name, type: g.type, mtime: g.mtime, key: nameKey(g.path) });
+            }
             for (const h of g.hits) flat.push(h);
         }
         S.flat = flat;
 
         // 6) 状态
-        const total = arr.length;
         if (!S.q.trim()) S.status = 'idle';
-        else if (total === 0 && !S.hybridPending) S.status = (S.hits.length || S.name.length) ? 'empty' : (S.status === 'error' ? 'error' : 'empty');
+        else if (arr.length === 0 && !S.hybridPending) S.status = (S.hits.length || S.name.length) ? 'empty' : (S.status === 'error' ? 'error' : 'empty');
         else S.status = 'done';
 
-        // 7) 选中项校正（支持 path#file 这种"整篇文件"选中键）
+        // 7) 选中项校正
         if (S.sel) {
             const fileKey = S.sel.endsWith('#file');
             const ok = fileKey ? !!findGroup(S.sel.slice(0, -5)) : flat.some((r) => rowKey(r) === S.sel);
@@ -364,8 +459,38 @@
         }
     }
 
+    /**
+     * 相关度排序：文件名命中（52~130）与语义分数（0~1）量纲不可比，
+     * 因此**分桶**——文件名命中组在前（桶内按文件名分数），语义命中组在后（桶内按命中分数）。
+     * 这样"相关度"可解释，也不会让任一文件名命中无条件压过语义命中。
+     */
+    function sortGroups(arr, channel) {
+        if (S.sort === 'time') {
+            arr.sort((a, b) => b.mtime - a.mtime || b.best - a.best || a.path.localeCompare(b.path));
+            return;
+        }
+        if (S.sort === 'name') {
+            arr.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+            return;
+        }
+        if (channel === 'name') {
+            arr.sort((a, b) => b.nameScore - a.nameScore || b.mtime - a.mtime);
+            return;
+        }
+        const bucket = (g) => (g.nameHit ? 0 : 1);
+        arr.sort((a, b) => {
+            const ba = bucket(a);
+            const bb = bucket(b);
+            if (ba !== bb) return ba - bb;
+            if (ba === 0) return b.nameScore - a.nameScore || b.best - a.best || b.mtime - a.mtime;
+            return b.best - a.best || b.hits.length - a.hits.length;
+        });
+    }
+
+    function nameKey(path) { return path + '#name'; }
     function rowKey(row) {
-        return row.kind === 'name' ? row.path + '#name' : row.path + '#h' + (row.uid === undefined ? (row.text || '').slice(0, 16) : row.uid);
+        if (row.kind === 'name') return row.key || nameKey(row.path);
+        return row.path + '#h' + (row.chunkIndex || 0);
     }
 
     function dirOf(path) {
@@ -376,7 +501,7 @@
 
     function topDirs(limit) {
         const map = new Map();
-        for (const g of allGroups()) {
+        for (const g of facetGroups()) {
             const d = dirOf(g.path);
             map.set(d, (map.get(d) || 0) + 1);
         }
@@ -389,9 +514,20 @@
         return out;
     }
 
+    /** 分面基准集合：查询全集（不含已选分面的收窄）。 */
+    function facetGroups() {
+        return (S.baseGroups && S.baseGroups.length) ? S.baseGroups : allGroups();
+    }
+
+    function typeCounts() {
+        const map = new Map();
+        for (const g of facetGroups()) map.set(g.type, (map.get(g.type) || 0) + 1);
+        return map;
+    }
+
     function topTags(limit) {
         const map = new Map();
-        for (const g of allGroups()) {
+        for (const g of facetGroups()) {
             for (const h of g.hits) for (const t of h.tags) map.set(t, (map.get(t) || 0) + 1);
         }
         return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
@@ -399,7 +535,7 @@
 
     function facetCounts() {
         const counts = { type: new Map(), channel: new Map() };
-        for (const g of allGroups()) {
+        for (const g of facetGroups()) {
             counts.type.set(g.type, (counts.type.get(g.type) || 0) + 1);
             if (g.nameHit) counts.channel.set('name', (counts.channel.get('name') || 0) + 1);
             for (const h of g.hits) for (const c of h.ch) counts.channel.set(c, (counts.channel.get(c) || 0) + 1);
@@ -407,8 +543,7 @@
         return counts;
     }
 
-    // ─────────────────────── 渲染 ───────────────────────
-
+    // ─────────────────────────── 渲染 ───────────────────────────
     function buildShell() {
         const root = H().container();
         if (!root) return false;
@@ -420,9 +555,8 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
       </span>
       <input id="gs-input" type="text" autocomplete="off" spellcheck="false"
-             placeholder="搜索文件名、正文、语义…">
+             placeholder="搜索文件名、全文、语义…">
       <button class="gs-clear" id="gs-clear" title="清空">✕</button>
-
     </div>
     <div class="gs-chips" id="gs-chips"></div>
     <div class="gs-meta" id="gs-meta"></div>
@@ -459,7 +593,6 @@
         });
 
         input.addEventListener('keydown', (e) => {
-            // 仅保留 Esc（清空 / 退出）；上下键选择、Enter 打开、Tab 切换视图已按需求移除
             if (e.key === 'Escape') {
                 e.preventDefault();
                 if (S.q) { input.value = ''; S.q = ''; clear.style.display = 'none'; onQueryChanged(); }
@@ -476,21 +609,38 @@
         });
 
         chips.addEventListener('click', (e) => {
+            // 「清除筛选」等动作按钮与 chip 同一容器，先处理动作
+            const actBtn = e.target.closest('[data-gs-act]');
+            if (actBtn) {
+                if (actBtn.getAttribute('data-gs-act') === 'relax') resetFilters();
+                input.focus();
+                return;
+            }
             const chip = e.target.closest('[data-gs-chip]');
             if (!chip) return;
             const group = chip.getAttribute('data-gs-chip');
             const value = chip.getAttribute('data-gs-val') || '';
             if (group === 'mode') {
                 S.mode = value;
+                S.page = 1;
                 if (value !== 'name' && hybridReady()) scheduleHybrid(true);
             } else if (group === 'view') {
                 S.view = value;
+                S.page = 1;
+                S.flatPage = 1;
             } else if (group === 'sort') {
                 S.sort = value;
             } else if (group === 'time') {
                 S.filters.time = value;
+                if (S.hits.length) rebuildResults();
             } else if (group === 'type') {
                 S.filters.type = S.filters.type === value ? '' : value;
+                S.page = 1;
+                if (S.mode !== 'name' && hybridReady()) scheduleHybrid(true);
+            } else if (group === 'cross') {
+                S.cross = !S.cross;
+                S.crossShown = CROSS_PAGE;
+                scheduleCross();
             }
             rebuildResults();
             renderAll();
@@ -502,30 +652,31 @@
             if (!item) return;
             const kind = item.getAttribute('data-gs-facet');
             const value = item.getAttribute('data-gs-val') || '';
-            if (kind === 'type') S.filters.type = S.filters.type === value ? '' : value;
-            else if (kind === 'channel') S.filters.channel = S.filters.channel === value ? '' : value;
-            else if (kind === 'dir') S.filters.dir = S.filters.dir === value ? '' : value;
-            else if (kind === 'tag') S.filters.tag = S.filters.tag === value ? '' : value;
+            if (kind === 'type') {
+                S.filters.type = S.filters.type === value ? '' : value;
+                if (S.mode !== 'name' && hybridReady()) scheduleHybrid(true);
+            } else if (kind === 'channel') S.filters.channel = S.filters.channel === value ? '' : value;
+            else if (kind === 'dir') {
+                S.filters.dir = S.filters.dir === value ? '' : value;
+                if (S.mode !== 'name' && hybridReady()) scheduleHybrid(true);
+            } else if (kind === 'tag') {
+                S.filters.tag = S.filters.tag === value ? '' : value;
+                if (S.mode !== 'name' && hybridReady()) scheduleHybrid(true);
+            }
+            S.page = 1;
             rebuildResults();
             renderAll();
             input.focus();
         });
 
-        // 单击 = 选中预览；双击（同一项 400ms 内两次点击）= 进入文件页面。
+        // 单击 = 选中预览；双击（同一项 400ms 内两次）= 打开。
         let _lastPick = { key: '', at: 0 };
-        /**
-         * 就地更新选中态。
-         * 注意：不能用 querySelector('[data-gs-row="…"]') —— 键里含 # / . / 中文，
-         * CSS 转义在不同实现下可能匹配失败（表现为"点了没有蓝框"）。
-         * 这里改为遍历属性做**字符串相等**比较，并保留"找不到就重绘一次"的兜底。
-         */
         function selectKey(key) {
             S.sel = key || '';
             const box = S.shell.results;
             const olds = box.querySelectorAll('.sel');
             for (let i = 0; i < olds.length; i++) olds[i].classList.remove('sel');
             if (!key) { renderPreview(); return; }
-
             const cards = box.querySelectorAll('[data-gs-file]');
             const rows = box.querySelectorAll('[data-gs-row]');
             if (key.endsWith('#file')) {
@@ -536,21 +687,22 @@
             } else {
                 let hit = null;
                 for (let i = 0; i < rows.length; i++) {
-                    if (rows[i].getAttribute('data-gs-row') === key) { hit = rows[i]; break; }
+                    if (rows[i].getAttribute('data-gs-row') === key) {
+                        if (!hit) hit = rows[i];
+                        rows[i].classList.add('sel');
+                    }
                 }
                 if (hit) {
                     hit.classList.add('sel');
                     const card = hit.closest('.gs-file');
                     if (card) card.classList.add('sel');
                 } else {
-                    // 兜底：让模板重绘一次（模板同时支持 path#file 与命中键）
                     renderResults();
                 }
             }
             renderPreview();
         }
 
-        /** 同一项快速点两次 → 打开；否则只选中 */
         function pick(key, opener) {
             const now = Date.now();
             if (key && _lastPick.key === key && now - _lastPick.at <= 400) {
@@ -563,6 +715,29 @@
         }
 
         results.addEventListener('click', (e) => {
+            const rel = e.target.closest('[data-gs-act]');
+            if (rel) {
+                const act = rel.getAttribute('data-gs-act');
+                if (act === 'retry') { runHybrid(); return; }
+                if (act === 'build') { startIndexing(); return; }
+                if (act === 'recent') {
+                    const q = rel.getAttribute('data-gs-q') || '';
+                    S.shell.input.value = q;
+                    S.q = q;
+                    S.shell.clear.style.display = 'block';
+                    onQueryChanged();
+                    return;
+                }
+                if (act === 'relax') { resetFilters(); return; }
+                if (act === 'more-files') { S.page++; renderResults(); return; }
+                if (act === 'more-flat') { S.flatPage++; renderResults(); return; }
+                if (act === 'more-cross') { S.crossShown += CROSS_PAGE; renderResults(); return; }
+                if (act === 'cancel-intent') {
+                    S.ignoreIntent = true;
+                    if (hybridReady()) scheduleHybrid(true);
+                    return;
+                }
+            }
             const more = e.target.closest('[data-gs-more]');
             if (more) {
                 const key = more.getAttribute('data-gs-more');
@@ -573,7 +748,6 @@
             const head = e.target.closest('[data-gs-open]');
             if (head) {
                 const path = head.getAttribute('data-gs-open') || '';
-                const g = findGroup(path);
                 const key = path + '#file';
                 pick(key, () => openPath(path));
                 return;
@@ -584,23 +758,15 @@
                 pick(key, () => openRow(findRow(key)));
                 return;
             }
-            const empty = e.target.closest('[data-gs-act]');
-            if (empty) {
-                const act = empty.getAttribute('data-gs-act');
-                if (act === 'retry') { runHybrid(); }
-                else if (act === 'build') { startIndexing(); }
-                else if (act === 'recent') {
-                    const q = empty.getAttribute('data-gs-q') || '';
-                    S.shell.input.value = q;
-                    S.q = q;
-                    S.shell.clear.style.display = 'block';
-                    onQueryChanged();
-                } else if (act === 'dashboard') { H().exitSearch(); }
-                else if (act === 'relax') {
-                    S.filters = { type: '', channel: '', dir: '', tag: '', time: 'any' };
-                    rebuildResults();
-                    renderAll();
-                }
+        });
+
+        S.shell.meta.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-gs-act]');
+            if (!btn) return;
+            if (btn.getAttribute('data-gs-act') === 'retry') { runHybrid(); return; }
+            if (btn.getAttribute('data-gs-act') === 'cancel-intent') {
+                S.ignoreIntent = true;
+                if (hybridReady()) scheduleHybrid(true);
             }
         });
 
@@ -612,6 +778,8 @@
             else if (act === 'refresh') { ensureIndexStatus(true).then(() => { rebuildResults(); renderAll(); }); }
         });
 
+
+
         S.shell.preview.addEventListener('click', (e) => {
             const btn = e.target.closest('[data-gs-act]');
             if (!btn) return;
@@ -620,10 +788,11 @@
             if (!row) return;
             if (act === 'open') openRow(row);
             else if (act === 'copy-path') {
-                copyText(row.path);
-                H().notify('✓ 已复制路径', 'success', 1400);
-            } else if (act === 'copy-snippet') {
-                copyText(row.text || row.name || '');
+                H().copyText(row.url || row.path || '');
+                H().notify(row.url ? '✓ 已复制链接' : (row.kind === 'cross' ? '✓ 已复制 Prompt' : '✓ 已复制路径'), 'success', 1400);
+            }
+            else if (act === 'cross-manage') { H().openPromptView(); } else if (act === 'copy-snippet') {
+                H().copyText(row.text || row.name || '');
                 H().notify('✓ 已复制片段', 'success', 1400);
             } else if (act === 'locate') {
                 openRow(row);
@@ -631,18 +800,30 @@
         });
     }
 
-    function copyText(t) {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t);
-        } catch (e) { /* 忽略 */ }
+    function resetFilters() {
+        S.filters = { type: '', channel: '', dir: '', tag: '', time: 'any' };
+        S.ignoreIntent = false;
+        S.page = 1;
+        if (S.mode !== 'name' && hybridReady()) scheduleHybrid(true);
+        rebuildResults();
+        renderAll();
     }
 
     function onQueryChanged() {
         S.seq++;
         S.hybridPending = false;
+        S.page = 1;
+        S.flatPage = 1;
+        S.crossShown = CROSS_PAGE;
+        S.expanded.clear();
         const q = S.q.trim();
         if (!q) {
             S.name = []; S.hits = []; S.groups = []; S.flat = []; S.status = 'idle'; S.sel = '';
+            S.baseGroups = [];
+            S.applied = null;
+            S.hybridError = '';
+            S.unknownTime = 0;
+            S.crossRows = null;
             renderAll();
             return;
         }
@@ -651,13 +832,22 @@
         S.timings.l1 = Math.round(performance.now() - t0);
         S.timings.l2 = 0;
         S.hits = [];                 // 旧结果立即失效，避免"输入新词却显示旧命中"
+        S.baseGroups = [];
+        S.applied = null;
+        S.hybridError = '';
         S.status = 'loading';
         rebuildResults();
-        // 深度检索待发出时保持 loading，避免"暂无结果"闪现后又被结果顶掉
         if (!allGroups().length && hybridReady() && S.mode !== 'name') S.status = 'loading';
         renderAll();
         scheduleHybrid(false);
-        if (!hybridReady()) ensureIndexStatus().then(() => { renderStatus(); renderMeta(); if (hybridReady()) scheduleHybrid(false); });
+        scheduleCross();
+        if (!hybridReady()) {
+            ensureIndexStatus().then(() => {
+                renderStatus();
+                renderMeta();
+                if (hybridReady()) scheduleHybrid(false);
+            });
+        }
     }
 
     function renderAll() {
@@ -668,6 +858,7 @@
         renderResults();
         renderPreview();
         renderStatus();
+        scheduleRemember();
     }
 
     function chip(label, group, value, on, extra) {
@@ -677,11 +868,12 @@
     function renderChips() {
         const c = S.shell.chips;
         const hasHybrid = hybridReady();
+        const anyFilter = !!(S.filters.type || S.filters.channel || S.filters.dir || S.filters.tag || S.filters.time !== 'any' || S.ignoreIntent);
         c.innerHTML =
-            '<span class="gs-chip-group"><span class="gs-chip-label">检索</span>' +
+            '<span class="gs-chip-group"><span class="gs-chip-label" style="margin-left: 0;">检索</span>' +
             chip('自动', 'mode', 'auto', S.mode === 'auto') +
             chip('仅文件名', 'mode', 'name', S.mode === 'name') +
-            chip('深度', 'mode', 'hybrid', S.mode === 'hybrid') +
+            chip('仅语义', 'mode', 'hybrid', S.mode === 'hybrid') +
             '</span>' +
             '<span class="gs-chip-group"><span class="gs-chip-label">视图</span>' +
             chip('分组', 'view', 'grouped', S.view === 'grouped') +
@@ -697,30 +889,56 @@
             chip('7 天', 'time', '7', S.filters.time === '7') +
             chip('30 天', 'time', '30', S.filters.time === '30') +
             '</span>' +
-            (hasHybrid ? '' : '<span class="gs-chip-group"><span class="gs-chip-label gs-meta-warn">深度检索需先建立知识库索引</span></span>');
+            '<span class="gs-chip-group"><span class="gs-chip-label">范围</span>' +
+            chip('跨域', 'cross', '1', S.cross, S.cross ? '' : '<span class="gs-chip-hint">(会话/书签/星标/Prompt/技能)</span>') +
+            (anyFilter ? '<button class="gs-btn" data-gs-act="relax" style="margin-left:4px">清除筛选</button>' : '') +
+            '</span>' +
+            (hasHybrid ? '' : '<span class="gs-chip-group"><span class="gs-chip-label gs-meta-warn">语义检索需先建立知识库索引</span></span>');
     }
 
     function renderMeta() {
         const m = S.shell.meta;
-        if (!S.q.trim()) {
-            m.innerHTML = '';
-            return;
-        }
+        if (!S.q.trim()) { m.innerHTML = ''; return; }
         const groups = allGroups();
         const hitCount = groups.reduce((n, g) => n + g.hits.length, 0);
         const nameCount = groups.filter((g) => g.nameHit).length;
         const ch = new Set();
         for (const g of groups) for (const c of g.channels) ch.add(c);
         const chLabel = { name: '文件名', dense: '语义', bm25: 'BM25', symbol: '符号', exact: '精确', rerank: '精排' };
-        const usedCh = [...ch].filter((x) => chLabel[x]).map((x) => chLabel[x]);
         const ms = S.timings.l1 + S.timings.l2;
+        const applied = S.applied || {};
         let html = '<span>命中 <b>' + groups.length + '</b> 个文件 / <b>' + hitCount + '</b> 处片段</span>';
         if (nameCount) html += '<span class="gs-dot">文件名 <b>' + nameCount + '</b></span>';
         if (ms) html += '<span class="gs-dot"><b>' + ms + 'ms</b></span>';
-        if (usedCh.length) html += '<span class="gs-dot">通道 ' + usedCh.join('+') + '</span>';
-        if (S.hybridPending) html += '<span class="gs-dot">深度检索中…</span>';
-        if (S.filters.type || S.filters.channel || S.filters.dir || S.filters.tag || S.filters.time !== 'any') {
-            html += '<span class="gs-dot gs-meta-warn">已过滤（在候选集 ' + TOP_K + ' 内）</span>';
+        if (S.hybridPending) html += '<span class="gs-dot">语义检索中…</span>';
+        if (S.hybridError) {
+            html += '<span class="gs-dot gs-meta-warn">语义检索失败：' + esc(S.hybridError) +
+                ' <button class="gs-btn gs-btn-mini" data-gs-act="retry">重试</button></span>';
+        }
+        if (S.cross) {
+            if (S.crossLoading) html += '<span class="gs-dot">跨域检索中…</span>';
+            else {
+                const crossCount = crossItems().length;
+                if (crossCount) html += '<span class="gs-dot">其他来源 <b>' + crossCount + '</b></span>';
+            }
+        }
+        if (S.unknownTime > 0) {
+            html += '<span class="gs-dot gs-meta-warn">' + S.unknownTime + ' 处时间未知，已放行</span>';
+        }
+
+        // 生效范围（意图 / 类型 / 标签 / 目录）
+        const scope = [];
+        if (applied.intent_applied && applied.intent && applied.intent !== 'general') {
+            const label = { code: '代码', document: '文档', outline: '大纲' }[applied.intent] || applied.intent;
+            scope.push('意图限定为' + label);
+        }
+        if (S.filters.type && applied.exts && applied.exts.length) scope.push('类型 ' + S.filters.type);
+        if (applied.tags && applied.tags.length) scope.push('标签 ' + applied.tags.join('+'));
+        if (applied.dir_prefix) scope.push('目录 ' + applied.dir_prefix);
+        if (scope.length) {
+            html += '<span class="gs-dot gs-intent">已限定：' + esc(scope.join(' · '));
+            if (applied.intent_applied) html += ' <button class="gs-btn gs-btn-mini" data-gs-act="cancel-intent">取消限定</button>';
+            html += '</span>';
         }
         m.innerHTML = html;
     }
@@ -731,7 +949,8 @@
         const chLabel = { name: '文件名', dense: '语义', bm25: 'BM25', symbol: '符号', exact: '精确' };
         let html = '';
 
-        const typeEntries = TYPE_ORDER.filter((t) => counts.type.get(t)).map((t) => [t, counts.type.get(t)]);
+        const tMap = typeCounts();
+        const typeEntries = TYPE_ORDER.filter((t) => tMap.get(t)).map((t) => [t, tMap.get(t)]);
         if (typeEntries.length) {
             html += '<div class="gs-facet-sec"><div class="gs-facet-title">类型</div>';
             for (const [t, n] of typeEntries) {
@@ -774,28 +993,230 @@
         box.innerHTML = html || '<div class="gs-facet-title">暂无分面</div>';
     }
 
+    // ─────────────────────────── 跨域结果（并入主结果列表）───────────────────────────
+    const CROSS_DOMAINS = [
+        { key: 'sessions', label: '会话', icon: '会', action: 'session' },
+        { key: 'bookmarks', label: '书签', icon: '签', action: 'external' },
+        { key: 'github', label: '星标', icon: '★', action: 'external' },
+        { key: 'prompts', label: 'Prompt', icon: 'P', action: 'prompt' },
+        { key: 'skills', label: '技能', icon: '技', action: 'skill' },
+    ];
+
+    function crossDomain(key) {
+        for (const d of CROSS_DOMAINS) if (d.key === key) return d;
+        return { key, label: key, icon: '·', action: 'external' };
+    }
+    function crossLabel(key) { return crossDomain(key).label; }
+
+    /** 跨域结果归一化为与文件结果同构的行（供分组/平铺/预览共用）。 */
+    function crossItems() {
+        if (!S.cross || !S.crossRows) return [];
+        const out = [];
+        for (const s of S.crossRows.sessions || []) {
+            const sess = s.session || s;
+            const sec = Math.floor((Number(sess.updated_at) || 0) / 1000);
+            out.push({
+                kind: 'cross', domain: 'sessions',
+                key: 'cross#session#' + (sess.id || ''),
+                title: sess.title || '（无标题会话）',
+                sub: [fmtTime(sec), sess.type === 'rag' ? 'agent' : 'chat'].filter(Boolean).join(' · '),
+                text: s.matched_content || '',
+                action: 'session', id: sess.id || '',
+            });
+        }
+        for (const b of S.crossRows.bookmarks || []) {
+            out.push({
+                kind: 'cross', domain: 'bookmarks',
+                key: 'cross#bookmark#' + (b.id || b.url || ''),
+                title: b.title || b.url || '（无标题书签）',
+                sub: [b.category, b.url].filter(Boolean).join(' · '),
+                text: b.summary || '',
+                action: 'external', url: b.url || '',
+            });
+        }
+        for (const g of S.crossRows.github || []) {
+            out.push({
+                kind: 'cross', domain: 'github',
+                key: 'cross#github#' + (g.id || g.full_name || ''),
+                title: g.full_name || '（未命名仓库）',
+                sub: [g.language, g.stargazers_count ? '★' + g.stargazers_count : ''].filter(Boolean).join(' · '),
+                text: g.summary || g.description || '',
+                action: 'external', url: g.html_url || '',
+            });
+        }
+        for (const p of S.crossRows.prompts || []) {
+            out.push({
+                kind: 'cross', domain: 'prompts',
+                key: 'cross#prompt#' + (p.id || p.name || ''),
+                title: p.name || '（未命名 Prompt）',
+                sub: [p.scope, p.keywords].filter(Boolean).join(' · '),
+                text: p.prompt || '',
+                action: 'prompt', id: p.id || '', url: '',
+            });
+        }
+        for (const sk of S.crossRows.skills || []) {
+            out.push({
+                kind: 'cross', domain: 'skills',
+                key: 'cross#skill#' + (sk.id || sk.name || ''),
+                title: sk.name || sk.id || '（未命名技能）',
+                sub: String(sk.scope || ''),
+                text: sk.description || '',
+                action: 'skill', id: sk.id || '',
+            });
+        }
+        return out;
+    }
+
+    function crossSections() {
+        const map = new Map();
+        for (const it of crossItems()) {
+            if (!map.has(it.domain)) map.set(it.domain, []);
+            map.get(it.domain).push(it);
+        }
+        return CROSS_DOMAINS.filter((d) => map.get(d.key)).map((d) => ({ domain: d.key, list: map.get(d.key) }));
+    }
+
+    /** 每个来源按 `crossShown` 截断（"加载更多其他来源"递增），总量不做硬上限。 */
+    function visibleCrossItems() {
+        const byDomain = new Map();
+        for (const it of crossItems()) {
+            if (!byDomain.has(it.domain)) byDomain.set(it.domain, []);
+            byDomain.get(it.domain).push(it);
+        }
+        const shown = [];
+        for (const d of CROSS_DOMAINS) {
+            const list = byDomain.get(d.key);
+            if (!list) continue;
+            shown.push(...list.slice(0, S.crossShown));
+        }
+        return shown;
+    }
+
+    function crossHiddenCount() {
+        const total = crossItems().length;
+        const shown = visibleCrossItems().length;
+        return Math.max(0, total - shown);
+    }
+
+    function crossMoreButton() {
+        const hidden = crossHiddenCount();
+        if (hidden <= 0) return '';
+        return `<button class="gs-btn gs-more-rows" data-gs-act="more-cross">加载更多其他来源（还有 ${hidden} 条）</button>`;
+    }
+
+    function findCrossRow(key) {
+        for (const it of crossItems()) if (it.key === key) return it;
+        return null;
+    }
+
+    function crossCardHtml(it) {
+        const sel = S.sel === it.key ? ' sel' : '';
+        const d = crossDomain(it.domain);
+        const hitHtml = it.text ? `<div class="gs-hits"><div class="gs-hit${sel}" data-gs-row="${esc(it.key)}">
+  <span class="gs-hit-body">
+    <span class="gs-snippet">${markOrigin(snippetOf(it.text), S.q)}</span>
+    <span class="gs-hit-tags"><span class="gs-ch gs-ch-cross">${esc(d.label)}</span></span>
+  </span>
+</div></div>` : '';
+        return `<div class="gs-file gs-file-cross${sel}" data-gs-file="${esc(it.key)}">
+  <div class="gs-file-head" data-gs-row="${esc(it.key)}">
+    <span class="gs-file-ico gs-ico-other">${esc(d.icon)}</span>
+    <span class="gs-file-main">
+      <span class="gs-file-name">${markOrigin(it.title, S.q)}</span>
+      <span class="gs-file-sub"><span>${esc(it.sub || '')}</span></span>
+    </span>
+    <span class="gs-file-badges"><span class="gs-badge">${esc(d.label)}</span></span>
+  </div>
+  ${hitHtml}
+</div>`;
+    }
+
+    /** 分组视图：跨域结果以"类型分区"的形式追加在文件分区之后。 */
+    function renderCrossSections() {
+        if (!S.cross) return '';
+        if (S.crossLoading) {
+            return '<div class="gs-section-title">其他来源<span class="gs-sec-count">检索中…</span></div>';
+        }
+        const all = crossItems();
+        if (S.crossRows && !all.length) {
+            return '<div class="gs-section-title">其他来源<span class="gs-sec-count">无命中</span></div>';
+        }
+        // 按来源分区，但每个来源只渲染当前已加载的前 N 条
+        const byDomain = new Map();
+        for (const it of all) {
+            if (!byDomain.has(it.domain)) byDomain.set(it.domain, []);
+            byDomain.get(it.domain).push(it);
+        }
+        let html = '';
+        for (const d of CROSS_DOMAINS) {
+            const list = byDomain.get(d.key);
+            if (!list) continue;
+            const shown = list.slice(0, S.crossShown);
+            html += `<div class="gs-section-title">${esc(d.label)}<span class="gs-sec-count">${list.length}</span></div>`;
+            for (const it of shown) html += crossCardHtml(it);
+        }
+        html += crossMoreButton();
+        return html;
+    }
+
+    /** 平铺视图：跨域结果追加为平铺行。 */
+    function renderCrossFlat() {
+        if (!S.cross) { return ''; }
+        if (S.crossLoading) {
+            return '<div class="gs-section-title">其他来源<span class="gs-sec-count">检索中…</span></div>';
+        }
+        const items = visibleCrossItems();
+        const total = crossItems().length;
+        if (!items.length) {
+            return S.crossRows ? '<div class="gs-section-title">其他来源<span class="gs-sec-count">无命中</span></div>' : '';
+        }
+        let html = '<div class="gs-section-title">其他来源<span class="gs-sec-count">' + total + '</span></div>';
+        for (const it of items) {
+            const d = crossDomain(it.domain);
+            html += `<div class="gs-flat-row${S.sel === it.key ? ' sel' : ''}" data-gs-row="${esc(it.key)}">
+  <span class="gs-flat-file">${esc(d.label)}</span>
+  <span class="gs-flat-text">${markOrigin(it.title + (it.text ? ' — ' + snippetOf(it.text) : ''), S.q)}</span>
+</div>`;
+        }
+        html += crossMoreButton();
+        return html;
+    }
+
     function renderResults() {
         const box = S.shell.results;
         const q = S.q.trim();
         if (!q) { box.innerHTML = emptyIdle(); return; }
         if (S.status === 'error') { box.innerHTML = emptyError(); return; }
         if (!allGroups().length) {
+            const crossHtml = S.view === 'flat' ? renderCrossFlat() : renderCrossSections();
             if (S.hybridPending || S.status === 'loading') {
-                box.innerHTML = '<div class="gs-loading"><span class="gs-spin"></span><span>检索中…</span></div>' + emptyMaybe();
+                box.innerHTML = '<div class="gs-loading"><span class="gs-spin"></span><span>检索中…</span></div>' + crossHtml;
                 return;
             }
-            box.innerHTML = emptyNoResult();
+            // 文件无命中但跨域有命中：仍然进入主列表（不是下拉浮层）
+            box.innerHTML = crossHtml || emptyNoResult();
             return;
         }
         box.innerHTML = S.view === 'flat' ? renderFlat() : renderGrouped();
     }
 
+    /** 分组视图：按类型分页（每个类型各显示前 N 个），保证"后端/脚本"等类型不会被
+     *  靠前的"文档"类型挤掉整页。 */
     function renderGrouped() {
+        const cap = S.page * PAGE_FILES;
         let html = '';
+        let remaining = 0;
         for (const sec of S.groups) {
+            const shown = sec.list.slice(0, cap);
+            remaining += Math.max(0, sec.list.length - shown.length);
             html += `<div class="gs-section-title">${esc(sec.type)}<span class="gs-sec-count">${sec.list.length}</span></div>`;
-            for (const g of sec.list) html += cardHtml(g);
+            for (const g of shown) html += cardHtml(g);
         }
+        if (remaining > 0) {
+            html += `<button class="gs-btn gs-more-rows" data-gs-act="more-files">加载更多（还有 ${remaining} 个文件）</button>`;
+        }
+        // 跨域结果与文件结果同构：以类型分区追加在主列表末尾
+        html += renderCrossSections();
         return html;
     }
 
@@ -809,6 +1230,7 @@
         const chLabel = { dense: '语义', bm25: 'BM25', symbol: '符号', exact: '精确' };
         const chBadges = [...g.channels].filter((c) => chLabel[c]).slice(0, 3)
             .map((c) => '<span class="gs-badge">' + chLabel[c] + '</span>').join('');
+        const timeUnknown = (g.mtime === 0 && S.filters.time !== 'any') ? '<span class="gs-badge gs-badge-warn">时间未知</span>' : '';
 
         let html = `<div class="gs-file${sel}" data-gs-file="${esc(g.path)}">
   <div class="gs-file-head" data-gs-open="${esc(g.path)}">
@@ -817,7 +1239,7 @@
       <span class="gs-file-name">${markOrigin(g.name, S.q)}</span>
       <span class="gs-file-sub"><span>${esc(g.path)}</span>${g.size ? '<span>' + fmtSize(g.size) + '</span>' : ''}${g.mtime ? '<span>' + fmtTime(g.mtime) + '</span>' : ''}</span>
     </span>
-    <span class="gs-file-badges">${chBadges}${badges.join('')}</span>
+    <span class="gs-file-badges">${chBadges}${timeUnknown}${badges.join('')}</span>
   </div>`;
 
         if (shown.length) {
@@ -846,14 +1268,17 @@
 
     function chBadgesOf(h) {
         const map = { dense: ['语义', 'gs-ch-dense'], bm25: ['BM25', 'gs-ch-bm25'], symbol: ['符号', 'gs-ch-symbol'], exact: ['精确', 'gs-ch-exact'] };
-        return h.ch.filter((c) => map[c]).map((c) => `<span class="gs-ch ${map[c][1]}">${map[c][0]}</span>`).join('');
+        return h.ch.filter((c) => map[c])
+            .map((c) => `<span class="gs-ch ${map[c][1]}">${map[c][0]}</span>`)
+            .join('');
     }
 
     function renderFlat() {
         const rows = S.flat;
         if (!rows.length) return emptyNoResult();
+        const shown = rows.slice(0, S.flatPage * PAGE_FLAT);
         let html = '<div class="gs-section-title">平铺命中<span class="gs-sec-count">' + rows.length + '</span></div>';
-        for (const r of rows) {
+        for (const r of shown) {
             const key = rowKey(r);
             const text = r.kind === 'name' ? '（文件名命中）' : snippetOf(r.text);
             html += `<div class="gs-flat-row${S.sel === key ? ' sel' : ''}" data-gs-row="${esc(key)}">
@@ -861,6 +1286,10 @@
   <span class="gs-flat-text">${markOrigin(text, S.q)}</span>
 </div>`;
         }
+        if (shown.length < rows.length) {
+            html += `<button class="gs-btn gs-more-rows" data-gs-act="more-flat">加载更多（还有 ${rows.length - shown.length} 处）</button>`;
+        }
+        html += renderCrossFlat();
         return html;
     }
 
@@ -869,16 +1298,32 @@
         return t.length > 220 ? t.slice(0, 220) + '…' : t;
     }
 
+    function crossPreviewHtml(row) {
+        const d = crossDomain(row.domain);
+        const meta = ['<span class="gs-badge">' + esc(d.label) + '</span>'];
+        if (row.sub) meta.push('<span class="gs-badge">' + esc(row.sub) + '</span>');
+        const body = row.text
+            ? `<div class="gs-pv-text">${markOrigin(row.text, S.q)}</div>`
+            : '<div class="gs-pv-text">（无摘要）</div>';
+        const copyLabel = row.action === 'prompt' ? '复制 Prompt' : (row.url ? '复制链接' : '');
+        return `
+<div class="gs-pv-title">${esc(row.title)}</div>
+<div class="gs-pv-path">${esc(crossLabel(row.domain))}</div>
+<div class="gs-pv-meta">${meta.join('')}</div>
+<div class="gs-pv-sec">摘要</div>
+${body}
+<div class="gs-pv-actions">
+  <button class="gs-btn gs-btn-primary" data-gs-act="open">打开</button>
+  ${copyLabel ? `<button class="gs-btn" data-gs-act="copy-path">${copyLabel}</button>` : ''}
+  ${row.action === 'prompt' ? '<button class="gs-btn" data-gs-act="cross-manage">管理</button>' : ''}
+</div>`;
+    }
+
     function renderPreview() {
         const box = S.shell.preview;
         const row = findRow(S.sel);
-        if (!row) {
-            box.innerHTML = '<div class="gs-pv-empty"></div>';
-
-
-
-            return;
-        }
+        if (!row) { box.innerHTML = '<div class="gs-pv-empty"></div>'; return; }
+        if (row.kind === 'cross') { box.innerHTML = crossPreviewHtml(row); return; }
         const path = row.path;
         const name = baseOf(path);
         const ext = extOf(path);
@@ -933,24 +1378,18 @@ ${body}
         const recent = S.recent.slice(0, 10);
         return `<div class="gs-empty">
   <div class="gs-empty-title">全局搜索</div>
-
   ${recent.length ? '<div class="gs-pv-sec" style="margin-top:6px">最近搜索</div><div class="gs-recent">' +
-            recent.map((q) => `<span class="gs-recent-item" data-gs-act="recent" data-gs-q="${esc(q)}">${esc(q)}</span>`).join('') +
+            recent.map((r) => `<span class="gs-recent-item" data-gs-act="recent" data-gs-q="${esc(r.q)}">${esc(r.q)}<span class="gs-recent-n">${r.n || 0}</span></span>`).join('') +
             '</div>' : ''}
-
-
-
 </div>`;
     }
 
-    function emptyMaybe() {
-        return '';
-    }
-
     function emptyNoResult() {
+        const crossHit = S.crossRows && ((S.crossRows.sessions || []).length || (S.crossRows.bookmarks || []).length ||
+            (S.crossRows.github || []).length || (S.crossRows.prompts || []).length || (S.crossRows.skills || []).length);
+        const title = crossHit ? '文件里没有匹配结果（其他来源有命中，见上方）' : '没有匹配结果';
         return `<div class="gs-empty">
-  <div class="gs-empty-title">没有匹配结果</div>
-
+  <div class="gs-empty-title">${title}</div>
   <div class="gs-empty-actions">
     <button class="gs-btn" data-gs-act="relax">清除过滤条件</button>
     ${hybridReady() ? '' : '<button class="gs-btn" data-gs-act="build">建立索引后可语义检索</button>'}
@@ -966,9 +1405,7 @@ ${body}
 </div>`;
     }
 
-    // ─────────────────────── 选择 / 打开 ───────────────────────
-
-    /** 按文件路径取分组（卡片头单击时定位到该组首个命中做预览） */
+    // ─────────────────────────── 选择 / 打开 ───────────────────────────
     function findGroup(path) {
         const list = allGroups();
         for (let i = 0; i < list.length; i++) if (list[i].path === path) return list[i];
@@ -977,16 +1414,16 @@ ${body}
 
     function findRow(key) {
         if (!key) return null;
+        if (key.startsWith('cross#')) return findCrossRow(key);
         const isFile = key.endsWith('#file');
         const filePath = isFile ? key.slice(0, -5) : '';
         for (const g of allGroups()) {
             if (isFile) {
                 if (g.path !== filePath) continue;
-                // 整篇文件被选中：优先用首个命中做预览，没有命中则用文件信息
                 if (g.hits.length) return g.hits[0];
                 return { kind: 'name', path: g.path, name: g.name, type: g.type, mtime: g.mtime, size: g.size, tags: [] };
             }
-            if (g.path + '#name' === key) {
+            if (nameKey(g.path) === key) {
                 return { kind: 'name', path: g.path, name: g.name, type: g.type, mtime: g.mtime, size: g.size, tags: [] };
             }
             for (const h of g.hits) if (rowKey(h) === key) return h;
@@ -994,41 +1431,55 @@ ${body}
         return null;
     }
 
+    /** 打开并把命中位置交给宿主的"溯源定位"管线（Markdown/大纲/代码行/PDF 页）。 */
+    /** 跨域条目的打开动作（会话/外链/Prompt/技能）。 */
+    function openCrossRow(row) {
+        if (!row) return;
+        if (row.action === 'session') { H().openChatSession(row.id); return; }
+        if (row.action === 'external') {
+            if (row.url) H().openExternalUrl(row.url);
+            else H().notify('该条目没有可打开的链接', 'warning', 2000);
+            return;
+        }
+        if (row.action === 'prompt') {
+            H().copyText(row.text || '');
+            H().notify('✓ 已复制 Prompt（可在提示词管理页编辑）', 'success', 1800);
+            return;
+        }
+        if (row.action === 'skill') H().openSkillView();
+    }
 
     async function openRow(row) {
         if (!row) return;
+        if (row.kind === 'cross') { openCrossRow(row); return; }
         rememberQuery(S.q.trim());
-        const ok = await H().openFile(row.path);
-        if (!ok) return;
-        const needle = row.kind === 'hit' ? needleOf(row.text) : '';
-        if (needle) {
-            let tries = 0;
-            const tick = () => {
-                tries++;
-                if (H().revealText(needle)) return;
-                if (tries < 16) setTimeout(tick, 110);
-            };
-            setTimeout(tick, 120);
+        // 纯文件名命中：无需定位，直接打开（避免"定位失败 → 再打开一次"的双重渲染）
+        if (row.kind !== 'hit') {
+            try { await H().openFile(row.path); } catch (e) { /* 忽略 */ }
+            return;
+        }
+        const source = {
+            doc_name: row.path,
+            text: row.kind === 'hit' ? row.text : '',
+            path_json: row.pathJson || undefined,
+            page: row.pageStart || undefined,
+        };
+        let located = false;
+        try {
+            located = await H().locateSource(source);
+        } catch (e) {
+            located = false;
+        }
+        if (!located) {
+            // 宿主定位管线已负责"打开"；这里只补充提示，避免二次打开造成闪烁。
+            // 文件不存在时宿主自身会给出错误提示，不会被静默吞掉。
+            H().notify('已打开文件（未定位到精确位置，请手动查找）', 'info', 2600);
         }
     }
 
     function openPath(path) { openRow({ kind: 'name', path, name: baseOf(path) }); }
 
-    function needleOf(text) {
-        const raw = String(text || '');
-        const lines = raw.split('\n');
-        for (const line of lines) {
-            const t = line.trim();
-            if (!t) continue;
-            const cleaned = t.replace(/^[#>*\-+|`]+\s*/, '').replace(/[*_`~\[\]]/g, '').replace(/\s+/g, ' ').trim();
-            if (cleaned.length >= 6) return cleaned.slice(0, 40);
-        }
-        return '';
-    }
-
-
-    // ─────────────────────── 索引建立（内联） ───────────────────────
-
+    // ─────────────────────────── 索引建立 ───────────────────────────
     async function startIndexing() {
         if (S.buildingIndex) return;
         S.buildingIndex = true;
@@ -1052,25 +1503,38 @@ ${body}
         }
     }
 
-    // ─────────────────────── 最近搜索 ───────────────────────
-
+    // ─────────────────────────── 最近搜索 ───────────────────────────
     function loadRecent() {
         try {
             const raw = localStorage.getItem(RECENT_KEY);
             const arr = raw ? JSON.parse(raw) : [];
-            S.recent = Array.isArray(arr) ? arr.filter((x) => typeof x === 'string').slice(0, 10) : [];
+            S.recent = Array.isArray(arr)
+                ? arr.map((x) => (typeof x === 'string' ? { q: x, n: 0 } : x))
+                    .filter((x) => x && typeof x.q === 'string' && x.q.length >= 2)
+                    .slice(0, 10)
+                : [];
         } catch (e) { S.recent = []; }
     }
 
+    /** 记录查询（带结果数）；输入停顿即记录，不要求用户"打开某条结果"。 */
     function rememberQuery(q) {
-        if (!q || q.length < 2) return;
-        const arr = [q, ...S.recent.filter((x) => x !== q)].slice(0, 10);
+        const query = String(q || '').trim();
+        if (query.length < 2) return;
+        const n = allGroups().length;
+        const arr = [{ q: query, n }, ...S.recent.filter((x) => x.q !== query)].slice(0, 10);
         S.recent = arr;
-        try { localStorage.setItem(RECENT_KEY, JSON.stringify(arr)); } catch (e) { /* 忽略 */ }
+        try { localStorage.setItem(RECENT_KEY, JSON.stringify(arr)); } catch (e) { /* 忽略配额 */ }
     }
 
-    // ─────────────────────── 入口 ───────────────────────
+    let _recentTimer = null;
+    function scheduleRemember() {
+        clearTimeout(_recentTimer);
+        _recentTimer = setTimeout(() => {
+            if (S.q.trim().length >= 2 && S.status === 'done') rememberQuery(S.q.trim());
+        }, 900);
+    }
 
+    // ─────────────────────────── 入口 ───────────────────────────
     async function openGlobalSearch() {
         if (!H() || !H().showSearchView) {
             console.warn('[global-search] 宿主桥缺失，无法打开搜索页');
@@ -1080,7 +1544,6 @@ ${body}
         if (!S.shell) buildShell();
         loadRecent();
         buildFileIndex();
-        // 根目录切换后重置索引相关缓存
         renderAll();
         if (S.shell && S.shell.input) {
             S.shell.input.focus();
@@ -1102,7 +1565,11 @@ ${body}
             groups: allGroups().length,
             hits: S.hits.length,
             name: S.name.length,
+            page: S.page,
+            applied: S.applied,
+            cross: S.crossRows,
             index: S.index,
         }),
     };
+
 })();

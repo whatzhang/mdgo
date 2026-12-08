@@ -561,18 +561,12 @@ async function openRagSettings() {
                 ragEmbedWindowValid = false;
             }
             const chunkSizeInput = document.getElementById('rag-setting-chunk-size');
-            const windowHint = document.getElementById('rag-setting-window-hint');
             if (embedInfoOk) {
                 const maxChunk = Math.max(64, ragEmbedWindow - 8); // 窗口 - special tokens 预留
                 if (chunkSizeInput) {
                     chunkSizeInput.min = 64;
                     chunkSizeInput.max = maxChunk;
                 }
-                if (windowHint) {
-                    windowHint.textContent = `embedding 模型窗口: ${ragEmbedWindow} token（分块大小上限 ${maxChunk}）`;
-                }
-            } else if (windowHint) {
-                windowHint.textContent = '未获取到 embedding 模型窗口，分块大小上限以后端校验为准';
             }
         } else {
             // L36：非 Tauri（本地模式）直接用默认窗口写入 hint 与输入框 max
@@ -584,10 +578,6 @@ async function openRagSettings() {
             if (chunkSizeInput) {
                 chunkSizeInput.min = 64;
                 chunkSizeInput.max = maxChunk;
-            }
-            const windowHint = document.getElementById('rag-setting-window-hint');
-            if (windowHint) {
-                windowHint.textContent = `embedding 模型窗口: ${win} token（分块大小上限 ${maxChunk}）`;
             }
         }
     } catch (e) {

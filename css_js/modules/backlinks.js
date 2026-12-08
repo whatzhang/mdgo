@@ -654,10 +654,10 @@
      * 数量/更新时间等只输出到控制台（logStats），不在 UI 展示。
      */
     function renderList(wrap, relPath, items) {
-        let html = '<div class="bk-bar">' +
+        let htmlbar = '<div class="bk-bar">' +
             '<button class="bk-refresh" data-bk-act="refresh" title="重建链接索引">刷新</button>' +
             '</div>';
-
+        let html = '';
         if (!items.length) {
             html += '<div class="bk-empty">暂无反向链接</div>';
             wrap.innerHTML = html;
@@ -673,7 +673,7 @@
                 esc(baseName(p)) + '</a></li>';
         }
         html += '</ul>';
-        wrap.innerHTML = html;
+        wrap.innerHTML = html + htmlbar;
     }
     // ─────────────────────── 交互 ───────────────────────
 

@@ -743,6 +743,7 @@ pub fn run() {
             // 只重建受影响文件类型（Phase 0C）
             commands::knowledge::kb_reindex_kinds,
             commands::knowledge::kb_search_hybrid,
+            commands::knowledge::kb_search_v2,
             commands::knowledge::kb_status,
             commands::knowledge::kb_clear,
             commands::knowledge::kb_dashboard_stats,
