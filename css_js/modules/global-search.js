@@ -338,8 +338,9 @@
         renderResults();
         renderMeta();
         const safe = (fn) => Promise.resolve().then(fn).catch(() => null);
-        const [sessions, bookmarks, github, prompts, skills] = await Promise.all([
+        const [sessions, emails, bookmarks, github, prompts, skills] = await Promise.all([
             safe(() => H().chatSearch(q)).then((r) => (r || [])),
+            safe(() => H().emailSearch(q, CROSS_FETCH)).then((r) => (r || [])),
             safe(() => H().bookmarkSearch(q, CROSS_FETCH)),
             safe(() => H().githubSearch(q, CROSS_FETCH)),
             safe(() => H().promptList()).then((r) => (r || []).filter((p) => p && p.display !== false && textOfPrompt(p).includes(lq))),
@@ -349,6 +350,7 @@
         S.crossLoading = false;
         S.crossRows = {
             sessions: sessions || [],
+            emails: emails || [],
             bookmarks: bookmarks || [],
             github: github || [],
             prompts: prompts || [],
@@ -566,7 +568,7 @@
     <main class="gs-results" id="gs-results"></main>
     <aside class="gs-preview" id="gs-preview"></aside>
   </div>
-  <div class="gs-status" id="gs-status"></div>
+  <div class="gs-se-status" id="gs-status"></div>
 </div>`;
 
         S.shell = {
@@ -996,6 +998,7 @@
     // ─────────────────────────── 跨域结果（并入主结果列表）───────────────────────────
     const CROSS_DOMAINS = [
         { key: 'sessions', label: '会话', icon: '会', action: 'session' },
+        { key: 'email', label: '邮件', icon: '邮', action: 'email' },
         { key: 'bookmarks', label: '书签', icon: '签', action: 'external' },
         { key: 'github', label: '星标', icon: '★', action: 'external' },
         { key: 'prompts', label: 'Prompt', icon: 'P', action: 'prompt' },
@@ -1022,6 +1025,16 @@
                 sub: [fmtTime(sec), sess.type === 'rag' ? 'agent' : 'chat'].filter(Boolean).join(' · '),
                 text: s.matched_content || '',
                 action: 'session', id: sess.id || '',
+            });
+        }
+        for (const em of S.crossRows.emails || []) {
+            out.push({
+                kind: 'cross', domain: 'email',
+                key: 'cross#email#' + (em.id || ''),
+                title: em.subject || '（无主题）',
+                sub: [(em.from && (em.from.name || em.from.email)) || '', fmtTime(em.date)].filter(Boolean).join(' · '),
+                text: em.snippet || '',
+                action: 'email', id: em.id || '',
             });
         }
         for (const b of S.crossRows.bookmarks || []) {
@@ -1369,7 +1382,7 @@ ${body}
             const stale = st.stale ? '<span class="gs-meta-warn">索引已过期' +
                 (Array.isArray(st.stale_kinds) && st.stale_kinds.length ? '（' + st.stale_kinds.join('/') + '）' : '') + '</span>' : '';
             left = '<span>索引 <b>' + (st.file_count || 0) + '</b> 文件 / <b>' + (st.chunk_count || 0) + '</b> 文本块</span>' +
-                stale + '<button class="gs-btn" data-gs-act="refresh">刷新状态</button>';
+                stale + '<button class="gs-btn" data-gs-act="refresh" style="padding: 1px 4px;">刷新状态</button>';
         }
         box.innerHTML = left + '<span class="gs-spacer"></span>';
     }
@@ -1436,6 +1449,7 @@ ${body}
     function openCrossRow(row) {
         if (!row) return;
         if (row.action === 'session') { H().openChatSession(row.id); return; }
+        if (row.action === 'email') { H().openEmailMessage(row.id); return; }
         if (row.action === 'external') {
             if (row.url) H().openExternalUrl(row.url);
             else H().notify('该条目没有可打开的链接', 'warning', 2000);

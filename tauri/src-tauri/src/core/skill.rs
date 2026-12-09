@@ -38,6 +38,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "activate_skill", "deactivate_skill", "pomodoro", "raw-parse", "schedule", "open-ui",
     "search_bookmarks", "get_bookmark",
     "search_github_stars", "get_github_star",
+    "mail_accounts", "mail_list", "mail_search", "mail_get", "mail_related_docs", "mail_send", "mail_save_draft", "mail_save_to_kb",
     "deep_research", "read_subagent_result", "spawn_subagent", "parallel_research", "self_review",
     "remember", "forget", "search_memory", "todo_write", "ask_user_question",
 ];
@@ -78,6 +79,14 @@ fn tool_label(key: &str) -> String {
         "get_bookmark" => "获取书签详情".into(),
         "search_github_stars" => "搜索 GitHub 星标".into(),
         "get_github_star" => "获取 GitHub 星标详情".into(),
+        "mail_accounts" => "列出邮箱账号与文件夹".into(),
+        "mail_list" => "列出邮件".into(),
+        "mail_search" => "搜索邮件".into(),
+        "mail_get" => "读取邮件正文".into(),
+        "mail_related_docs" => "邮件关联文档".into(),
+        "mail_send" => "发送邮件".into(),
+        "mail_save_draft" => "保存邮件草稿".into(),
+        "mail_save_to_kb" => "邮件沉淀到知识库".into(),
         "deep_research" => "深度调研".into(),
         "read_subagent_result" => "读取子代理结果".into(),
         "spawn_subagent" => "派生子代理".into(),
@@ -941,6 +950,17 @@ mod tests {
             skills.iter().any(|s| s.id == "outline-mindmap"),
             "outline-mindmap 技能应被解析成功"
         );
+        assert!(
+            skills.iter().any(|s| s.id == "email"),
+            "email 技能应可解析（SKILL.md frontmatter 合法）"
+        );
+        let email = skills.iter().find(|s| s.id == "email").unwrap();
+        for t in ["mail_list", "mail_get", "mail_send", "mail_save_draft"] {
+            assert!(
+                email.tools.iter().any(|x| x == t),
+                "email 技能应声明 {t}"
+            );
+        }
         // 所有系统技能声明的工具必须落在系统白名单内（parse 已过滤，此处验证无意外丢失）
         for s in &skills {
             assert!(

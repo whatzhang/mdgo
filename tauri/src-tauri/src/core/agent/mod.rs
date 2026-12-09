@@ -163,6 +163,9 @@ pub const SKILL_GATED_VISIBLE_TOOLS: &[&str] = &[
     "kb_search", "code_lookup", "schedule", "pomodoro", "raw-parse",
     "open-ui", "search_bookmarks", "get_bookmark",
     "search_github_stars", "get_github_star",
+    // 邮件（P0）：账号/列表/检索/详情/关联/发送/存草稿/沉淀
+    "mail_accounts", "mail_list", "mail_search", "mail_get",
+    "mail_related_docs", "mail_send", "mail_save_draft", "mail_save_to_kb",
 ];
 
 // ─── Action Claim Guard（P0-3）声明表 ───

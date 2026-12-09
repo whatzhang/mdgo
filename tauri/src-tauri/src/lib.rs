@@ -158,6 +158,8 @@ pub struct AppState {
     pub subagent_results: Arc<LruResultStore>,
     /// 跨会话长期记忆存储（系统级全局单例：`{系统数据目录}/com.mdgo/memory.db`）
     pub memory_store: Arc<crate::core::memory::MemoryStore>,
+    /// 邮件本地缓存（账号/文件夹/邮件/附件，全局单例）
+    pub email_store: Arc<crate::core::email::EmailStore>,
     /// 记忆向量索引（O1：内存惰性增量，embedding 本地 BGE 模型）
     pub memory_vectors: Arc<crate::core::memory::vector::MemoryVectorIndex>,
     /// AI 用量统计缓存（内存，30s TTL，dashboard 热力图数据源）
@@ -573,6 +575,18 @@ pub fn run() {
             skill_registry.set_system_dir(crate::core::skill::SkillStore::resolve_system_skills_dir(
                 app.handle(),
             ));
+            // 邮件本地缓存：应用数据目录下 email.db（全局，不随知识库切换）
+            let email_root = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let email_store = Arc::new(
+                crate::core::email::EmailStore::open(&email_root.join("email.db"))
+                    .map_err(std::io::Error::other)?,
+            );
+            crate::core::email::install_global_store(Arc::clone(&email_store));
+            // 进程重启后把上次遗留的 running 索引任务复位，避免永久卡住。
+            let _ = email_store.reset_running_index_jobs();
             app.manage(AppState {
                 config_store,
                 indexer,
@@ -612,6 +626,7 @@ pub fn run() {
                     crate::core::memory::MemoryStore::new()
                         .expect("初始化 MemoryStore 失败"),
                 ),
+                email_store: Arc::clone(&email_store),
                 memory_vectors: Arc::new(crate::core::memory::vector::MemoryVectorIndex::new(
                     Arc::new(crate::core::memory::vector::LocalEmbedder),
                 )),
@@ -811,6 +826,39 @@ pub fn run() {
             commands::chat::chat_session_toggle_favorite,
             commands::chat::chat_session_messages,
             commands::chat::chat_history_search,
+            commands::email::email_attachment_open,
+            commands::email::email_attachment_read,
+            commands::email::email_draft_discard,
+            commands::email::email_sediment,
+            commands::email::email_related_docs,
+            commands::email::email_documents_for_path,
+            commands::email::email_search,
+            commands::email::email_search_hybrid,
+            commands::email::knowledge_search_all,
+            commands::email::email_index_vectors,
+            commands::email::email_index_pending,
+
+            commands::email::email_accounts_list,
+            commands::email::email_account_test,
+            commands::email::email_account_add,
+            commands::email::email_account_remove,
+            commands::email::email_folders,
+            commands::email::email_sync,
+            commands::email::email_sync_folder,
+            commands::email::email_sync_state,
+            commands::email::email_messages,
+            commands::email::email_message,
+            commands::email::email_set_flags,
+            commands::email::email_send,            commands::email::email_move,
+            commands::email::email_delete,
+            commands::email::email_save_draft,
+            commands::email::email_batch,
+            commands::email::email_set_marker,
+            commands::email::email_marker_counts,
+            commands::email::email_empty_trash,
+            commands::email::email_archive_sent,
+
+
             commands::chat::chat_session_tree,
             commands::chat::chat_message_save,
             commands::chat::chat_session_clear_messages,

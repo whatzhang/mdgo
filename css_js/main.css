@@ -161,6 +161,7 @@ body * {
 input,
 textarea,
 select,
+.markdown-body,
 .markdown-body *,
 [contenteditable]:not([contenteditable="false"]),
 [contenteditable]:not([contenteditable="false"]) *,
@@ -171,7 +172,9 @@ select,
 .CodeMirror,
 .CodeMirror *,
 .cm-editor,
-.cm-editor * {
+.cm-editor *,
+.mail-detail-body,
+.mail-detail-body * {
     -webkit-user-select: text !important;
     -moz-user-select: text !important;
     -ms-user-select: text !important;
@@ -14683,7 +14686,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     background: transparent;
     color: var(--color-text, #1d1d1f);
     border-radius: 6px;
-    padding: 3px 10px;
+    padding: 3px 8px;
     cursor: pointer;
 }
 

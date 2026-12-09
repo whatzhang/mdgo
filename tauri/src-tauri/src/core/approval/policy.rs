@@ -111,6 +111,25 @@ impl ApprovalPolicy for DestructiveWritePolicy {
                     detail: "补丁会同时修改补丁内的多个文件且不可撤销,请确认".to_string(),
                 })
             }
+            "mail_send" => Some(ApprovalRequest {
+                tool: tool.to_string(),
+                args: args.clone(),
+                summary: format!(
+                    "发送邮件到 {}（主题：{}）",
+                    args.get("to").and_then(|v| v.as_str()).unwrap_or("?"),
+                    args.get("subject").and_then(|v| v.as_str()).unwrap_or("?")
+                ),
+                detail: "发送后不可撤回，请确认收件人、主题与正文。".to_string(),
+            }),
+            "mail_save_to_kb" => Some(ApprovalRequest {
+                tool: tool.to_string(),
+                args: args.clone(),
+                summary: format!(
+                    "沉淀邮件到知识库（{}）",
+                    args.get("file_name").and_then(|v| v.as_str()).unwrap_or("?")
+                ),
+                detail: "将写入 Markdown 文件并建立邮件关联。".to_string(),
+            }),
             "write" => Some(ApprovalRequest {
                 tool: tool.to_string(),
                 args: args.clone(),

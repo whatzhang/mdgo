@@ -105,6 +105,7 @@
     <link rel="stylesheet" href="./css_js/modules/agent.css" />
     <link rel="stylesheet" href="./css_js/modules/ai-summay.css" />
     <link rel="stylesheet" href="./css_js/modules/global-search.css" />
+    <link rel="stylesheet" href="./css_js/modules/email.css" />
     <link rel="stylesheet" href="./css_js/modules/vpn.css" />
     <link rel="stylesheet" href="./css_js/modules/sync.css" />
     <link rel="stylesheet" href="./css_js/modules/githubstars.css" />
@@ -3551,6 +3552,7 @@
             { key: '文件类型分布', value: 'toggleFile("fileType")', display: true, type: 'B' },
             { key: '目录空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'B' },
 
+            { key: '邮件', value: 'window.MdEmail.open()', display: true, type: 'C' },
             { key: '书签', value: 'toggleFile("bookmarks")', display: true, type: 'C' },
             { key: 'Mermaid图表', value: 'toggleFile("mermaid")', display: true, type: 'C' },
             { key: '白板', value: 'toggleFile("whiteboard")', display: true, type: 'C' },
@@ -4631,6 +4633,7 @@
         }
 
         async function renderFile(relativePath = '', fileSpan) {
+            window.__mdgoCurrentRelativePath = relativePath;
             // 打开任意文件都清除上一文档的树视图缓存/未保存标记，避免脏标记串文件
             _clearViewCache();
             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
@@ -12123,6 +12126,9 @@
             // 注入懒加载 CSS + 注册视口观察（浏览器模式）
             injectLazyImageStyles();
             lazyImageObserve(contentMain.querySelector('#content-article'));
+            if (window.MdEmail && window.MdEmail.renderDocRelations) {
+                window.MdEmail.renderDocRelations(window.__mdgoCurrentRelativePath || '');
+            }
             // TOC 与 TOC links 异步生成：先渲染完文件主内容，避免阻塞首屏
             if (typeof requestIdleCallback === 'function') {
                 requestIdleCallback(() => generateTOC(text, 'md'), { timeout: 300 });
@@ -31272,6 +31278,7 @@
     <script src="./css_js/modules/doc-qa.js"></script>
     <script src="./css_js/modules/backlinks.js"></script>
     <script src="./css_js/modules/global-search.js"></script>
+    <script src="./css_js/modules/email.js"></script>
     <div id="agent-global-task-bar" class="agent-global-task-bar" style="display:none;"></div>
     <script src="./css_js/modules/behavior-analysis.js"></script>
     <!-- VPN 原生视图（挂载到 #vpn-container，直接调用 Tauri 命令） -->

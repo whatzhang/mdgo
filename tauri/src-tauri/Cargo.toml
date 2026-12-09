@@ -27,6 +27,14 @@ tauri-build = { version = "2", features = [] }
 tempfile = "3"
 
 [dependencies]
+# ─── 邮件（P0）───
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "pool"] }
+mail-parser = "0.11"
+tokio-rustls = "0.26"
+rustls = "0.23"
+webpki-roots = "1"
+
 tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"

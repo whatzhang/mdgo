@@ -47,6 +47,8 @@ pub fn read_only_tool_set() -> HashSet<String> {
         "md_outline", "read_section", "read_relevant", "read_document",
         // 知识资产查询：只读，无副作用（书签/GitHub 星标）
         "search_github_stars", "get_github_star",
+        // 邮件只读查询：子代理可以读，但不能发送/写草稿
+        "mail_accounts", "mail_list", "mail_search", "mail_get", "mail_related_docs",
     ]
     .iter()
     .map(|s| s.to_string())
