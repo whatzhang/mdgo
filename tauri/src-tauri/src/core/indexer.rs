@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 use crate::core::chat_types::ChatMessage;
 use crate::core::config::ConfigStore;
-use crate::core::db::bm25::Bm25Index;
+use crate::core::db::bm25::{Bm25Index, QueryPath};
 use crate::core::db::chunk_splitter::ChunkResult;
 use crate::core::db::lance::{DocumentChunk, LanceStore, SearchHit};
 use crate::core::db::token_budget;
@@ -1774,6 +1774,59 @@ impl Indexer {
         top_k: u32,
 ) -> Result<Vec<SearchHit>, String> {
         self.hybrid_search_filtered(dir_path, query_vector, query, top_k, &Default::default())
+            .await
+            .map(|(hits, _)| hits)
+    }
+
+    /// BM25 单路检索（评测/诊断专用）。
+    ///
+    /// # 测量边界（Phase 0 方案 §1.1）
+    ///
+    /// ```text
+    /// Query → Query Analyzer → Tantivy Query Builder → Tantivy Search → Top K
+    /// ```
+    ///
+    /// - **包含**：`search_with_plan` 的全部分词、msm、字段 boost、宽松 OR 兜底；
+    ///   以及 BM25 自身的 `symbol_name` / `file_path` **字段**（它们是 BM25 字段，
+    ///   不因名称带 "Symbol" 就算独立符号召回）
+    /// - **不包含**：Dense 向量检索、LanceDB 独立 `search_symbols` 符号路、
+    ///   RRF 融合、Reranker、`finalize_hits`、exts/dir/tags 过滤器
+    ///   （后四者在 `hybrid_recall_filtered` 中后置施加）
+    ///
+    /// 与 `hybrid_recall_filtered` 的 BM25 分支**共用同一 `search_with_plan` 实现**，
+    /// 因此单路基线与混合链路中的 BM25 行为可直接归因对比。
+    ///
+    /// msm 比例读当前 config，与混合路一致。
+    ///
+    /// 返回 `(hits, path)`：`path` 标明结果来自 `SingleTerm`（不经 msm）/
+    /// `StrictMsm`（严格 msm 直接命中）/ `LooseFallback`（宽松 OR 兜底）。
+    /// **strict 命中率 = StrictMsm / (StrictMsm + LooseFallback)**（分母排除 SingleTerm）
+    /// 是动态 MSM 的核心观测指标——兜底修复后总 Recall 已饱和，无法再反映 msm 效果，
+    /// 详见 `Bm25Index::search_with_plan_detailed` 文档。
+    pub async fn bm25_search_only_detailed(
+        &self,
+        dir_path: &str,
+        query: &str,
+        top_k: u32,
+    ) -> Result<(Vec<SearchHit>, QueryPath), String> {
+        let msm_ratio = self.config_store.read().bm25_msm_ratio;
+        let idx = self.get_bm25_index(dir_path).await?;
+        let idx = Arc::clone(&idx);
+        let q = query.to_string();
+        // 与混合路一致：tantivy 检索是阻塞 CPU 工作，移出 async 线程
+        tokio::task::spawn_blocking(move || idx.search_with_plan_detailed(&q, top_k, msm_ratio))
+            .await
+            .map_err(|e| format!("BM25 检索任务失败: {}", e))?
+    }
+
+    /// BM25 单路检索（评测/诊断专用），忽略结果来源标记。
+    pub async fn bm25_search_only(
+        &self,
+        dir_path: &str,
+        query: &str,
+        top_k: u32,
+    ) -> Result<Vec<SearchHit>, String> {
+        self.bm25_search_only_detailed(dir_path, query, top_k)
             .await
             .map(|(hits, _)| hits)
     }

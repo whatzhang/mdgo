@@ -37,15 +37,14 @@ export default defineConfig({
         viteStaticCopy({
             targets: [
                 {
-                    // Tauri 只用 Rust 后端，isomorphic-git 不打包进桌面端。
-                    // PPT 的两个 .mjs 交给 Vite 处理：若被 static-copy 收集，dev 中间件会
-                    // 直接返回源码，裸 import 不会被 Vite 重写。
                     src: [
                         'css_js/**',
                         '!css_js/snipaste.png',
                         '!css_js/modules/pptx-preview*.mjs',
                         '!index_cdn.html',
+                        '!index.html',
                         '!css_js/cdn/isomorphic-git.min.js',
+                        '!docs/**',
                     ],
                     dest: '.',
                 },
@@ -66,7 +65,8 @@ export default defineConfig({
                 '**/.vscode/**',
                 '**/.git/**',
                 '**/data/**',
-                '**/index_cdn.html/**',
+                '**/index_cdn.html',
+                '**/index.html',
                 '**/*.tmp',
                 '**/*.TMP',
             ],

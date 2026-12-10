@@ -1,0 +1,30 @@
+{"id": "qg001", "query": "如何做好时间管理有什么实用的技巧和常见误区", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg002", "query": "缓存击穿和缓存穿透这两个概念有什么区别分别怎么解决", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qg003", "query": "读书笔记有哪几种常见的记笔记方法", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg004", "query": "上次产品需求评审会议决定了哪些待办事项分别由谁负责", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qg005", "query": "农业革命为什么被作者认为并不是一次进步", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qg006", "query": "产品需求文档里的验收标准具体是怎么写的", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg007", "query": "这份季度研究报告得出了什么核心结论", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg008", "query": "周报里提到的下周计划包含哪几项内容", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg009", "query": "Spring Boot 的配置文件优先级顺序是怎样的有什么坑", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qg010", "query": "网页收藏里介绍的三种笔记方法分别是什么", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qg011", "query": "what did the quarterly report conclude about hybrid retrieval", "intent": "english", "difficulty": "medium", "language": "en"}
+{"id": "qg012", "query": "how does the zettelkasten card note taking method work", "intent": "english", "difficulty": "hard", "language": "en"}
+{"id": "qg013", "query": "what is the profile activation mechanism in spring boot", "intent": "english", "difficulty": "medium", "language": "en"}
+{"id": "qg014", "query": "Spring Boot 配置文件优先级", "intent": "mixed", "difficulty": "easy", "language": "zh"}
+{"id": "qg015", "query": "Redis 缓热key过期 解决方案", "intent": "mixed", "difficulty": "medium", "language": "zh"}
+{"id": "qg016", "query": "Zettelkasten 卡片笔记法 核心原则", "intent": "mixed", "difficulty": "medium", "language": "zh"}
+{"id": "qg017", "query": "缓存雪崩", "intent": "keyword", "difficulty": "easy", "language": "zh"}
+{"id": "qg018", "query": "布隆过滤器", "intent": "keyword", "difficulty": "easy", "language": "zh"}
+{"id": "qg019", "query": "费曼技巧", "intent": "keyword", "difficulty": "easy", "language": "zh"}
+{"id": "qg020", "query": "时间盒子", "intent": "keyword", "difficulty": "easy", "language": "zh"}
+{"id": "qg021", "query": "周报", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qg022", "query": "方法论", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qg023", "query": "历史 观点", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qg024", "query": "产品 需求", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qg025", "query": "产品需求文档", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qg026", "query": "季度研究报告", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qg027", "query": "会议纪要", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qg028", "query": "人类简史 三个革命阶段", "intent": "entity", "difficulty": "medium", "language": "zh"}
+{"id": "qg029", "query": "Redis 缓存设计指南", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qg030", "query": "如何阅读一本书 笔记方法分享", "intent": "navigation", "difficulty": "easy", "language": "zh"}

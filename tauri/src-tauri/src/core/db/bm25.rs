@@ -98,13 +98,51 @@ fn segment_text(text: &str, jieba: &jieba_rs::Jieba) -> Vec<(String, usize, usiz
             let token: String = chars[start..i].iter().collect();
             let offset_from = char_offset_to_byte(text, start);
             let offset_to = char_offset_to_byte(text, i);
-            results.push((token, offset_from, offset_to));
+            // Phase 2a：折叠全角字母数字 → 半角（IME 真实场景：输入 `ＡＩ` 须命中 `AI`）。
+            // ⚠ 只折叠 FF10-FF19/FF21-FF3A/FF41-FF5A，**不做 NFKC**——
+            // NFKC 会把 ²→2、①→1、ﬁ→fi 等一并改写，对技术 Identifier/数学符号有害
+            // （评估文档 §Phase 2 修订）。中文标点 `：（）` 不在折叠范围且本就被跳过。
+            results.push((fold_fullwidth_alnum(&token), offset_from, offset_to));
             continue;
         }
         // 标点/空白：跳过
         i += 1;
     }
     results
+}
+
+/// 把单个全角 ASCII 字符折叠为半角（非全角字符原样返回）。
+///
+/// 覆盖 FF10-FF19 数字、FF21-FF3A 大写、FF41-FF5A 小写，偏移固定 `0xFEE0`。
+/// **只做定向折叠，不做 NFKC**（避免 ²→2、①→1、ﬁ→fi 破坏技术标识符）。
+fn fold_fullwidth_char(c: char) -> char {
+    let u = c as u32;
+    match u {
+        0xFF10..=0xFF19 | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A => {
+            char::from_u32(u - 0xFEE0).unwrap_or(c)
+        }
+        _ => c,
+    }
+}
+
+/// 把整串中的全角 ASCII 折叠为半角（`segment_text` 路径用）。
+///
+/// 偏移量为固定的 `0xFEE0`（全角区段与对应 ASCII 区段的差值）。
+/// 非全角字符原样返回；无全角时走快速路径直接返回借用值。
+///
+/// **只做定向折叠，不做 NFKC**：NFKC 的兼容分解会改写上标/带圈数字/连字，
+/// 对技术文档的标识符与数学符号是破坏性的（评估文档 Phase 2 修订结论）。
+fn fold_fullwidth_alnum(s: &str) -> String {
+    // 快速路径：不含全角 ASCII 时零开销返回
+    if !s.chars().any(|c| {
+        let u = c as u32;
+        (0xFF10..=0xFF19).contains(&u)
+            || (0xFF21..=0xFF3A).contains(&u)
+            || (0xFF41..=0xFF5A).contains(&u)
+    }) {
+        return s.to_string();
+    }
+    s.chars().map(fold_fullwidth_char).collect()
 }
 
 /// 快速判断 CJK 字符
@@ -160,9 +198,17 @@ impl TokenStream for JiebaTokenStream {
 }
 
 /// 构建中文 + 英文混合的文本分词器（Jieba 分词 + 小写化 + 长词过滤）
+///
+/// ⚠ 长度上限单位是 **UTF-8 字节**（tantivy `RemoveLongFilter` 语义，
+/// `remove_long.rs:28` "limit in bytes of the UTF-8 representation"），
+/// 不是字符数——40 字节约等于 13 个汉字。查询端 `analyze_for_field`
+/// 必须用同一常量，否则索引端丢弃的超长 token 查询端仍会去查（必然 miss）。
+const JIEBA_MAX_TOKEN_BYTES: usize = 40;
+const IDENT_MAX_TOKEN_BYTES: usize = 120;
+
 fn chinese_text_analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(JiebaTokenizer)
-        .filter(RemoveLongFilter::limit(40))
+        .filter(RemoveLongFilter::limit(JIEBA_MAX_TOKEN_BYTES))
         .filter(LowerCaser)
         .build()
 }
@@ -203,10 +249,14 @@ fn segment_identifiers(text: &str) -> Vec<(String, usize, usize)> {
     let mut tokens = Vec::new();
     let mut current: Option<(String, usize)> = None; // (token 文本, 起始字节)
     for (i, c) in text.char_indices() {
-        if c.is_ascii_alphanumeric() || c == '_' {
+        // Phase 2a：先折叠全角字母数字，再判 ASCII —— 与 segment_text 行为一致。
+        // 否则全角目录/文件名（如 `ＡＩ/notes.md`）进 file_path 后，
+        // 半角查询 `AI` 匹配不到，而 title/text 字段却能命中 → 同文档字段间行为不一致。
+        let fc = fold_fullwidth_char(c);
+        if fc.is_ascii_alphanumeric() || fc == '_' {
             match &mut current {
-                Some((s, _)) => s.push(c),
-                None => current = Some((c.to_string(), i)),
+                Some((s, _)) => s.push(fc),
+                None => current = Some((fc.to_string(), i)),
             }
         } else {
             // 分隔符（含中文标点、/、. 等）：结束当前 ASCII token
@@ -214,8 +264,9 @@ fn segment_identifiers(text: &str) -> Vec<(String, usize, usize)> {
                 tokens.push((s, start, i));
             }
             // CJK 等非 ASCII 字母：独立单字 token，保证单字/双字查询可命中
-            if c.is_alphabetic() {
-                tokens.push((c.to_string(), i, i + c.len_utf8()));
+            if fc.is_alphabetic() {
+                // 偏移仍指向原文位置（含全角原字节宽度），供高亮回溯原文
+                tokens.push((fc.to_string(), i, i + c.len_utf8()));
             }
         }
     }
@@ -261,9 +312,238 @@ impl TokenStream for IdentifierTokenStream {
 /// 构建标识符分词器（小写化，便于大小写不敏感匹配）
 fn identifier_analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(IdentifierTokenizer)
-        .filter(RemoveLongFilter::limit(120))
+        .filter(RemoveLongFilter::limit(IDENT_MAX_TOKEN_BYTES))
         .filter(LowerCaser)
         .build()
+}
+
+// ─── 字段级 Analyzer 契约（Phase 1A）───
+//
+// 问题：`build_msm_query` 旧实现用 `Term::from_field_text(field, term)` 直接构造
+// 原始 term，**绕过字段 analyzer**；而 `term` 来自 `segment_query_terms`（始终走
+// jieba 路径）。于是 `symbol_name`/`file_path`（identifier 分词）收到的是 jieba
+// 切分结果——查询 `lru_cache` 被拆成 `lru`/`cache`，永远匹配不到索引里的 `lru_cache`。
+//
+// 修复原则（方案 §2.2）：**查询端对某字段生成 term 时，必须遵循该字段索引时的
+// analyzer 规则**——不是让所有字段共用一个 analyzer，而是按字段类别分派。
+
+/// 字段分词类别（决定用哪套规则）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FieldKind {
+    /// `text` / `title` / `heading` / `tags`：jieba 中文分词
+    Jieba,
+    /// `symbol_name` / `file_path`：标识符分词（`字母/数字/_` 连续段整体）
+    Identifier,
+}
+
+/// 字段 boost 与分词类别的唯一定义点（Phase 1C-b 修复的漂移 bug）。
+///
+/// 旧实现把这 6 个字段的 boost 散落在 **4 处**独立硬编码：
+/// `build_query_parser` / `build_msm_query` / IdentClause / `build_loose_or_query`。
+/// 改一个权重必须同步改 4 处，漏一处即产生**行为漂移**——
+/// 例如 QueryParser 路径（单词查询）与 msm 路径（多词查询）对同一字段
+/// 使用不同 boost，导致两种查询路径排序不一致且难以察觉。
+///
+/// 现收敛到本常量，4 处统一读取。**Boost A/B 实验只改这里**。
+///
+/// ⚠ **数组顺序即字段分组索引**：`build_msm_query` 的
+/// `core_range = 0..3`（text/title/heading）与 `meta_range = 3..6`
+/// （tags/symbol_name/file_path）依赖本数组顺序，调整顺序必须同步改 range。
+const FIELD_BOOSTS: [(&str, f32, FieldKind); 6] = [
+    // ── 核心组（索引 0..3）：正文语义，决定 msm 配额 ──
+    ("text", 1.0, FieldKind::Jieba),
+    ("title", 3.0, FieldKind::Jieba),
+    ("heading", 2.5, FieldKind::Jieba),
+    // ── 元数据组（索引 3..6）：辅助信号，独立 msm ──
+    ("tags", 2.0, FieldKind::Jieba),
+    ("symbol_name", 2.0, FieldKind::Identifier),
+    ("file_path", 1.0, FieldKind::Identifier),
+];
+
+// ── Boost A/B 实验记录（2026-12-10，已回退）──
+//
+// 评估文档 §3.4 提出的实验起点值曾实测为**净退化**，按"无收益不保留"纪律回退：
+//
+// | 字段 | 实验值 | 原值 | 结果 |
+// |---|---|---|---|
+// | title | 4.0 | 3.0 | 技术 Recall@10 −0.8pp、MRR −1.3pp、NDCG −1.1pp；通用 MRR −1.7pp |
+// | heading | 3.0 | 2.5 | 同上（同批变更，无法单独归因） |
+// | tags | 2.5 | 2.0 | |
+// | symbol_name | 3.0 | 2.0 | |
+// | file_path | 1.5 | 1.0 | |
+//
+// 两套语料（技术/通用）指标**一致退化**，Zero-hit 与 Strict-hit 持平
+// → 提升 title/符号权重并未改善排序，反而让高权重字段的噪声压过正文信号。
+// 结论：**当前 boost 分布已接近最优，不再凭经验调参**；
+// 若未来要重开，须先有更大语料（Phase 3 扩充）避免过拟合本基准。
+
+/// 查询类型（Phase 1B）——**与 `RetrievalIntent` 正交，不可互相替代**。
+///
+/// - `RetrievalIntent`（`search::query_plan`）说的是"用户想查什么"：Code/Document/Outline/General
+/// - `QueryType` 说的是"查询长什么样"，决定 **msm 匹配策略**：
+///
+/// | QueryType | 示例 | msm 策略 |
+/// |---|---|---|
+/// | Keyword | `缓存雪崩` | 保持 `ceil(n×0.6)`——**护栏组（keyword/navigation/tag）全在此类，不动** |
+/// | NaturalLanguage | `如何做好时间管理有什么实用的技巧` | 动态表（词数越多比例越低）← 本批次唯一行为改动 |
+/// | Identifier | `SCHEMA_VERSION 常量在哪` | `ceil(n×0.5)` 略放宽（整体匹配由 IdentClause 负责） |
+/// | Phrase | `"机器学习模型训练"` | 暂按 Keyword（严格）；短语加权属 1D |
+///
+/// 同一 Intent 可对应多种 QueryType，反之亦然（`Redis` = Keyword+General；
+/// `Redis 缓存击穿如何解决` = NaturalLanguage+Document）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueryType {
+    Keyword,
+    NaturalLanguage,
+    Identifier,
+    Phrase,
+}
+
+/// 分类查询类型（纯规则，不引入 LLM）。
+///
+/// `term_count` 传**存活 term 数**（`build_msm_query` 剔除死 term 之后），
+/// 保证 msm 分母与分类依据一致。
+fn classify_query_type(raw_query: &str, term_count: usize) -> QueryType {
+    // 显式短语（ASCII 双引号）——1D 才做短语加权，此处按严格处理
+    if raw_query.contains('"') {
+        return QueryType::Phrase;
+    }
+    // 标识符特征：含下划线的 ASCII 串，或 camelCase（大写后接小写）
+    if has_identifier_pattern(raw_query) {
+        return QueryType::Identifier;
+    }
+    // 词数是区分自然语言与关键词的主信号——`segment_query_terms` 已滤掉虚词，
+    // 无法再从 terms 检测"的/了/如何"类虚词，只能用长度（≥4 词视为自然语言）
+    if term_count >= 4 {
+        QueryType::NaturalLanguage
+    } else {
+        QueryType::Keyword
+    }
+}
+
+/// 检测 ASCII 标识符形态：含 `_`，或 camelCase（如 `parseJSONResponse`）。
+fn has_identifier_pattern(query: &str) -> bool {
+    let has_underscore = query.contains('_');
+    // camelCase：小写字母后紧跟大写字母
+    let bytes = query.as_bytes();
+    let has_camel = bytes.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    has_underscore || has_camel
+}
+
+/// 动态 MSM：按查询类型与存活词数给出最低命中数。
+///
+/// # 为什么需要它（strict-hit 基线）
+///
+/// 固定 `ceil(n×0.6)` 对长查询过严：11 词需命中 7 词，小语料必然凑不齐 →
+/// 通用语料 10/30 条严格落空、全靠宽松 OR 兜底（strict-hit 0.667）。
+/// 兜底能救回召回，但**兜底结果无 msm 过滤、精度弱于严格路径**——
+/// 让更多查询走严格路径本身就有价值。
+///
+/// # 各类型策略（v2：经技术语料退化实测修正）
+///
+/// 首版对 Identifier 用 `ceil(n×0.5)`、NaturalLanguage `n>=4` 即放宽，
+/// 实测技术语料 Recall@10 0.601→0.573、Zero-hit +2——
+/// **放宽引入噪声文档挤出真答案**（`diagnose_degraded_queries_classification` 实证）：
+///
+/// | 退化查询 | n | 类型 | new_ms | old_ms |
+/// |---|---|---|---|---|
+/// | q023/q026/q027 | 4 | Identifier | 2 | 3 |
+/// | q010 | 6 | NaturalLanguage | 3 | 4 |
+/// | （改善）q001 | 8 | NaturalLanguage | 4 | 5 |
+///
+/// **分界线在 n≥7**：n=4/6 放宽有害，n=8 放宽有益。故 v2：
+///
+/// - **Keyword / Phrase / Identifier**：一律保持原 `ceil(n×0.6)`——
+///   Identifier 放宽已被数据证伪（3/4 退化查询源于此），整体匹配本就由
+///   `IdentClause`（不参与 msm）负责，CoreClause 无需再松。
+/// - **NaturalLanguage 且 n≥7**：动态表放宽。这才是真正的长自然语言查询。
+/// - **NaturalLanguage 且 n<7**：保持原比例（q010 n=6 即此列）。
+fn dynamic_min_should(term_count: usize, qt: QueryType) -> u32 {
+    let old = ((term_count as f32) * 0.6).ceil().max(1.0) as u32;
+    match qt {
+        QueryType::Keyword | QueryType::Phrase | QueryType::Identifier => old,
+        QueryType::NaturalLanguage => {
+            // n<7 一律保持原比例（实测 n=6 放宽会导致退化）
+            if term_count < 7 {
+                return old;
+            }
+            // 动态表：词数越多比例从 0.6 递减到约 0.4
+            // 7→4, 8→4, 9→4, 10→5, 11→5, 12→5, 13→6, 14→6, 15→6
+            let t = match term_count {
+                7 => 4.0,
+                8 => 4.0,
+                9 => 4.0,
+                10 => 5.0,
+                11 => 5.0,
+                12 => 5.0,
+                13 => 6.0,
+                14 => 6.0,
+                15 => 6.0,
+                _ => (term_count as f32) * 0.4, // >15 线性外推
+            };
+            (t.max(1.0) as u32)
+                .min(term_count as u32)
+                .max(1)
+                .min(old) // 只放宽、绝不比原比例更严
+        }
+    }
+}
+
+/// 索引端与查询端**共享**的分词入口：给定字段类别与文本，返回该字段的 token 序列。
+///
+/// 实现必须与索引端 `TextAnalyzer` 链**逐 token 等价**（顺序：切分 → 长度过滤 → 小写），
+/// 由测试 `analyze_for_field_matches_index_side` 钉死。今后任一端改动都必须同步另一端。
+fn analyze_for_field(kind: FieldKind, text: &str) -> Vec<String> {
+    match kind {
+        FieldKind::Jieba => {
+            let jieba = JIEBA.get_or_init(|| {
+                log::info!("[bm25] 初始化 Jieba 中文分词...");
+                jieba_rs::Jieba::new()
+            });
+            segment_text(text, jieba)
+                .into_iter()
+                // 与索引端一致：先按字节长度过滤（RemoveLongFilter），再小写
+                .filter(|(t, _, _)| t.len() < JIEBA_MAX_TOKEN_BYTES)
+                .map(|(t, _, _)| t.to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect()
+        }
+        FieldKind::Identifier => segment_identifiers(text)
+            .into_iter()
+            .filter(|(t, _, _)| t.len() < IDENT_MAX_TOKEN_BYTES)
+            .map(|(t, _, _)| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    }
+}
+
+/// 从**整串查询**中提取 ASCII 标识符形态 token（`IdentClause` 用）。
+///
+/// 三重守卫：
+/// 1. **长度 ≥2**：单字符（含单个汉字拆出的 char）无区分度
+/// 2. **纯 `[A-Za-z0-9_]`**：必须过滤 CJK——`segment_identifiers` 对汉字**逐字**成 token
+///    （见 `segment_identifiers` 注释），不过滤会让任何含"如"字的文档被召回，引入海量噪声
+/// 3. **停用词过滤**：与 `segment_query_terms` 同口径。否则 "how does rrf work" 会让
+///    `how`/`does` 去匹配 `file_path`，把 `how_to.md` 之类无关文档召进来
+///
+/// 去重：同一标识符重复出现只保留一次（避免 IdentClause 重复计分）。
+fn identifier_query_tokens(raw_query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in analyze_for_field(FieldKind::Identifier, raw_query) {
+        if t.len() < 2 {
+            continue;
+        }
+        if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if is_stopword(&t) {
+            continue;
+        }
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
 }
 
 /// BM25 索引 schema 版本号（v5：新增 tags 字段 + title 优先 frontmatter）。
@@ -275,8 +555,61 @@ fn identifier_analyzer() -> TextAnalyzer {
 /// （UUID→内容哈希），LanceDB 主键与 BM25 doc_id 也随之变化；升级部署后
 /// 必须对每个知识库执行一次全量重建（`kb_index`），否则新旧主键混存
 /// （LanceDB 按 doc_name 先删后写不去重旧 id）。
+/// BM25 索引 **schema 版本**（字段结构变更时递增）。
 const SCHEMA_VERSION: &str = "5";
-const SCHEMA_MARKER: &str = ".schema_v5";
+/// BM25 **分词器版本**（analyzer 规则变更时递增）。
+///
+/// 演进：
+/// - 1 → 2：2a 全角字母数字折叠（`fold_fullwidth_alnum`，jieba 路径 `segment_text`）
+/// - 2 → 3：2a 补齐 identifier 路径（`segment_identifiers` 也折叠）——
+///   code review 发现只改 `segment_text` 导致**同文档字段间行为不一致**：
+///   全角目录名进 `file_path` 后半角查询匹配不到，而 title/text 却能命中。
+///
+/// **改此值即触发全量重建**——索引里的旧 token 与新查询端不一致会导致漏召回。
+const ANALYZER_VERSION: &str = "3";
+/// Jieba **词典版本**（词典内容变更时递增）。
+const DICTIONARY_VERSION: &str = "1";
+/// 索引版本标记文件名。
+///
+/// 旧名 `.schema_v5` 已弃用（内容从单一 schema 号变为三组件）；
+/// 文件名变更本身也会让旧标记读不到 → 触发一次重建，而 2a 本就需要重建。
+const INDEX_MARKER: &str = ".index_version";
+
+/// 索引版本标记内容：`schema=X;analyzer=Y;dict=Z`。
+///
+/// # 为什么分离三个版本（Phase 2d）
+///
+/// 旧实现只有单一 `SCHEMA_VERSION`，无法区分**重建原因**：
+/// - 升 `SCHEMA_VERSION` = 字段增删（结构变更）
+/// - 升 `ANALYZER_VERSION` = 分词规则变化（token 变了，如 2a 全角折叠）
+/// - 升 `DICTIONARY_VERSION` = jieba 词典内容变化
+///
+/// 三者都需要重建，但归因不同——分离后日志能直接指出是哪个组件变了，
+/// 排查"为什么我的索引被重建了"从猜测变成读日志。
+///
+/// ⚠ **纯查询端改动（QueryType/动态 MSM/Boost/Phrase/slop）不写入本标记**
+/// → 不触发重建。这是 1A~1D 全程零重建的机制保障。
+fn index_version() -> String {
+    format!(
+        "schema={};analyzer={};dict={}",
+        SCHEMA_VERSION, ANALYZER_VERSION, DICTIONARY_VERSION
+    )
+}
+
+/// 比较两个版本标记，返回发生变化的组件名（用于日志归因）。
+fn changed_components(old: &str, new: &str) -> Vec<&'static str> {
+    let get = |s: &str, key: &str| -> String {
+        s.split(';')
+            .find(|p| p.starts_with(&format!("{}=", key)))
+            .map(|p| p.split('=').nth(1).unwrap_or("").to_string())
+            .unwrap_or_default()
+    };
+    ["schema", "analyzer", "dict"]
+        .iter()
+        .filter(|k| get(old, k) != get(new, k))
+        .copied()
+        .collect()
+}
 
 /// Windows 下 tantivy commit/merge 偶发 `PermissionDenied`（Defender 实时扫描刚创建的
 /// segment 文件；或后台 merge 与下一次 commit 竞争 `.managed.json` 重命名）。
@@ -337,15 +670,17 @@ fn remove_dir_all_with_retry(path: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("remove_dir_all 未知失败")))
 }
 
-/// schema 版本标记原子写入：避免半截文件被误判为「版本不符/缺失」而触发误重建。
+/// 索引版本标记原子写入：避免半截文件被误判为「版本不符/缺失」而触发误重建。
+///
+/// 内容为 [`index_version`]（`schema=X;analyzer=Y;dict=Z`），文件名为 [`INDEX_MARKER`]。
 fn write_schema_marker(dir: &Path) -> Result<(), String> {
-    let target = dir.join(SCHEMA_MARKER);
-    let tmp = dir.join(format!("{}.tmp", SCHEMA_MARKER));
-    fs::write(&tmp, SCHEMA_VERSION)
-        .map_err(|e| format!("写入 BM25 schema 版本标记失败: {}", e))?;
+    let target = dir.join(INDEX_MARKER);
+    let tmp = dir.join(format!("{}.tmp", INDEX_MARKER));
+    fs::write(&tmp, index_version())
+        .map_err(|e| format!("写入 BM25 索引版本标记失败: {}", e))?;
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        format!("写入 BM25 schema 版本标记失败: {}", e)
+        format!("写入 BM25 索引版本标记失败: {}", e)
     })
 }
 
@@ -462,6 +797,45 @@ impl Drop for Bm25Index {
     }
 }
 
+/// 单个查询词的字段级 token 映射：`(term, [(字段索引, 该字段的 token 列表)])`。
+///
+/// 引入别名是为了让 `per_term` / `build_group` 签名可读
+/// （clippy `type_complexity`：裸写 `Vec<(String, Vec<(usize, Vec<String>)>)>` 过深）。
+/// 字段索引指向 `FIELD_BOOSTS` 的位置（0..3 核心组 / 3..6 元数据组）。
+type TermFieldTokens = (String, Vec<(usize, Vec<String>)>);
+
+/// 查询结果的**路径来源**（strict-hit 指标归因用）。
+///
+/// 三态而非 `bool`：`bool` 无法区分"单 term 查询不适用 msm"与"严格 msm 命中"，
+/// 两者都返回 `false` 会让 benchmark 把单 term 查询计为严格命中 → **虚高指标**
+/// （code review 发现的指标准确性 bug）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryPath {
+    /// 单/零词查询：走 QueryParser，**完全不经 msm** → 应排除出 strict-hit 分母
+    SingleTerm,
+    /// 多词查询，严格 msm 直接产出结果（未触发兜底）
+    StrictMsm,
+    /// 严格 msm 落空，由宽松 OR 兜底召回
+    LooseFallback,
+}
+
+impl QueryPath {
+    /// 是否**经过 msm 路径**（strict-hit 的有效分母 = StrictMsm + LooseFallback）。
+    pub fn is_msm_path(self) -> bool {
+        matches!(self, Self::StrictMsm | Self::LooseFallback)
+    }
+    /// 是否严格 msm 直接命中。
+    pub fn is_strict(self) -> bool {
+        matches!(self, Self::StrictMsm)
+    }
+}
+
+/// `build_group` 的返回：`(该字段组的子句列表, 该组存活 term 数)`。
+///
+/// 子句列表供 `BooleanQuery` 组装，term 数作为该组 `min_should` 的分母
+/// （两组分母独立，见 `group_min_should`）。别名同样为消解 clippy `type_complexity`。
+type GroupClauses = (Vec<(Occur, Box<dyn Query>)>, usize);
+
 impl Bm25Index {
     fn schema() -> Schema {
         let mut builder = Schema::builder();
@@ -547,19 +921,25 @@ impl Bm25Index {
 
     /// 打开已有索引。
     ///
-    /// schema 版本不匹配（开发阶段升级）时自动删除重建，不做数据迁移。
+    /// 索引版本不匹配（schema/analyzer/dictionary 任一变更）时自动删除重建，不做数据迁移。
+    /// 旧标记文件名 `.schema_v5` 已弃用 → 读不到即视为不匹配 → 触发一次重建。
     pub fn open(path: &str) -> Result<Self, String> {
         if !Path::new(path).exists() {
             return Err(format!("BM25 索引目录不存在: {}", path));
         }
-        // 标记缺失或版本不符（schema 变更）→ 重建
-        let marker_path = Path::new(path).join(SCHEMA_MARKER);
+        // 标记缺失或版本不符 → 重建
+        let marker_path = Path::new(path).join(INDEX_MARKER);
         let version = fs::read_to_string(&marker_path).unwrap_or_default();
-        if version.trim() != SCHEMA_VERSION {
+        let expected = index_version();
+        if version.trim() != expected {
+            // 2d：日志直接指出**哪个组件**变了（schema/analyzer/dict），
+            // 把"为什么我的索引被重建了"从猜测变成读日志。
+            let changed = changed_components(version.trim(), &expected);
             log::warn!(
-                "[bm25] 检测到 schema 版本不匹配（期望 {}，实际 {:?}），自动重建",
-                SCHEMA_VERSION,
-                version
+                "[bm25] 索引版本不匹配（变更组件: {:?}，期望 {}，实际 {:?}），自动重建",
+                if changed.is_empty() { vec!["标记缺失或格式旧版"] } else { changed },
+                expected,
+                version.trim()
             );
             // 旧目录删除失败时中止重建：在残留文件上 Index::create_in_dir 可能产生
             // 半新半旧的不一致索引（C1）
@@ -825,6 +1205,33 @@ impl Bm25Index {
         top_k: u32,
         msm_ratio: f32,
     ) -> Result<Vec<SearchHit>, String> {
+        self.search_with_plan_detailed(query_str, top_k, msm_ratio)
+            .map(|(hits, _)| hits)
+    }
+
+    /// 同 [`Self::search_with_plan`]，额外返回**查询路径来源**。
+    ///
+    /// # 为什么需要这个信号（1B 归因 + 指标准确性）
+    ///
+    /// 宽松 OR 兜底修复后（长中文查询从必然零命中 → 可召回），
+    /// `semantic` 组 Recall 已被兜底推到 1.000——**总 Recall 再也无法反映 msm 的效果**。
+    /// 若 1B 动态 MSM 让严格路径直接命中，总 Recall 不变（兜底本来也能救回），
+    /// 但路径会从 `LooseFallback` 变为 `StrictMsm`。
+    ///
+    /// ⚠ **code review 修正**：旧签名返回 `bool used_fallback`，导致
+    /// 单 term 查询（`terms.len() <= 1` 走 QueryParser、**完全不经 msm**）
+    /// 也返回 `false` → 被 benchmark 计为"由严格 msm 直接命中"，
+    /// **与标签语义不符、虚高 strict-hit**。枚举把"不适用"与"严格命中"区分开。
+    ///
+    /// 因此 **strict 命中率**（`StrictMsm / (StrictMsm + LooseFallback)`，
+    /// 分母排除 `SingleTerm`）才是动态 MSM 的核心观测指标；
+    /// 总 Recall/Zero-hit 退化为护栏。
+    pub fn search_with_plan_detailed(
+        &self,
+        query_str: &str,
+        top_k: u32,
+        msm_ratio: f32,
+    ) -> Result<(Vec<SearchHit>, QueryPath), String> {
         let index = self.index();
         let reader = self.get_reader()?;
         let searcher = reader.searcher();
@@ -832,105 +1239,475 @@ impl Bm25Index {
         let terms = segment_query_terms(query_str);
         let query: Box<dyn Query> = if terms.len() <= 1 {
             // 单/零词：退化 OR，避免 msm 导致"仅有的一个词"反而被过滤
+            // （QueryParser 会正确调用字段 analyzer，无需 IdentClause）
             let parser = Self::build_query_parser(&index);
-            parser
+            let q = parser
                 .parse_query(&escape_query(query_str))
-                .map_err(|e| format!("解析 BM25 查询失败: {}", e))?
+                .map_err(|e| format!("解析 BM25 查询失败: {}", e))?;
+            let hits = Self::collect_hits(&searcher, q, top_k)?;
+            // 单 term 不经 msm → 显式标记，benchmark 应将其排除出 strict-hit 分母
+            return Ok((hits, QueryPath::SingleTerm));
         } else {
-            Self::build_msm_query(&terms, msm_ratio)
+            // Phase 1A：传入整串查询，供 IdentClause 做 identifier 分析
+            Self::build_msm_query(&terms, msm_ratio, query_str)
         };
 
         let hits = Self::collect_hits(&searcher, query, top_k)?;
         // msm 空结果 → 宽松 OR 兜底（多词且严格无命中时才触发）
+        //
+        // ⚠ 兜底用 `build_loose_or_query`（基于已分词 terms 的真 OR），
+        // **不能用 QueryParser 解析原始串**——中文查询无空格会被构建成
+        // slop=0 的 PhraseQuery，导致长中文查询兜底必然零命中（1B 调查发现的既有 bug，
+        // 由 `long_chinese_query_should_recall_via_fallback` 钉死）。
+        //
+        // ⚠ 兜底是**尽力而为**，收集失败不得让整个查询报错：
+        // 严格路径已给出结果（此处为空），兜底失败时应原样返回它。
         if hits.is_empty() && terms.len() >= 2 {
-            let parser = Self::build_query_parser(&index);
-            let loose = parser
-                .parse_query(&escape_query(query_str))
-                .map_err(|e| format!("解析 BM25 宽松查询失败: {}", e))?;
-            let loose_hits = Self::collect_hits(&searcher, loose, top_k)?;
-            if !loose_hits.is_empty() {
-                log::info!(
-                    "[bm25] msm 严格检索空结果（terms={:?}, msm_ratio={}）→ 宽松 OR 兜底召回 {} 条",
-                    terms,
-                    msm_ratio,
-                    loose_hits.len()
-                );
-                return Ok(loose_hits);
+            let loose = Self::build_loose_or_query(&terms);
+            match Self::collect_hits(&searcher, loose, top_k) {
+                Ok(loose_hits) if !loose_hits.is_empty() => {
+                    log::info!(
+                        "[bm25] msm 严格检索空结果（terms={:?}, msm_ratio={}）→ 宽松 OR 兜底召回 {} 条",
+                        terms,
+                        msm_ratio,
+                        loose_hits.len()
+                    );
+                    // LooseFallback：严格 msm 落空，结果来自宽松 OR
+                    return Ok((loose_hits, QueryPath::LooseFallback));
+                }
+                Ok(_) => {} // 兜底也是空 → 保持严格结果（空）
+                Err(e) => {
+                    log::warn!("[bm25] 宽松兜底收集结果失败（忽略，返回严格结果）: {}", e)
+                }
             }
         }
-        Ok(hits)
+        // StrictMsm：结果由严格 msm 路径产出
+        Ok((hits, QueryPath::StrictMsm))
     }
 
-    /// 构建带 Field Boost 的 QueryParser（title 3.0 > heading 2.5 > tags 2.0 =
-    /// symbol 2.0 > text/file_path 1.0）。🟠 L20：旧注释"tags = title"与 boost 值不符。
+    /// 构建带 Field Boost 的 QueryParser。
+    ///
+    /// boost 统一读 [`FIELD_BOOSTS`]（1C-b：旧实现在此硬编码 6 个 `set_field_boost`，
+    /// 与 msm 路径各自维护，改一处漏一处即产生两条查询路径排序不一致的漂移）。
+    /// 🟠 L20：旧注释"tags = title"与 boost 值不符。
     fn build_query_parser(index: &Index) -> QueryParser {
         let schema = Self::schema();
-        let text_field = schema.get_field("text").unwrap();
-        let title_field = schema.get_field("title").unwrap();
-        let heading_field = schema.get_field("heading").unwrap();
-        let tags_field = schema.get_field("tags").unwrap();
-        let symbol_name_field = schema.get_field("symbol_name").unwrap();
-        let file_path_field = schema.get_field("file_path").unwrap();
-
-        let mut parser = QueryParser::for_index(
-            index,
-            vec![
-                text_field,
-                title_field,
-                heading_field,
-                tags_field,
-                symbol_name_field,
-                file_path_field,
-            ],
-        );
-        parser.set_field_boost(text_field, 1.0);
-        parser.set_field_boost(title_field, 3.0);
-        parser.set_field_boost(heading_field, 2.5);
-        parser.set_field_boost(tags_field, 2.0);
-        parser.set_field_boost(symbol_name_field, 2.0);
-        parser.set_field_boost(file_path_field, 1.0);
+        // 先收集全部默认字段（QueryParser::for_index 需要），再逐字段设 boost
+        let default_fields: Vec<Field> = FIELD_BOOSTS
+            .iter()
+            .map(|(name, _, _)| schema.get_field(name).expect("BM25 schema 字段缺失"))
+            .collect();
+        let mut parser = QueryParser::for_index(index, default_fields);
+        for (name, boost, _kind) in FIELD_BOOSTS.iter() {
+            let f = schema.get_field(name).expect("BM25 schema 字段缺失");
+            parser.set_field_boost(f, *boost);
+        }
         parser
     }
 
-    /// 构建 minimum_should_match 语义的 BooleanQuery。
+/// 构建 minimum_should_match 语义的查询（Phase 1A：核心子句 + 标识符子句）。
     ///
-    /// 结构：`OR(词1, 词2, ..., 词n)`，其中每个词 = `OR(text/title/heading/symbol/path 的 TermQuery)`
-    /// 且任一字段命中即算该词命中；词间最低命中数 = `ceil(n * msm_ratio)`。
-    fn build_msm_query(terms: &[String], msm_ratio: f32) -> Box<dyn Query> {
+    /// ```text
+    /// outer = BooleanQuery（无 msm，纯 OR）
+    /// ├── SHOULD: CoreClause   —— 词间 msm 照旧（比例、单位、boost 全部不动）
+    /// │     每个词 = OR(6 字段)，但 term 按**字段类别**经 analyze_for_field 生成
+    /// └── SHOULD: IdentClause  —— 新增，纯增量召回（不参与 msm）
+    ///       整串查询的 ASCII 标识符 token → symbol_name / file_path
+    /// ```
+    ///
+    /// # 为什么需要 IdentClause
+    ///
+    /// 旧实现用 `Term::from_field_text(field, term)` 直接构造 term（绕过字段 analyzer），
+    /// 而 `term` 来自 `segment_query_terms`（始终 jieba 路径）→ `symbol_name`/`file_path`
+    /// （identifier 分词）收到的是 jieba 切分结果：查询 `lru_cache` 被拆成 `lru`/`cache`，
+    /// 永远匹配不到索引里的 `lru_cache`。
+    ///
+    /// `CoreClause` 内按字段类别分派 `analyze_for_field`，已修正**单个 term** 的
+    /// 字段适配；但 `segment_query_terms` 在进入本函数前就已把 `lru_cache` 拆开，
+    /// 信息无法恢复——故需要 `IdentClause` 用**整串查询**重新做一次 identifier 分析。
+    ///
+    /// # 已知取舍（记录在案，供 1C 复核）
+    ///
+    /// - IdentClause 不参与 msm → 纯标识符命中可能召入"只有文件名相关"的文档。
+    ///   这是有意的：先保证召回，精度由后续 RRF/精排与 1C 字段分组处理。
+    /// - 若基线显示该子句引入明显噪声，可降权或改为仅在 QueryType=Identifier
+    ///   时启用——属 1B/1C 调参范畴，1A 不做。
+    fn build_msm_query(terms: &[String], msm_ratio: f32, raw_query: &str) -> Box<dyn Query> {
         let schema = Self::schema();
-        let fields_with_boost: Vec<(Field, f32)> = vec![
-            (schema.get_field("text").unwrap(), 1.0),
-            (schema.get_field("title").unwrap(), 3.0),
-            (schema.get_field("heading").unwrap(), 2.5),
-            (schema.get_field("tags").unwrap(), 2.0),
-            (schema.get_field("symbol_name").unwrap(), 2.0),
-            (schema.get_field("file_path").unwrap(), 1.0),
-        ];
+        // (字段, boost, 分词类别) —— 统一读 FIELD_BOOSTS（1C-b：消除 4 处硬编码漂移）。
+        // 数组顺序即 core_range/meta_range 的分组依据，不可随意调整。
+        let fields: Vec<(Field, f32, FieldKind)> = FIELD_BOOSTS
+            .iter()
+            .map(|(name, boost, kind)| {
+                (schema.get_field(name).expect("BM25 schema 字段缺失"), *boost, *kind)
+            })
+            .collect();
 
-        // 词间最低命中数（1..=n，避免 msm_ratio=0 时仍要求 0 个词导致全召回）
-        let min_should = ((terms.len() as f32) * msm_ratio.max(0.0)).ceil().max(1.0) as u32;
-
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len());
+        // ── 1. 为每个 term 生成各字段 token（**按 FieldKind 只算一次**）──
+        //
+        // jieba 字段：`term` 本身已是 jieba token（来自 `segment_query_terms`），
+        //   **直接使用、不二次切分**——① 二次切分有 HMM 发散风险（未知词在孤立串与
+        //   原查询上下文中切法可能不同，一旦拆开就与索引端的整体 token 永久失配）；
+        //   ② 4 个 jieba 字段各切一次是纯冗余（jieba 是本链路最贵操作）。
+        //   仅需对齐索引端 `RemoveLongFilter(40)`：超长 token 索引端已丢弃，
+        //   查询端继续查必然落空，还会白占 msm 配额。
+        //
+        // identifier 字段：`term` 是 jieba token，必须转成 identifier token 才可能命中
+        //   （如 term "缓存" → identifier 切成 ["缓","存"]，才能匹配索引端逐字存储的中文符号名）。
+        let mut per_term: Vec<TermFieldTokens> = Vec::with_capacity(terms.len());
         for term in terms {
-            let mut sub: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields_with_boost.len());
-            for (field, boost) in &fields_with_boost {
-                let tq = TermQuery::new(
-                    Term::from_field_text(*field, term),
-                    IndexRecordOption::WithFreqsAndPositions,
-                );
-                sub.push((Occur::Should, Box::new(BoostQuery::new(Box::new(tq), *boost))));
+            // 每个 term 只做一次 identifier 分析（2 个 identifier 字段复用同一结果）
+            let ident_toks = analyze_for_field(FieldKind::Identifier, term);
+            let jieba_alive = term.len() < JIEBA_MAX_TOKEN_BYTES;
+
+            let mut field_tokens: Vec<(usize, Vec<String>)> = Vec::with_capacity(fields.len());
+            for (fi, (_field, _boost, kind)) in fields.iter().enumerate() {
+                let toks: Vec<String> = match kind {
+                    FieldKind::Jieba => {
+                        if jieba_alive {
+                            vec![term.clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    FieldKind::Identifier => ident_toks.clone(),
+                };
+                if !toks.is_empty() {
+                    field_tokens.push((fi, toks));
+                }
             }
-            clauses.push((Occur::Should, Box::new(BooleanQuery::new(sub))));
+            // 该 term 在**所有**字段都无 token（索引端已丢弃的超长 token）
+            // → 丢弃该 term，避免死子句白占 msm 配额导致 min_should 永不可达
+            if !field_tokens.is_empty() {
+                per_term.push((term.clone(), field_tokens));
+            }
         }
 
+        if per_term.is_empty() {
+            // 所有 term 均不可索引（全部超长）→ 返回空查询。
+            // ⚠ 必须是**零文档**语义：tantivy 对空 BooleanQuery（无子句、msm=0）
+            // 走 `Ignored` + 空 must → `EmptyScorer`（已核对 boolean_weight.rs），
+            // 即匹配 0 篇而非全部。若误为"匹配全部"，垃圾查询会返回随机 top-k
+            // 且不触发下方宽松兜底——由 `all_oversized_terms_return_no_docs` 钉死。
+            // 随后 search_with_plan 的 `hits.is_empty() && terms.len() >= 2`
+            // 会接管，转宽松 OR 兜底。
+            log::info!(
+                "[bm25] msm 查询构建: {} 个 term 均无法生成 token（超长），退化宽松 OR",
+                terms.len()
+            );
+            return Box::new(BooleanQuery::new(vec![]));
+        }
+
+        // 查询类型（1B 引入）：决定各字段组的 msm 策略。
+        //
+        // 1C 起 min_should 不再全局计算——改为按字段组分别计算，
+        // 因为核心组/元数据组的**存活 term 数不同**，分母必须与本组
+        // 实际子句数一致；否则 min_should 可能超过组内子句数 →
+        // msm 永不可达 → 该分支退化为 EmptyScorer（匹配零文档）。
+        let qt = classify_query_type(raw_query, per_term.len());
+
+        // ── 2. 字段分组 MSM（1C）：核心组 vs 元数据组 ──
+        //
+        // 消除**跨组拼凑**：旧实现只有一条 MSM，允许
+        //   title 命中词1 + tags 命中词2 + text 命中词3 凑满配额，
+        //   而文档正文可能并未同时讨论这些词（元数据冒充正文命中）。
+        // 分组后两组各自独立 MSM、互不计数：
+        //   CoreClause（text/title/heading）——正文语义，主要召回
+        //   MetadataClause（tags/symbol_name/file_path）——辅助信号，独立召回分支
+        // 外层仍是纯 OR（1A 纪律：只增召回不减召回）。
+
+        /// 构建某字段组的 msm 子句，返回 `(子句列表, 该组存活 term 数)`。
+        ///
+        /// 只有在该组字段上产出 token 的 term 才计入本组分母——否则
+        /// min_should 可能超过组内实际子句数 → msm 永不可达 →
+        /// 该分支退化为 EmptyScorer（匹配零文档）。
+        fn build_group(
+            fields: &[(Field, f32, FieldKind)],
+            per_term: &[TermFieldTokens],
+            range: std::ops::Range<usize>,
+        ) -> GroupClauses {
+            let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(per_term.len());
+            let mut n = 0usize;
+            for (_term, field_tokens) in per_term {
+                let mut sub: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+                for (fi, toks) in field_tokens {
+                    if !range.contains(fi) {
+                        continue;
+                    }
+                    let (field, boost, _kind) = &fields[*fi];
+                    let mut field_clauses: Vec<(Occur, Box<dyn Query>)> =
+                        Vec::with_capacity(toks.len());
+                    for tok in toks {
+                        let tq = TermQuery::new(
+                            Term::from_field_text(*field, tok),
+                            IndexRecordOption::WithFreqsAndPositions,
+                        );
+                        field_clauses.push((Occur::Should, Box::new(tq)));
+                    }
+                    let field_q: Box<dyn Query> = if field_clauses.len() == 1 {
+                        field_clauses.pop().unwrap().1
+                    } else {
+                        Box::new(BooleanQuery::new(field_clauses))
+                    };
+                    sub.push((Occur::Should, Box::new(BoostQuery::new(field_q, *boost))));
+                }
+                if sub.is_empty() {
+                    continue;
+                }
+                n += 1;
+                clauses.push((Occur::Should, Box::new(BooleanQuery::new(sub))));
+            }
+            (clauses, n)
+        }
+
+        /// 某字段组的 min_should：沿用 1B 的 QueryType 策略，分母为**本组**存活 term 数。
+        fn group_min_should(n: usize, qt: QueryType, msm_ratio: f32) -> u32 {
+            if n == 0 {
+                return 0; // 空组 → msm=0 → 空 BooleanQuery = EmptyScorer（零文档）
+            }
+            let m = match qt {
+                QueryType::Keyword | QueryType::Phrase => {
+                    ((n as f32) * msm_ratio.max(0.0)).ceil().max(1.0) as u32
+                }
+                _ => dynamic_min_should(n, qt),
+            };
+            m.min(n as u32).max(1)
+        }
+
+        // 字段索引分组——**必须与上方 `fields` 声明顺序一致**，改动顺序需同步
+        let core_range = 0..3; // text, title, heading
+        let meta_range = 3..6; // tags, symbol_name, file_path
+
+        let (core_clauses, core_n) = build_group(&fields, &per_term, core_range);
+        let (meta_clauses, meta_n) = build_group(&fields, &per_term, meta_range);
+        let core_min = group_min_should(core_n, qt, msm_ratio);
+        let meta_min = group_min_should(meta_n, qt, msm_ratio);
+
+        let mut core = BooleanQuery::new(core_clauses);
+        core.set_minimum_number_should_match(core_min as usize);
+        let mut meta = BooleanQuery::new(meta_clauses);
+        meta.set_minimum_number_should_match(meta_min as usize);
+
+        // ── 3. IdentClause（1A 保留）：整串查询 ASCII 标识符 → symbol_name/file_path ──
+        // 用**整串查询**做 identifier 分析，补救 segment_query_terms
+        // 已把 `lru_cache` 拆成 `lru`/`cache` 的信息损失。
+        let ident_tokens = identifier_query_tokens(raw_query);
+        let ident: Option<Box<dyn Query>> = if ident_tokens.is_empty() {
+            None
+        } else {
+            // boost 统一读 FIELD_BOOSTS（1C-b：此处原硬编码 2.0/1.0，是第 4 处漂移点）
+            // 只取 Identifier 类别的字段（symbol_name / file_path）
+            let ident_fields: Vec<(Field, f32)> = FIELD_BOOSTS
+                .iter()
+                .filter(|(_, _, kind)| *kind == FieldKind::Identifier)
+                .map(|(name, boost, _)| {
+                    (schema.get_field(name).expect("BM25 schema 字段缺失"), *boost)
+                })
+                .collect();
+            let mut ident_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+            for (field, boost) in &ident_fields {
+                for tok in &ident_tokens {
+                    let tq = TermQuery::new(
+                        Term::from_field_text(*field, tok),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    );
+                    ident_clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(Box::new(tq), *boost)),
+                    ));
+                }
+            }
+            Some(Box::new(BooleanQuery::new(ident_clauses)))
+        };
+
+        // ── 5. PhraseClause（1D）：显式引号短语，**增量 SHOULD 分支** ──
+        //
+        // 仅当用户明确输入双引号时启用（`classify_query_type` → Phrase）。
+        // 评估文档 §3.5 修正结论：slop 用**绝对距离**（`phrase_scorer.rs` 的
+        // `abs_diff`），slop≥2 即接受词序调换——对中文（jieba 切分顺序本就不稳定）
+        // 会引入语义不相关召回。故：
+        //   - 默认 slop=0（严格连续）
+        //   - slop 由 `PHRASE_SLOP` 常量控制，A/B 独立测 0/1/2
+        //   - **只加不减**：作为外层 OR 的一个 SHOULD，不满足也不排除文档
+        //
+        // ⚠ PhraseQuery 强制同字段（`phrase_query.rs:55-57` debug_assert，
+        // 跨字段直接 panic），故**逐字段单独构建**，绝不跨字段拼接。
+        let phrase: Option<Box<dyn Query>> = if qt == QueryType::Phrase {
+            Self::build_phrase_clause(raw_query, &schema)
+        } else {
+            None
+        };
+
         log::info!(
-            "[bm25] msm 查询构建: terms={:?} min_should={}",
-            terms,
-            min_should
+            "[bm25] msm 查询构建: qt={:?} terms={} core(n={},min={}) meta(n={},min={}) ident={:?} phrase={}",
+            qt,
+            per_term.len(),
+            core_n,
+            core_min,
+            meta_n,
+            meta_min,
+            ident_tokens,
+            phrase.is_some()
         );
-        let mut bq = BooleanQuery::new(clauses);
-        bq.set_minimum_number_should_match(min_should as usize);
-        Box::new(bq)
+
+        // ── 6. 外层纯 OR（无 msm）：各分支任一命中即召回 ──
+        // 只增召回不减召回（1A 纪律）。分支语义正交：
+        //   core   —— 正文语义（text/title/heading），主力召回
+        //   meta   —— 元数据信号（tags/symbol_name/file_path），1C 独立分支
+        //   ident  —— 整串标识符匹配，补救 term 级拆分损失
+        //   phrase —— 显式引号短语，1D 增量增强
+        let mut outer: Vec<(Occur, Box<dyn Query>)> = vec![
+            (Occur::Should, Box::new(core)),
+            (Occur::Should, Box::new(meta)),
+        ];
+        if let Some(i) = ident {
+            outer.push((Occur::Should, i));
+        }
+        if let Some(p) = phrase {
+            outer.push((Occur::Should, p));
+        }
+        Box::new(BooleanQuery::new(outer))
+    }
+
+/// PhraseClause 的 slop 值（1D A/B 实验点：0 / 1 / 2）。
+///
+/// # 为什么默认 0，而非评估文档初稿的 1~2
+///
+/// tantivy 的 slop 用**绝对距离**（`phrase_scorer.rs` 的 `left.abs_diff(right)`，
+/// 不校验方向）→ slop≥2 即接受**词序调换**。中文 jieba 对查询与文档的切分顺序
+/// 本就不保证一致，slop 放宽会召回"词序不同但语义无关"的文档。
+///
+/// 实测依据（评估文档 §3.5 源码核验）：官方测试 `test_phrase_slop` 中
+/// 文档 `"a b"`、查询 `["b","a"]` → **slop=1 不命中、slop=2 命中**。
+///
+/// 故默认 0（严格连续）；若 A/B 显示 1/2 有净收益再调。**只改此常量即可重测**。
+const PHRASE_SLOP: u32 = 0;
+
+/// 从原始查询提取**显式双引号短语**并构建 PhraseClause。
+///
+/// 仅处理 ASCII 双引号 `"..."`（`classify_query_type` 据此判为 Phrase）。
+/// 返回 `None` 表示无可构建的短语（无引号 / 引号内不足 2 token / 全部超长）。
+///
+/// # 关键约束
+///
+/// - **逐字段单独构建**：`PhraseQuery` 强制同字段（`phrase_query.rs:55-57`
+///   `debug_assert`，跨字段直接 panic），绝不把 title 的词和 text 的词拼一起。
+/// - **token 来自字段 analyzer**：短语内 token 必须与索引端一致，
+///   否则 `TermQuery` 永久失配（同 1A 修的 `Term::from_field_text` 缺陷）。
+/// - **只加不减**：作为外层 OR 的 SHOULD 分支，不满足也不排除文档。
+fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Option<Box<dyn Query>> {
+    // 提取第一对双引号内的内容
+    let start = raw_query.find('"')?;
+    let rest = &raw_query[start + 1..];
+    let end = rest.find('"')?;
+    let phrase = rest[..end].trim();
+    if phrase.is_empty() {
+        return None;
+    }
+
+    // 核心组（FIELD_BOOSTS 索引 0..3）：text/title/heading，boost 单点读取
+    let boosts: Vec<(&str, f32)> = FIELD_BOOSTS
+        .iter()
+        .take(3)
+        .map(|(n, b, _)| (*n, *b))
+        .collect();
+
+    let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for (name, boost) in boosts {
+        let field = schema.get_field(name).ok()?;
+        // 短语按该字段的 analyzer 切分（jieba 路径），保证与索引端 token 一致
+        let tokens = analyze_for_field(FieldKind::Jieba, phrase);
+        // PhraseQuery 需 ≥2 个 term（tantivy 断言），且 token 需在该字段可达
+        if tokens.len() < 2 {
+            continue;
+        }
+        let terms: Vec<Term> = tokens
+            .iter()
+            .map(|t| Term::from_field_text(field, t))
+            .collect();
+        let mut pq = tantivy::query::PhraseQuery::new(terms);
+        pq.set_slop(Self::PHRASE_SLOP);
+        field_clauses.push((Occur::Should, Box::new(BoostQuery::new(Box::new(pq), boost))));
+    }
+
+    if field_clauses.is_empty() {
+        None
+    } else {
+        Some(Box::new(BooleanQuery::new(field_clauses)))
+    }
+}
+
+    /// 构建**宽松 OR** 兜底查询：所有 term × 所有字段，纯 OR，无 msm。
+    ///
+    /// # 为什么不能用 QueryParser（1B 调查发现的既有 bug）
+    ///
+    /// 旧实现把**原始查询串**交给 `QueryParser`。中文查询通常无空格，
+    /// QueryParser 将其视为**单个词** → 字段 analyzer 切出 N 个 token →
+    /// tantivy 对"单个查询词产出的多 token"构建 **`PhraseQuery` slop=0**
+    /// （要求全部 token 按原序连续出现）→ 长中文查询几乎必然零命中。
+    ///
+    /// 实测（`long_chinese_query_should_recall_via_fallback`）：
+    /// 查询「缓存击穿和缓存穿透这两个概念有什么区别分别怎么解决」→
+    /// 兜底产出 `PhraseQuery[缓存,击穿,和,缓存,穿透,...,解决] slop=0`，
+    /// 而文档只含"缓存击穿"连续 → `hits=[]`，兜底形同虚设。
+    /// 这正是通用语料 `semantic` 组 8/10 零召回的主要成因。
+    ///
+    /// 本函数直接用**已分词的 terms**（来自 `segment_query_terms`）构建 OR，
+    /// 语义才是真正的"宽松 OR"：命中任一词即召回。
+    fn build_loose_or_query(terms: &[String]) -> Box<dyn Query> {
+        let schema = Self::schema();
+        // boost/类别统一读 FIELD_BOOSTS（1C-b：消除 4 处硬编码漂移）
+        let fields: Vec<(Field, f32, FieldKind)> = FIELD_BOOSTS
+            .iter()
+            .map(|(name, boost, kind)| {
+                (schema.get_field(name).expect("BM25 schema 字段缺失"), *boost, *kind)
+            })
+            .collect();
+
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+        for term in terms {
+            let ident_toks = analyze_for_field(FieldKind::Identifier, term);
+            let jieba_alive = term.len() < JIEBA_MAX_TOKEN_BYTES;
+            for (field, boost, kind) in &fields {
+                let toks: Vec<String> = match kind {
+                    FieldKind::Jieba => {
+                        if jieba_alive {
+                            vec![term.clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    FieldKind::Identifier => ident_toks.clone(),
+                };
+                if toks.is_empty() {
+                    continue;
+                }
+                let mut field_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(toks.len());
+                for tok in &toks {
+                    let tq = TermQuery::new(
+                        Term::from_field_text(*field, tok),
+                        IndexRecordOption::WithFreqsAndPositions,
+                    );
+                    field_clauses.push((Occur::Should, Box::new(tq)));
+                }
+                let field_q: Box<dyn Query> = if field_clauses.len() == 1 {
+                    field_clauses.pop().unwrap().1
+                } else {
+                    Box::new(BooleanQuery::new(field_clauses))
+                };
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(field_q, *boost)),
+                ));
+            }
+        }
+
+        if clauses.is_empty() {
+            // 全部 term 均不可索引 → 零文档语义（与 build_msm_query 一致）
+            return Box::new(BooleanQuery::new(vec![]));
+        }
+        // 纯 OR：BooleanQuery 默认 msm=1（纯 SHOULD）→ 命中任一子句即召回
+        Box::new(BooleanQuery::new(clauses))
     }
 
     /// 执行查询并收集结果（公共逻辑：读取 doc 字段 + BM25 分数归一化到 [0,1]）。
@@ -1387,6 +2164,804 @@ mod tests {
         let a = path_write_lock(&p1);
         let b = path_write_lock(&p2);
         assert!(Arc::ptr_eq(&a, &b), "同一目录必须共享写锁");
+    }
+
+    // ─── Phase 1A 测试：字段 Analyzer 契约与 IdentClause ───
+
+    /// 构造带 `symbol_name` 的代码 chunk（`chunk()` 默认 None）。
+    fn code_chunk(id: &str, doc_name: &str, symbol: &str, text: &str) -> DocumentChunk {
+        let mut c = chunk(id, doc_name, 0, text);
+        c.symbol_name = Some(symbol.to_string());
+        c.symbol_kind = Some("function".to_string());
+        c
+    }
+
+    /// 用真实 `TextAnalyzer` 提取 token（与索引端完全同链路），供契约对比。
+    fn analyzer_tokens(analyzer: &mut TextAnalyzer, text: &str) -> Vec<String> {
+        let mut stream = analyzer.token_stream(text);
+        let mut out = Vec::new();
+        while stream.advance() {
+            out.push(stream.token().text.clone());
+        }
+        out
+    }
+
+    /// **契约钉死**：`analyze_for_field` 必须与索引端 `TextAnalyzer` 逐 token 等价。
+    ///
+    /// 这是 Phase 1A 的核心不变式——查询端与索引端分词规则一旦漂移，
+    /// `TermQuery` 就永远匹配不到已索引的 token（且不会报错，只是静默漏召回）。
+    #[test]
+    fn analyze_for_field_matches_index_side() {
+        // 覆盖中英混合、下划线、超长 token（触发 RemoveLongFilter）、大小写
+        let cases = [
+            "如何使用 Spring Boot 集成 Redis 缓存",
+            "lru_cache 与 knowledge_base 的区别",
+            "parseJSONResponse 在哪定义",
+            "这是一个非常长的中文词组用于测试长度过滤是否生效的场景说明文字啊", // >40 字节
+            "Mixed 中英文 TOKEN Case 2024 处理",
+        ];
+        for text in cases {
+            let mine = analyze_for_field(FieldKind::Jieba, text);
+            let theirs = analyzer_tokens(&mut chinese_text_analyzer(), text);
+            assert_eq!(mine, theirs, "Jieba 契约漂移: {:?}", text);
+
+            let mine_id = analyze_for_field(FieldKind::Identifier, text);
+            let theirs_id = analyzer_tokens(&mut identifier_analyzer(), text);
+            assert_eq!(mine_id, theirs_id, "Identifier 契约漂移: {:?}", text);
+        }
+    }
+
+    /// identifier 分词必须把下划线标识符保留为**单个 token**。
+    #[test]
+    fn analyze_for_field_identifier_keeps_underscore() {
+        assert_eq!(
+            analyze_for_field(FieldKind::Identifier, "lru_cache"),
+            vec!["lru_cache"]
+        );
+        assert_eq!(
+            analyze_for_field(FieldKind::Identifier, "knowledge_base"),
+            vec!["knowledge_base"]
+        );
+        // 对照：jieba 路径会拆开（这正是旧实现的缺陷来源）
+        assert_eq!(
+            analyze_for_field(FieldKind::Jieba, "lru_cache"),
+            vec!["lru", "cache"]
+        );
+    }
+
+    /// **IdentClause 的 CJK 守卫**：汉字在 identifier 分词下逐字成 token，
+    /// 不过滤会让任何含"如"字的文档被召回（海量噪声）。
+    #[test]
+    fn ident_clause_ignores_cjk_single_chars() {
+        // 纯中文查询 → 无 ASCII 标识符 → IdentClause 不启用
+        assert!(identifier_query_tokens("如何解决缓存击穿问题").is_empty());
+        assert!(identifier_query_tokens("机器学习模型训练").is_empty());
+        // 混合查询 → 只保留 ASCII 标识符，CJK 单字全部被过滤
+        assert_eq!(
+            identifier_query_tokens("lru_cache 如何用"),
+            vec!["lru_cache"]
+        );
+        assert_eq!(
+            identifier_query_tokens("使用 knowledge_base 做笔记"),
+            vec!["knowledge_base"]
+        );
+        // 单字符 ASCII 也不保留（长度 ≥2 守卫）
+        assert!(identifier_query_tokens("a 如何").is_empty());
+    }
+
+    /// **IdentClause 停用词守卫**（code review 修复）：与 `segment_query_terms` 同口径。
+    ///
+    /// 否则 `how` 会让 IdentClause 去匹配 `file_path`，把 `how_to.md` 之类无关文档召进来。
+    /// 注意停用词表是**保守清单**（`is_stopword`）：只滤无实义虚词，
+    /// `does`/`work` 不在表内 → 保留，测试不得臆造表外词。
+    #[test]
+    fn ident_clause_filters_stopwords() {
+        // 表内停用词必须被剔除（how/the/is 均在 STOPWORDS 中）
+        let toks = identifier_query_tokens("how does rrf work");
+        assert!(!toks.contains(&"how".to_string()), "how 是停用词应被剔除: {:?}", toks);
+        assert!(!toks.contains(&"the".to_string()), "the 是停用词应被剔除");
+        // 表外的实义/半实义词保留（does/work 不在保守清单中）
+        assert!(toks.contains(&"rrf".to_string()), "实词 rrf 应保留: {:?}", toks);
+        // 与 CoreClause 口径一致：segment_query_terms 也会滤掉 how
+        let core_terms = segment_query_terms("how does rrf work");
+        assert!(!core_terms.iter().any(|t| t == "how"), "CoreClause 同样滤 how");
+        // 两端停用词过滤结果必须一致（口径统一是本次修复的目的）
+        assert_eq!(
+            toks,
+            vec!["does", "rrf", "work"],
+            "IdentClause 停用词过滤应与 segment_query_terms 同口径"
+        );
+        // 中文停用词（的/了/是）本就被 CJK 过滤，双重保险
+        assert!(identifier_query_tokens("的知识").is_empty());
+    }
+
+    /// **IdentClause 去重**（code review 修复）：重复标识符只保留一次，
+    /// 避免 IdentClause 对同一 token 重复计分抬高其权重。
+    #[test]
+    fn ident_clause_dedups_repeated_tokens() {
+        let toks = identifier_query_tokens("lru_cache 和 lru_cache 的区别");
+        assert_eq!(toks, vec!["lru_cache"], "重复 token 应去重: {:?}", toks);
+    }
+
+    /// **超长 term 不得使正常词的召回失效**（code review 修复）。
+    ///
+    /// 索引端 `RemoveLongFilter` 已丢弃超长 token（jieba 字段 40 字节 /
+    /// identifier 字段 120 字节）。若查询端仍把死 term 算进 `min_should` 分母，
+    /// 严格 msm 会永不可达 → 只能靠宽松兜底，精度退化。
+    ///
+    /// ⚠ 用 **>120 字节** 的 term（两种 analyzer 都会丢弃），而不是 50 字节——
+    /// 50 字节 term 仍会被 identifier 字段保留（上限 120），根本进不了"剔除"分支，
+    /// 测试会靠宽松兜底**误通过**（review 发现原测试即为此缺陷）。
+    #[test]
+    fn oversized_terms_are_dropped_from_msm_denominator() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk(
+            "o1",
+            "o.md",
+            0,
+            "缓存击穿的处理方案与实践",
+        )])
+        .expect("写入失败");
+
+        let long_term = "a".repeat(130); // > IDENT_MAX_TOKEN_BYTES(120)，两种 analyzer 均丢弃
+        let query = format!("{} 缓存击穿", long_term);
+        let hits = idx.search_with_plan(&query, 10, 0.6).expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "o.md"),
+            "死 term 不应使正常词的 msm 配额失效（召回归零说明分母未剔除），hits={:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **关键边界：全部 term 超长 → 必须匹配零文档，绝不能匹配全部**。
+    ///
+    /// `build_msm_query` 在 `per_term` 为空时返回空 `BooleanQuery`。
+    /// 若 tantivy 对其返回"匹配所有文档"，垃圾查询会拿到随机 top-k
+    /// **且不触发宽松兜底**（hits 非空）——这是最危险的静默错误。
+    /// 已核对 `boolean_weight.rs`：空子句 + msm=0 → `Ignored` + 空 must → `EmptyScorer`。
+    #[test]
+    fn all_oversized_terms_return_no_docs_not_all_docs() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[
+            chunk("x1", "alpha.md", 0, "缓存击穿的处理方案"),
+            chunk("x2", "beta.md", 0, "索引元数据的持久化方式"),
+        ])
+        .expect("写入失败");
+
+        // 两个 term 都 >120 字节 → 全部死掉 → per_term 为空
+        let q = format!("{} {}", "b".repeat(130), "c".repeat(130));
+        let hits = idx.search_with_plan(&q, 10, 0.6).expect("检索失败");
+        assert!(
+            hits.is_empty(),
+            "全部 term 超长时应返回零文档（空 BooleanQuery 语义），\
+             若返回 {} 条说明匹配了全部文档——垃圾查询会拿到随机结果",
+            hits.len()
+        );
+    }
+
+    /// **超长 term 触发宽松兜底后仍能召回**（端到端：死 term 不应让查询彻底落空）。
+    #[test]
+    fn oversized_query_still_recovers_via_loose_fallback() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk("r1", "rec.md", 0, "向量检索与关键词检索的融合方式")])
+            .expect("写入失败");
+
+        let q = format!("{} 向量检索", "d".repeat(130));
+        let hits = idx.search_with_plan(&q, 10, 0.6).expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "rec.md"),
+            "含死 term 的查询应通过宽松 OR 兜底召回正常词，hits={:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **1B 调查：长中文自然语言查询为何零召回**（通用语料 qg002 复现）。
+    ///
+    /// qg002「缓存击穿和缓存穿透这两个概念有什么区别分别怎么解决」在通用语料上
+    /// `hits=0`，但文档含"缓存击穿"，宽松 OR 兜底理应命中——本测试定位断在哪一环。
+    #[test]
+    fn long_chinese_query_should_recall_via_fallback() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk(
+            "x1",
+            "tech/Redis缓存设计指南.md",
+            0,
+            "缓存击穿是某个热点 key 过期的瞬间，大量并发请求同时打到数据库。应对方式是互斥锁和逻辑过期。",
+        )])
+        .expect("写入失败");
+
+        // 与 qg002 同形：多词长中文自然语言查询
+        let q = "缓存击穿和缓存穿透这两个概念有什么区别分别怎么解决";
+        let terms = segment_query_terms(q);
+        println!("[debug] terms({}) = {:?}", terms.len(), terms);
+
+        // 直接暴露兜底解析错误（1A 的"静默返回"会掩盖真实失败原因）
+        let index = idx.index();
+        let parser = Bm25Index::build_query_parser(&index);
+        match parser.parse_query(&escape_query(q)) {
+            Ok(lq) => println!("[debug] 兜底解析 OK: {:?}", lq),
+            Err(e) => println!("[debug] ❌ 兜底解析失败: {}", e),
+        }
+
+        let hits = idx.search_with_plan(q, 10, 0.6).expect("检索失败");
+        println!("[debug] hits = {:?}", hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>());
+        assert!(
+            hits.iter().any(|h| h.doc_name == "tech/Redis缓存设计指南.md"),
+            "含'缓存击穿'的文档必须被长中文查询召回（严格或兜底任一路径），\
+             terms={:?} hits={:?}",
+            terms,
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **Phase 1A 核心修复**：含下划线标识符的多词查询必须命中 identifier 字段。
+    ///
+    /// 旧实现：`segment_query_terms` 把 `lru_cache` 拆成 `lru`/`cache`，
+    /// `TermQuery(symbol_name, "lru")` 永远匹配不到索引里的 `lru_cache` → 漏召回。
+    /// 新实现：IdentClause 用整串查询重新做 identifier 分析 → 命中。
+    #[test]
+    fn msm_path_matches_underscore_identifier() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+
+        // 正文刻意不含任何查询词 → CoreClause 必然不满足 msm（min_should=2），
+        // 命中只能来自 IdentClause，从而证明修复生效
+        idx.add_documents(&[code_chunk(
+            "c1",
+            "src/cache_utils.rs",
+            "lru_cache",
+            "这是一个关于缓存机制的说明文档",
+        )])
+        .expect("写入失败");
+
+        // ≥2 词 → 走 msm 路径（单/零词走 QueryParser，本测试不覆盖）
+        let hits = idx
+            .search_with_plan("lru_cache 用法", 10, 0.6)
+            .expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "src/cache_utils.rs"),
+            "含下划线标识符的查询必须命中 symbol_name 字段（Phase 1A 修复），实际: {:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// `file_path` 字段同样受益于 IdentClause（路径含下划线标识符）。
+    #[test]
+    fn msm_path_matches_identifier_field() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+
+        idx.add_documents(&[chunk(
+            "n1",
+            "notes/knowledge_base.md",
+            0,
+            "这是一篇读书笔记",
+        )])
+        .expect("写入失败");
+
+        let hits = idx
+            .search_with_plan("knowledge_base 笔记", 10, 0.6)
+            .expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "notes/knowledge_base.md"),
+            "含下划线的路径查询必须命中 file_path 字段，实际: {:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **回归保护**：纯中文查询不启用 IdentClause（`identifier_query_tokens` 为空
+    /// → `build_msm_query` 走早返回分支，结构与旧实现完全一致），msm 行为不变。
+    #[test]
+    fn core_clause_behavior_unchanged_for_chinese_query() {
+        // 纯中文 → IdentClause 关闭（早返回，外层无 OR 包装）
+        assert!(identifier_query_tokens("缓存击穿 如何解决").is_empty());
+
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[
+            chunk("d1", "a.md", 0, "缓存击穿的原因与解决方案详解"),
+            chunk("d2", "b.md", 0, "完全无关的其他主题内容"),
+        ])
+        .expect("写入失败");
+
+        // 2 词查询 → msm min_should = ceil(2*0.6) = 2，两词须同时命中
+        let hits = idx
+            .search_with_plan("缓存击穿 解决", 10, 0.6)
+            .expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "a.md"),
+            "纯中文查询的 msm 行为必须保持不变，实际: {:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+        // 只命中一个词的文档不应进入（msm=2 仍生效）
+        assert!(
+            !hits.iter().any(|h| h.doc_name == "b.md"),
+            "无关文档不应被召回"
+        );
+    }
+
+    /// **二次分词发散检测**（code review 发现的潜在召回 bug）：
+    /// `CoreClause` 对 jieba 字段调用 `analyze_for_field(Jieba, term)`，
+    /// 而 `term` 本身已是 jieba token（来自 `segment_query_terms`）。
+    ///
+    /// 若 jieba 对**孤立 term** 的切分与**原查询上下文**中不同（HMM 未知词场景），
+    /// term 会被二次拆开 → `TermQuery` 查的是子词，而索引端存的是整体 token → **永久漏召回**。
+    /// 本测试用真实语料词钉死：`analyze_for_field(Jieba, t)` 必须等于 `[t]`。
+    #[test]
+    fn jieba_terms_are_idempotent_under_reanalysis() {
+        // 覆盖：常用词、HMM 可能切分的未知词、英文标识符、混合、长词
+        let cases = [
+            "缓存击穿",
+            "机器学习",
+            "深度学习框架",
+            "杭研大厦",
+            "tokenbudgetvalidator",
+            "embedding",
+            "索引元数据",
+            "分块预算",
+            "rrf",
+            "跨页语义",
+        ];
+        for q in cases {
+            // 模拟真实查询：先经 segment_query_terms 拿到 term
+            let terms = segment_query_terms(q);
+            for t in &terms {
+                let re = analyze_for_field(FieldKind::Jieba, t);
+                assert_eq!(
+                    re,
+                    vec![t.clone()],
+                    "term {:?}（来自查询 {:?}）被二次分词为 {:?} —— \
+                     索引端存的是整体 token，二次拆分会导致 TermQuery 永久漏召回",
+                    t,
+                    q,
+                    re
+                );
+            }
+        }
+    }
+
+    /// **1B 诊断：技术语料退化查询的分类与 msm 实际值**。
+    ///
+    /// 1B 动态 MSM 后技术语料 Recall@10 0.601→0.573、Zero-hit +2，
+    /// 退化查询 q010/q023/q026/q027 从 1.00→0.00。本测试打印它们的
+    /// terms 数、QueryType 与 min_should，验证假设：**短查询（n<=5）
+    /// 被误判为 NaturalLanguage/Identifier 而走动态表放宽**。
+    #[test]
+    fn diagnose_degraded_queries_classification() {
+        let cases = [
+            ("索引元数据是怎么持久化的", "q010 1.00→0.00"),
+            ("aggregate_hits 聚合逻辑", "q023 1.00→0.00"),
+            ("SCHEMA_VERSION 常量在哪", "q026 1.00→0.00"),
+            ("RrfConfig 结构体定义", "q027 1.00→0.00"),
+            ("为什么 embedding 后英文 chunk 数量特别多", "q001 0.00→0.50 改善"),
+        ];
+        for (q, note) in cases {
+            let terms = segment_query_terms(q);
+            let qt = classify_query_type(q, terms.len());
+            let new_ms = dynamic_min_should(terms.len(), qt);
+            let old_ms = ((terms.len() as f32) * 0.6).ceil().max(1.0) as u32;
+            println!(
+                "[diag] n={:<2} qt={:<17} new_ms={} old_ms={} | {} | {:?}",
+                terms.len(),
+                format!("{:?}", qt),
+                new_ms,
+                old_ms,
+                note,
+                q
+            );
+        }
+        // 退化查询的共同点不是"短"，而是**被放宽了**（new_ms < old_ms）——
+        // q010 n=6 也退化，故断言"放宽"而非"短"（v1 假设 n<=5 已被证伪）
+        for q in [
+            "索引元数据是怎么持久化的",
+            "aggregate_hits 聚合逻辑",
+            "SCHEMA_VERSION 常量在哪",
+            "RrfConfig 结构体定义",
+        ] {
+            let terms = segment_query_terms(q);
+            let qt = classify_query_type(q, terms.len());
+            let new_ms = dynamic_min_should(terms.len(), qt);
+            let old_ms = ((terms.len() as f32) * 0.6).ceil().max(1.0) as u32;
+            // 修复后：这些查询必须回到原比例（不再放宽）
+            assert_eq!(
+                new_ms, old_ms,
+                "退化查询 {:?}（n={}, qt={:?}）修复后不得放宽（new={} old={}）",
+                q,
+                terms.len(),
+                qt,
+                new_ms,
+                old_ms
+            );
+        }
+    }
+
+    /// **1D：显式引号短语启用 PhraseClause，且只增不减**。
+    ///
+    /// PhraseQuery 强制同字段（跨字段 panic），且 slop 用绝对距离（slop≥2 接受换序），
+    /// 故只对**显式双引号**查询启用、逐字段单独构建、作为外层 OR 的 SHOULD 分支。
+    #[test]
+    fn phrase_clause_enables_for_quoted_query_and_only_adds() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[
+            chunk("p1", "a.md", 0, "机器学习模型的训练方法与实践"),
+            // 只含部分词、非连续 → 短语不命中，但 core 应仍能召回（只加不减）
+            chunk("p2", "b.md", 0, "机器学习的发展历史以及模型压缩技术"),
+        ])
+        .expect("写入失败");
+
+        // 显式引号 → QueryType::Phrase → PhraseClause 启用
+        let quoted = "\"机器学习模型\"";
+        assert_eq!(
+            classify_query_type(quoted, 4),
+            QueryType::Phrase,
+            "含双引号应判为 Phrase"
+        );
+        let hits = idx.search_with_plan(quoted, 10, 0.6).expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "a.md"),
+            "连续短语必须命中，hits={:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+        // 只加不减：b.md 虽不满足短语，但 core 分支可召回 → 不因短语被排除
+        assert!(
+            hits.iter().any(|h| h.doc_name == "b.md"),
+            "PhraseClause 是增量分支，不得排除本可由 core 召回的文档，hits={:?}",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **1D：无引号查询不得触发 PhraseClause**（避免普通查询被误加短语约束）。
+    #[test]
+    fn phrase_clause_not_enabled_without_quotes() {
+        assert_ne!(
+            classify_query_type("机器学习模型训练", 4),
+            QueryType::Phrase,
+            "无引号不应判为 Phrase"
+        );
+        // 引号内不足 2 token → 无法构建 PhraseQuery（tantivy 要求 ≥2 term）
+        assert!(
+            Bm25Index::build_phrase_clause("\"单\"", &Bm25Index::schema()).is_none(),
+            "单 token 短语不应构建 PhraseClause"
+        );
+        // 无引号 → None
+        assert!(
+            Bm25Index::build_phrase_clause("机器学习模型", &Bm25Index::schema()).is_none(),
+            "无引号不应构建 PhraseClause"
+        );
+    }
+
+    /// **1D：slop 常量锚点**——默认 0（严格连续）。
+    ///
+    /// tantivy slop 用绝对距离，slop≥2 即接受词序调换（源码核验
+    /// `test_phrase_slop`：文档 "a b" 查询 ["b","a"] slop=1 不中、slop=2 中）。
+    /// 中文 jieba 切分顺序不稳定，放宽会引入语义无关召回，故默认 0。
+    #[test]
+    fn phrase_slop_defaults_to_strict() {
+        assert_eq!(
+            Bm25Index::PHRASE_SLOP,
+            0,
+            "slop 默认应为 0（严格连续）；调整须先跑 slop=0/1/2 A/B"
+        );
+    }
+
+    /// **1D 负例：不存在/畸形短语不得报错或 panic**。
+    ///
+    /// benchmark 的 qp007 因 `relevant_documents` 为空被 `continue` 跳过
+    /// （搜索根本未执行），负例只能由本测试覆盖。风险点：
+    /// `PhraseQuery` 跨字段 panic、不足 2 term 断言 panic、未闭合引号解析 panic。
+    #[test]
+    fn non_existent_and_malformed_phrase_never_panics() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk("n1", "a.md", 0, "缓存击穿的处理方案与实践")])
+            .expect("写入失败");
+
+        // 三类风险路径必须全程 Ok（不 panic、不 Err）
+        for q in [
+            "\"完全不存在的短语词组\"", // 不存在
+            "\"单\"",                   // <2 token（PhraseQuery 断言）
+            "\"未闭合的引号",            // 未闭合引号
+            "\"缓存 击穿\"",             // 短语内含空格
+        ] {
+            let res = idx.search_with_plan(q, 10, 0.6);
+            assert!(
+                res.is_ok(),
+                "短语查询 {:?} 必须返回 Ok（不得 panic/Err），实际: {:?}",
+                q,
+                res.err()
+            );
+        }
+    }
+
+    /// **Phase 2 证据测试：全角/连字符是否真的产生索引-查询失配**。
+    ///
+    /// 调查发现：语料 35352 个全角字符**全是中文标点 `：（）`**，而 `segment_text`
+    /// 对标点直接跳过（不产生 token）→ 折叠标点对 BM25 零影响；
+    /// 全角字母数字仅 2 处（且在评估文档内）。本测试用具体用例取证，
+    /// **避免为不存在的问题做全量重建**。
+    #[test]
+    fn phase2_fullwidth_and_hyphen_have_no_real_mismatch() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+
+        // 场景1：中文标点——索引端跳过标点，查询端也跳过 → 两侧一致
+        idx.add_documents(&[chunk("w1", "a.md", 0, "缓存击穿：原因与解决方案（含互斥锁）")])
+            .expect("写入失败");
+        for q in ["缓存击穿 原因", "缓存击穿：原因", "缓存击穿:原因"] {
+            let hits = idx.search_with_plan(q, 10, 0.6).expect("检索失败");
+            assert!(
+                hits.iter().any(|h| h.doc_name == "a.md"),
+                "标点差异不应影响召回（标点不产生 token）: query={:?}",
+                q
+            );
+        }
+
+        // 场景2：连字符词——索引端与查询端共用 segment_text，应一致
+        idx.add_documents(&[chunk("w2", "b.md", 0, "使用 bge-small-zh 模型与 src-tauri 构建")])
+            .expect("写入失败");
+        for q in ["bge-small-zh 模型", "bge small zh", "src-tauri 构建"] {
+            let hits = idx.search_with_plan(q, 10, 0.6).expect("检索失败");
+            assert!(
+                hits.iter().any(|h| h.doc_name == "b.md"),
+                "连字符词索引/查询两端应一致（共用 segment_text）: query={:?}",
+                q
+            );
+        }
+
+        // 场景3：全角字母数字——取证（LowerCaser 不折叠宽度，可能失配）
+        let idx_tokens = analyze_for_field(FieldKind::Jieba, "ＡＩ 人工智能的发展");
+        let half_tokens = analyze_for_field(FieldKind::Jieba, "AI 人工智能");
+        println!("[phase2] 全角索引 tokens = {:?}", idx_tokens);
+        println!("[phase2] 半角查询 tokens = {:?}", half_tokens);
+        let has_full = idx_tokens.iter().any(|t| t.contains('Ａ') || t.contains('ａ'));
+        let has_half = half_tokens.iter().any(|t| t == "ai");
+        if has_full && has_half {
+            println!("[phase2] ⚠ 确认失配：全角 'ＡＩ' 与半角 'AI' 产生不同 token → 2a 有真实价值");
+        } else {
+            println!("[phase2] ✅ 未观察到全角/半角失配");
+        }
+        // 本测试目的是取证，不断言失配必然存在
+    }
+
+    /// **2d：版本标记必须三组件齐全，且能归因变更组件**。
+    ///
+    /// 旧实现只有单一 `SCHEMA_VERSION`，无法区分重建原因（schema/analyzer/dict）。
+    /// 分离后：升 `ANALYZER_VERSION`（如 2a 全角折叠）即可触发重建且日志指出原因；
+    /// **纯查询端改动不写入标记 → 不触发重建**（1A~1D 零重建的机制保障）。
+    #[test]
+    fn index_version_separates_components_and_attributes_change() {
+        let v = index_version();
+        // 三组件齐全
+        for key in ["schema=", "analyzer=", "dict="] {
+            assert!(v.contains(key), "版本标记缺 {} 组件: {}", key, v);
+        }
+        // 2a 全角折叠已升 analyzer 版本（v3 = 补齐 identifier 路径）
+        assert_eq!(
+            ANALYZER_VERSION, "3",
+            "2a 全角折叠（jieba + identifier 两路径）后 ANALYZER_VERSION 应为 3"
+        );
+
+        // 归因：只改 analyzer → 只报 analyzer
+        let old = "schema=5;analyzer=1;dict=1";
+        let new = index_version();
+        assert_eq!(
+            changed_components(old, &new),
+            vec!["analyzer"],
+            "analyzer 升级应只归因到 analyzer"
+        );
+        // 三组件全不同 → 全部报出
+        assert_eq!(
+            changed_components("schema=4;analyzer=1;dict=1", "schema=5;analyzer=2;dict=1"),
+            vec!["schema", "analyzer"],
+            "应报出所有变更组件"
+        );
+        // 完全一致 → 无变更
+        assert!(
+            changed_components(&new, &new).is_empty(),
+            "版本一致时不应报变更"
+        );
+        // 旧格式（单一数字）→ schema 变更（格式不兼容触发重建）
+        assert!(
+            changed_components("5", &new).contains(&"schema"),
+            "旧格式标记应被识别为不兼容"
+        );
+    }
+
+    /// **2d：版本标记文件名变更后，旧索引必须触发重建而非报错**。
+    ///
+    /// 旧标记 `.schema_v5` 不存在于新代码 → 读不到 → 视为不匹配 → 自动重建。
+    /// 这是 2a（analyzer 变更）需要重建的机制路径，必须可用。
+    #[test]
+    fn old_schema_marker_triggers_rebuild_not_error() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let path = dir.path().to_string_lossy().to_string();
+
+        // 模拟旧版索引：有数据但**只有旧标记文件名**
+        {
+            let idx = Bm25Index::create(&path).expect("创建失败");
+            idx.add_documents(&[chunk("old1", "a.md", 0, "旧版本内容")])
+                .expect("写入失败");
+        } // drop → 释放
+        let old_marker = Path::new(&path).join(".schema_v5");
+        let new_marker = Path::new(&path).join(INDEX_MARKER);
+        // create 已写入新标记 → 删掉它，构造"只有旧标记"的旧版索引现场
+        std::fs::remove_file(&new_marker).expect("删除新标记失败");
+        std::fs::write(&old_marker, "5").expect("写旧标记失败");
+        assert!(
+            !new_marker.exists() && old_marker.exists(),
+            "测试前提：应只有旧标记 .schema_v5"
+        );
+
+        // 打开 → 应自动重建（而非报错），且旧数据被清空
+        let idx = Bm25Index::open(&path).expect("旧标记应触发重建而非报错");
+        assert!(
+            !old_marker.exists(),
+            "重建应删除旧标记文件（目录被整体清除）"
+        );
+        assert!(
+            new_marker.exists(),
+            "重建后应写入新格式标记 {}",
+            INDEX_MARKER
+        );
+        let written = std::fs::read_to_string(&new_marker).expect("读新标记失败");
+        assert_eq!(written.trim(), index_version(), "新标记内容应为当前版本");
+        assert_eq!(
+            idx.count_documents("a.md").unwrap(),
+            0,
+            "版本重建后旧数据应被清空（不做迁移）"
+        );
+    }
+
+    /// **2a 覆盖缺口：identifier 路径也必须折叠全角**（code review 发现）。
+    ///
+    /// `fold_fullwidth_alnum` 只加在 `segment_text`（jieba 字段），
+    /// 而 `symbol_name`/`file_path` 走 `segment_identifiers`——
+    /// 若不折叠，**半角查询无法命中全角文件名**（与 2a 要修的是同一类失配）：
+    ///   索引 `ＡＩ笔记.md` → segment_identifiers → [`Ａ`,`Ｉ`,...]（全角单字）
+    ///   查询 `AI`        → 经 segment_query_terms 折叠为 `ai` → identifier 分析 → `ai`
+    ///   → TermQuery(file_path, "ai") 匹配不到 `Ａ`/`Ｉ` → 漏召回
+    #[test]
+    fn fullwidth_query_matches_halfwidth_identifier_field() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        // 文件名含全角字母（IME 真实场景）
+        idx.add_documents(&[chunk("u1", "ＡＩ笔记.md", 0, "关于人工智能的学习笔记")])
+            .expect("写入失败");
+
+        // 半角查询必须命中全角文件名（file_path 字段）
+        let hits = idx.search_with_plan("AI 笔记", 10, 0.6).expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "ＡＩ笔记.md"),
+            "半角查询 'AI' 应命中全角文件名 'ＡＩ笔记.md'（file_path 字段），\
+             实际 hits={:?}——segment_identifiers 未折叠全角",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **2a 覆盖缺口：`segment_identifiers` 未折叠全角**（code review 发现）。
+    ///
+    /// `fold_fullwidth_alnum` 只加在 `segment_text`（jieba 字段 text/title/heading/tags），
+    /// 而 `symbol_name`/`file_path` 走 `segment_identifiers`——**同一文档的不同字段
+    /// 对全角字符行为不一致**：全角目录名进 file_path 后，半角查询匹配不到。
+    ///
+    /// 精确隔离：`doc_name = "ＡＩ/notes.md"` → `file_title` 取 `notes`（不含全角）
+    /// → title 字段无法掩盖缺口；正文也不含 "ai" → 只有 file_path 能命中。
+    #[test]
+    fn segment_identifiers_folds_fullwidth_like_segment_text() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        // 全角目录 + ASCII 文件名；正文不含 "ai"
+        idx.add_documents(&[chunk("g1", "ＡＩ/notes.md", 0, "这是一个关于笔记的文档")])
+            .expect("写入失败");
+
+        // 半角查询必须命中（title=notes 不含 "ai"，正文也不含 → 只可能靠 file_path）
+        let hits = idx.search_with_plan("AI", 10, 0.6).expect("检索失败");
+        assert!(
+            hits.iter().any(|h| h.doc_name == "ＡＩ/notes.md"),
+            "半角 'AI' 应命中全角目录 'ＡＩ/notes.md'（file_path 字段），\
+             实际 hits={:?}——segment_identifiers 未折叠全角，与 segment_text 行为不一致",
+            hits.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **2a 核心证据：全角查询命中半角文档（TDD —— 修复前必须失败）**。
+    ///
+    /// 真实场景：中文 IME 输入全角 `ＡＩ`，文档写半角 `AI`。
+    /// 单 term 查询走 QueryParser 路径（`terms.len()<=1` **不触发宽松兜底**），
+    /// 故失配时**彻底零召回**、无任何补救——这是 2a 最严重的失败形态。
+    ///
+    /// 修复：`segment_text` 的 ASCII 分支折叠全角字母数字（FF10-FF19/FF21-FF3A/FF41-FF5A）。
+    #[test]
+    fn fullwidth_query_matches_halfwidth_document() {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
+        idx.add_documents(&[chunk("f1", "ai.md", 0, "AI 技术的发展与应用")])
+            .expect("写入失败");
+
+        // 对照：半角查询必然命中
+        let half = idx.search_with_plan("AI", 10, 0.6).expect("检索失败");
+        assert!(
+            half.iter().any(|h| h.doc_name == "ai.md"),
+            "半角查询应命中（对照组）"
+        );
+
+        // 全角查询必须同样命中（修复前此处失败）
+        let full = idx.search_with_plan("ＡＩ", 10, 0.6).expect("检索失败");
+        assert!(
+            full.iter().any(|h| h.doc_name == "ai.md"),
+            "全角查询 'ＡＩ' 应命中半角文档 'AI'（IME 真实场景），实际 hits={:?}——\
+             说明 segment_text 未折叠全角字母数字",
+            full.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+
+        // 多词场景：全角标识符 + 中文词（走 msm 路径）
+        idx.add_documents(&[chunk("f2", "b.md", 0, "Redis 缓存击穿的处理")])
+            .expect("写入失败");
+        let mixed = idx
+            .search_with_plan("Ｒｅｄｉｓ 缓存击穿", 10, 0.6)
+            .expect("检索失败");
+        assert!(
+            mixed.iter().any(|h| h.doc_name == "b.md"),
+            "全角 'ＲｅｄｉＳ' 应与半角 'Redis' 等价命中，hits={:?}",
+            mixed.iter().map(|h| &h.doc_name).collect::<Vec<_>>()
+        );
+    }
+
+    /// **1B 核心不变式：只有 NaturalLanguage 且 n≥7 才允许放宽**。
+    ///
+    /// v1 实测：Identifier 放宽（0.5）导致 3/4 退化查询，NaturalLanguage n=6 放宽也退化，
+    /// 而 n=8 改善——**分界线在 n≥7**。本测试钉死该边界。
+    #[test]
+    fn dynamic_msm_only_loosens_long_natural_language() {
+        // n<7：任何类型都不得偏离原比例
+        for n in 1..7usize {
+            let old = ((n as f32) * 0.6).ceil().max(1.0) as u32;
+            for qt in [
+                QueryType::Keyword,
+                QueryType::Phrase,
+                QueryType::Identifier,
+                QueryType::NaturalLanguage,
+            ] {
+                assert_eq!(
+                    dynamic_min_should(n, qt),
+                    old,
+                    "n={} qt={:?} 不得偏离原比例",
+                    n,
+                    qt
+                );
+            }
+        }
+        // n≥7：NaturalLanguage 放宽，其他类型保持
+        for n in 7..=20usize {
+            let old = ((n as f32) * 0.6).ceil().max(1.0) as u32;
+            let nl = dynamic_min_should(n, QueryType::NaturalLanguage);
+            assert!(
+                nl <= old,
+                "NaturalLanguage n={} 应放宽或持平（new={} old={}）",
+                n,
+                nl,
+                old
+            );
+            for qt in [QueryType::Keyword, QueryType::Phrase, QueryType::Identifier] {
+                assert_eq!(
+                    dynamic_min_should(n, qt),
+                    old,
+                    "n={} qt={:?} 即使长查询也不得放宽",
+                    n,
+                    qt
+                );
+            }
+        }
+        // 关键锚点：q001（n=8）必须比原比例宽松，否则 1B 无效果
+        assert!(
+            dynamic_min_should(8, QueryType::NaturalLanguage) < ((8.0f32) * 0.6).ceil() as u32,
+            "n=8 NaturalLanguage 应放宽"
+        );
     }
 }
 

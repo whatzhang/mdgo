@@ -1,0 +1,8 @@
+{"id": "qp001", "query": "\"缓存击穿\"", "intent": "phrase", "difficulty": "easy", "language": "zh"}
+{"id": "qp002", "query": "\"读书笔记\"", "intent": "phrase", "difficulty": "easy", "language": "zh"}
+{"id": "qp003", "query": "\"时间管理\"", "intent": "phrase", "difficulty": "easy", "language": "zh"}
+{"id": "qp004", "query": "\"产品需求\"", "intent": "phrase", "difficulty": "easy", "language": "zh"}
+{"id": "qp005", "query": "\"缓存雪崩\" 应对", "intent": "phrase", "difficulty": "medium", "language": "zh"}
+{"id": "qp006", "query": "\"人类简史\"", "intent": "phrase", "difficulty": "easy", "language": "zh"}
+{"id": "qp007", "query": "\"完全不存在的短语\"", "intent": "phrase", "difficulty": "hard", "language": "zh"}
+{"id": "qp008", "query": "缓存击穿", "intent": "keyword", "difficulty": "easy", "language": "zh"}
