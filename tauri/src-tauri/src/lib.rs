@@ -1,5 +1,11 @@
-// macOS 链接器对齐段警告（tract-onnx 固有，可安全忽略）
-#![allow(linker_messages)]
+// ─── 平台收敛：仅支持 Windows 与 macOS Apple Silicon ───
+// Intel Mac / Linux 的 tract-onnx 后端已删除；在不支持的平台上构建时
+// 直接给出明确报错，而不是满屏 unresolved import。
+#[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+compile_error!(
+    "mdgo 仅支持 Windows 与 macOS Apple Silicon（Intel Mac / Linux 的 tract-onnx 后端已移除）"
+);
+
 mod commands;
 // 🟠 L31：`core` 保持私有（不暴露整个 core 层公共 API 面）；benchmark bin 通过
 // 下面的窄门面 `bench_api` 访问所需符号（`required-features = ["bench"]` 见 Cargo.toml）。
@@ -15,7 +21,9 @@ mod tray;
 /// 默认构建不把 core 层（约 20 个模块）的公共 API 暴露到 `mdgo_lib` 外部。
 #[cfg(feature = "bench")]
 pub mod bench_api {
-    pub use crate::core::db::utils::{call_embedding_query, ensure_model_ready};
+    pub use crate::core::db::utils::{call_embedding_query, embed_query, ensure_model_ready};
+    pub use crate::core::indexer::{ChunkAuditFile, ChunkAuditReport};
+    pub use crate::core::search::facade::{RetrievalMode, SearchRequest, SearchResult};
     pub use crate::core::{ConfigStore, Indexer, IndexerConfig};
 }
 

@@ -55,6 +55,11 @@
                     statusDot.className = 'kb-status-dot ready';
                     const dateStr = kbStatus.indexed_at ? new Date(kbStatus.indexed_at).toLocaleString() : '';
                     statusText.textContent = `已索引 (${dateStr})`;
+                    // 收尾后台任务（Lance 碎片整理 + IVF 向量索引）：索引已可检索，
+                    // 只是"整理中"，不能显示成"未完成"（与 building 语义区分）。
+                    if (kbStatus.maintaining) {
+                        statusText.textContent += ' · 后台整理中（检索可正常使用）';
+                    }
                     // Plan B v2 / Phase 0C（§7.2 F5）：**按类型失效**的操作入口。
                     // 先清掉上一轮留下的按钮，避免刷新后重复堆叠。
                     const _oldStaleActions = document.getElementById('kb-stale-actions');

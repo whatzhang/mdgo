@@ -1,0 +1,42 @@
+{
+  "mode": "hybrid",
+  "kb": "G:\\gitProject\\mdgo\\retrieval_eval\\corpus_general",
+  "queries": "G:\\gitProject\\mdgo\\retrieval_eval\\queries_phrase.jsonl",
+  "topk": 10,
+  "overrides": [],
+  "effective_params": "fusion_alpha=0.6 rrf_k=60 candidate_k=100 recall_pool_scale=2 vec_min=0.35 rerank_min=0 rerank_cap=10 msm=0.6 max_chunks_per_doc=3 reranker=true",
+  "evaluated": 7,
+  "query_cache_hits": 0,
+  "query_cache_misses": 7,
+  "query_cache_hit_rate": 0.0,
+  "pruned_missing_docs": 0,
+  "pruned_queries": 1,
+  "metrics": {
+    "recall_at_5": 1.0,
+    "recall_at_10": 1.0,
+    "recall_at_topk": 1.0,
+    "mrr": 0.9285714285714286,
+    "ndcg_at_5": 0.9472756790816368,
+    "ndcg_at_10": 0.9472756790816368,
+    "zero_hit_rate": 0.0,
+    "latency_avg_ms": 6317.285714285715,
+    "latency_p95_ms": 14292.0,
+    "strict_hit_rate": null
+  },
+  "per_intent": [
+    {
+      "intent": "phrase",
+      "n": 6,
+      "recall": 1.0,
+      "mrr": 1.0,
+      "zero_hit_rate": 0.0
+    },
+    {
+      "intent": "keyword",
+      "n": 1,
+      "recall": 1.0,
+      "mrr": 0.5,
+      "zero_hit_rate": 0.0
+    }
+  ]
+}

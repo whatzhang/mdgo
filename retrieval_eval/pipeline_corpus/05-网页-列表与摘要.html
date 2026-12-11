@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>知识库分块说明</title></head>
+<body>
+  <h1>知识库分块说明</h1>
+  <p>本页面是 HTML 解析样本，用于验证：标题层级、列表、表格、行内代码与链接是否能被正确转换为可检索文本。</p>
+
+  <h2>一、分块目标</h2>
+  <ul>
+    <li>每个块可独立表达一个语义单元</li>
+    <li>块长度落在模型窗口内</li>
+    <li>表格与代码保留结构信息</li>
+  </ul>
+
+  <h2>二、常见问题</h2>
+  <h3>2.1 表格丢失表头</h3>
+  <p>当表格被按行切分时，后续分片应当重复表头行，否则单元格会失去列语义。</p>
+  <h3>2.2 代码块被截断</h3>
+  <p>代码块应尽量整块保留；超长时按函数边界切分，而不是任意截断。</p>
+
+  <h2>三、参数</h2>
+  <table>
+    <tr><th>参数</th><th>含义</th></tr>
+    <tr><td>chunk_size</td><td>目标 token 数</td></tr>
+    <tr><td>chunk_overlap</td><td>相邻块重叠 token 数</td></tr>
+  </table>
+
+  <p>外部参考：<a href="https://example.com/rag">RAG 分块实践</a></p>
+</body>
+</html>

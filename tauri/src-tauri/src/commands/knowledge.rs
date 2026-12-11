@@ -144,11 +144,14 @@ pub async fn kb_index(
     // 暂停 watcher 增量处理（避免 index_all 与 watcher 并发写 DB）
     state.watcher.pause();
 
-    // 委托 Indexer 执行全量索引
+    // 委托 Indexer 执行全量索引。
+    // `index_all` 需要 `'static` 闭包（内部会把它移到生产线程），而 `state` 仍借用
+    // `app`，因此这里先 clone 一个 AppHandle 再 move 进闭包（不能直接 move `app`）。
+    let app_handle = app.clone();
     let result = state
         .indexer
-        .index_all(&dir_path, |percent, msg| {
-            let _ = app.emit(
+        .index_all(&dir_path, move |percent, msg| {
+            let _ = app_handle.emit(
                 "kb-progress",
                 KbProgress {
                     percent,
@@ -308,10 +311,18 @@ pub async fn kb_search_hybrid(
         .next()
         .ok_or("Embedding 返回空向量")?;
 
-    state
+    let res = state
         .indexer
-        .hybrid_search(&dir_path, &query_vec, &query, top_k)
-        .await
+        .search(crate::core::search::facade::SearchRequest {
+            dir_path: &dir_path,
+            query: &query,
+            query_vector: Some(&query_vec),
+            filters: None,
+            top_k,
+            mode: crate::core::search::facade::RetrievalMode::Hybrid,
+        })
+        .await?;
+    Ok(res.hits)
 }
 
 /// 获取索引状态
@@ -347,11 +358,21 @@ pub async fn kb_search_v2(
         .ok_or("Embedding 返回空向量")?;
     let top_k = top_k.unwrap_or(60).clamp(1, 500);
     let filters = filters.unwrap_or_default();
-    let (hits, applied) = state
+    let res = state
         .indexer
-        .hybrid_search_filtered(&dir_path, &query_vec, &query, top_k, &filters)
+        .search(crate::core::search::facade::SearchRequest {
+            dir_path: &dir_path,
+            query: &query,
+            query_vector: Some(&query_vec),
+            filters: Some(&filters),
+            top_k,
+            mode: crate::core::search::facade::RetrievalMode::Hybrid,
+        })
         .await?;
-    Ok(HybridSearchResult { hits, applied })
+    Ok(HybridSearchResult {
+        hits: res.hits,
+        applied: res.applied_filters.unwrap_or_default(),
+    })
 }
 
 #[tauri::command]

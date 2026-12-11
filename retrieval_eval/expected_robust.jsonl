@@ -1,0 +1,58 @@
+{"query_id": "qr001", "relevant_documents": ["docs/文档解析与索引管线（Plan B v2）功能说明.md"], "relevant_chunks": []}
+{"query_id": "qr002", "relevant_documents": ["docs/知识库入库流水线-BM25与Embedding链路.md", "docs/文档解析与索引管线（Plan B v2）功能说明.md"], "relevant_chunks": []}
+{"query_id": "qr003", "relevant_documents": ["docs/BM25重构技术方案.md", "docs/检索评测与回归基线.md"], "relevant_chunks": []}
+{"query_id": "qr004", "relevant_documents": ["docs/Agent Harness 三方对比与升级建议（2026-12）.md", "docs/Agent 全链路评审与 DSH 对比.md"], "relevant_chunks": []}
+{"query_id": "qr005", "relevant_documents": ["docs/证据校验.md", "tauri/src-tauri/src/core/evidence.rs"], "relevant_chunks": []}
+{"query_id": "qr006", "relevant_documents": ["docs/Agent 上下文体积治理方案.md", "docs/Agent 内核架构.md"], "relevant_chunks": []}
+{"query_id": "qr007", "relevant_documents": ["docs/分块 Token 预算设计.md", "tauri/src-tauri/src/core/db/token_budget.rs"], "relevant_chunks": []}
+{"query_id": "qr008", "relevant_documents": ["docs/Embedding 缓存设计.md", "tauri/src-tauri/src/core/db/embedding_cache.rs"], "relevant_chunks": []}
+{"query_id": "qr009", "relevant_documents": ["docs/云盘同步可行性与产品需求调研.md", "tauri/src-tauri/src/core/sync/remote.rs", "tauri/src-tauri/src/core/sync/engine.rs"], "relevant_chunks": []}
+{"query_id": "qr010", "relevant_documents": ["docs/Markdown 编辑器同屏渲染市场调研.md", "docs/Markdown 编辑渲染一体化方案.md"], "relevant_chunks": []}
+{"query_id": "qr011", "relevant_documents": ["docs/日程技能测试用例.md", "tauri/src-tauri/src/core/schedule/rules.rs"], "relevant_chunks": []}
+{"query_id": "qr012", "relevant_documents": ["docs/书签导入与富化设计.md", "tauri/src-tauri/src/core/knowledge/bookmark/enrichment.rs"], "relevant_chunks": []}
+{"query_id": "qr013", "relevant_documents": ["docs/混合检索技术设计.md", "docs/混合检索逻辑契约.md"], "relevant_chunks": []}
+{"query_id": "qr014", "relevant_documents": ["docs/文档解析管线升级方案（anydoc + pdf-inspector）.md", "docs/EPUB 支持方案（anydoc + rbook）.md", "docs/文档解析与索引管线（Plan B v2）功能说明.md"], "relevant_chunks": []}
+{"query_id": "qr015", "relevant_documents": ["docs/PRD-GitHub星标知识库.md", "tauri/src-tauri/src/core/knowledge/githubstars/mod.rs"], "relevant_chunks": []}
+{"query_id": "qr016", "relevant_documents": ["docs/检索 V2 架构评估与实施记录.md"], "relevant_chunks": []}
+{"query_id": "qr017", "relevant_documents": ["docs/混合检索技术设计.md", "tauri/src-tauri/src/core/search/rrf.rs"], "relevant_chunks": []}
+{"query_id": "qr018", "relevant_documents": ["docs/Embedding 缓存设计.md", "tauri/src-tauri/src/core/db/query_embedding_cache.rs"], "relevant_chunks": []}
+{"query_id": "qr019", "relevant_documents": ["docs/BM25重构技术方案.md", "tauri/src-tauri/src/core/db/bm25.rs"], "relevant_chunks": []}
+{"query_id": "qr020", "relevant_documents": ["docs/混合检索技术设计.md", "docs/混合检索逻辑契约.md"], "relevant_chunks": []}
+{"query_id": "qr021", "relevant_documents": ["docs/混合检索逻辑契约.md", "tauri/src-tauri/src/core/search/query_plan.rs"], "relevant_chunks": []}
+{"query_id": "qr022", "relevant_documents": ["docs/分块 Token 预算设计.md", "tauri/src-tauri/src/core/db/utils.rs"], "relevant_chunks": []}
+{"query_id": "qr023", "relevant_documents": ["docs/Agent 内核架构.md", "tauri/src-tauri/src/services/chat.rs"], "relevant_chunks": []}
+{"query_id": "qr024", "relevant_documents": ["docs/分块 Token 预算设计.md", "tauri/src-tauri/src/core/db/token_budget.rs"], "relevant_chunks": []}
+{"query_id": "qr025", "relevant_documents": ["docs/Embedding 缓存设计.md", "tauri/src-tauri/src/core/db/embedding_cache.rs"], "relevant_chunks": []}
+{"query_id": "qr026", "relevant_documents": ["docs/Agent Harness 三方对比与升级建议（2026-12）.md"], "relevant_chunks": []}
+{"query_id": "qr027", "relevant_documents": ["docs/数据存储评审与优化落地.md"], "relevant_chunks": []}
+{"query_id": "qr028", "relevant_documents": ["docs/Markdown 编辑器同屏渲染市场调研.md"], "relevant_chunks": []}
+{"query_id": "qr029", "relevant_documents": ["docs/混合检索逻辑契约.md", "docs/BM25优化方案-可行性与价值评估.md", "tauri/src-tauri/src/core/db/bm25.rs"], "relevant_chunks": []}
+{"query_id": "qr030", "relevant_documents": ["docs/知识库入库流水线-BM25与Embedding链路.md", "docs/混合检索技术设计.md", "tauri/src-tauri/src/core/pipeline.rs"], "relevant_chunks": []}
+{"query_id": "qr031", "relevant_documents": ["docs/Embedding Pipeline V2-Qwen3原生重构设计.md", "docs/Embedding 缓存设计.md", "tauri/src-tauri/src/core/embedding.rs"], "relevant_chunks": []}
+{"query_id": "qr032", "relevant_documents": ["docs/预检索优化器设计方案.md", "docs/预检索优化器实施归档.md"], "relevant_chunks": []}
+{"query_id": "qr033", "relevant_documents": ["docs/文档解析管线升级方案（anydoc + pdf-inspector）.md", "docs/Plan B v2 验收测试用例.md", "docs/文档解析与索引管线（Plan B v2）功能说明.md"], "relevant_chunks": []}
+{"query_id": "qr034", "relevant_documents": ["docs/Embedding 缓存设计.md", "docs/代码审查报告-RAG全链路P0批次.md", "tauri/src-tauri/src/core/pipeline.rs"], "relevant_chunks": []}
+{"query_id": "qr035", "relevant_documents": ["docs/Agent Harness 三方对比与升级建议（2026-12）.md", "docs/Agent 内核架构.md", "tauri/src-tauri/src/services/chat.rs"], "relevant_chunks": []}
+{"query_id": "qr036", "relevant_documents": ["docs/知识画布.md", "docs/思维导图与大纲笔记 AI 节点补全技术方案.md"], "relevant_chunks": []}
+{"query_id": "qr037", "relevant_documents": ["docs/VPN 模块技术设计（mihomo · 无 TUN）.md", "docs/VPN 模块实现说明.md"], "relevant_chunks": []}
+{"query_id": "qr038", "relevant_documents": ["docs/混合检索技术设计.md", "tauri/src-tauri/src/core/search/rerank.rs"], "relevant_chunks": []}
+{"query_id": "qr039", "relevant_documents": ["docs/检索评测与回归基线.md", "docs/BM25重构技术方案.md"], "relevant_chunks": []}
+{"query_id": "qr040", "relevant_documents": ["docs/文档解析与索引管线（Plan B v2）功能说明.md", "docs/文档解析管线升级方案（anydoc + pdf-inspector）.md"], "relevant_chunks": []}
+{"query_id": "qr041", "relevant_documents": ["docs/Agent Git 只读能力重构方案.md", "tauri/src-tauri/src/core/git/scope.rs"], "relevant_chunks": []}
+{"query_id": "qr042", "relevant_documents": ["tauri/src-tauri/src/core/search/rrf.rs", "tauri/src-tauri/src/core/config.rs"], "relevant_chunks": []}
+{"query_id": "qr043", "relevant_documents": ["tauri/src-tauri/src/core/db/bm25.rs"], "relevant_chunks": []}
+{"query_id": "qr044", "relevant_documents": ["tauri/src-tauri/src/core/config.rs", "docs/BM25重构技术方案.md"], "relevant_chunks": []}
+{"query_id": "qr045", "relevant_documents": ["tauri/src-tauri/src/core/embedding.rs", "docs/分块 Token 预算设计.md"], "relevant_chunks": []}
+{"query_id": "qr046", "relevant_documents": ["tauri/src-tauri/src/core/db/bm25.rs"], "relevant_chunks": []}
+{"query_id": "qr047", "relevant_documents": ["tauri/src-tauri/src/core/agent/limits.rs"], "relevant_chunks": []}
+{"query_id": "qr048", "relevant_documents": ["tauri/src-tauri/src/core/db/utils.rs"], "relevant_chunks": []}
+{"query_id": "qr049", "relevant_documents": ["tauri/src-tauri/src/core/loop/loop.rs"], "relevant_chunks": []}
+{"query_id": "qr050", "relevant_documents": ["tauri/src-tauri/src/core/loop/tool.rs"], "relevant_chunks": []}
+{"query_id": "qr051", "relevant_documents": ["tauri/src-tauri/src/core/loop/session.rs"], "relevant_chunks": []}
+{"query_id": "qr052", "relevant_documents": ["tauri/src-tauri/src/core/document/token_budget.rs"], "relevant_chunks": []}
+{"query_id": "qr053", "relevant_documents": ["docs/书签导入与富化设计.md"], "relevant_chunks": []}
+{"query_id": "qr054", "relevant_documents": ["docs/Agent 上下文体积治理方案.md"], "relevant_chunks": []}
+{"query_id": "qr055", "relevant_documents": ["docs/数据存储评审与优化落地.md"], "relevant_chunks": []}
+{"query_id": "qr056", "relevant_documents": ["tauri/src-tauri/src/core/db/embedding_cache.rs", "tauri/src-tauri/src/core/db/query_embedding_cache.rs", "tauri/src-tauri/src/core/agent/tools/cache.rs"], "relevant_chunks": []}
+{"query_id": "qr057", "relevant_documents": ["docs/VPN 模块技术设计（mihomo · 无 TUN）.md", "docs/VPN 模块实现说明.md"], "relevant_chunks": []}
+{"query_id": "qr058", "relevant_documents": ["tauri/src-tauri/src/core/memory/mod.rs", "tauri/src-tauri/src/core/memory/vector.rs"], "relevant_chunks": []}

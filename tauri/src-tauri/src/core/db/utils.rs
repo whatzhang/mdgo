@@ -363,7 +363,14 @@ pub fn ensure_model_ready() -> Result<&'static Path, String> {
     if let Some(p) = MODEL_DIR.get() {
         return Ok(p);
     }
-    let dir = match crate::core::model_download::ensure_model_downloaded() {
+    // 下载必须在**独立 OS 线程**执行：`reqwest::blocking::Client` 自带运行时，
+    // 在 tokio 异步上下文的 worker 线程上创建/销毁会 panic
+    // （"Cannot drop a runtime in a context where blocking is not allowed"）。
+    // 首次下载路径会被命令层/基准的 async fn 直接调用，因此在此集中规避。
+    let download = std::thread::spawn(crate::core::model_download::ensure_model_downloaded)
+        .join()
+        .map_err(|_| "模型下载线程异常退出".to_string())?;
+    let dir = match download {
         Ok(d) => {
             *MODEL_LAST_ERROR
                 .lock()
@@ -388,17 +395,34 @@ pub fn get_model_dir() -> Result<&'static Path, String> {
     ensure_model_ready()
 }
 
-/// BGE 查询端指令前缀：为向量检索优化查询表示。
+/// Qwen3-Embedding 查询端指令（**只加在查询侧**，文档端保持原文）。
 ///
-/// BGE 模型在检索任务中，对查询加 instruction 前缀可使向量更聚焦于检索意图，
-/// 检索精度提升 3-5%（BGE 官方基准测试确认）。
-const BGE_QUERY_INSTRUCTION: &str = "为这个句子生成表示以用于检索相关文章：";
+/// 格式来自模型卡：`Instruct: {task}\nQuery: {query}`。
+/// task 用官方检索指令；是否换成问答式/本地知识库指令由 A/B 实验决定
+/// （见 docs/Embedding Pipeline V2，`instruction_version` 会随模板变化进缓存键）。
+const QWEN3_RETRIEVAL_TASK: &str =
+    "Given a web search query, retrieve relevant passages that answer the query";
 
-/// 使用本地 BGE-Small-ZH 模型生成向量（文档端，不加指令前缀）。
+/// 构造查询端送嵌文本（指令 + 原始查询）。
+fn build_query_instruction(query: &str) -> String {
+    format!("Instruct: {}\nQuery: {}", QWEN3_RETRIEVAL_TASK, query)
+}
+
+/// 统一文档端 embedding 入口（返回带统计的 `EmbeddedBatch`）。
 ///
-/// # 并发模型
-/// - `call_embedding_parallel` 内部使用 ONNX Runtime 批处理推理
-/// - 模型路径通过 `OnceLock` 缓存，仅首次调用时解析
+/// 与 [`call_embedding`] 的区别：调用方能拿到 `dimension` / `truncated`，
+/// 用于维度断言与截断告警（书签/星标/邮件/记忆等消费方）。
+pub fn call_embedding_batch(
+    texts: &[&str],
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
+) -> Result<crate::core::embedding::EmbeddedBatch, String> {
+    let model_dir = get_model_dir()?;
+    crate::core::embedding::embed_documents(texts, model_dir, progress)
+}
+
+/// 使用本地 Qwen3-Embedding-0.6B 模型生成向量（文档端，不加指令前缀）。
+///
+/// 兼容旧签名：内部委托 [`call_embedding_batch`]，只透传 vectors。
 pub fn call_embedding(
     texts: &[&str],
     progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
@@ -408,36 +432,67 @@ pub fn call_embedding(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-
-    let model_dir = get_model_dir()?;
-    crate::core::embedding::call_embedding_parallel(texts, model_dir, progress)
+    let batch = call_embedding_batch(texts, progress)?;
+    if batch.truncated > 0 {
+        log::warn!(
+            "[embedding] 本批 {} 条文本超模型窗口被截断（dim={}）",
+            batch.truncated,
+            batch.dimension
+        );
+    }
+    Ok(batch.vectors)
 }
 
-/// 使用本地 BGE-Small-ZH 模型生成**查询端**向量（自动加 BGE instruction 前缀）。
+/// 查询端 embedding 的出口契约：向量 + 是否命中进程内缓存。
+pub struct QueryEmbedding {
+    pub vector: Vec<f32>,
+    pub from_cache: bool,
+}
+
+/// 查询端统一入口：查缓存 → 加指令 → 推理 → 回填缓存。
+pub fn embed_query(text: &str) -> Result<QueryEmbedding, String> {
+    let qe = if let Some(v) = super::query_embedding_cache::global_query_embedding_cache().get(text) {
+        // 按字符截断（字节切片会在中文多字节字符中间 panic，如 "求" 占 3 字节）
+        log::debug!("[embedding] 查询向量缓存命中: {:?}", text.chars().take(40).collect::<String>());
+        QueryEmbedding {
+            vector: v,
+            from_cache: true,
+        }
+    } else {
+        let prefixed = build_query_instruction(text);
+        let result = call_embedding(&[&prefixed], None)?;
+        let vector = result
+            .into_iter()
+            .next()
+            .ok_or_else(|| "查询 embedding 返回空向量".to_string())?;
+        super::query_embedding_cache::global_query_embedding_cache().put(text, vector.clone());
+        QueryEmbedding {
+            vector,
+            from_cache: false,
+        }
+    };
+    // `from_cache` 是出口契约的一部分：benchmark（bench feature）据此统计查询缓存命中率；
+    // 这里在库内也读一次用于诊断日志，避免"仅评测二进制消费"导致 dead_code 误报。
+    log::debug!(
+        "[embedding] 查询向量就绪: from_cache={} dim={}",
+        qe.from_cache,
+        qe.vector.len()
+    );
+    Ok(qe)
+}
+
+/// 使用本地 Qwen3-Embedding-0.6B 生成**查询端**向量（自动加查询指令）。
 ///
-/// 与文档端（不加前缀）配合使用，可提升检索精度 3-5%。
-///
-/// B1：进程内查询向量缓存（键 = 模型作用域 + 原始查询文本哈希；实现为 FIFO 淘汰，
-/// 模块注释已注明是 LRU 的轻量近似——🟠 L17：措辞统一为 FIFO），重复/近似查询零推理。
+/// 兼容旧签名：内部委托 [`embed_query`]。
 pub fn call_embedding_query(
     text: &str,
 ) -> Result<Vec<Vec<f32>>, String> {
-    if let Some(v) = super::query_embedding_cache::global_query_embedding_cache().get(text) {
-        // 按字符截断（字节切片会在中文多字节字符中间 panic，如 "求" 占 3 字节）
-        log::debug!("[embedding] 查询向量缓存命中: {:?}", text.chars().take(40).collect::<String>());
-        return Ok(vec![v]);
-    }
-    let prefixed = format!("{}{}", BGE_QUERY_INSTRUCTION, text);
-    let result = call_embedding(&[&prefixed], None)?;
-    if let Some(v) = result.first().cloned() {
-        super::query_embedding_cache::global_query_embedding_cache().put(text, v);
-    }
-    Ok(result)
+    Ok(vec![embed_query(text)?.vector])
 }
 
 /// 批量生成**查询端**向量（P0 预检索优化器：多查询一次批量推理）。
 ///
-/// 与 [`call_embedding_query`] 语义一致（每条自动加 BGE instruction 前缀），
+/// 与 [`call_embedding_query`] 语义一致（每条自动加查询指令），
 /// 内部走 `call_embedding` 的批处理（BATCH_SIZE=128），替代逐条
 /// `spawn_blocking(call_embedding_query)` 的多次阻塞调用。
 ///
@@ -462,7 +517,7 @@ pub fn call_embedding_queries(
     let miss_texts: Vec<&str> = miss_indices.iter().map(|&i| texts[i]).collect();
     let prefixed: Vec<String> = miss_texts
         .iter()
-        .map(|t| format!("{}{}", BGE_QUERY_INSTRUCTION, t))
+        .map(|t| build_query_instruction(t))
         .collect();
     let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
     let miss_vectors = call_embedding(&refs, None)?;
@@ -561,6 +616,72 @@ pub fn stable_hash_hex(input: &str) -> String {
     format!("{:032x}", fnv1a_128(input.as_bytes()))
 }
 
+/// 增量 FNV-1a 128 哈希器（**免拼接整串**）。
+///
+/// 背景：`build_document_chunks` 旧实现对每个 chunk 执行
+/// `format!("版本|路径|类型|转换器|序号\n正文\nembedding_text\n…")` 再做 FNV——
+/// 等于把**正文 + embedding_text 全量再复制一遍**（4KB chunk ≈ 8KB 临时字符串，
+/// 十万级 chunk 就是 GB 级分配与内存往返）。本结构把同一串字节**逐段喂入**，
+/// 哈希结果与"先拼串再 FNV"逐位等价（有回归测试钉死），但零临时字符串。
+#[derive(Debug, Clone)]
+pub struct Fnv128 {
+    state: u128,
+}
+
+impl Fnv128 {
+    pub fn new() -> Self {
+        Self {
+            state: FNV_128_OFFSET,
+        }
+    }
+
+    /// 写入任意字节（与 `fnv1a_128` 的逐字节循环完全一致）。
+    pub fn write(&mut self, data: &[u8]) {
+        let mut h = self.state;
+        for &b in data {
+            h ^= b as u128;
+            h = h.wrapping_mul(FNV_128_PRIME);
+        }
+        self.state = h;
+    }
+
+    /// 写入一段 UTF-8 文本
+    pub fn write_str(&mut self, s: &str) {
+        self.write(s.as_bytes());
+    }
+
+    /// 写入十进制无符号整数（免 `to_string()` 的小分配）
+    pub fn write_usize(&mut self, mut n: usize) {
+        if n == 0 {
+            self.write(b"0");
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut len = 0;
+        while n > 0 {
+            buf[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        // 逆序写入（拼串时是高位在前）
+        for i in (0..len).rev() {
+            self.state ^= buf[i] as u128;
+            self.state = self.state.wrapping_mul(FNV_128_PRIME);
+        }
+    }
+
+    /// 32 位十六进制小写（与 `stable_hash_hex` 输出格式一致）
+    pub fn finish_hex(&self) -> String {
+        format!("{:032x}", self.state)
+    }
+}
+
+impl Default for Fnv128 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 分块器/哈希版本标记（chunk 身份稳定契约的一部分；分块逻辑变化时递增）。
 ///
 /// **v1 → v2（Plan B v2 / Phase 0C）**：哈希输入新增 `source_kind` 与
@@ -597,22 +718,34 @@ pub fn build_document_chunks(src: &DocumentSource, chunks: &[ChunkResult]) -> Ve
                 .as_ref()
                 .map(|t| serde_json::to_string(t).unwrap_or_default())
                 .unwrap_or_default();
-            let hash_input = format!(
-                "{}|{}|{}|{}|{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                CHUNK_IDENTITY_VERSION,
-                rel_path,
-                source_kind,
-                converter_label,
-                i,
-                r.text,
-                r.embedding_text.as_deref().unwrap_or(""),
-                r.path_json.as_deref().unwrap_or(""),
-                r.symbol_name.as_deref().unwrap_or(""),
-                r.doc_title.as_deref().unwrap_or(""),
-                tags_json,
-            );
+            // 增量哈希：与旧实现 `format!(...)` 的字节序列逐位等价（见
+            // `chunk_id_matches_formatted_hash` 回归测试），但不再拼出整串临时副本。
+            // 字段顺序/分隔符是**chunk 身份契约**的一部分，改动必须递增
+            // CHUNK_IDENTITY_VERSION。
+            let mut h = Fnv128::new();
+            h.write_str(CHUNK_IDENTITY_VERSION);
+            h.write(b"|");
+            h.write_str(rel_path);
+            h.write(b"|");
+            h.write_str(source_kind);
+            h.write(b"|");
+            h.write_str(&converter_label);
+            h.write(b"|");
+            h.write_usize(i);
+            h.write(b"\n");
+            h.write_str(&r.text);
+            h.write(b"\n");
+            h.write_str(r.embedding_text.as_deref().unwrap_or(""));
+            h.write(b"\n");
+            h.write_str(r.path_json.as_deref().unwrap_or(""));
+            h.write(b"\n");
+            h.write_str(r.symbol_name.as_deref().unwrap_or(""));
+            h.write(b"\n");
+            h.write_str(r.doc_title.as_deref().unwrap_or(""));
+            h.write(b"\n");
+            h.write_str(&tags_json);
             DocumentChunk {
-                id: format!("{}#{}", rel_path, stable_hash_hex(&hash_input)),
+                id: format!("{}#{}", rel_path, h.finish_hex()),
                 doc_name: rel_path.to_string(),
                 chunk_index: i as u32,
                 text: r.text.clone(),
@@ -650,6 +783,55 @@ pub fn get_data_dir(dir_path: &str) -> String {
         .join("lancedb")
         .to_string_lossy()
         .to_string()
+}
+
+/// 获取文件清单（对账式全量的元数据）路径：`{dir}/.mdgo/lancedb/file_manifest.json`
+///
+/// 与 `index_meta.json` 同目录，便于"代际备份"一起移走/回滚。
+pub fn get_manifest_path(dir_path: &str) -> String {
+    Path::new(&get_data_dir(dir_path))
+        .join("file_manifest.json")
+        .to_string_lossy()
+        .to_string()
+}
+
+/// **流式计算文件 SHA-256**（十六进制小写）与字节数。
+///
+/// 对账式全量要对每个文件算一次内容哈希；分块读取（64KB）避免大文件整体进内存。
+/// 选用 SHA-256（与转换缓存 `source_hash` 同一算法）：x86 上有 SHA-NI 时远离
+/// 逐字节的 FNV-1a，1GB 语料通常亚秒级到秒级。
+pub fn hash_file_sha256(path: &Path) -> Result<(String, u64), String> {
+    use std::io::Read;
+
+    use sha2::{Digest, Sha256};
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件失败（{}）: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件失败（{}）: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex_lower(&hasher.finalize()), total))
+}
+
+/// 字节 → 小写十六进制（sha2 0.11 的输出类型未实现 `LowerHex`，这里显式编码）。
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// 获取 BM25 索引目录：{dir_path}/.mdgo/bm25
@@ -782,5 +964,97 @@ mod chunk_identity_tests {
         let src = DocumentSource::for_test("dup.md", "重复内容");
         let docs = build_document_chunks(&src, &chunks);
         assert_ne!(docs[0].id, docs[1].id, "同文档重复 chunk id 必须唯一（LanceDB 主键）");
+    }
+
+    /// **身份契约回归**：增量 FNV 必须与旧实现「先 `format!` 拼串再 FNV」逐位等价。
+    ///
+    /// 任何字段顺序/分隔符漂移都会改变 chunk id → 全量重建会写出"新 id 的同一内容"，
+    /// 让增量替换退化为重复入库。该测试用含空字段/数字序号的典型组合钉死字节序列。
+    #[test]
+    fn incremental_fnv_matches_formatted_hash() {
+        let v = CHUNK_IDENTITY_VERSION;
+        let rel = "docs/指南.md";
+        let kind = "markdown";
+        let conv = "native@1";
+        let i = 3usize;
+        let text = "正文 #1";
+        let emb = "";
+        let path = r#"["A","B"]"#;
+        let symbol = "";
+        let title = "标题";
+        let tags = r#"["x","y"]"#;
+        let formatted = format!(
+            "{}|{}|{}|{}|{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            v, rel, kind, conv, i, text, emb, path, symbol, title, tags
+        );
+        let mut h = Fnv128::new();
+        h.write_str(v);
+        h.write(b"|");
+        h.write_str(rel);
+        h.write(b"|");
+        h.write_str(kind);
+        h.write(b"|");
+        h.write_str(conv);
+        h.write(b"|");
+        h.write_usize(i);
+        h.write(b"\n");
+        h.write_str(text);
+        h.write(b"\n");
+        h.write_str(emb);
+        h.write(b"\n");
+        h.write_str(path);
+        h.write(b"\n");
+        h.write_str(symbol);
+        h.write(b"\n");
+        h.write_str(title);
+        h.write(b"\n");
+        h.write_str(tags);
+        assert_eq!(
+            h.finish_hex(),
+            stable_hash_hex(&formatted),
+            "增量哈希与旧 format! 实现必须逐位一致（chunk 身份契约）"
+        );
+    }
+}
+
+#[cfg(test)]
+mod file_hash_tests {
+    use super::*;
+    use sha2::Digest;
+
+    /// 流式 SHA-256：与已知向量一致，且分块读取能处理大于 64KB 缓冲的文件
+    #[test]
+    fn hash_file_sha256_matches_known_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("abc.txt");
+        std::fs::write(&p, b"abc").unwrap();
+        let (hash, size) = hash_file_sha256(&p).unwrap();
+        assert_eq!(size, 3);
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "SHA-256(abc) 已知向量"
+        );
+        assert_eq!(hash.len(), 64, "十六进制小写 64 字符");
+
+        // 跨越 64KB 读取缓冲：内容由两段拼接，哈希必须与一次性读取一致
+        let mut big = vec![b'x'; 200 * 1024];
+        big.extend_from_slice(b"tail");
+        let p2 = dir.path().join("big.bin");
+        std::fs::write(&p2, &big).unwrap();
+        let (h2, n2) = hash_file_sha256(&p2).unwrap();
+        assert_eq!(n2, big.len() as u64);
+        assert_eq!(
+            h2,
+            hex_lower(&sha2::Sha256::digest(&big)),
+            "分块读取与一次性读取必须得到同一哈希"
+        );
+    }
+
+    #[test]
+    fn hash_file_missing_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nope.bin");
+        assert!(hash_file_sha256(&p).is_err(), "缺失文件必须返回 Err（不走 panic）");
     }
 }

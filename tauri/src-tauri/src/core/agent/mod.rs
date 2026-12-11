@@ -398,8 +398,16 @@ pub async fn kb_search(
 
     let hits = cfg
         .indexer
-        .hybrid_search(&cfg.dir_path, &embedding, query, top_k)
-        .await?;
+        .search(crate::core::search::facade::SearchRequest {
+            dir_path: &cfg.dir_path,
+            query,
+            query_vector: Some(&embedding),
+            filters: None,
+            top_k,
+            mode: crate::core::search::facade::RetrievalMode::Hybrid,
+        })
+        .await?
+        .hits;
     if hits.is_empty() {
         return Ok(("知识库中未找到相关内容。".to_string(), None));
     }

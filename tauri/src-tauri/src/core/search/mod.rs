@@ -5,6 +5,7 @@
 //! - [`rrf`]：多路召回融合（RRF）→ 开闭原则：支持任意多路输入，不感知具体检索器
 //! - [`rerank`]：精排（Cross-Encoder）→ 依赖倒置：对外暴露 [`Reranker`] trait，本地实现可替换
 
+pub mod facade;
 pub mod filters;
 pub mod query_plan;
 pub mod rerank;

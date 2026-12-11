@@ -71,6 +71,16 @@ impl BlockEntry {
         }
     }
 
+    #[cfg(test)]
+    fn test(kind: &str, text: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            text: text.to_string(),
+            line_start: 1,
+            line_end: 1,
+        }
+    }
+
     /// 成员块行区间并集（空集合返回 `(0, 0)`）
     fn union_lines(entries: &[BlockEntry]) -> (usize, usize) {
         let mut start = usize::MAX;
@@ -147,12 +157,18 @@ impl SemanticChunkEngine {
     }
 
     /// DFS 遍历：标题维护路径栈，内容块累积到当前节
+    ///
+    /// `heading_chunks` 记录已产出导航 chunk（`chunk_type == "heading"`）的数量，
+    /// 用于 O(1) 判断"某标题子树是否产出过正文"。
+    /// 🟠 P1 性能修复：旧实现每次都用 `out.iter().filter(...).count()` 扫全部已产出
+    /// chunk（每个标题扫两遍）→ 单文档 O(标题数 × chunk 数)；现改为计数器差。
     fn walk(
         &self,
         nodes: &[DocumentNode],
         path: &mut Vec<String>,
         blocks: &mut Vec<BlockEntry>,
         out: &mut Vec<Chunk>,
+        heading_chunks: &mut usize,
     ) {
         for node in nodes {
             if node.is_heading() {
@@ -167,14 +183,14 @@ impl SemanticChunkEngine {
                 // 🟠 M7：记录本标题子树开始前的**正文 chunk 数**（非导航 chunk）——
                 // 用「子树是否产出过正文」判定，而非 out.len() 差值：纯嵌套标题的
                 // 父节（子节全是导航 chunk）不再被漏掉，每一级标题都可检索。
-                let body_before = out.iter().filter(|c| c.chunk_type != "heading").count();
-                self.walk(&node.children, path, blocks, out);
+                let body_before = out.len() - *heading_chunks;
+                self.walk(&node.children, path, blocks, out, heading_chunks);
                 // 该标题下无嵌套标题的尾部平级块（path 仍含本标题）
                 self.flush_section(path, blocks, out);
                 // D2：heading-only 章节（子树无任何正文块）不丢失——标题本身作为
                 // 可检索的导航 chunk（chunk_type="heading"，正文为空；检索命中后由
                 // indexer 检索管线的 ±window 上下文扩展（fetch_chunks_between）补齐上下文）。
-                let body_after = out.iter().filter(|c| c.chunk_type != "heading").count();
+                let body_after = out.len() - *heading_chunks;
                 if body_after == body_before {
                     let (ctx, emb) =
                         Self::build_prefixes(path, self.prefix_max_tokens, &*self.counter);
@@ -197,6 +213,7 @@ impl SemanticChunkEngine {
                         line_end: node.metadata.end_line,
                         table_headers: None,
                     });
+                    *heading_chunks += 1;
                 }
                 log::debug!(
                     "[chunk_engine] 离开标题(level={}, path={:?})",
@@ -252,8 +269,16 @@ impl SemanticChunkEngine {
         // 🟠 M3：按「prefix + "\n" + body」整体精确计数（含分隔符 token），
         // 旧实现用 count(prefix)+count(body) 两次独立计数，各含 special tokens 且
         // 漏算换行，恰好贴预算的节会系统性超 1~2 token。
+        //
+        // P1 性能修复：精确计数需要对**整节正文**再 tokenize 一遍。绝大多数节都
+        // 明显小于预算，故先用「两次独立计数之和 + 4 token 安全余量」做上界早退
+        // （拼接后的 token 数不会超过两段之和的余量，边界合并只会更少）；只有
+        // 贴近预算的节才做精确复算，避免对全文重复分词。
+        const JOINT_COUNT_SLACK: usize = 4;
         let single_embed_tokens = if embed_prefix.is_empty() {
             body_tokens
+        } else if embed_prefix_tokens + body_tokens + JOINT_COUNT_SLACK <= self.max_tokens {
+            embed_prefix_tokens + body_tokens + 1
         } else {
             self.tokens(&format!("{}\n{}", embed_prefix, body))
         };
@@ -637,7 +662,8 @@ impl ChunkEngine for SemanticChunkEngine {
         let mut out = Vec::new();
         let mut path = Vec::new();
         let mut blocks = Vec::new();
-        self.walk(&document.children, &mut path, &mut blocks, &mut out);
+        let mut heading_chunks = 0usize;
+        self.walk(&document.children, &mut path, &mut blocks, &mut out, &mut heading_chunks);
         // 冲刷根级剩余块
         self.flush_section(&path, &mut blocks, &mut out);
         log::debug!("[chunk_engine] 分块完成: 共 {} chunk", out.len());
@@ -655,17 +681,30 @@ fn tail_chars(text: &str, n: usize) -> String {
 
 /// 统计块集合的主导类型（单块 → 其类型；混合 → 频次最高者，平手归为 section）
 fn dominant_type(blocks: &[BlockEntry]) -> String {
+    // ⚠ 确定性要求：块类型并列时必须用**固定优先级**破平，不能依赖 HashMap
+    // 迭代顺序（Rust 的 RandomState 每进程不同 → chunk_type 会在两次运行间跳变，
+    // 进而让 `table_headers` 随机缺失、审计指标不可复现）。
+    const PRIORITY: [&str; 7] = [
+        "table", "code", "list", "quote", "heading", "paragraph", "section",
+    ];
+
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for b in blocks {
         *counts.entry(b.kind.as_str()).or_insert(0) += 1;
     }
-    let mut best: (&str, usize) = ("section", 0);
+
+    let mut best_type: &str = "section";
+    let mut best_count: usize = 0;
+    let mut best_pri: usize = PRIORITY.len();
     for (t, count) in counts {
-        if count > best.1 {
-            best = (t, count);
+        let pri = PRIORITY.iter().position(|p| *p == t).unwrap_or(PRIORITY.len());
+        if count > best_count || (count == best_count && pri < best_pri) {
+            best_type = t;
+            best_count = count;
+            best_pri = pri;
         }
     }
-    best.0.to_string()
+    best_type.to_string()
 }
 
 /// GFM 表格分隔行判定：形如 `| --- | :--: |`（只含 `-`、`:` 与管道符）。
@@ -887,6 +926,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 并列类型必须按固定优先级破平：否则 `chunk_type` 会随进程跳变，
+    /// 导致 `table_headers` 随机缺失、审计指标不可复现（真实 bug 回归）。
+    #[test]
+    fn dominant_type_is_deterministic_on_ties() {
+        let a = vec![
+            BlockEntry::test("paragraph", "p"),
+            BlockEntry::test("table", "| a | b |"),
+        ];
+        let b = vec![
+            BlockEntry::test("table", "| a | b |"),
+            BlockEntry::test("paragraph", "p"),
+        ];
+        assert_eq!(dominant_type(&a), "table");
+        assert_eq!(dominant_type(&b), "table");
+
+        // 数量占优时仍按数量（优先级只用于并列）
+        let c = vec![
+            BlockEntry::test("table", "t"),
+            BlockEntry::test("paragraph", "p1"),
+            BlockEntry::test("paragraph", "p2"),
+        ];
+        assert_eq!(dominant_type(&c), "paragraph");
     }
 
     /// §8.1 `table_headers_metadata`（Plan B v2 §4.7 / 决策 R3）：

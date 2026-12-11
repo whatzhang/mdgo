@@ -1,0 +1,70 @@
+{
+  "mode": "hybrid",
+  "kb": "G:\\gitProject\\mdgo\\retrieval_eval\\tech_subset",
+  "queries": "G:\\gitProject\\mdgo\\retrieval_eval\\queries_robust.jsonl",
+  "topk": 20,
+  "overrides": [],
+  "effective_params": "fusion_alpha=0.6 rrf_k=60 candidate_k=100 recall_pool_scale=2 vec_min=0.35 rerank_min=0 rerank_cap=10 msm=0.6 max_chunks_per_doc=3 reranker=true",
+  "evaluated": 52,
+  "query_cache_hits": 0,
+  "query_cache_misses": 52,
+  "query_cache_hit_rate": 0.0,
+  "pruned_missing_docs": 20,
+  "pruned_queries": 6,
+  "metrics": {
+    "recall_at_5": 0.7692307692307693,
+    "recall_at_10": 0.8621794871794872,
+    "recall_at_topk": 0.8685897435897437,
+    "mrr": 0.7931852869352869,
+    "ndcg_at_5": 0.7324868099782024,
+    "ndcg_at_10": 0.7662814480219359,
+    "zero_hit_rate": 0.07692307692307693,
+    "latency_avg_ms": 4357.7692307692305,
+    "latency_p95_ms": 5090.0,
+    "strict_hit_rate": null
+  },
+  "per_intent": [
+    {
+      "intent": "semantic",
+      "n": 34,
+      "recall": 0.8235294117647058,
+      "mrr": 0.7464402427637722,
+      "zero_hit_rate": 0.11764705882352941
+    },
+    {
+      "intent": "cross",
+      "n": 8,
+      "recall": 0.9583333333333333,
+      "mrr": 0.9166666666666666,
+      "zero_hit_rate": 0.0
+    },
+    {
+      "intent": "code",
+      "n": 3,
+      "recall": 0.8333333333333334,
+      "mrr": 0.7777777777777778,
+      "zero_hit_rate": 0.0
+    },
+    {
+      "intent": "navigation",
+      "n": 3,
+      "recall": 1.0,
+      "mrr": 1.0,
+      "zero_hit_rate": 0.0
+    },
+    {
+      "intent": "exact",
+      "n": 2,
+      "recall": 1.0,
+      "mrr": 1.0,
+      "zero_hit_rate": 0.0
+    },
+    {
+      "intent": "tag",
+      "n": 2,
+      "recall": 1.0,
+      "mrr": 0.6,
+      "zero_hit_rate": 0.0
+    }
+  ]
+}

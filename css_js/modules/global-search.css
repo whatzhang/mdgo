@@ -715,7 +715,7 @@
 /* 骨架加载 */
 .gs-loading {
     display: flex;
-    align-items: center;
+    align-items: center;justify-content: center;
     gap: 8px;
     padding: 10px 4px;
     font-size: 11.5px;

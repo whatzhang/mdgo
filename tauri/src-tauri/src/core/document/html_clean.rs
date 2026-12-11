@@ -34,9 +34,15 @@ pub fn is_markdown_ext(ext: &str) -> bool {
 ///
 /// 处理顺序：1) 保护代码块与行内代码 → 2) 特定标签剥离（mark / ob-highlight / 内联 span）
 /// → 3) 通用标签对剥离 → 4) `<br>` 换行语义保留 → 5) 孤立标签/注释清理 → 6) 恢复代码块。
+///
+/// **快速路径**：全文不含 `<` 时不可能命中任何标签规则，直接原样返回——省掉
+/// 7 次全文正则扫描 + 占位符往返（纯文本笔记/代码文件占索引语料的大多数）。
 pub fn strip_custom_html_tags(input: &str) -> String {
     if input.is_empty() {
         return String::new();
+    }
+    if !input.contains('<') {
+        return input.to_string();
     }
     let mut protected: Vec<String> = Vec::new();
 
@@ -65,14 +71,33 @@ pub fn strip_custom_html_tags(input: &str) -> String {
 
 /// 恢复占位符为原始代码块内容。
 ///
-/// 注意：占位符前缀相同（`MDGO_CODE_1` 是 `MDGO_CODE_10` 的前缀），
-/// 必须**按编号降序**替换，否则 i=1 的 replace 会破坏第 10 个及以后的占位符。
+/// # 复杂度（P1 性能修复，2026-12-11）
+///
+/// 旧实现按编号倒序逐条 `out = out.replace(占位符_i, code_i)`：每恢复一个代码块
+/// 都要把**整篇文档**重新分配+拷贝一遍 → 单文件 **O(代码块数 × 文档长度)**，
+/// 大文件（几百个代码块）是平方级。
+///
+/// 现改为单次 `replace_all`：正则匹配 `\0MDGO_CODE_<编号>` 并在回调里按编号取回
+/// 原文，整体 **O(文档长度 + 代码块总量)**。占位符编号用 `([0-9]+)` 贪婪匹配，
+/// 天然避免旧实现"`_1` 是 `_10` 前缀"的坑（无需再按降序处理）。
 fn restore_protected(input: &str, protected: &[String]) -> String {
-    let mut out = input.to_string();
-    for (i, code) in protected.iter().enumerate().rev() {
-        out = out.replace(&format!("{}{}", CODE_PLACEHOLDER_PREFIX, i), code);
+    if protected.is_empty() {
+        return input.to_string();
     }
-    out
+    CODE_PLACEHOLDER_RE()
+        .replace_all(input, |caps: &regex::Captures| {
+            caps.get(1)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .and_then(|i| protected.get(i).cloned())
+                .unwrap_or_else(|| caps[0].to_string())
+        })
+        .into_owned()
+}
+
+#[allow(non_snake_case)]
+fn CODE_PLACEHOLDER_RE() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\x00MDGO_CODE_([0-9]+)").unwrap())
 }
 
 #[allow(non_snake_case)]

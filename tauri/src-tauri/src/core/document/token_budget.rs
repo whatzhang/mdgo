@@ -117,7 +117,8 @@ pub struct BgeTokenizerCounter;
 
 impl TokenCounter for BgeTokenizerCounter {
     fn count(&self, text: &str) -> Option<usize> {
-        crate::core::embedding::tokenize_with_offsets(text).map(|(n, _)| n)
+        // 只计数：走不建偏移表的快速路径（全量索引每 chunk 计数 2~4 次）
+        crate::core::embedding::count_tokens(text)
     }
 
     fn token_char_boundaries(&self, text: &str) -> Option<Vec<usize>> {

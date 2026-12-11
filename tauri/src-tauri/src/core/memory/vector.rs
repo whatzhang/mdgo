@@ -27,7 +27,15 @@ pub struct LocalEmbedder;
 
 impl MemoryEmbedder for LocalEmbedder {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
-        crate::core::db::utils::call_embedding(texts, None)
+        let batch = crate::core::db::utils::call_embedding_batch(texts, None)?;
+        if batch.truncated > 0 {
+            log::warn!(
+                "[memory] {} 条记忆文本超模型窗口被截断（dim={}）",
+                batch.truncated,
+                batch.dimension
+            );
+        }
+        Ok(batch.vectors)
     }
 }
 

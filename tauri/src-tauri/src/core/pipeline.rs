@@ -417,8 +417,21 @@ pub async fn embed_chunks(
                 .unwrap_or_else(|| c.text.clone())
         })
         .collect();
+    let total_texts = texts.len();
 
-    // ── P0-5：缓存键（model|dim|content_hash）→ 命中跳过推理 ──
+    // ── 关键顺序：缓存键依赖模型指纹，必须先完成模型初始化再算键 ──
+    // 否则首批键会带 "uninitialized" 前缀，模型升级后旧向量可能被错误复用
+    // （同名不同权重的指纹隔离失效）。
+    {
+        let model_dir = utils::get_model_dir()?;
+        tokio::task::spawn_blocking(move || {
+            crate::core::embedding::ensure_initialized(model_dir)
+        })
+        .await
+        .map_err(|e| format!("模型初始化任务失败: {}", e))??;
+    }
+
+    // ── P0-5：缓存键（model|dim|embcfg|fingerprint|content_hash）→ 命中跳过推理 ──
     let mut cache = None;
     if !cache_dir.is_empty() {
         // 🟠 L13：按目录复用连接（open_shared），避免每批次 open+create_dir_all
@@ -434,7 +447,7 @@ pub async fn embed_chunks(
             .collect(),
         None => vec![None; texts.len()],
     };
-    let cached: HashMap<String, Vec<f32>> = match &cache {
+    let mut cached: HashMap<String, Vec<f32>> = match &cache {
         Some(c) => {
             let present: Vec<String> = keys.iter().flatten().cloned().collect();
             c.get_many(&present).unwrap_or_default()
@@ -442,38 +455,52 @@ pub async fn embed_chunks(
         None => HashMap::new(),
     };
 
-    // 仅对未命中文本推理（保持 miss 顺序与 miss_indices 对应）
-    let mut miss_indices: Vec<usize> = Vec::new();
-    let mut miss_texts: Vec<&str> = Vec::new();
-    for (i, k) in keys.iter().enumerate() {
-        let hit = k.as_ref().map(|k| cached.contains_key(k)).unwrap_or(false);
-        if !hit {
-            miss_indices.push(i);
-            miss_texts.push(&texts[i]);
+    // P1 性能修复（2026-12-11）：命中向量从 map 里 **move 出来**（`remove`），
+    // 未命中文本也随下标 **移动** 进推理任务——旧实现 `cached.get(k).clone()` 与
+    // `miss_texts_owned` 把整批文本+向量各复制一遍，纯属多余。
+    let mut hit_vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(total_texts);
+    let mut misses: Vec<(usize, String)> = Vec::with_capacity(total_texts);
+    for (i, (text, key)) in texts.into_iter().zip(keys.iter()).enumerate() {
+        let hit = match key {
+            Some(k) => cached.remove(k),
+            None => None,
+        };
+        match hit {
+            Some(v) => hit_vectors.push(Some(v)),
+            None => {
+                misses.push((i, text));
+                hit_vectors.push(None);
+            }
         }
     }
-
-    let mut new_vectors: Vec<Vec<f32>> = Vec::new();
-    if !miss_texts.is_empty() {
+    let miss_count = misses.len();
+    if miss_count > 0 {
         log::info!(
             "[pipeline] 【Embedding】 缓存命中 {} 条，需推理 {} 条",
-            texts.len() - miss_texts.len(),
-            miss_texts.len()
+            total_texts - miss_count,
+            miss_count
         );
+    } else {
+        log::info!("[pipeline] 【Embedding】 全部 {} 条命中缓存，跳过推理", total_texts);
+    }
+
+    let new_vectors: Vec<Vec<f32>> = if misses.is_empty() {
+        Vec::new()
+    } else {
         let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<(usize, usize, String)>();
 
-        // 启动阻塞任务进行嵌入（闭包持有 miss 文本的 owned 副本，避免借用逃逸）
-        let miss_texts_owned: Vec<String> = miss_texts.iter().map(|s| s.to_string()).collect();
+        // 启动阻塞任务进行嵌入（闭包 **move 走** 未命中文本，避免二次拷贝）
         let mut handle = tokio::task::spawn_blocking(move || {
-            let refs: Vec<&str> = miss_texts_owned.iter().map(|s| s.as_str()).collect();
+            let refs: Vec<&str> = misses.iter().map(|(_, s)| s.as_str()).collect();
             let pg = |done: usize, total: usize, msg: &str| {
                 let _ = progress_tx.send((done, total, msg.to_string()));
             };
-            utils::call_embedding(&refs, Some(&pg))
+            let vectors = utils::call_embedding(&refs, Some(&pg))?;
+            Ok::<_, String>((misses, vectors))
         });
 
         // 轮询 channel，实时调用 progress 回调
-        let mut result: Option<Result<Vec<Vec<f32>>, String>> = None;
+        let mut result: Option<Result<(Vec<(usize, String)>, Vec<Vec<f32>>), String>> = None;
         while result.is_none() {
             tokio::select! {
                 Some((done, total, msg)) = progress_rx.recv() => {
@@ -490,42 +517,34 @@ pub async fn embed_chunks(
                 }
             }
         }
-        new_vectors = result.unwrap()?;
+        let (misses, new_vectors) = result.unwrap()?;
 
-        // 写缓存（失败不影响本次索引）
+        // 写缓存（失败不影响本次索引）；按引用写，向量随后 move 进结果，不再 clone
         if let Some(c) = &cache {
             // 🔴 修复：必须按 miss 下标配对（keys 覆盖全部 texts，new_vectors 只含未命中——
             // 旧实现 keys.zip(new_vectors) 会把「命中 key」配错向量并覆盖正确缓存条目）
-            let entries = cache_entries_from_misses(&keys, &miss_indices, &new_vectors);
+            let entries: Vec<(String, &[f32])> = misses
+                .iter()
+                .zip(new_vectors.iter())
+                .filter_map(|((i, _), v)| keys[*i].clone().map(|k| (k, v.as_slice())))
+                .collect();
             if let Err(e) = c.put_many(&entries) {
                 log::warn!("[pipeline] embedding 缓存写入失败（不影响本次索引）: {}", e);
             }
         }
-    } else {
-        log::info!("[pipeline] 【Embedding】 全部 {} 条命中缓存，跳过推理", texts.len());
-    }
+        new_vectors
+    };
 
-    // 按原输入顺序组装结果（命中取缓存，未命中取新向量）
+    // 按原输入顺序组装结果（命中 move 自缓存，未命中 move 自推理结果）
     let mut miss_iter = new_vectors.into_iter();
-    let mut result = Vec::with_capacity(texts.len());
-    for (i, _) in texts.iter().enumerate() {
-        match &keys[i] {
-            Some(k) => {
-                if let Some(v) = cached.get(k) {
-                    result.push(v.clone());
-                } else if let Some(v) = miss_iter.next() {
-                    result.push(v);
-                } else {
-                    return Err("embedding 结果与输入不一致（缓存与推理错位）".into());
-                }
-            }
-            None => {
-                if let Some(v) = miss_iter.next() {
-                    result.push(v);
-                } else {
-                    return Err("embedding 结果与输入不一致（推理数量不足）".into());
-                }
-            }
+    let mut result = Vec::with_capacity(total_texts);
+    for i in 0..total_texts {
+        match hit_vectors[i].take() {
+            Some(v) => result.push(v),
+            None => match miss_iter.next() {
+                Some(v) => result.push(v),
+                None => return Err("embedding 结果与输入不一致（缓存与推理错位）".into()),
+            },
         }
     }
 
@@ -538,18 +557,19 @@ pub async fn embed_chunks(
 
 /// 组装缓存回填条目：只写「未命中 key ↔ 本次推理向量」对（按 miss 下标对齐）。
 ///
-/// `keys` 覆盖全部文本（缓存启用时全为 `Some`），`new_vectors` 只含未命中文本的向量
-/// （顺序与 `miss_indices` 一一对应）；按位置 zip 会把「命中 key」配到其他文本的向量上，
+/// `keys` 覆盖全部文本（缓存启用时全为 `Some`），`vectors` 只含未命中文本的向量
+/// （顺序与 `misses` 一一对应）；按位置 zip 会把「命中 key」配到其他文本的向量上，
 /// 覆盖正确缓存条目（🔴-1 回归测试见 `tests::cache_entries_from_misses_aligns_by_miss_index`）。
-fn cache_entries_from_misses(
+#[cfg(test)]
+fn cache_entries_from_misses<'a>(
     keys: &[Option<String>],
-    miss_indices: &[usize],
-    new_vectors: &[Vec<f32>],
-) -> Vec<(String, Vec<f32>)> {
-    miss_indices
+    misses: &[(usize, String)],
+    vectors: &'a [Vec<f32>],
+) -> Vec<(String, &'a [f32])> {
+    misses
         .iter()
-        .zip(new_vectors.iter())
-        .filter_map(|(&i, v)| keys[i].clone().map(|k| (k, v.clone())))
+        .zip(vectors.iter())
+        .filter_map(|((i, _), v)| keys[*i].clone().map(|k| (k, v.as_slice())))
         .collect()
 }
 
@@ -690,17 +710,17 @@ mod tests {
             Some("kC".into()),
             Some("kD".into()),
         ];
-        let miss_indices = vec![1usize, 3];
+        let misses = vec![(1usize, "B".to_string()), (3usize, "D".to_string())];
         let new_vectors = vec![vec![1.0], vec![3.0]]; // B、D 的推理向量
 
-        let entries = cache_entries_from_misses(&keys, &miss_indices, &new_vectors);
+        let entries = cache_entries_from_misses(&keys, &misses, &new_vectors);
 
         // 必须为 (kB→B 向量) 与 (kD→D 向量)；不得出现 (kA→B 向量) 等错配
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, "kB");
-        assert_eq!(entries[0].1, vec![1.0]);
+        assert_eq!(entries[0].1, &[1.0][..]);
         assert_eq!(entries[1].0, "kD");
-        assert_eq!(entries[1].1, vec![3.0]);
+        assert_eq!(entries[1].1, &[3.0][..]);
     }
 
     /// 🔴-1 补充：全部命中 / 全部未命中两个极端批次也正确（zip 错位仅混合批次暴露）
@@ -714,8 +734,10 @@ mod tests {
         );
         // 全部未命中：按顺序配对
         let keys_all_miss: Vec<Option<String>> = vec![Some("kA".into()), Some("kB".into())];
-        let entries = cache_entries_from_misses(&keys_all_miss, &[0, 1], &[vec![1.0], vec![2.0]]);
-        assert_eq!(entries[0], ("kA".to_string(), vec![1.0]));
-        assert_eq!(entries[1], ("kB".to_string(), vec![2.0]));
+        let misses = vec![(0usize, "A".to_string()), (1usize, "B".to_string())];
+        let vectors = vec![vec![1.0], vec![2.0]];
+        let entries = cache_entries_from_misses(&keys_all_miss, &misses, &vectors);
+        assert_eq!(entries[0], ("kA".to_string(), &[1.0][..]));
+        assert_eq!(entries[1], ("kB".to_string(), &[2.0][..]));
     }
 }

@@ -59,54 +59,72 @@ impl Tokenizer for JiebaTokenizer {
 }
 
 /// 对文本做 Jieba 中文分词 + 英文数字 token 化，返回 (text, byte_offset_from, byte_offset_to)。
+///
+/// # 复杂度（P0 性能修复，2026-12-11）
+///
+/// 旧实现用 `chars: Vec<char>` + `char_offset_to_byte(text, i)`（内部
+/// `text.char_indices().nth(i)`）为每个 token 求字节偏移 —— 每个 token 都从文本
+/// 开头扫描一遍，整函数退化为 **O(T×N)**（T=token 数，N=字符数）。实测 4KB 文本
+/// 2.43ms、30KB 文本 168ms（吞吐随文本变长崩塌），而 BM25 是全量索引每 chunk
+/// 必走的热路径。
+///
+/// 现实现只遍历一遍 `char_indices()`：字节偏移由迭代器直接给出，CJK 段与
+/// ASCII 段取的都是 `&text[start..end]` 切片（不再额外 `Vec<char>`/`String` 拷贝），
+/// 整体为 **O(N)**，且 token 文本与偏移语义与旧实现逐字节一致。
 fn segment_text(text: &str, jieba: &jieba_rs::Jieba) -> Vec<(String, usize, usize)> {
     let mut results = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut iter = text.char_indices().peekable();
+    while let Some((b, c)) = iter.next() {
         // CJK 段：收集连续 CJK 字符，用 Jieba 分词
         if is_cjk(c) {
-            let start = i;
-            while i < chars.len() && is_cjk(chars[i]) {
-                i += 1;
+            let start = b;
+            let mut end = b + c.len_utf8();
+            while let Some(&(nb, nc)) = iter.peek() {
+                if is_cjk(nc) {
+                    end = nb + nc.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            let cjk_text: String = chars[start..i].iter().collect();
-            let cjk_base_offset = char_offset_to_byte(text, start); // CJK 段在原始文本中的字节起始
+            let cjk_text = &text[start..end];
             // hmm=true 开启隐马尔可夫未知词识别：词典未收录的新词（人名、技术术语等）
             // 通过 Viterbi 动态规划切出，提升 BM25 对新词的召回；已收录词典词的切分不受影响
-            for token in jieba.cut(&cjk_text, true) {
+            for token in jieba.cut(cjk_text, true) {
                 let word = token.word;
                 // 跳过空白分词结果
                 if word.trim().is_empty() {
                     continue;
                 }
-                // 使用 jieba 返回的字节偏移（byte_start/byte_end 相对 cjk_text），
-                // 叠加 CJK 段在原始文本中的起始偏移，避免指针算术（空词时可能产生无效偏移）
-                let offset_from = cjk_base_offset + token.byte_start;
-                let offset_to = cjk_base_offset + token.byte_end;
-                results.push((word.to_string(), offset_from, offset_to));
+                // jieba 的 byte_start/byte_end 相对 cjk_text，叠加段起始字节即原文偏移
+                results.push((
+                    word.to_string(),
+                    start + token.byte_start,
+                    start + token.byte_end,
+                ));
             }
             continue;
         }
         // 英文/数字：收集连续的字母数字
         if c.is_alphanumeric() {
-            let start = i;
-            while i < chars.len() && chars[i].is_alphanumeric() {
-                i += 1;
+            let start = b;
+            let mut end = b + c.len_utf8();
+            while let Some(&(nb, nc)) = iter.peek() {
+                if nc.is_alphanumeric() {
+                    end = nb + nc.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            let token: String = chars[start..i].iter().collect();
-            let offset_from = char_offset_to_byte(text, start);
-            let offset_to = char_offset_to_byte(text, i);
             // Phase 2a：折叠全角字母数字 → 半角（IME 真实场景：输入 `ＡＩ` 须命中 `AI`）。
             // ⚠ 只折叠 FF10-FF19/FF21-FF3A/FF41-FF5A，**不做 NFKC**——
             // NFKC 会把 ²→2、①→1、ﬁ→fi 等一并改写，对技术 Identifier/数学符号有害
             // （评估文档 §Phase 2 修订）。中文标点 `：（）` 不在折叠范围且本就被跳过。
-            results.push((fold_fullwidth_alnum(&token), offset_from, offset_to));
+            results.push((fold_fullwidth_alnum(&text[start..end]), start, end));
             continue;
         }
         // 标点/空白：跳过
-        i += 1;
     }
     results
 }
@@ -154,14 +172,6 @@ fn is_cjk(c: char) -> bool {
         | 0x30A0..=0x30FF   // Katakana
         | 0xAC00..=0xD7AF   // Hangul Syllables
     )
-}
-
-/// 将 char 索引转换为字节偏移
-fn char_offset_to_byte(text: &str, char_idx: usize) -> usize {
-    text.char_indices()
-        .nth(char_idx)
-        .map(|(byte_idx, _)| byte_idx)
-        .unwrap_or(text.len())
 }
 
 impl JiebaTokenStream {
@@ -728,37 +738,34 @@ fn file_title(doc_name: &str) -> String {
         .unwrap_or_else(|| doc_name.to_string())
 }
 
-/// 从 path_json（JSON 数组，如 `["Kubernetes","Network","Calico"]`）提取标题层级文本
-/// （heading 字段）：解析失败或为空时返回空串。
-fn heading_text(path_json: &Option<String>) -> String {
-    let arr: Vec<String> = match path_json.as_deref().map(serde_json::from_str) {
-        Some(Ok(v)) => v,
-        _ => return String::new(),
-    };
-    arr.join(" ")
-}
-
-/// 提取 chunk 的纯正文（供 text 字段索引，B5）。
+/// 一次解析 `path_json`，同时产出 **正文（text 字段）** 与 **标题路径（heading 字段）**。
 ///
-/// AST 语义分块产物的 `embedding_text` = 紧凑标题路径（= heading_text(path_json)）+ 正文，
+/// 旧实现 `add_chunk` 里 `body_text(chunk)` 与 `heading_text(&chunk.path_json)` 各
+/// 反序列化一次同一段 JSON —— 每个 chunk 两次 serde 解析 + 两次 join。合并为一次后
+/// 语义逐字节不变（同路径/同剥离规则/同回退），十万级 chunk 可省 10 万次 JSON 解析。
+///
+/// AST 语义分块产物的 `embedding_text` = 紧凑标题路径（= heading_text）+ 正文，
 /// 剥离该前缀即得纯正文；无路径或无法剥离时回退到 `chunk.text`（保持原行为，
 /// 避免 text 字段重复索引标题词导致 heading 字段 boost 失效）。
-fn body_text(chunk: &DocumentChunk) -> String {
-    if let Some(prefix) = chunk
+fn body_and_heading(chunk: &DocumentChunk) -> (String, String) {
+    let path: Vec<String> = chunk
         .path_json
         .as_deref()
         .and_then(|pj| serde_json::from_str::<Vec<String>>(pj).ok())
-        .filter(|arr| !arr.is_empty())
-        .map(|arr| arr.join(" "))
-    {
-        if let Some(emb) = chunk.embedding_text.as_deref() {
-            let mark = format!("{}\n", prefix);
-            if let Some(rest) = emb.strip_prefix(&mark) {
-                return rest.to_string();
-            }
+        .unwrap_or_default();
+    let heading = path.join(" ");
+    let body = if path.is_empty() {
+        chunk.text.clone()
+    } else if let Some(emb) = chunk.embedding_text.as_deref() {
+        let mark = format!("{}\n", heading);
+        match emb.strip_prefix(&mark) {
+            Some(rest) => rest.to_string(),
+            None => chunk.text.clone(),
         }
-    }
-    chunk.text.clone()
+    } else {
+        chunk.text.clone()
+    };
+    (body, heading)
 }
 
 /// BM25 全文索引。
@@ -1096,8 +1103,9 @@ impl Bm25Index {
         fields: &Fields,
         chunk: &DocumentChunk,
     ) -> Result<(), String> {
-        // text 仅索引纯正文（B5），展示文本单独存 display_text
-        let body = body_text(chunk);
+        // text 仅索引纯正文（B5），display_text 单独存展示文本；
+        // body/heading 由**同一次** path_json 解析产出（旧实现各解析一次）
+        let (body, heading) = body_and_heading(chunk);
         // P0-1：title 优先使用 frontmatter title（缺失回退文件名主干）
         let title = chunk
             .doc_title
@@ -1116,7 +1124,7 @@ impl Bm25Index {
                 fields.text => body.as_str(),
                 fields.display_text => chunk.text.as_str(),
                 fields.title => title.as_str(),
-                fields.heading => heading_text(&chunk.path_json).as_str(),
+                fields.heading => heading.as_str(),
                 fields.tags => tags,
                 fields.symbol_name => chunk.symbol_name.as_deref().unwrap_or(""),
                 fields.symbol_kind => chunk.symbol_kind.as_deref().unwrap_or(""),
@@ -1839,6 +1847,29 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
         Ok(matched)
     }
 
+    /// **批量**删除多个文档（**一次 commit**）。
+    ///
+    /// 对账式全量里"已删除文件 / 内容变为 0 chunk / 整文件跳过"可能成批出现；
+    /// 逐个 `delete_document` 会变成 N 次 commit（Windows 上文件锁竞争放大），
+    /// 这里把所有 `delete_term` 合并进同一次提交。返回值为匹配到的文档数（尽力而为，
+    /// 不逐个 count —— 调用方只需"已删除"的语义，计数由文件清单维护）。
+    pub fn delete_documents_batch(&self, doc_names: &[String]) -> Result<(), String> {
+        if doc_names.is_empty() {
+            return Ok(());
+        }
+        let fields = Fields::from_schema(&Self::schema());
+        let terms: Vec<Term> = doc_names
+            .iter()
+            .map(|name| Term::from_field_text(fields.doc_name, name))
+            .collect();
+        self.write_with_retry("批量删除提交", move |writer| {
+            for term in &terms {
+                writer.delete_term(term.clone());
+            }
+            Ok(())
+        })
+    }
+
     /// 统计某个 doc_name 下的 chunk 数（只读，用缓存 reader，调用后即释放）。
     fn count_documents(&self, doc_name: &str) -> Result<usize, String> {
         let schema = Self::schema();
@@ -2524,7 +2555,49 @@ mod tests {
         }
     }
 
-    /// **1B 诊断：技术语料退化查询的分类与 msm 实际值**。
+    /// **P0 回归：`segment_text` 的字节偏移必须精确指向原文切片**。
+    ///
+    /// 旧实现用 `char_indices().nth(i)` 求每个 token 的偏移（O(T×N)），现改为单次
+    /// `char_indices()` 游标。本测试把「偏移 → 原文切片」逐 token 钉死：任何越界、
+    /// 错位（Format/高亮回溯依赖 from/to）都会在这里失败。
+    #[test]
+    fn segment_text_offsets_point_at_source_slice() {
+        let jieba = JIEBA.get_or_init(jieba_rs::Jieba::new);
+        let cases = [
+            "函数 parse_json 负责将 JSON 解析为树结构，调用 lru_cache 做缓存。",
+            "HashMap<String, Vec<u8>> 与 ＡＩ 混合 文本 12345",
+            "no-cjk-pure-ascii: foo_bar(1) => baz",
+        ];
+        for text in cases {
+            let tokens = segment_text(text, jieba);
+            assert!(!tokens.is_empty(), "应产出 token: {}", text);
+            let mut prev_from = 0usize;
+            for (word, from, to) in &tokens {
+                assert!(*from < *to, "空区间 token {:?} [{}..{}]", word, from, to);
+                assert!(*to <= text.len(), "越界 token {:?} [{}..{}]", word, from, to);
+                assert!(
+                    text.is_char_boundary(*from) && text.is_char_boundary(*to),
+                    "偏移不在字符边界: {:?} [{}..{}]",
+                    word,
+                    from,
+                    to
+                );
+                // 偏移区间必须落在原文内，且切片非空（全角折叠后 token 文本可能不同，
+                // 但区间始终指向原文）
+                let slice = &text[*from..*to];
+                assert!(!slice.is_empty(), "切片为空: {:?}", word);
+                assert!(*from >= prev_from, "token 偏移应单调前进: {:?}", word);
+                prev_from = *from;
+                // 纯 ASCII 原文段：非全角折叠路径会原样返回 token（LowerCaser 是后续
+                // analyzer filter，不在 segment_text 内），因此必须逐字节一致
+                if slice.is_ascii() {
+                    assert_eq!(word, slice, "ASCII token 应与原文逐字节一致");
+                }
+            }
+        }
+    }
+
+
     ///
     /// 1B 动态 MSM 后技术语料 Recall@10 0.601→0.573、Zero-hit +2，
     /// 退化查询 q010/q023/q026/q027 从 1.00→0.00。本测试打印它们的

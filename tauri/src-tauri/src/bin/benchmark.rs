@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use mdgo_lib::bench_api::{call_embedding_query, ensure_model_ready, ConfigStore, Indexer, IndexerConfig};
+use mdgo_lib::bench_api::{
+    embed_query, ensure_model_ready, ConfigStore, Indexer, IndexerConfig, RetrievalMode,
+    SearchRequest,
+};
 
 #[derive(serde::Deserialize)]
 struct QueryItem {
@@ -49,6 +52,13 @@ struct Args {
     yes_wipe: bool,
     /// 检索模式：`hybrid`（默认，全链路）| `bm25`（BM25 单路，见 Phase 0 方案 §1.1）
     mode: Mode,
+    /// 参数覆盖（`--set key=value`，可重复）：纯查询端调参，不触发重建。
+    /// 供 `retrieval_eval/sweep_hybrid.ps1` 做 OFAT 扫描。
+    overrides: Vec<String>,
+    /// 机器可读报告输出路径（JSON；扫描脚本汇总用）。缺省不写。
+    json_out: Option<String>,
+    /// 分块质量审计模式：只跑 入口→切分，不建索引、不推理、不评测检索。
+    audit_chunks: bool,
 }
 
 /// 检索模式（Phase 0）：决定 benchmark 调哪条检索路径。
@@ -89,11 +99,27 @@ fn parse_args() -> Result<Args, String> {
     let mut reindex = false;
     let mut yes_wipe = false;
     let mut mode = Mode::Hybrid;
+    let mut overrides: Vec<String> = Vec::new();
+    let mut json_out: Option<String> = None;
+    let mut audit_chunks = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--kb" => kb_dir = args.next(),
+            "--audit-chunks" => audit_chunks = true,
             "--queries" => queries_path = args.next(),
             "--expected" => expected_path = args.next(),
+            "--set" => {
+                let raw = args
+                    .next()
+                    .ok_or("--set 缺少 key=value".to_string())?;
+                overrides.push(raw);
+            }
+            "--json" => {
+                json_out = Some(
+                    args.next()
+                        .ok_or("--json 缺少输出路径".to_string())?,
+                );
+            }
             "--mode" => {
                 let raw = args
                     .next()
@@ -112,12 +138,16 @@ fn parse_args() -> Result<Args, String> {
             "--yes-wipe" => yes_wipe = true,
             "--help" | "-h" => {
                 println!(
-                    "用法: benchmark --kb <知识库目录> --queries <queries.jsonl> --expected <expected.jsonl> \
-                     [--mode hybrid|bm25] [--topk N] [--reindex] [--yes-wipe]\n\
+                    "用法: benchmark --kb <知识库目录> --queries <queries.jsonl> --expected <expected.jsonl> \n\
+                     [--mode hybrid|bm25] [--topk N] [--set key=value]... [--json out.json] [--reindex] [--yes-wipe]\n\
+                     [--audit-chunks]（只跑 入口→切分 的分块质量审计，不需要 queries/expected）\n\
                      \n\
                      --mode hybrid（默认）: 全链路检索（向量+BM25+符号+RRF+精排）\n\
                      --mode bm25        : BM25 单路（不含 dense/符号召回/RRF/精排/过滤器），\n\
-                                          且跳过 embedding 模型初始化"
+                                          且跳过 embedding 模型初始化\n\
+                     --set key=value    : 覆盖检索参数（可重复，纯查询端，不触发重建），\n\
+                                          可用键见下方 apply_override（fusion_alpha/rrf_k/...）\n\
+                     --json out.json    : 输出机器可读报告（扫描脚本 sweep_hybrid.ps1 汇总用）"
                 );
                 std::process::exit(0);
             }
@@ -126,13 +156,84 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         kb_dir: kb_dir.ok_or("缺少 --kb <知识库目录>")?,
-        queries_path: queries_path.ok_or("缺少 --queries <queries.jsonl>")?,
-        expected_path: expected_path.ok_or("缺少 --expected <expected.jsonl>")?,
+        queries_path: queries_path.unwrap_or_default(),
+        expected_path: expected_path.unwrap_or_default(),
         topk,
         reindex,
         yes_wipe,
         mode,
+        overrides,
+        json_out,
+        audit_chunks,
     })
+}
+
+/// 应用 `--set key=value` 覆盖到检索配置（纯查询端参数，不触发索引重建）。
+///
+/// 只开放**检索链路**可调项；分块/黑名单等索引侧参数不在此列表
+/// （改它们必须 `--reindex`，属另一类实验，不与查询端扫描混跑）。
+fn apply_override(cfg: &mut IndexerConfig, kv: &str) -> Result<(), String> {
+    let (key, val) = kv
+        .split_once('=')
+        .ok_or_else(|| format!("--set 需要 key=value 形式，收到: {}", kv))?;
+    let ratio = |v: &str, key: &str| -> Result<f32, String> {
+        let x: f32 = v
+            .parse()
+            .map_err(|_| format!("--set {} 非法数值: {}", key, v))?;
+        if !(0.0..=1.0).contains(&x) {
+            return Err(format!("--set {} 需要 0~1 之间的值，收到 {}", key, x));
+        }
+        Ok(x)
+    };
+    match key {
+        "fusion_alpha" => cfg.fusion_alpha = ratio(val, key)?,
+        "vec_min_score" => cfg.vec_min_score = ratio(val, key)?,
+        "rerank_min_score" => cfg.rerank_min_score = ratio(val, key)?,
+        "bm25_msm_ratio" => cfg.bm25_msm_ratio = ratio(val, key)?,
+        "recall_pool_scale" => {
+            let x: f32 = val
+                .parse()
+                .map_err(|_| format!("--set recall_pool_scale 非法数值: {}", val))?;
+            if !(0.1..=8.0).contains(&x) {
+                return Err(format!("recall_pool_scale 需要 0.1~8.0，收到 {}", x));
+            }
+            cfg.recall_pool_scale = x;
+        }
+        "rrf_k" => {
+            cfg.rrf_k = val
+                .parse()
+                .map_err(|_| format!("--set rrf_k 非法整数: {}", val))?;
+        }
+        "candidate_k" => {
+            cfg.candidate_k = val
+                .parse()
+                .map_err(|_| format!("--set candidate_k 非法整数: {}", val))?;
+        }
+        "max_chunks_per_doc" => {
+            cfg.max_chunks_per_doc = val
+                .parse()
+                .map_err(|_| format!("--set max_chunks_per_doc 非法整数: {}", val))?;
+        }
+        "rerank_max_candidates" => {
+            cfg.rerank_max_candidates = val
+                .parse()
+                .map_err(|_| format!("--set rerank_max_candidates 非法整数: {}", val))?;
+        }
+        "reranker_enabled" => {
+            cfg.reranker_enabled = val
+                .parse()
+                .map_err(|_| format!("--set reranker_enabled 需要 true/false，收到 {}", val))?;
+        }
+        other => {
+            return Err(format!(
+                "未知 --set 参数: {}（可用: fusion_alpha, rrf_k, candidate_k, vec_min_score, \
+                 rerank_min_score, rerank_max_candidates, bm25_msm_ratio, recall_pool_scale, \
+                 max_chunks_per_doc, reranker_enabled）",
+                other
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn load_jsonl<T: serde::de::DeserializeOwned>(path: &str) -> Result<Vec<T>, String> {
@@ -263,6 +364,24 @@ fn dir_size(path: &std::path::Path) -> u64 {
 async fn main() -> Result<(), String> {
     let args = parse_args()?;
 
+    // benchmark 进程默认没有 logger（lib 只在 tauri 入口装 tracing）→ `log::info/warn`
+    // 全部被静默丢弃：批次 RSS、跳过原因、截断告警、精排决策都看不见。
+    // 装一个 stdout 简易 logger（Info 级），让索引期观测日志可采集。
+    struct StdoutLogger;
+    impl log::Log for StdoutLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                println!("[{}] {}", record.level(), record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    static LOGGER: StdoutLogger = StdoutLogger;
+    let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+
     // bm25 单路不需要 embedding 模型：跳过初始化，评测与 embedding 链路解耦
     if args.mode == Mode::Hybrid {
         // 初始化本地 embedding 模型（分块预算/查询向量依赖真实窗口）
@@ -277,7 +396,38 @@ async fn main() -> Result<(), String> {
     // 基准测的是"索引能力"，不是"默认开关"，故此处显式打开。
     let mut cfg = IndexerConfig::default();
     cfg.index_code_files = true;
+    // `--set` 覆盖（查询端调参）：必须在 Indexer 构造前应用（ConfigStore 持有初始值，
+    // 检索时按调用读取，热更新也生效）
+    for kv in &args.overrides {
+        apply_override(&mut cfg, kv)?;
+    }
+    let effective = format!(
+        "fusion_alpha={} rrf_k={} candidate_k={} recall_pool_scale={} vec_min={} rerank_min={} \
+         rerank_cap={} msm={} max_chunks_per_doc={} reranker={}",
+        cfg.fusion_alpha,
+        cfg.rrf_k,
+        cfg.candidate_k,
+        cfg.recall_pool_scale,
+        cfg.vec_min_score,
+        cfg.rerank_min_score,
+        cfg.rerank_max_candidates,
+        cfg.bm25_msm_ratio,
+        cfg.max_chunks_per_doc,
+        cfg.reranker_enabled
+    );
     let indexer = Indexer::new(Arc::new(ConfigStore::new(cfg)));
+
+    println!("[benchmark] 生效参数: {}", effective);
+
+    // 分块质量审计模式：入口 → 切分，不建索引/不推理/不评测检索
+    if args.audit_chunks {
+        run_chunk_audit(&indexer, &args).await?;
+        return Ok(());
+    }
+
+    if args.queries_path.is_empty() || args.expected_path.is_empty() {
+        return Err("缺少 --queries / --expected（或使用 --audit-chunks 只跑分块审计）".into());
+    }
 
     println!(
         "[benchmark] 检索模式: {}{}",
@@ -315,8 +465,8 @@ async fn main() -> Result<(), String> {
         );
     }
 
-    let queries = load_jsonl::<QueryItem>(&args.queries_path)?;
-    let expected: HashMap<String, HashSet<String>> = load_jsonl::<ExpectedItem>(&args.expected_path)?
+    let mut queries = load_jsonl::<QueryItem>(&args.queries_path)?;
+    let mut expected: HashMap<String, HashSet<String>> = load_jsonl::<ExpectedItem>(&args.expected_path)?
         .into_iter()
         .map(|e| {
             let docs: HashSet<String> = e.relevant_documents.into_iter().collect();
@@ -326,6 +476,45 @@ async fn main() -> Result<(), String> {
 
     if queries.is_empty() {
         return Err("queries 为空".into());
+    }
+
+    // ── 标注裁剪（默认开启）：一套标注可跑任意语料 ──
+    // 语料裁切后，标注里指向"不在本语料"的相关文档会让 Recall 分母虚高
+    // （那些文档根本不可能被召回）。剔除缺失文档；剔除后为空的查询整体跳过
+    // （不进指标），保证每个语料上的指标自洽。日志明示裁剪量，不静默。
+    let corpus_files: HashSet<String> = walkdir::WalkDir::new(&args.kb_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            e.path()
+                .strip_prefix(&args.kb_dir)
+                .unwrap_or(e.path())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .filter(|s| !s.starts_with(".mdgo/"))
+        .collect();
+    let mut pruned_missing_docs = 0usize;
+    let mut pruned_queries = 0usize;
+    expected.retain(|_qid, docs| {
+        let before = docs.len();
+        docs.retain(|d| corpus_files.contains(d));
+        pruned_missing_docs += before - docs.len();
+        if docs.is_empty() {
+            pruned_queries += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if pruned_missing_docs > 0 || pruned_queries > 0 {
+        println!(
+            "[benchmark] 标注裁剪: {} 个相关文档不在本语料（已剔除）; {} 条查询因无有效相关文档跳过（不计指标）",
+            pruned_missing_docs, pruned_queries
+        );
+        // 查询列表同步裁剪，避免尾部"缺少标注"误报
+        queries.retain(|q| expected.contains_key(&q.id));
     }
 
     println!(
@@ -339,6 +528,9 @@ async fn main() -> Result<(), String> {
     let mut ndcgs5 = Vec::new();
     let mut ndcgs10 = Vec::new();
     let mut latencies = Vec::new();
+    // 查询向量缓存命中统计（embed_query 出口契约提供）
+    let mut cache_hits: u64 = 0;
+    let mut cache_misses: u64 = 0;
     let mut missed: Vec<(&str, &str)> = Vec::new(); // (query_id, 缺失标注)
     // Phase 0 指标补全：Zero-hit（top-k 内无任何相关文档）与 intent 分组
     let mut zero_hits = Vec::new(); // (query_id, intent, query) — topk 内零召回的查询
@@ -362,32 +554,36 @@ async fn main() -> Result<(), String> {
         };
 
         let start = Instant::now();
-        // 按模式选择检索路径：hybrid 走全链路（需查询向量），bm25 走单路（纯文本查询）
-        //
-        // bm25 模式采集 QueryPath —— strict 命中率是动态 MSM 的核心观测指标
-        // （宽松 OR 兜底修复后总 Recall 已饱和，反映不出 msm 效果）。
-        // hybrid 无此语义 → None（不计入 strict-hit 分母）。
-        let (hits, path) = match args.mode {
+        // 统一走检索门面（SearchRequest → SearchResult）：benchmark 与生产同一入口/出口，
+        // 避免"评测代码与生产代码两条链"。
+        let query_vec = match args.mode {
             Mode::Hybrid => {
-                let query_vec = call_embedding_query(&q.query)
-                    .map_err(|e| format!("查询向量生成失败 ({}): {}", q.id, e))?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| format!("查询向量为空 ({}): {}", q.id, q.query))?;
-                (
-                    indexer
-                        .hybrid_search(&args.kb_dir, &query_vec, &q.query, args.topk)
-                        .await?,
-                    None,
-                )
+                let qe = embed_query(&q.query)
+                    .map_err(|e| format!("查询向量生成失败 ({}): {}", q.id, e))?;
+                if qe.from_cache {
+                    cache_hits += 1;
+                } else {
+                    cache_misses += 1;
+                }
+                Some(qe.vector)
             }
-            Mode::Bm25 => {
-                let (h, p) = indexer
-                    .bm25_search_only_detailed(&args.kb_dir, &q.query, args.topk)
-                    .await?;
-                (h, Some(p))
-            }
+            Mode::Bm25 => None,
         };
+        let res = indexer
+            .search(SearchRequest {
+                dir_path: &args.kb_dir,
+                query: &q.query,
+                query_vector: query_vec.as_deref(),
+                filters: None,
+                top_k: args.topk,
+                mode: match args.mode {
+                    Mode::Hybrid => RetrievalMode::Hybrid,
+                    Mode::Bm25 => RetrievalMode::Bm25,
+                },
+            })
+            .await?;
+        let hits = res.hits;
+        let path = res.bm25_path;
         let latency = start.elapsed();
         latencies.push(latency.as_millis() as f64);
         // strict-hit 分子/分母：只统计**经过 msm 路径**的查询。
@@ -401,8 +597,8 @@ async fn main() -> Result<(), String> {
             }
         }
 
-        // A2：分阶段耗时（最近一次检索）
-        let timings = indexer.last_retrieval_timings().await;
+        // A2：分阶段耗时（由出口统一回传，不再旁路读 indexer）
+        let timings = res.timings;
 
         // doc 级判定（去重，保持顺序）
         let mut seen = HashSet::new();
@@ -500,6 +696,17 @@ async fn main() -> Result<(), String> {
     }
 
     let avg_lat = latencies.iter().sum::<f64>() / latencies.len().max(1) as f64;
+    // 查询向量缓存命中率（embedding 入口出口契约的可量化指标）
+    let cache_total = cache_hits + cache_misses;
+    let cache_hit_rate = if cache_total == 0 {
+        0.0
+    } else {
+        cache_hits as f64 / cache_total as f64
+    };
+    println!(
+        "QCache     : {:.3}（{}/{} 命中；查询向量进程内缓存）",
+        cache_hit_rate, cache_hits, cache_total
+    );
     let p95 = {
         let mut l = latencies.clone();
         l.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -563,6 +770,149 @@ async fn main() -> Result<(), String> {
 
     if !missed.is_empty() {
         println!("\n[benchmark] 注意: {} 条查询缺少标注（不计入指标）: {:?}", missed.len(), missed);
+    }
+
+    // 机器可读报告（--json）：sweep_hybrid.ps1 逐 case 汇总成 CSV 用
+    if let Some(path) = &args.json_out {
+        let strict_hit_rate = if msm_denominator.is_empty() {
+            None
+        } else {
+            Some(
+                msm_denominator.iter().filter(|&&s| s).count() as f64
+                    / msm_denominator.len() as f64,
+            )
+        };
+        let mut per_intent: Vec<JsonIntent> = by_intent
+            .iter()
+            .map(|(intent, agg)| {
+                let zh = zero_hits.iter().filter(|(_, i, _)| *i == intent.as_str()).count();
+                JsonIntent {
+                    intent: intent.clone(),
+                    n: agg.n,
+                    recall: agg.recall_avg(),
+                    mrr: agg.mrr_avg(),
+                    zero_hit_rate: if agg.n == 0 { 0.0 } else { zh as f64 / agg.n as f64 },
+                }
+            })
+            .collect();
+        per_intent.sort_by(|a, b| b.n.cmp(&a.n).then(a.intent.cmp(&b.intent)));
+
+        let report = JsonReport {
+            mode: args.mode.as_str(),
+            kb: args.kb_dir.clone(),
+            queries: args.queries_path.clone(),
+            topk: args.topk,
+            overrides: args.overrides.clone(),
+            effective_params: effective.clone(),
+            evaluated,
+            query_cache_hits: cache_hits,
+            query_cache_misses: cache_misses,
+            query_cache_hit_rate: cache_hit_rate,
+            pruned_missing_docs: pruned_missing_docs as u64,
+            pruned_queries: pruned_queries as u64,
+            metrics: JsonMetrics {
+                recall_at_5: mean(&recalls[0]),
+                recall_at_10: mean(&recalls[1]),
+                recall_at_topk: mean(&recalls[2]),
+                mrr: mean(&mrrs),
+                ndcg_at_5: mean(&ndcgs5),
+                ndcg_at_10: mean(&ndcgs10),
+                zero_hit_rate,
+                latency_avg_ms: avg_lat,
+                latency_p95_ms: p95,
+                strict_hit_rate,
+            },
+            per_intent,
+        };
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("序列化 JSON 报告失败: {}", e))?;
+        std::fs::write(path, json).map_err(|e| format!("写入 JSON 报告 {} 失败: {}", path, e))?;
+        println!("[benchmark] JSON 报告: {}", path);
+    }
+    Ok(())
+}
+
+/// `--json` 报告：汇总指标（字段名被 `retrieval_eval/sweep_hybrid.ps1` 依赖，勿改名）
+#[derive(serde::Serialize)]
+struct JsonReport {
+    mode: &'static str,
+    kb: String,
+    queries: String,
+    topk: u32,
+    /// 本次运行的 `--set` 覆盖（空 = 全默认基线）
+    overrides: Vec<String>,
+    /// 生效参数快照（人类可读单行，日志对齐用）
+    effective_params: String,
+    /// 实际参与评测的查询数（缺标注的已排除）
+    evaluated: usize,
+    /// 查询向量进程内缓存命中/未命中（embedding 入口出口契约）
+    query_cache_hits: u64,
+    query_cache_misses: u64,
+    query_cache_hit_rate: f64,
+    /// 标注裁剪：不在本语料的相关文档数 / 因此跳过的查询数
+    pruned_missing_docs: u64,
+    pruned_queries: u64,
+    metrics: JsonMetrics,
+    per_intent: Vec<JsonIntent>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonMetrics {
+    recall_at_5: f64,
+    recall_at_10: f64,
+    recall_at_topk: f64,
+    mrr: f64,
+    ndcg_at_5: f64,
+    ndcg_at_10: f64,
+    zero_hit_rate: f64,
+    latency_avg_ms: f64,
+    latency_p95_ms: f64,
+    /// strict-hit（仅 bm25 模式有值；hybrid 为 null）
+    strict_hit_rate: Option<f64>,
+}
+
+#[derive(serde::Serialize)]
+struct JsonIntent {
+    intent: String,
+    n: usize,
+    recall: f64,
+    mrr: f64,
+    zero_hit_rate: f64,
+}
+
+/// 分块质量审计（`--audit-chunks`）：输出入口→切分段的量化指标与 JSON 报告。
+async fn run_chunk_audit(indexer: &Indexer, args: &Args) -> Result<(), String> {
+    println!("[benchmark] 分块审计模式: {}", args.kb_dir);
+    let r = indexer.audit_chunks(&args.kb_dir).await?;
+
+    println!("\n===== 分块质量审计（入口 → chunk 切分）=====");
+    println!("目录          : {}", r.dir);
+    println!(
+        "文件          : 扫描 {} / 入库 {} / 跳过 {}",
+        r.files_scanned, r.files_indexed, r.files_skipped
+    );
+    println!("chunk 总数    : {}", r.chunks);
+    println!(
+        "token 分布    : mean={:.1} p50={} p95={} max={}",
+        r.tokens_mean, r.tokens_p50, r.tokens_p95, r.tokens_max
+    );
+    println!(
+        "质量告警      : 空块={} 无embedding_text={} 截断={} 重切={}",
+        r.empty_chunks, r.no_embedding_text, r.truncated, r.resplit
+    );
+    println!("字符覆盖率    : {:.3}（块正文/源文档，overlap 会略 >1）", r.char_coverage);
+    if !r.chunk_type_hist.is_empty() {
+        println!("chunk 类型    : {:?}", r.chunk_type_hist);
+    }
+    if !r.skipped_reasons.is_empty() {
+        println!("跳过原因      : {:?}", r.skipped_reasons);
+    }
+
+    if let Some(path) = &args.json_out {
+        let json = serde_json::to_string_pretty(&r)
+            .map_err(|e| format!("序列化分块审计报告失败: {}", e))?;
+        std::fs::write(path, json).map_err(|e| format!("写入报告 {} 失败: {}", path, e))?;
+        println!("[benchmark] 分块审计 JSON 报告: {}", path);
     }
     Ok(())
 }

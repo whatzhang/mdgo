@@ -69,13 +69,17 @@ impl EmbeddingCache {
         Ok(cache)
     }
 
-    /// 当前模型键前缀（`model|dimension`）。**按需实时计算**——模型首次初始化前
-    /// 返回回退名（键 miss，无害）；初始化后自动用真实名，连接复用不受影响。
+    /// 当前模型键前缀：`model|dimension|embcfg|fingerprint`。**按需实时计算**——
+    /// 模型首次初始化前返回回退名（键 miss，无害）；初始化后自动用真实身份。
+    ///
+    /// 指纹把"同名不同权重/不同镜像"隔离开：模型文件变化 → 指纹变化 → 旧向量不再被复用。
     fn model_key_now(&self) -> String {
         format!(
-            "{}|{}",
+            "{}|{}|{}|{}",
             crate::core::embedding::get_model_name(),
-            crate::core::embedding::get_embedding_dimension()
+            crate::core::embedding::get_embedding_dimension(),
+            crate::core::embedding::EMBCFG_VERSION,
+            crate::core::embedding::get_model_fingerprint_cached()
         )
     }
 
@@ -123,8 +127,12 @@ impl EmbeddingCache {
         Ok(map)
     }
 
-    /// 批量写入（INSERT OR REPLACE；超上限按最旧裁剪）
-    pub fn put_many(&self, entries: &[(String, Vec<f32>)]) -> Result<(), String> {
+    /// 批量写入（INSERT OR REPLACE；超上限按最旧裁剪）。
+    ///
+    /// 入参用 `&[f32]` 引用而非 `Vec<f32>`：全量索引回填时向量随后要 move 进
+    /// 结果集，旧签名 `&[(String, Vec<f32>)]` 迫使调用方为写缓存再 clone 一整套向量
+    /// （1024 维 × 10 万 ≈ 400MB 无谓拷贝）。
+    pub fn put_many(&self, entries: &[(String, &[f32])]) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -165,7 +173,12 @@ impl EmbeddingCache {
         Ok(())
     }
 
-    /// 清空缓存（模型变更/手动重建时调用）
+    /// 清空缓存（保留给**显式**清理入口：磁盘回收/诊断；索引流程不再调用）。
+    ///
+    /// 2026-12-11 决策：全量重建**不再**清空缓存——缓存键已含
+    /// `model|dimension|embcfg|指纹|内容哈希`，同内容同模型复用旧向量是安全的，
+    /// 而清空会让"第二次点全量索引"退化为整库重推理。
+    #[allow(dead_code)]
     pub fn clear(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM embedding_cache", [])
@@ -185,10 +198,12 @@ mod tests {
         let key1 = cache.key(&EmbeddingCache::content_hash("文本一"));
         let key2 = cache.key(&EmbeddingCache::content_hash("文本二"));
 
+        let v1 = vec![1.0, 2.0, 3.0];
+        let v2 = vec![4.0, 5.0, 6.0];
         cache
             .put_many(&[
-                (key1.clone(), vec![1.0, 2.0, 3.0]),
-                (key2.clone(), vec![4.0, 5.0, 6.0]),
+                (key1.clone(), v1.as_slice()),
+                (key2.clone(), v2.as_slice()),
             ])
             .unwrap();
         let got = cache
@@ -199,7 +214,10 @@ mod tests {
         assert!(!got.contains_key("不存在|键"), "缺失键不应返回");
 
         // 覆盖写（INSERT OR REPLACE）
-        cache.put_many(&[(key1.clone(), vec![9.0, 9.0, 9.0])]).unwrap();
+        let v9 = vec![9.0, 9.0, 9.0];
+        cache
+            .put_many(&[(key1.clone(), v9.as_slice())])
+            .unwrap();
         let got2 = cache
             .get_many(std::slice::from_ref(&key1))
             .unwrap();
@@ -216,8 +234,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = EmbeddingCache::open(dir.path().to_str().unwrap()).unwrap();
         let k = cache.key("abc123");
-        // model|dim|hash 三段
-        assert_eq!(k.matches('|').count(), 2, "键格式应为 model|dim|hash: {}", k);
+        // 新契约：model|dim|embcfg|fingerprint|hash → 4 个分隔符
+        assert_eq!(
+            k.matches('|').count(),
+            4,
+            "键格式应为 model|dim|embcfg|fingerprint|hash: {}",
+            k
+        );
+        assert!(k.contains(crate::core::embedding::EMBCFG_VERSION), "键必须含配置版本: {}", k);
         assert!(k.ends_with("|abc123"));
         // 同内容哈希稳定
         assert_eq!(

@@ -2906,7 +2906,7 @@
                                         </svg>向量库信息
                                     </div>
                                     <div id="kb-vector-info"
-                                        style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem 0.5rem;padding:0.5rem;font-size:0.75rem;color:var(--t2);">
+                                        style="display:grid;grid-template-columns:35% 65%;gap:0.75rem 0.5rem;padding:0.5rem;font-size:0.75rem;color:var(--t2);">
                                     </div>
                                 </div>
 
@@ -29229,10 +29229,12 @@
             const progressText = document.getElementById('kb-progress-text');
             const kbIndexRefreshBtn = document.getElementById('kb-index-refresh');
             const kbWatcherCheckbox = document.getElementById('kb-watcher-checkbox');
+            const kbCodeIndexCheckbox = document.getElementById('kb-code-index-checkbox');
 
             indexSel.disabled = true;
             kbIndexRefreshBtn.disabled = true;
             if (kbWatcherCheckbox) kbWatcherCheckbox.disabled = true;
+            if (kbCodeIndexCheckbox) kbCodeIndexCheckbox.disabled = true;
             progressWrap.style.display = '';
 
             const path = getDirPath(dirHandle);
@@ -29266,6 +29268,7 @@
                 indexSel.disabled = false;
                 kbIndexRefreshBtn.disabled = false;
                 if (kbWatcherCheckbox) kbWatcherCheckbox.disabled = false;
+                if (kbCodeIndexCheckbox) kbCodeIndexCheckbox.disabled = false;
             }
         }
 
@@ -29283,10 +29286,12 @@
             const progressText = document.getElementById('kb-progress-text');
             const kbIndexRefreshBtn = document.getElementById('kb-index-refresh');
             const kbWatcherCheckbox = document.getElementById('kb-watcher-checkbox');
+            const kbCodeIndexCheckbox = document.getElementById('kb-code-index-checkbox');
 
             indexSel.disabled = true;
             kbIndexRefreshBtn.disabled = true;
             kbWatcherCheckbox.disabled = true;
+            kbCodeIndexCheckbox.disabled = true;
             progressWrap.style.display = '';
 
             const path = getDirPath(dirHandle);
@@ -29315,7 +29320,18 @@
                 progressWrap.style.display = 'none';
                 indexSel.disabled = false;
                 await refreshKnowledgeStatus();
-                showNotification('\u2705 索引完成: ' + result.file_count + ' 个文件, ' + result.chunk_count + ' 个文本块', 'success');
+                {
+                    // 对账式全量：把「复用 / 重建 / 删除」显式告诉用户，
+                    // 否则"几秒钟就完成"会被误以为没干活。
+                    const reused = result.reused_files || 0;
+                    const rebuilt = result.rebuilt_files || 0;
+                    const removed = result.removed_files || 0;
+                    let msg = '\u2705 索引完成: ' + result.file_count + ' 个文件, ' + result.chunk_count + ' 个文本块';
+                    if (reused > 0 || removed > 0) {
+                        msg += `（复用 ${reused} / 重建 ${rebuilt} / 删除 ${removed}）`;
+                    }
+                    showNotification(msg, 'success');
+                }
 
                 return;
             } catch (e) {
@@ -29329,6 +29345,7 @@
                 indexSel.disabled = false;
                 kbIndexRefreshBtn.disabled = false;
                 kbWatcherCheckbox.disabled = false;
+                kbCodeIndexCheckbox.disabled = false;
             }
         }
 
@@ -29346,10 +29363,12 @@
             const progressText = document.getElementById('kb-progress-text');
             const kbIndexRefreshBtn = document.getElementById('kb-index-refresh');
             const kbWatcherCheckbox = document.getElementById('kb-watcher-checkbox');
+            const kbCodeIndexCheckbox = document.getElementById('kb-code-index-checkbox');
 
             indexSel.disabled = true;
             kbIndexRefreshBtn.disabled = true;
             kbWatcherCheckbox.disabled = true;
+            kbCodeIndexCheckbox.disabled = true;
             progressWrap.style.display = '';
 
             const path = getDirPath(dirHandle);
@@ -29391,6 +29410,7 @@
                 indexSel.disabled = false;
                 kbIndexRefreshBtn.disabled = false;
                 kbWatcherCheckbox.disabled = false;
+                kbCodeIndexCheckbox.disabled = false;
             }
         }
 

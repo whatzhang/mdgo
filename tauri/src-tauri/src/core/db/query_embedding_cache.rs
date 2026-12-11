@@ -1,33 +1,29 @@
 //! 查询 embedding 缓存（B1）：进程内 LRU，重复/近似查询零推理。
 //!
-//! 键 = **模型作用域（model|dim）+** 原始查询文本的 FNV-1a 128 哈希
-//! （不缓存 BGE instruction 前缀后的文本，保证同一用户查询命中）。
-//! 🟠 M19 修复：键纳入模型名与维度——模型原地替换（同名同维不同 checkpoint）
-//! 时查询向量与文档向量来自不同模型，键变化避免检索语义错位；与磁盘缓存
-//! `model|dim|content_hash` 的策略对齐。容量 [`CACHE_CAPACITY`]，满时按 FIFO 淘汰
-//! （查询侧调用频率低，Mutex 足够；FIFO 是 LRU 的轻量近似）。
+//! 键 = **模型身份（model|dim|embcfg|fingerprint）+** 原始查询文本的 FNV-1a 128 哈希
+//! （不缓存指令前缀后的文本，保证同一用户查询命中）。
+//! 模型替换（同名同维不同 checkpoint / 不同量化）时指纹变化 → 查询向量与文档向量
+//! 来自同一模型，避免检索语义错位；与磁盘缓存 `model|dim|embcfg|fp|content_hash` 对齐。
+//! 容量 [`CACHE_CAPACITY`]，满时按 FIFO 淘汰（查询侧调用频率低，Mutex 足够）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::core::db::utils::fnv1a_128;
 
 /// 缓存容量（条）
 const CACHE_CAPACITY: usize = 512;
 
-/// 模型作用域（`model|dim`）：模型/维度变化 → 键自然失效。
-/// 注意：`get_model_name()` 在模型未初始化时返回回退常量，与磁盘缓存同为
-/// 惰性初始化语义——put 发生在推理成功后（真实名），get 若先于初始化会 miss
-/// （无害，仅失去一次命中）。
-fn model_scope() -> &'static str {
-    static SCOPE: OnceLock<String> = OnceLock::new();
-    SCOPE.get_or_init(|| {
-        format!(
-            "{}|{}",
-            crate::core::embedding::get_model_name(),
-            crate::core::embedding::get_embedding_dimension()
-        )
-    })
+/// 模型作用域（`model|dim|embcfg|fingerprint`）：模型/维度/配置变化 → 键自然失效。
+/// 每次调用实时计算（格式化成本远低于一次推理），避免初始化前固化回退名。
+fn model_scope() -> String {
+    format!(
+        "{}|{}|{}|{}",
+        crate::core::embedding::get_model_name(),
+        crate::core::embedding::get_embedding_dimension(),
+        crate::core::embedding::EMBCFG_VERSION,
+        crate::core::embedding::get_model_fingerprint_cached()
+    )
 }
 
 fn cache_key(query: &str) -> u128 {
