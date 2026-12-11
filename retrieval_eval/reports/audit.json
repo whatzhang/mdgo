@@ -1,0 +1,133 @@
+{
+  "dir": "G:\\gitProject\\mdgo\\retrieval_eval\\pipeline_corpus",
+  "files_scanned": 9,
+  "files_indexed": 8,
+  "files_skipped": 1,
+  "chunks": 26,
+  "tokens_p50": 69,
+  "tokens_p95": 332,
+  "tokens_max": 347,
+  "tokens_mean": 112.15384615384616,
+  "empty_chunks": 0,
+  "no_embedding_text": 4,
+  "truncated": 0,
+  "resplit": 0,
+  "char_coverage": 0.9871763328439269,
+  "chunk_type_hist": {
+    "code": 2,
+    "heading": 2,
+    "list": 3,
+    "paragraph": 13,
+    "quote": 1,
+    "table": 1
+  },
+  "skipped_reasons": {
+    "\"未提取到任何内容\"": 1
+  },
+  "files": [
+    {
+      "rel_path": "01-笔记-多级标题与列表.md",
+      "source_kind": "markdown",
+      "chunks": 5,
+      "tokens_min": 51,
+      "tokens_max": 109,
+      "tokens_mean": 78.8,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 1,
+      "char_coverage": 1.0285714285714285
+    },
+    {
+      "rel_path": "02-长章节-单节超长.md",
+      "source_kind": "markdown",
+      "chunks": 2,
+      "tokens_min": 183,
+      "tokens_max": 347,
+      "tokens_mean": 265.0,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 0,
+      "char_coverage": 1.1278295605858855
+    },
+    {
+      "rel_path": "03-表格-宽表与多行.md",
+      "source_kind": "markdown",
+      "chunks": 3,
+      "tokens_min": 36,
+      "tokens_max": 332,
+      "tokens_mean": 224.66666666666666,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 0,
+      "char_coverage": 1.0730282375851996
+    },
+    {
+      "rel_path": "04-代码-函数与常量.rs",
+      "source_kind": "code",
+      "chunks": 4,
+      "tokens_min": 40,
+      "tokens_max": 234,
+      "tokens_mean": 163.5,
+      "empty_chunks": 0,
+      "no_embedding_text": 4,
+      "table_chunks": 0,
+      "code_chunks": 0,
+      "char_coverage": 1.3145103645461043
+    },
+    {
+      "rel_path": "05-网页-列表与摘要.html",
+      "source_kind": "markdown",
+      "chunks": 4,
+      "tokens_min": 11,
+      "tokens_max": 40,
+      "tokens_mean": 25.5,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 1,
+      "code_chunks": 0,
+      "char_coverage": 0.2759601706970128
+    },
+    {
+      "rel_path": "06-中英混合-Spring配置.md",
+      "source_kind": "markdown",
+      "chunks": 5,
+      "tokens_min": 48,
+      "tokens_max": 96,
+      "tokens_mean": 64.4,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 1,
+      "char_coverage": 1.1122853368560106
+    },
+    {
+      "rel_path": "07-短笔记-只有标题.md",
+      "source_kind": "markdown",
+      "chunks": 1,
+      "tokens_min": 25,
+      "tokens_max": 25,
+      "tokens_mean": 25.0,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 0,
+      "char_coverage": 0.9473684210526315
+    },
+    {
+      "rel_path": "09-重复段落-去重观察.md",
+      "source_kind": "markdown",
+      "chunks": 2,
+      "tokens_min": 29,
+      "tokens_max": 186,
+      "tokens_mean": 107.5,
+      "empty_chunks": 0,
+      "no_embedding_text": 0,
+      "table_chunks": 0,
+      "code_chunks": 0,
+      "char_coverage": 1.0178571428571428
+    }
+  ]
+}

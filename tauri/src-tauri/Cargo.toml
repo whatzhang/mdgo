@@ -168,9 +168,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Performance", "Win
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 ort = { version = "2.0.0-rc.14", features = ["ndarray", "coreml"] }
 
-# Intel Mac / Linux：tract-onnx 直接使用
-[target.'cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
-tract-onnx = "0.23"
+# 平台收敛（仅支持 Windows + macOS Apple Silicon）：Intel Mac / Linux 的
+# tract-onnx 后端已删除，不支持的平台由 lib.rs 的 compile_error! 显式报错。
 
 # ============== 依赖补丁（临时；随上游修复移除） ==============
 #

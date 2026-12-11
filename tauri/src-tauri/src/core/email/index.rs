@@ -23,7 +23,15 @@ pub async fn index_message(message_id: &str) -> Result<bool, String> {
     let task_text = text.clone();
     let result = tokio::task::spawn_blocking(move || {
         let refs = vec![task_text.as_str()];
-        crate::core::db::utils::call_embedding(&refs, None)
+        crate::core::db::utils::call_embedding_batch(&refs, None).map(|b| {
+            if b.truncated > 0 {
+                log::warn!(
+                    "[email] 邮件文本超模型窗口被截断（dim={}）",
+                    b.dimension
+                );
+            }
+            b.vectors
+        })
     })
     .await;
 

@@ -418,7 +418,19 @@ pub async fn embed_chunks(
         })
         .collect();
 
-    // ── P0-5：缓存键（model|dim|content_hash）→ 命中跳过推理 ──
+    // ── 关键顺序：缓存键依赖模型指纹，必须先完成模型初始化再算键 ──
+    // 否则首批键会带 "uninitialized" 前缀，模型升级后旧向量可能被错误复用
+    // （同名不同权重的指纹隔离失效）。
+    {
+        let model_dir = utils::get_model_dir()?;
+        tokio::task::spawn_blocking(move || {
+            crate::core::embedding::ensure_initialized(model_dir)
+        })
+        .await
+        .map_err(|e| format!("模型初始化任务失败: {}", e))??;
+    }
+
+    // ── P0-5：缓存键（model|dim|embcfg|fingerprint|content_hash）→ 命中跳过推理 ──
     let mut cache = None;
     if !cache_dir.is_empty() {
         // 🟠 L13：按目录复用连接（open_shared），避免每批次 open+create_dir_all

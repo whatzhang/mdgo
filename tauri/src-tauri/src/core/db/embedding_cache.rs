@@ -69,13 +69,17 @@ impl EmbeddingCache {
         Ok(cache)
     }
 
-    /// 当前模型键前缀（`model|dimension`）。**按需实时计算**——模型首次初始化前
-    /// 返回回退名（键 miss，无害）；初始化后自动用真实名，连接复用不受影响。
+    /// 当前模型键前缀：`model|dimension|embcfg|fingerprint`。**按需实时计算**——
+    /// 模型首次初始化前返回回退名（键 miss，无害）；初始化后自动用真实身份。
+    ///
+    /// 指纹把"同名不同权重/不同镜像"隔离开：模型文件变化 → 指纹变化 → 旧向量不再被复用。
     fn model_key_now(&self) -> String {
         format!(
-            "{}|{}",
+            "{}|{}|{}|{}",
             crate::core::embedding::get_model_name(),
-            crate::core::embedding::get_embedding_dimension()
+            crate::core::embedding::get_embedding_dimension(),
+            crate::core::embedding::EMBCFG_VERSION,
+            crate::core::embedding::get_model_fingerprint_cached()
         )
     }
 
@@ -216,8 +220,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = EmbeddingCache::open(dir.path().to_str().unwrap()).unwrap();
         let k = cache.key("abc123");
-        // model|dim|hash 三段
-        assert_eq!(k.matches('|').count(), 2, "键格式应为 model|dim|hash: {}", k);
+        // 新契约：model|dim|embcfg|fingerprint|hash → 4 个分隔符
+        assert_eq!(
+            k.matches('|').count(),
+            4,
+            "键格式应为 model|dim|embcfg|fingerprint|hash: {}",
+            k
+        );
+        assert!(k.contains(crate::core::embedding::EMBCFG_VERSION), "键必须含配置版本: {}", k);
         assert!(k.ends_with("|abc123"));
         // 同内容哈希稳定
         assert_eq!(

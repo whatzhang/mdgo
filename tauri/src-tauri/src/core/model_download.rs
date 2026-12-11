@@ -17,43 +17,58 @@ pub const HF_ENDPOINT_MIRROR: &str = "https://hf-mirror.com";
 /// ModelScope 首选源（HF 仓库镜像，URL 模板为 /models/{repo}/resolve/master/{path}）
 pub const HF_ENDPOINT_MODELSCOPE: &str = "https://modelscope.cn";
 
-// ─── Embedding 模型（bge-small-zh-v1.5）───
+// ─── Embedding 模型（Qwen3-Embedding-0.6B）───
 
 /// 模型名称（缓存目录名，与仓库目录一致）
-pub const MODEL_NAME: &str = "bge-small-zh-v1.5";
-/// HuggingFace 仓库（Xenova 提供的 ONNX 导出版）
-pub const MODEL_REPO: &str = "Xenova/bge-small-zh-v1.5";
+pub const MODEL_NAME: &str = "qwen3-embedding-0.6b";
+/// HuggingFace 仓库（onnx-community 提供的 ONNX 导出版，含外部权重 `model.onnx_data`）
+pub const MODEL_REPO: &str = "onnx-community/Qwen3-Embedding-0.6B-ONNX";
+/// 固定 revision（commit SHA）：避免默认分支漂移导致不同用户拿到不同权重。
+/// 镜像（hf-mirror）同样支持 `resolve/{sha}/`；ModelScope 无该 commit 时回退 master。
+pub const MODEL_REVISION: &str = "c25a394dd583836952667c12f008335071b3f43d";
 /// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
+///
+/// 注意：Qwen3 的 ONNX 权重是**外部数据**形态（`model.onnx` + `model.onnx_data`），
+/// 两个文件必须同目录，ORT 会按 `<model>.onnx_data` 约定自动加载。
 pub const MODEL_FILES: &[(&str, &str)] = &[
     ("config.json", "config.json"),
     ("tokenizer.json", "tokenizer.json"),
     ("tokenizer_config.json", "tokenizer_config.json"),
     ("special_tokens_map.json", "special_tokens_map.json"),
     ("onnx/model.onnx", "model.onnx"),
+    ("onnx/model.onnx_data", "model.onnx_data"),
 ];
 
 /// 模型完整性必需文件（与 embedding::ensure_initialized 一致）
-const REQUIRED_FILES: [&str; 5] = [
+const REQUIRED_FILES: [&str; 6] = [
     "model.onnx",
+    "model.onnx_data",
     "tokenizer.json",
     "config.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
 ];
 
-// ─── Reranker 模型（bge-reranker-base）───
+// ─── Reranker 模型（Qwen3-Reranker-0.6B）───
 
 /// Reranker 模型名称（缓存目录名）
-pub const RERANKER_MODEL_NAME: &str = "bge-reranker-base";
-/// HuggingFace 仓库（Xenova 提供的 ONNX 导出版，XLM-RoBERTa 架构）
-pub const RERANKER_MODEL_REPO: &str = "Xenova/bge-reranker-base";
+pub const RERANKER_MODEL_NAME: &str = "qwen3-reranker-0.6b";
+/// HuggingFace 仓库（onnx-community 导出版；官方未提供 FP32 ONNX，只有 INT8/Q4）
+pub const RERANKER_MODEL_REPO: &str = "onnx-community/Qwen3-Reranker-0.6B-ONNX";
+/// 固定 revision（commit SHA）：精排分数缓存键也引用它，换权重即失效
+pub const RERANKER_MODEL_REVISION: Option<&str> =
+    Some("9995c50e2310679108a55f5ccd16ba8be9f17c20");
 /// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
+///
+/// 注意：该仓库只提供 `model_quantized.onnx`（INT8 动态量化）与 `model_q4.onnx`，
+/// **没有 FP32 导出**；embedding 侧保持 FP32，reranker 侧用 INT8。
+/// 本地统一命名 `model.onnx`，与 `rerank::ensure_initialized` 的完整性检查一致。
 pub const RERANKER_MODEL_FILES: &[(&str, &str)] = &[
     ("config.json", "config.json"),
     ("tokenizer.json", "tokenizer.json"),
     ("tokenizer_config.json", "tokenizer_config.json"),
     ("special_tokens_map.json", "special_tokens_map.json"),
-    ("onnx/model.onnx", "model.onnx"),
+    ("onnx/model_quantized.onnx", "model.onnx"),
 ];
 
 /// Reranker 完整性必需文件（与 search::rerank::ensure_initialized 一致）
@@ -83,6 +98,7 @@ pub fn ensure_reranker_downloaded() -> Result<PathBuf, String> {
         &reranker_cache_dir(),
         RERANKER_MODEL_NAME,
         RERANKER_MODEL_REPO,
+        RERANKER_MODEL_REVISION,
         RERANKER_MODEL_FILES,
         &RERANKER_REQUIRED_FILES,
     )
@@ -179,16 +195,21 @@ pub fn ensure_model_downloaded() -> Result<PathBuf, String> {
         &model_cache_dir(),
         MODEL_NAME,
         MODEL_REPO,
+        Some(MODEL_REVISION),
         MODEL_FILES,
         &REQUIRED_FILES,
     )
 }
 
 /// 泛化的模型下载/校验/部署流程。
+///
+/// `revision = Some(sha)` 时 HuggingFace 系镜像走 `resolve/{sha}/`（固定版本），
+/// ModelScope 无该 commit 时回退 `resolve/master/`（跨源一致性由 fingerprint 兜底）。
 fn ensure_model_downloaded_impl(
     cache_dir: &Path,
     name: &str,
     repo: &str,
+    revision: Option<&str>,
     files: &[(&str, &str)],
     required_files: &[&str],
 ) -> Result<PathBuf, String> {
@@ -220,18 +241,12 @@ fn ensure_model_downloaded_impl(
     const MIN_MODEL_SIZE: u64 = 10 * 1024 * 1024; // 大权重最小 10 MB，防 CDN 错误页
     for (hf_path, local_name) in files {
         let dest = tmp_dir.join(local_name);
-        let min_size = if *local_name == "model.onnx" {
-            MIN_MODEL_SIZE
-        } else {
-            1
-        };
+        // 权重及其外部数据文件（model.onnx / model.onnx_data）都要按大文件处理
+        let is_weight = local_name.starts_with("model.");
+        let min_size = if is_weight { MIN_MODEL_SIZE } else { 1 };
         // 大权重放宽整体超时，避免慢网下 600s 读不完而失败
-        let timeout = if *local_name == "model.onnx" {
-            TOTAL_TIMEOUT_LARGE
-        } else {
-            TOTAL_TIMEOUT
-        };
-        download_with_fallback(repo, hf_path, &dest, min_size, timeout)
+        let timeout = if is_weight { TOTAL_TIMEOUT_LARGE } else { TOTAL_TIMEOUT };
+        download_with_fallback(repo, revision, hf_path, &dest, min_size, timeout)
             .map_err(|e| format!("下载 {} 失败: {}", local_name, e))?;
     }
 
@@ -252,11 +267,16 @@ fn ensure_model_downloaded_impl(
         .map_err(|e| format!("创建模型缓存目录失败: {}", e))?;
     copy_tree(&tmp_dir, cache_dir)?;
 
-    // ── 4. 完整性检查 + 写入就绪标记 ──
+    // ── 4. 完整性检查 + 模型指纹 + 写入就绪标记 ──
     for file_name in required_files {
         if !cache_dir.join(file_name).exists() {
             return Err(format!("模型缺少必需文件: {}", file_name));
         }
+    }
+    // 指纹（权重/分词器/配置/量化的哈希）写入缓存目录：缓存键、索引元数据、
+    // 基准报告统一引用它，避免"同一 model_id 不同权重"被当成同一模型。
+    if let Ok(fp) = compute_model_fingerprint(cache_dir, &FINGERPRINT_FILES) {
+        let _ = std::fs::write(cache_dir.join(FINGERPRINT_FILE), fp);
     }
     std::fs::write(ready_marker_for(cache_dir), b"ok")
         .map_err(|e| format!("写入模型就绪标记失败: {}", e))?;
@@ -301,6 +321,7 @@ impl Drop for TempCleanup {
 /// timeout: 单次请求整体超时（含 body 传输），大权重由调用方传入更宽松的值
 fn download_with_fallback(
     repo: &str,
+    revision: Option<&str>,
     hf_path: &str,
     dest: &Path,
     min_size: u64,
@@ -311,7 +332,7 @@ fn download_with_fallback(
     let source_names = ["ModelScope", "hf-mirror", "HuggingFace"];
     let mut errors: Vec<String> = Vec::new();
     for (i, endpoint) in endpoints.iter().enumerate() {
-        let url = build_download_url(endpoint, repo, hf_path);
+        let url = build_download_url(endpoint, repo, revision, hf_path);
         for attempt in 0..ATTEMPTS {
             match download_file(&url, dest, min_size, timeout) {
                 Ok(()) => return Ok(source_names[i].to_string()),
@@ -335,13 +356,14 @@ fn download_with_fallback(
     Err(format!("所有下载地址均失败: {}", errors.join("; ")))
 }
 
-/// 构造文件直链：HuggingFace 系用 /{repo}/resolve/main/{path}，
-/// ModelScope 用 /models/{repo}/resolve/master/{path}（分支名不同）
-fn build_download_url(endpoint: &str, repo: &str, hf_path: &str) -> String {
+/// 构造文件直链：HuggingFace 系用 `/{repo}/resolve/{revision}/{path}`（固定版本），
+/// ModelScope 用 `/models/{repo}/resolve/master/{path}`（分支名不同且无 sha 解析）。
+fn build_download_url(endpoint: &str, repo: &str, revision: Option<&str>, hf_path: &str) -> String {
     if endpoint == HF_ENDPOINT_MODELSCOPE {
         format!("{}/models/{}/resolve/master/{}", endpoint, repo, hf_path)
     } else {
-        format!("{}/{}/resolve/main/{}", endpoint, repo, hf_path)
+        let rev = revision.unwrap_or("main");
+        format!("{}/{}/resolve/{}/{}", endpoint, repo, rev, hf_path)
     }
 }
 
@@ -410,4 +432,75 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
             .map_err(|e| format!("复制文件失败 {}: {}", entry.path().display(), e))?;
     }
     Ok(())
+}
+
+// ─── 模型指纹（缓存键 / 索引元数据 / 基准报告共用）───
+//
+// 只靠 model_id 字符串无法区分"同名不同权重"（不同镜像/不同量化变体），
+// 指纹 = sha256(权重 + 外部权重数据 + tokenizer + config + revision + 精度)，
+// 安装时写入 `.model_fingerprint`，运行时直接读取（避免每次启动哈希 2GB 权重）。
+
+/// 指纹缓存文件（安装完成时写入；缺失时惰性重算并回写）
+const FINGERPRINT_FILE: &str = ".model_fingerprint";
+/// 参与指纹的文件（唯一清单：权重 + 外部权重数据 + 分词 + 配置）。
+/// **安装路径与运行时读取必须用同一清单**，否则同一模型会得到两个指纹。
+const FINGERPRINT_FILES: [&str; 4] = ["model.onnx", "model.onnx_data", "tokenizer.json", "config.json"];
+
+/// 读取（或惰性计算并缓存）指定模型目录的指纹。
+pub fn model_fingerprint(cache_dir: &Path) -> Result<String, String> {
+    let cached = cache_dir.join(FINGERPRINT_FILE);
+    if let Ok(s) = std::fs::read_to_string(&cached) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+    let fp = compute_model_fingerprint(cache_dir, &FINGERPRINT_FILES)?;
+    let _ = std::fs::write(&cached, &fp);
+    Ok(fp)
+}
+
+/// 计算指纹：各文件 sha256 → 拼接版本信息 → 再 sha256。
+fn compute_model_fingerprint(cache_dir: &Path, files: &[&str]) -> Result<String, String> {
+    let mut parts: Vec<String> = Vec::with_capacity(files.len() + 2);
+    for f in files {
+        let p = cache_dir.join(f);
+        parts.push(format!("{}:{}", f, sha256_file(&p)?));
+    }
+    parts.push(format!("repo:{}", MODEL_REPO));
+    parts.push(format!("revision:{}", MODEL_REVISION));
+    parts.push("dtype:fp32".to_string());
+    let joined = parts.join("\n");
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    hasher.update(joined.as_bytes());
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+/// 单文件 sha256（流式，1MB 缓冲，避免大权重读入内存）。
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("打开文件失败 {}: {}", path.display(), e))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件失败 {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
 }

@@ -241,7 +241,9 @@ impl LanceStore {
     pub async fn create_table(&self) -> Result<(), String> {
         let db = self.get_connection().await?;
 
-        // 表已存在 → 补齐旧版本缺的列后直接返回
+        // 表已存在 → 补齐旧版本缺的列后直接返回。
+        // 注意（决策）：**向量维度不做兼容**——维表以当前模型参数为准；
+        // 换模型后旧维表由用户手动全量重建（dev 阶段明确取舍，不写迁移分支）。
         let open_result = tokio::time::timeout(
             Duration::from_secs(30),
             db.open_table(&self.table_name).execute(),
@@ -256,7 +258,7 @@ impl LanceStore {
             return Ok(());
         }
 
-        // 表不存在 → 创建新表（维度由本地 bge 模型决定）
+        // 表不存在 → 创建新表（维度由当前 embedding 模型决定）
         // 维度获取可能在首次使用时触发模型下载/初始化（秒~分钟级），
         // 移入 spawn_blocking 避免阻塞 Tokio worker
         let dim = tokio::task::spawn_blocking(get_local_embedding_dimension)
@@ -278,6 +280,56 @@ impl LanceStore {
         .map_err(|e| format!("LanceDB 创建表失败: {}", e))?;
 
         Ok(())
+    }
+
+    /// 确保表与**当前 embedding 模型维度**一致；不一致时重建该表（仅用于可重建表）。
+    ///
+    /// 背景：换模型（512→1024）后旧表维度不可写，`chat_vectors` 又没有全量重建入口，
+    /// 不处理会让对话索引永久失败。这里按当前模型维度 drop+create——旧向量丢失，
+    /// 但消息本体在 SQLite，可由会话历史重新增量索引（不丢数据）。
+    ///
+    /// 返回 `true` 表示发生了重建。**文档主表 `vectors` 不走这里**：
+    /// 它由 `kb_index` 全量重建流程显式清表，避免误删正在使用的文档索引。
+    pub async fn ensure_table_for_current_model(&self) -> Result<bool, String> {
+        let db = self.get_connection().await?;
+        let open = tokio::time::timeout(
+            Duration::from_secs(30),
+            db.open_table(&self.table_name).execute(),
+        )
+        .await;
+
+        if let Ok(Ok(table)) = open {
+            let schema = tokio::time::timeout(Duration::from_secs(30), table.schema())
+                .await
+                .map_err(|_| format!("读取表 {} 结构超时 (30s)", self.table_name))?
+                .map_err(|e| format!("读取表 {} 结构失败: {}", self.table_name, e))?;
+            let existing_dim = schema
+                .field_with_name("vector")
+                .ok()
+                .and_then(|f| match f.data_type() {
+                    DataType::FixedSizeList(_, n) => Some(*n),
+                    _ => None,
+                });
+            let current_dim = get_local_embedding_dimension()? as i32;
+            if let Some(dim) = existing_dim {
+                if dim != current_dim {
+                    log::warn!(
+                        "[lance] 表 `{}` 向量维度 {} ≠ 当前模型 {}，重建该表（源数据可重建）",
+                        self.table_name,
+                        dim,
+                        current_dim
+                    );
+                    drop(table);
+                    let _ = db.drop_table(&self.table_name, &[]).await;
+                    self.create_table().await?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
+        self.create_table().await?;
+        Ok(false)
     }
 
     /// 旧表结构自愈：把后续版本新增的**可空**列原地补上（旧行置 NULL）。
@@ -554,6 +606,22 @@ impl LanceStore {
         Ok(())
     }
 
+    /// 碎片整理：合并小 fragment + 清理旧 manifest 版本（Lance 官方建议 ~20 次写操作后执行）。
+    ///
+    /// 全量索引 = N 次 `table.add` → N 个 fragment + N 个版本；不整理会让 manifest
+    /// 与版本链持续膨胀（每次写入解析全量版本、检索面对海量小文件）。
+    /// 失败只返回 Err，由调用方决定是否阻断（index_all 仅告警）。
+    pub async fn optimize_all(&self) -> Result<lancedb::table::OptimizeStats, String> {
+        let table = self.open_table().await?;
+        tokio::time::timeout(
+            Duration::from_secs(600),
+            table.optimize(lancedb::table::OptimizeAction::All),
+        )
+        .await
+        .map_err(|_| "Lance 碎片整理超时 (600s)".to_string())?
+        .map_err(|e| format!("Lance 碎片整理失败: {}", e))
+    }
+
     /// 向量检索（无预过滤）。
     pub async fn search_vectors(
         &self,
@@ -587,6 +655,29 @@ impl LanceStore {
         let t0 = std::time::Instant::now();
         let table = self.open_table().await?;
         let open_elapsed = t0.elapsed();
+
+        // 维度守卫：查询向量维度必须与索引表一致。
+        // 换 embedding 模型（512→1024）后旧库不会自动迁移，若不拦截，
+        // LanceDB 会抛出底层错误（用户看不懂），这里给出可执行提示。
+        {
+            let schema = tokio::time::timeout(Duration::from_secs(10), table.schema())
+                .await
+                .map_err(|_| "读取索引表结构超时 (10s)".to_string())?
+                .map_err(|e| format!("读取索引表结构失败: {}", e))?;
+            if let Ok(field) = schema.field_with_name("vector") {
+                if let DataType::FixedSizeList(_, size) = field.data_type() {
+                    if *size != query.len() as i32 {
+                        return Err(format!(
+                            "向量维度不匹配：索引表 `{}` 是 {} 维，当前 embedding 模型输出 {} 维。\
+                             换模型后旧索引不可复用，请对该知识库执行「全量重建索引」",
+                            self.table_name,
+                            size,
+                            query.len()
+                        ));
+                    }
+                }
+            }
+        }
 
         // 诊断：输出当前向量索引状态（元数据读取，开销极小），
         // 用于确认是否因缺少向量索引而退化为全表暴力扫描

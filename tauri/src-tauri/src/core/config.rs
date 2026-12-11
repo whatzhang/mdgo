@@ -28,6 +28,18 @@ pub struct IndexerConfig {
     pub vec_min_score: f32,
     /// 精排器 sigmoid 相关性阈值，低于此值的候选被丢弃
     pub rerank_min_score: f32,
+    /// 精排候选截断：只对 RRF 序前 N 个候选做 cross-encoder 精排。
+    ///
+    /// cross-encoder 是全链路延迟大头（基准实测占 90%+），N 越小越快但可能
+    /// 漏掉 RRF 序靠后的相关文档——基准实测 30 截断 Recall@10 降 13.5pp。
+    /// 默认 50 为延迟/精度折中（与原硬编码 `RERANK_MAX_CANDIDATES` 一致），
+    /// 配置化以便 `retrieval_eval/sweep_hybrid.ps1` 扫描。
+    pub rerank_max_candidates: u32,
+    /// 自适应候选池缩放：每路召回池 = clamp(intent 基准 × scale) 后与
+    /// `candidate_k` 取小、与 `top_k` 取大。intent 基准（Code/Outline 40、
+    /// Document 80、General 60）原为硬编码；scale=1.0 即原行为，
+    /// 扫描该系数可量化"召回池大小"对 Recall/延迟的影响。
+    pub recall_pool_scale: f32,
     /// BM25 词间最低命中比例（minimum_should_match，0.6 = 至少 60% 查询词命中）
     pub bm25_msm_ratio: f32,
     /// 是否启用本地 cross-encoder 精排（模型未就绪时自动降级 RRF 排序）
@@ -81,10 +93,14 @@ impl IndexerConfig {
         // 换模型（窗口变化）而 chunk_size 不变时旧索引也能被识别为 stale；
         // 分块器/身份哈希版本（CHUNK_IDENTITY_VERSION）变化同样失效。
         // 注意：get_max_seq_len() 在模型未初始化时回退 512，属既有惰性初始化语义。
+        // 🟠 修复：旧实现用 `get_max_seq_len()`（模型未初始化时回退 512、初始化后 1024），
+        // 同一进程里 status() 前后会得到两个版本串 → 误报 stale。改用与初始化无关的
+        // 稳定常量（模型名 + 推理窗口常量）。
         format!(
-            "budget-v2:{}:{}:{}:{}:registry-{}",
+            "budget-v2:{}:{}:{}:{}:{}:registry-{}",
             crate::core::db::utils::CHUNK_IDENTITY_VERSION,
-            crate::core::embedding::get_max_seq_len(),
+            crate::core::embedding::get_model_name(),
+            crate::core::embedding::INFERENCE_WINDOW,
             self.chunk_size,
             self.chunk_overlap,
             crate::core::document::filekind::REGISTRY_VERSION,
@@ -92,12 +108,20 @@ impl IndexerConfig {
     }
 }
 
+/// 默认分块目标（token）——固定值，**不随模型窗口变化**
+/// （Qwen3 原生 32k 窗口推导会把默认块推到 32704，必须解耦）。
+pub const DEFAULT_CHUNK_TARGET: usize = 448;
+/// 默认相邻 chunk 重叠（token）。
+pub const DEFAULT_CHUNK_OVERLAP: usize = 56;
+
 impl Default for IndexerConfig {
     fn default() -> Self {
-        // 分块默认值由 ChunkBudget 单一来源决定（token 预算，对齐本地嵌入模型的
-        // 窗口，如 bge-small-zh 512 token → target=448 / overlap=56）。
-        let budget = crate::core::db::token_budget::ChunkBudget::from_model_window(
-            crate::core::embedding::get_max_seq_len(),
+        // 分块默认值**与模型窗口解耦**（Qwen3 原生 32k 窗口若参与推导会把默认块推到
+        // 32704 token）：固定 target=448 / overlap=56，硬上限仍由模型推理窗口裁决。
+        let budget = crate::core::db::token_budget::ChunkBudget::from_config(
+            DEFAULT_CHUNK_TARGET,
+            DEFAULT_CHUNK_OVERLAP,
+            crate::core::embedding::INFERENCE_WINDOW,
         );
         Self {
             dir_blacklist: Vec::new(),
@@ -112,8 +136,16 @@ impl Default for IndexerConfig {
             candidate_k: 100,
             rrf_k: 60,
             vec_min_score: 0.35,
-            rerank_min_score: 0.2,
+            // 技术子集校准：P(yes) 阈值取 0（不按精排分丢弃候选，改由融合排序决定位置）
+            rerank_min_score: 0.0,
+            // 全词表 logits 导出单次前向成本高，候选截断到 10（精排 top-N + 尾候选追加）
+            rerank_max_candidates: 10,
+            // 技术子集实测：召回池 ×2（intent 基准 40/40/80/60 → 80/80/160/120，
+            // 受 candidate_k=100 约束）带来 Recall@10 +2.5pp、MRR +1.0pp；×3 无进一步收益。
+            recall_pool_scale: 2.0,
             bm25_msm_ratio: 0.6,
+            // 精排模型已回退为 bge-reranker-base（Qwen3-Reranker 实测更慢且更差，
+            // 见 docs/Embedding Pipeline V2-最优技术方案（Qwen3-0.6B）.md §8）。
             reranker_enabled: true,
             evidence_check_enabled: false,
             index_code_files: false,

@@ -1,101 +1,91 @@
-# Retrieval Benchmark（P0-3）
+# Retrieval Benchmark —— 使用说明
 
-知识库检索质量的度量闭环。**每次修改 chunk / BM25 / RRF / reranker / query planner / metadata 后，
-都应跑一遍本基准**，用 Recall / MRR / NDCG 判断改动是变好还是变差。
+> 知识库**检索质量**与**入库质量**的度量闭环。每次修改 chunk / BM25 / RRF / reranker /
+> query planner / metadata / 分块或检索参数后，都应跑一遍本基准，用 Recall / MRR / NDCG /
+> Latency 判断改动是变好还是变差，并把结果记入文末「版本基线记录」。
+> 当前链路：Qwen3-Embedding-0.6B（1024 维，last-token 池化）+ Qwen3-Reranker-0.6B（可关）。
+> 最后更新：2026-12-11。
 
-## 两套基准集（用途不同，不可混跑）
+## 1. 目录地图
 
-| | 技术语料集 | **通用语料集（Phase 3）** |
+| 路径 | 类型 | 用途 |
 |---|---|---|
-| 查询 | `queries.jsonl`（42 条） | `queries_general.jsonl`（30 条） |
-| 标注 | `expected.jsonl` | `expected_general.jsonl` |
-| 语料 | 本仓库自身（技术文档+代码） | `corpus_general/`（9 文件，7 类文档） |
-| 用途 | 发现**技术场景**确定性缺陷（Phase 0/1A） | **1B 调参与通用性验证**——避免调参被技术语料偏差污染 |
-| intent | semantic/code/exact/navigation/cross/entity/tag | semantic/english/mixed/keyword/tag/navigation/entity |
+| `queries.jsonl` + `expected.jsonl` | 查询集 42 条 | 技术主基准（语料 = 仓库根，历史基线 v1~v5） |
+| `queries_robust.jsonl` + `expected_robust.jsonl` | 查询集 58 条 | 鲁棒性扩充：长中文/同义改写/表格/英文/跨文档（语料 = 仓库根） |
+| `queries_techsubset.jsonl` + `expected_techsubset.jsonl` | 查询集 42 条 | 代码检索基准（语料 = `tech_subset/`） |
+| `queries_general.jsonl` + `expected_general.jsonl` | 查询集 30 条 | 通用语料基准与护栏（语料 = `corpus_general/`） |
+| `queries_phrase.jsonl` + `expected_phrase.jsonl` | 查询集 8 条 | 短语（显式引号）路专项（语料 = `corpus_general/`；1 条负例不计分） |
+| `tech_subset/` | 语料 | `docs/`(67 个) + 精简源码(70 个 .rs：两套查询集引用的文件 + 同子系统干扰项) |
+| `corpus_general/` | 语料 | 9 文件 / 34 chunk：frontmatter、表格、PDF、DOCX、HTML、中英混合 |
+| `pipeline_corpus/` | 语料 | 9 份结构基线文档（多级标题/超长章节/宽表/代码/空白…），只用于 `--audit-chunks` 分块审计 |
+| `reports/` | 报告 | **所有 `--json` 输出的唯一合法位置** |
+| `sweep_hybrid.ps1` | 工具 | OFAT 参数扫描（批量 `--set` + CSV 汇总） |
 
-**为什么必须两套**：mdgo 定位是通用型个人知识库，而技术语料集里 code/exact/entity 占 50%、
-英文仅 4 条。若用它调"长查询降低 msm 门槛"这类参数，会过拟合到短标识符查询。
-详见 `docs/BM25优化方案-可行性与价值评估.md` §5 Phase 3。
+**混跑禁令**：查询集必须与配对语料一起用——技术查询打通用语料 → Recall 恒 0，无意义。
 
-### 通用语料集构成（`corpus_general/`，9 文件 / 34 chunk）
-
-| 类别 | 文件 | 验证点 |
-|---|---|---|
-| Markdown 笔记 | `notes/项目周报笔记.md`、`notes/如何做好时间管理.md` | **frontmatter `title`/`tags`**（补技术语料无 frontmatter 的缺口） |
-| 会议记录 | `meeting/产品需求评审会议纪要.md` | 人名、议题、行动项、表格 |
-| 读书笔记 | `reading/人类简史读书笔记.md` | 概念、观点、引用 |
-| 技术文档 | `tech/Redis缓存设计指南.md` | 术语、对比表、中英混排 |
-| 中英混合 | `mixed/SpringBoot配置实践Notes.md` | 混合分词、大小写、代码块 |
-| 网页收藏 | `web/如何阅读一本书笔记方法.html` | HTML 转换、摘要、列表 |
-| PDF / Word | `report/季度研究报告.pdf`、`report/产品需求文档.docx` | 长文本、章节标题、**跨格式解析** |
-
-> PDF/DOCX 为程序生成的最小样本（无 Python 环境，用 PowerShell 构造
-> PDF xref 表 / DOCX ZIP+XML）。已验证 loader 成功解析：`9 文件 / 34 chunk / 截断 0 重切 0`。
-> 内容为通用主题（研究报告/PRD），不含技术术语。
-
-### 运行通用集
+## 2. 快速上手
 
 ```text
-cargo run --bin benchmark --features bench -- --kb <corpus_general 副本> ^
-  --queries ..\..\retrieval_eval\queries_general.jsonl ^
-  --expected ..\..\retrieval_eval\expected_general.jsonl ^
-  --topk 10 --reindex --yes-wipe --mode bm25
-```
-
-> ⚠ 两套集**不可混跑**（技术查询打通用语料 → Recall 恒 0，无意义）。
-> `corpus_general/` 已被索引过，重跑前先 `--reindex --yes-wipe`。
-
-## 当前基准集（技术语料 v1，42 条）
-
-- **文件**：`queries.jsonl`（42 条查询）+ `expected.jsonl`（对应标注）
-- **覆盖 9 类**：中文语义(10) / 英文(4) / 代码符号(10) / 精确查找(4) / 文件导航(4) / 跨文档(4) / 实体符号(3) / 标签主题(3)
-- **难度分布**：easy 14 / medium 22 / hard 6
-- **语料基准**：本仓库自身（KB 根 = `G:\gitProject\mdgo`），`relevant_documents` 为索引后的
-  相对路径（`docs/xxx.md`、`tauri/src-tauri/src/core/xxx.rs`），**必须与 `doc_name` 精确一致**。
-
-## 数据格式
-
-`queries.jsonl`：
-
-```json
-{"id": "q001", "query": "为什么 embedding 后英文 chunk 数量特别多", "intent": "semantic", "difficulty": "medium", "language": "zh"}
-```
-
-`expected.jsonl`：
-
-```json
-{"query_id": "q001", "relevant_documents": ["docs/分块 Token 预算设计.md"], "relevant_chunks": []}
-```
-
-`intent` 取值：`semantic` / `code` / `exact` / `navigation` / `cross` / `entity` / `tag`。
-
-## 标注原则（保证指标可靠）
-
-1. `relevant_documents` = "**应该被召回的文档**"（Recall 目标），宁精勿滥——误标会直接污染指标；
-2. 路径必须真实存在且与索引输出一致（`scan_directory` 的 `strip_prefix(base)` + 反斜杠转正斜杠）；
-3. 跨文档类（cross）允许多个相关文档；单点类（exact/entity）只标 1-2 个最相关；
-4. **标签类（tag）注意**：当前仓库语料无 frontmatter，tag 类查询命中依赖正文/标题主题词，
-   tags 字段收益需用带 frontmatter 的语料单独验证；
-5. 新增查询遵循覆盖矩阵（见 README 下方表格），避免集中在同一文件。
-
-## 运行
-
-```text
+# 一次性构建（release；sweep_hybrid.ps1 也依赖它）
 cd tauri/src-tauri
-cargo run --bin benchmark --features bench -- --kb G:\gitProject\mdgo --queries ..\..\retrieval_eval\queries.jsonl --expected ..\..\retrieval_eval\expected.jsonl --topk 20 --reindex --yes-wipe
+cargo build --release --bin benchmark --features bench
+
+# ① 全量检索评测（hybrid 全链路）
+.\target\release\benchmark.exe --kb <语料目录> ^
+  --queries <queries.jsonl> --expected <expected.jsonl> --topk 20 ^
+  [--reindex --yes-wipe] [--set key=value ...] [--json ..\retrieval_eval\reports\xxx.json]
+
+# ② BM25 单路（跳过 embedding 模型初始化；含 Strict-hit 归因）
+... --mode bm25 ...
+
+# ③ 分块质量审计（入口→切分，不建索引、不推理、不需要查询集）
+... --kb <语料目录> --audit-chunks --json ..\retrieval_eval\reports\audit.json
+
+# ④ 参数扫描（OFAT；语料需已有索引，不带 --reindex）
+..\..\retrieval_eval\sweep_hybrid.ps1 -Cases "base","a0.4:fusion_alpha=0.4","k30:rrf_k=30"
 ```
 
-- `--features bench`：benchmark bin 依赖 `bench` feature（默认构建不暴露 core 层 API）。
-- `--reindex`：先全量重建索引（修改分块/BM25/schema 后必须重建）；会清空目标目录
-  `.mdgo` 的索引与 embedding 缓存——请先退出正在运行的应用，并加 `--yes-wipe` 显式确认。
-- 输出：每查询明细（耗时/命中数/recall@10）+ 汇总（Recall@5/10/20、MRR、NDCG@5/10、Latency avg/p95）。
+**可调参数**（`--set`，可重复）：`fusion_alpha` `rrf_k` `candidate_k` `vec_min_score`
+`rerank_min_score` `rerank_max_candidates` `bm25_msm_ratio` `recall_pool_scale`
+`max_chunks_per_doc` `reranker_enabled`。
 
-## 指标说明
+### 使用规则（实际踩过的坑）
 
-- **Recall@K**：相关文档召回覆盖率（Recall 稳不稳，第一道关）
-- **MRR**：首个相关文档排名倒数（"对不对"）
-- **NDCG@K**：排序质量（相关文档是否排前面）
-- **Latency**：全链路总耗时（含向量 + BM25 + RRF + reranker）
+1. **报告只写 `reports/`**——曾把 18 个 JSON 写进 `corpus_general/`，被当文档索引进库
+   （9 文件变 26 文件），污染语料；
+2. **`--reindex` 会清目标目录 `.mdgo` 索引**（先移入代际备份再重建，失败自动回滚），
+   执行前退出正在运行的 App，并显式加 `--yes-wipe`；
+3. 不要对**仓库根**随意 `--reindex`（会清掉根索引）；日常评测用 `tech_subset/` 或语料副本；
+4. 查询向量有进程内缓存：`QCache` 命中率在输出与 JSON 中可见（同进程重复查询会命中）；
+5. `--audit-chunks` 只做入口→切分审计，不产生 `.mdgo` 索引，可对任意语料随时跑。
+
+## 3. 数据格式与标注原则
+
+`queries.jsonl` 每行：`{"id","query","intent","difficulty","language"}`
+（`intent` ∈ semantic/code/exact/navigation/cross/entity/tag；general 集另用 keyword/english/mixed）。
+
+`expected.jsonl` 每行：`{"query_id","relevant_documents":["docs/xxx.md",...],"relevant_chunks":[]}`
+
+- `relevant_documents` = **应该被召回的文档**，必须是**相对语料根**的路径（正斜杠），
+  与索引输出的 `doc_name` 精确一致；**宁精勿滥**（误标直接污染指标）；
+- 标注前用 `Test-Path <语料根>\<path>` 逐条验证存在；
+- `relevant_chunks` 字段保留未用（chunk 级评测待接入）；
+- 负例（不存在的短语）`relevant_documents` 留空 → benchmark 跳过该查询（负例由单元测试覆盖）。
+
+## 4. 指标说明
+
+| 指标 | 含义 |
+|---|---|
+| Recall@5/10/topk | 前 K 个去重文档中相关文档占比（召回稳不稳，第一道关） |
+| MRR | 首个相关文档排名倒数（排得对不对） |
+| NDCG@5/10 | 排序质量（相关文档是否排前面） |
+| Zero-hit | top-k 内无任何相关文档的查询占比 |
+| Strict-hit | 严格 msm 直接命中的占比（仅 bm25 模式；分母排除单 term 查询） |
+| QCache | 查询向量进程内缓存命中率 |
+| Latency avg/p95 | 全链路耗时（hybrid 含 rerank；bm25 仅单路） |
+| 分段耗时 | planner/dense/bm25/symbol/rrf/rerank/finalize（日志逐查询输出） |
+
+doc 级判定：hits 按 `doc_name` 去重后计算，避免同文档多 chunk 虚高。
 
 ## 版本基线记录
 
@@ -488,3 +478,39 @@ FF10-FF19/FF21-FF3A/FF41-FF5A（偏移 `0xFEE0`），**不做 NFKC**（避免 ²
 > tag 类查询需带 frontmatter 的语料才能体现 tags 字段/过滤价值（当前语料无 frontmatter）。
 > **2026-08-23 语料变更**：docs/ 目录已全部改为中文命名（如 `分块 Token 预算设计.md`），
 > `expected.jsonl` 的相关文档路径已同步更新；重新跑基准时请先 `--reindex` 并记录新基线。
+
+## 鲁棒性扩充集（v1）
+
+**定位：扩充主基准的已知盲区**——`queries.jsonl`（q001–q042，未改动）覆盖均衡但对弱项
+样本量不足；本集（`queries_robust.jsonl` + `expected_robust.jsonl`，**qr001–qr058，58 条**）
+定向补盲，与技术语料集同语料（KB 根 = 本仓库）、同 id 风格（`qr` 前缀）、同数据格式：
+
+| 盲区（来自 README 基线表） | 本集对应组 | 条数 |
+|---|---|---|
+| 长中文自然语言查询最弱（hybrid semantic Recall≈0.46，5 条长查询零召回） | 长中文 semantic（qr001–qr015，37~60 字口语化提问，跨章节综合） | 15 |
+| 同义改写/换说法（向量召回主场，BM25 弱） | semantic 同义改写（qr016–qr023） | 8 |
+| 表格/列表类答案主体 | semantic 表格/列表（qr024–qr029：重切策略表、缓存键对比表、三方能力矩阵、存储方案对比、编辑器横向对比、字段 boost 表） | 6 |
+| cross 组 BM25 Recall 0.292 最弱之一 | cross（qr030–qr037，2~4 文档共同覆盖） | 8 |
+| 英文查询是弱项（英文仅 4 条） | 英文/中英混合（qr038–qr045，`language=en/zh-mixed`，intent semantic/code） | 8 |
+| exact/entity/navigation 结构类补充 | exact 3（qr046–048）/ entity 4（qr049–052）/ navigation 3（qr053–055） | 10 |
+| tag 组语料无 frontmatter 的已知局限（哨兵，预期 Recall≈0） | tag（qr056–qr058） | 3 |
+
+**intent 分布（58）**：semantic 34 / cross 8 / code 3 / entity 4 / exact 3 / navigation 3 / tag 3
+**language 分布**：zh 50 / en 5 / zh-mixed 3；**难度**：easy 9 / medium 31 / hard 18
+
+**运行**（与技术语料集同一条命令，仅换查询/标注文件；两种 intent 可分开跑再合并看分组）：
+
+```text
+cd tauri/src-tauri
+cargo run --bin benchmark --features bench -- --kb G:\gitProject\mdgo ^
+  --queries ..\..\retrieval_eval\queries_robust.jsonl ^
+  --expected ..\..\retrieval_eval\expected_robust.jsonl ^
+  --topk 20 --reindex --yes-wipe
+```
+
+> ⚠ **与技术语料集同语料（本仓库自身），可直接并入主基准跑**（同一次索引、同一次
+> `--reindex`，把 `queries.jsonl` 与 `queries_robust.jsonl` 合并后按 intent 分组看增量）；
+> **不可与通用语料集混跑**（通用查询打本仓库语料 → Recall 恒 0，反之亦然）。
+> 标注原则与主集一致：`relevant_documents` 为索引后相对路径（正斜杠），已逐条 glob 验证存在，
+> 宁精勿滥；tag 3 条为哨兵（语料无 frontmatter，预期 0，用于监测误伤）。
+> v1 未跑基线——首次运行请按上方命令记录基线并回填本节。

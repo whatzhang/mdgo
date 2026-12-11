@@ -1,0 +1,58 @@
+{"id": "qr001", "query": "有的文件打开之后提示没进库，界面上给了好几种不同的提示，这些提示各自代表什么原因，我又该怎么处理", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr002", "query": "一个文档从被点开到最终能被搜出来，中间到底经过了哪几个阶段，每一步分别做了什么", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr003", "query": "为什么我搜英文的函数名经常搜不到，可是文件里明明就有这个词，到底是分词的问题还是字段的问题", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr004", "query": "我们本地这个 agent 和 DeepSeek Harness、Pi 比起来真实差距在哪些地方，哪些其实只是产品定位不同算不上缺陷", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr005", "query": "模型有时候会一本正经地胡说八道，仓库里有没有什么机制能自动检查回答到底有没有依据", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr006", "query": "长对话聊着聊着上下文就越来越撑，最后不是变慢就是超预算，这块你们是怎么治理的，一共设了几道闸门", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr007", "query": "笔记里那些表格和列表在切块的时候会不会被切坏，系统是怎么保证一个表格的语义不被拆散的", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr008", "query": "如果我换了一个新的嵌入模型，之前算好的向量是不是要全部重算一遍，缓存是怎么判断该失效的", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr009", "query": "云盘同步这块现在做到什么程度了，是单向还是双向，Google Drive 和 WebDAV 分别支持得怎么样", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr010", "query": "markdown 的编辑和预览要做到在同一个界面上实时显示，业界都有哪几种技术流派，各自有什么坑", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr011", "query": "日程这个技能能识别农历和节假日吗，两个安排撞在一起的时候它是怎么判断冲突的", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr012", "query": "书签收藏夹导进来之后系统会做哪些补充加工，会不会改动或者污染我原来已经存好的笔记", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr013", "query": "检索出来的结果有时候前十条几乎全是同一个文档，系统有没有什么手段保证结果别都挤在同一份资料上", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr014", "query": "PDF、Word、EPUB 这些格式现在都能正常解析吗，解析失败的时候用户在界面上能看到什么", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr015", "query": "GitHub 上加了星标想拿回来当资料用，现在有没有对应的设计和实现，做到哪一步了", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr016", "query": "搜不准的时候有没有系统性的改进思路，之前评估过哪些能提升检索效果的办法", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr017", "query": "把关键词那条路搜出来的和语义那条路搜出来的结果合成一份最终排名，用的是什么办法", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr018", "query": "同一个问题问过一遍之后再问第二遍为什么会快很多，是把什么东西缓存下来了", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr019", "query": "为什么长句子的查询好像不用命中大部分词也能出结果，这个门槛是怎么放宽的", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr020", "query": "向量服务挂了或者模型加载失败的时候，搜索是不是还能用，会自动降级成什么方式", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr021", "query": "能不能只搜某一类文件或者某几个目录，这种过滤条件是在哪一层生效的", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr022", "query": "怎么保证同一份文档重复导入不会在库里留下两份重复的条目", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr023", "query": "软件崩溃重启之后之前的对话记录还能不能找回来，会话是怎么落盘的", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr024", "query": "表格、代码块和普通正文这几类内容一旦超过长度限制，分别会用什么策略重新切", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr025", "query": "文档缓存、查询缓存和精排缓存这三个缓存各自的键是怎么构造的，淘汰规则又是什么", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr026", "query": "三家 agent 的能力对比矩阵里，上下文、RAG 和记忆那一行的结论是什么，谁强谁弱", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr027", "query": "主流 agent 的存储方案对比表里都列了哪些做法，我们现在的选型跟它们比差在哪", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr028", "query": "各家 markdown 编辑器的横向对比里，Typora 和 Obsidian 在源码保真和输入法表现上差在哪", "intent": "semantic", "difficulty": "hard", "language": "zh"}
+{"id": "qr029", "query": "检索字段的权重分别是多少，调整这些权重需不需要重新建一遍索引", "intent": "semantic", "difficulty": "medium", "language": "zh"}
+{"id": "qr030", "query": "从磁盘上的一个普通文件到混合检索最终命中的那条结果，这条链路上涉及哪些设计文档和核心代码", "intent": "cross", "difficulty": "hard", "language": "zh"}
+{"id": "qr031", "query": "要换一个新的嵌入模型，设计、实现和缓存这三块分别要动哪里，相关材料在哪", "intent": "cross", "difficulty": "hard", "language": "zh"}
+{"id": "qr032", "query": "预检索优化器从方案设计到最后落地都记在哪里，常量表和文件映射能不能直接查到", "intent": "cross", "difficulty": "medium", "language": "zh"}
+{"id": "qr033", "query": "文档解析这条线从升级方案到验收用例再到最终的功能说明，这三份材料分别讲了什么", "intent": "cross", "difficulty": "medium", "language": "zh"}
+{"id": "qr034", "query": "embedding 缓存回填错位那个 bug 是怎么被发现又怎么修的，来龙去脉记在哪几份材料里", "intent": "cross", "difficulty": "hard", "language": "zh"}
+{"id": "qr035", "query": "agent 的会话持久化到底靠不靠谱，评审文档、架构文档和实现代码分别是什么说法", "intent": "cross", "difficulty": "hard", "language": "zh"}
+{"id": "qr036", "query": "知识画布和思维导图的 AI 节点补全这两块的设计分别在哪里，前端后端是怎么配合的", "intent": "cross", "difficulty": "hard", "language": "zh"}
+{"id": "qr037", "query": "VPN 模块的技术设计和实现说明分别是怎么讲状态机和配置管线的，两份文档怎么对应", "intent": "cross", "difficulty": "medium", "language": "zh"}
+{"id": "qr038", "query": "why does adding the cross-encoder reranker make the first search so slow, and what was done to fix it", "intent": "semantic", "difficulty": "hard", "language": "en"}
+{"id": "qr039", "query": "how do I run the retrieval benchmark and what do Recall, MRR and NDCG actually mean", "intent": "semantic", "difficulty": "medium", "language": "en"}
+{"id": "qr040", "query": "which document formats are supported when I add files, and which ones fail without a clear message", "intent": "semantic", "difficulty": "medium", "language": "en"}
+{"id": "qr041", "query": "can the agent look at my git repository without modifying anything, and what are the limits of that read-only access", "intent": "semantic", "difficulty": "hard", "language": "en"}
+{"id": "qr042", "query": "where is the RRF k constant defined, and can it be changed from the settings file", "intent": "code", "difficulty": "medium", "language": "en"}
+{"id": "qr043", "query": "build_loose_or_query 这个宽松兜底是在什么条件下才会走到，代码在哪个文件", "intent": "code", "difficulty": "medium", "language": "zh-mixed"}
+{"id": "qr044", "query": "bm25_msm_ratio 的默认值在哪定义，想改阈值应该改哪个文件", "intent": "code", "difficulty": "easy", "language": "zh-mixed"}
+{"id": "qr045", "query": "embedding 的 max_seq_len 从哪里读，超出窗口的 chunk 是被截断还是会重新切", "intent": "semantic", "difficulty": "medium", "language": "zh-mixed"}
+{"id": "qr046", "query": "FIELD_BOOSTS 常量在哪", "intent": "exact", "difficulty": "easy", "language": "zh"}
+{"id": "qr047", "query": "SUMMARY_MAX_CHARS 常量定义在哪", "intent": "exact", "difficulty": "easy", "language": "zh"}
+{"id": "qr048", "query": "fnv1a_128 哈希函数在哪个文件", "intent": "exact", "difficulty": "easy", "language": "zh"}
+{"id": "qr049", "query": "LoopConfig 结构里都有哪些可调项", "intent": "entity", "difficulty": "medium", "language": "zh"}
+{"id": "qr050", "query": "ToolSpec 结构体有哪些字段", "intent": "entity", "difficulty": "medium", "language": "zh"}
+{"id": "qr051", "query": "SessionEvent 枚举包含哪些事件类型", "intent": "entity", "difficulty": "medium", "language": "zh"}
+{"id": "qr052", "query": "ChunkBudget 是怎么按模型窗口算出预算的", "intent": "entity", "difficulty": "medium", "language": "zh"}
+{"id": "qr053", "query": "书签导入与富化的设计文档", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qr054", "query": "上下文体积治理方案文档", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qr055", "query": "数据存储评审文档", "intent": "navigation", "difficulty": "easy", "language": "zh"}
+{"id": "qr056", "query": "缓存相关的实现代码", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qr057", "query": "VPN 相关的设计文档", "intent": "tag", "difficulty": "easy", "language": "zh"}
+{"id": "qr058", "query": "记忆功能相关的实现代码", "intent": "tag", "difficulty": "medium", "language": "zh"}

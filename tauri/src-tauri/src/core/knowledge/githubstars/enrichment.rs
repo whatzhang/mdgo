@@ -279,7 +279,16 @@ impl EnrichmentWorker {
             let batch: Vec<String> = chunk.iter().map(|(_, t)| t.clone()).collect();
             let embeddings: Vec<Vec<f32>> = match tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = batch.iter().map(|t| t.as_str()).collect();
-                crate::core::db::utils::call_embedding(&refs, None)
+                crate::core::db::utils::call_embedding_batch(&refs, None).map(|b| {
+                    if b.truncated > 0 {
+                        log::warn!(
+                            "[githubstars] {} 条星标文本超模型窗口被截断（dim={}）",
+                            b.truncated,
+                            b.dimension
+                        );
+                    }
+                    b.vectors
+                })
             })
             .await
             {

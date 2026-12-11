@@ -71,6 +71,16 @@ impl BlockEntry {
         }
     }
 
+    #[cfg(test)]
+    fn test(kind: &str, text: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            text: text.to_string(),
+            line_start: 1,
+            line_end: 1,
+        }
+    }
+
     /// 成员块行区间并集（空集合返回 `(0, 0)`）
     fn union_lines(entries: &[BlockEntry]) -> (usize, usize) {
         let mut start = usize::MAX;
@@ -655,17 +665,30 @@ fn tail_chars(text: &str, n: usize) -> String {
 
 /// 统计块集合的主导类型（单块 → 其类型；混合 → 频次最高者，平手归为 section）
 fn dominant_type(blocks: &[BlockEntry]) -> String {
+    // ⚠ 确定性要求：块类型并列时必须用**固定优先级**破平，不能依赖 HashMap
+    // 迭代顺序（Rust 的 RandomState 每进程不同 → chunk_type 会在两次运行间跳变，
+    // 进而让 `table_headers` 随机缺失、审计指标不可复现）。
+    const PRIORITY: [&str; 7] = [
+        "table", "code", "list", "quote", "heading", "paragraph", "section",
+    ];
+
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for b in blocks {
         *counts.entry(b.kind.as_str()).or_insert(0) += 1;
     }
-    let mut best: (&str, usize) = ("section", 0);
+
+    let mut best_type: &str = "section";
+    let mut best_count: usize = 0;
+    let mut best_pri: usize = PRIORITY.len();
     for (t, count) in counts {
-        if count > best.1 {
-            best = (t, count);
+        let pri = PRIORITY.iter().position(|p| *p == t).unwrap_or(PRIORITY.len());
+        if count > best_count || (count == best_count && pri < best_pri) {
+            best_type = t;
+            best_count = count;
+            best_pri = pri;
         }
     }
-    best.0.to_string()
+    best_type.to_string()
 }
 
 /// GFM 表格分隔行判定：形如 `| --- | :--: |`（只含 `-`、`:` 与管道符）。
@@ -887,6 +910,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 并列类型必须按固定优先级破平：否则 `chunk_type` 会随进程跳变，
+    /// 导致 `table_headers` 随机缺失、审计指标不可复现（真实 bug 回归）。
+    #[test]
+    fn dominant_type_is_deterministic_on_ties() {
+        let a = vec![
+            BlockEntry::test("paragraph", "p"),
+            BlockEntry::test("table", "| a | b |"),
+        ];
+        let b = vec![
+            BlockEntry::test("table", "| a | b |"),
+            BlockEntry::test("paragraph", "p"),
+        ];
+        assert_eq!(dominant_type(&a), "table");
+        assert_eq!(dominant_type(&b), "table");
+
+        // 数量占优时仍按数量（优先级只用于并列）
+        let c = vec![
+            BlockEntry::test("table", "t"),
+            BlockEntry::test("paragraph", "p1"),
+            BlockEntry::test("paragraph", "p2"),
+        ];
+        assert_eq!(dominant_type(&c), "paragraph");
     }
 
     /// §8.1 `table_headers_metadata`（Plan B v2 §4.7 / 决策 R3）：

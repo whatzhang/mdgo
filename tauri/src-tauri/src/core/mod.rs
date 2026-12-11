@@ -30,7 +30,7 @@ pub mod http;
 pub mod r#loop;
 pub mod email;
 mod embedding;
-mod indexer;
+pub mod indexer;
 pub(crate) mod model_download;
 // `pub(crate)`：验收 harness（`crate::acceptance`）需要复用真实的 `chunk_document`
 // 调用链；与 `model_download` 同一可见性惯例，不扩散到 crate 外部。

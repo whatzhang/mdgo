@@ -363,7 +363,14 @@ pub fn ensure_model_ready() -> Result<&'static Path, String> {
     if let Some(p) = MODEL_DIR.get() {
         return Ok(p);
     }
-    let dir = match crate::core::model_download::ensure_model_downloaded() {
+    // 下载必须在**独立 OS 线程**执行：`reqwest::blocking::Client` 自带运行时，
+    // 在 tokio 异步上下文的 worker 线程上创建/销毁会 panic
+    // （"Cannot drop a runtime in a context where blocking is not allowed"）。
+    // 首次下载路径会被命令层/基准的 async fn 直接调用，因此在此集中规避。
+    let download = std::thread::spawn(crate::core::model_download::ensure_model_downloaded)
+        .join()
+        .map_err(|_| "模型下载线程异常退出".to_string())?;
+    let dir = match download {
         Ok(d) => {
             *MODEL_LAST_ERROR
                 .lock()
@@ -388,17 +395,34 @@ pub fn get_model_dir() -> Result<&'static Path, String> {
     ensure_model_ready()
 }
 
-/// BGE 查询端指令前缀：为向量检索优化查询表示。
+/// Qwen3-Embedding 查询端指令（**只加在查询侧**，文档端保持原文）。
 ///
-/// BGE 模型在检索任务中，对查询加 instruction 前缀可使向量更聚焦于检索意图，
-/// 检索精度提升 3-5%（BGE 官方基准测试确认）。
-const BGE_QUERY_INSTRUCTION: &str = "为这个句子生成表示以用于检索相关文章：";
+/// 格式来自模型卡：`Instruct: {task}\nQuery: {query}`。
+/// task 用官方检索指令；是否换成问答式/本地知识库指令由 A/B 实验决定
+/// （见 docs/Embedding Pipeline V2，`instruction_version` 会随模板变化进缓存键）。
+const QWEN3_RETRIEVAL_TASK: &str =
+    "Given a web search query, retrieve relevant passages that answer the query";
 
-/// 使用本地 BGE-Small-ZH 模型生成向量（文档端，不加指令前缀）。
+/// 构造查询端送嵌文本（指令 + 原始查询）。
+fn build_query_instruction(query: &str) -> String {
+    format!("Instruct: {}\nQuery: {}", QWEN3_RETRIEVAL_TASK, query)
+}
+
+/// 统一文档端 embedding 入口（返回带统计的 `EmbeddedBatch`）。
 ///
-/// # 并发模型
-/// - `call_embedding_parallel` 内部使用 ONNX Runtime 批处理推理
-/// - 模型路径通过 `OnceLock` 缓存，仅首次调用时解析
+/// 与 [`call_embedding`] 的区别：调用方能拿到 `dimension` / `truncated`，
+/// 用于维度断言与截断告警（书签/星标/邮件/记忆等消费方）。
+pub fn call_embedding_batch(
+    texts: &[&str],
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
+) -> Result<crate::core::embedding::EmbeddedBatch, String> {
+    let model_dir = get_model_dir()?;
+    crate::core::embedding::embed_documents(texts, model_dir, progress)
+}
+
+/// 使用本地 Qwen3-Embedding-0.6B 模型生成向量（文档端，不加指令前缀）。
+///
+/// 兼容旧签名：内部委托 [`call_embedding_batch`]，只透传 vectors。
 pub fn call_embedding(
     texts: &[&str],
     progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
@@ -408,36 +432,67 @@ pub fn call_embedding(
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-
-    let model_dir = get_model_dir()?;
-    crate::core::embedding::call_embedding_parallel(texts, model_dir, progress)
+    let batch = call_embedding_batch(texts, progress)?;
+    if batch.truncated > 0 {
+        log::warn!(
+            "[embedding] 本批 {} 条文本超模型窗口被截断（dim={}）",
+            batch.truncated,
+            batch.dimension
+        );
+    }
+    Ok(batch.vectors)
 }
 
-/// 使用本地 BGE-Small-ZH 模型生成**查询端**向量（自动加 BGE instruction 前缀）。
+/// 查询端 embedding 的出口契约：向量 + 是否命中进程内缓存。
+pub struct QueryEmbedding {
+    pub vector: Vec<f32>,
+    pub from_cache: bool,
+}
+
+/// 查询端统一入口：查缓存 → 加指令 → 推理 → 回填缓存。
+pub fn embed_query(text: &str) -> Result<QueryEmbedding, String> {
+    let qe = if let Some(v) = super::query_embedding_cache::global_query_embedding_cache().get(text) {
+        // 按字符截断（字节切片会在中文多字节字符中间 panic，如 "求" 占 3 字节）
+        log::debug!("[embedding] 查询向量缓存命中: {:?}", text.chars().take(40).collect::<String>());
+        QueryEmbedding {
+            vector: v,
+            from_cache: true,
+        }
+    } else {
+        let prefixed = build_query_instruction(text);
+        let result = call_embedding(&[&prefixed], None)?;
+        let vector = result
+            .into_iter()
+            .next()
+            .ok_or_else(|| "查询 embedding 返回空向量".to_string())?;
+        super::query_embedding_cache::global_query_embedding_cache().put(text, vector.clone());
+        QueryEmbedding {
+            vector,
+            from_cache: false,
+        }
+    };
+    // `from_cache` 是出口契约的一部分：benchmark（bench feature）据此统计查询缓存命中率；
+    // 这里在库内也读一次用于诊断日志，避免"仅评测二进制消费"导致 dead_code 误报。
+    log::debug!(
+        "[embedding] 查询向量就绪: from_cache={} dim={}",
+        qe.from_cache,
+        qe.vector.len()
+    );
+    Ok(qe)
+}
+
+/// 使用本地 Qwen3-Embedding-0.6B 生成**查询端**向量（自动加查询指令）。
 ///
-/// 与文档端（不加前缀）配合使用，可提升检索精度 3-5%。
-///
-/// B1：进程内查询向量缓存（键 = 模型作用域 + 原始查询文本哈希；实现为 FIFO 淘汰，
-/// 模块注释已注明是 LRU 的轻量近似——🟠 L17：措辞统一为 FIFO），重复/近似查询零推理。
+/// 兼容旧签名：内部委托 [`embed_query`]。
 pub fn call_embedding_query(
     text: &str,
 ) -> Result<Vec<Vec<f32>>, String> {
-    if let Some(v) = super::query_embedding_cache::global_query_embedding_cache().get(text) {
-        // 按字符截断（字节切片会在中文多字节字符中间 panic，如 "求" 占 3 字节）
-        log::debug!("[embedding] 查询向量缓存命中: {:?}", text.chars().take(40).collect::<String>());
-        return Ok(vec![v]);
-    }
-    let prefixed = format!("{}{}", BGE_QUERY_INSTRUCTION, text);
-    let result = call_embedding(&[&prefixed], None)?;
-    if let Some(v) = result.first().cloned() {
-        super::query_embedding_cache::global_query_embedding_cache().put(text, v);
-    }
-    Ok(result)
+    Ok(vec![embed_query(text)?.vector])
 }
 
 /// 批量生成**查询端**向量（P0 预检索优化器：多查询一次批量推理）。
 ///
-/// 与 [`call_embedding_query`] 语义一致（每条自动加 BGE instruction 前缀），
+/// 与 [`call_embedding_query`] 语义一致（每条自动加查询指令），
 /// 内部走 `call_embedding` 的批处理（BATCH_SIZE=128），替代逐条
 /// `spawn_blocking(call_embedding_query)` 的多次阻塞调用。
 ///
@@ -462,7 +517,7 @@ pub fn call_embedding_queries(
     let miss_texts: Vec<&str> = miss_indices.iter().map(|&i| texts[i]).collect();
     let prefixed: Vec<String> = miss_texts
         .iter()
-        .map(|t| format!("{}{}", BGE_QUERY_INSTRUCTION, t))
+        .map(|t| build_query_instruction(t))
         .collect();
     let refs: Vec<&str> = prefixed.iter().map(|s| s.as_str()).collect();
     let miss_vectors = call_embedding(&refs, None)?;

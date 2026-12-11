@@ -244,3 +244,4 @@ tauri/src-tauri/target/
 tauri/src-tauri/logs/
 .reasonix/
 reasonix.toml
+.dsh-acl-recovery/

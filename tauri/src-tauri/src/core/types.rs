@@ -53,6 +53,9 @@ pub struct KbStatus {
     /// **部分索引**清单（§5.3）：文件进了库但有页被跳过（含页号）。
     #[serde(default)]
     pub partial_files: Vec<crate::core::pipeline::PartialFile>,
+    /// 全量索引进行中/未完成（见 `IndexMeta.building`；含进程内实时状态）。
+    #[serde(default)]
+    pub building: bool,
 }
 
 /// 索引元数据（持久化到 JSON）
@@ -69,6 +72,30 @@ pub struct IndexMeta {
     /// 旧索引（无该字段）反序列化为空串 → 视为 stale
     #[serde(default)]
     pub chunk_params_version: String,
+    /// **embedding 模型指纹**（权重+tokenizer+config+revision 的哈希）。
+    ///
+    /// 用途：同一 `model_id` 但权重不同（换镜像/换导出）时，status() 能识别 stale；
+    /// 旧索引无该字段 → 反序列化为空串，按"未知"处理（不因此误判为最新）。
+    #[serde(default)]
+    pub model_fingerprint: String,
+    /// 建索引时的推理窗口（token）。与指纹一起构成"向量身份"，
+    /// 窗口变化意味着截断/分块语义变化，应提示重建。
+    #[serde(default)]
+    pub inference_window: usize,
+    /// **索引代际 id**（全量重建生成，如时间戳）。用于代际安全迁移与审计。
+    #[serde(default)]
+    pub generation: String,
+    /// 上一代 id（重建成功后记录；便于回滚/对比）
+    #[serde(default)]
+    pub previous_generation: String,
+    /// **全量索引是否正在进行/未完成**。
+    ///
+    /// 落库可见性修复：旧实现只在全量结束时写一次 index_meta（开始时还先删掉它），
+    /// 于是整个索引期间仪表盘读到"未索引/0 向量"，即使向量已按批落库——
+    /// 用户看到的正是"内存飙升但向量没进库"。现在开始时写 true、每批更新计数、
+    /// 成功结束写 false；进程中途被杀 → 保留 true（如实反映"全量未完成"）。
+    #[serde(default)]
+    pub building: bool,
     /// **每个 source_kind 实际使用的转换器**（Phase 0C）：`{"pdf": "pdf-inspector@1.19.0", ...}`。
     ///
     /// 作为 `stale_kinds` 判定的**快照**（避免每次 status 都全表扫 LanceDB）；

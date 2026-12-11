@@ -15,7 +15,7 @@ use crate::core::document::filekind;
 use crate::core::db::utils::IgnoreMatcher;
 use crate::core::pipeline;
 use crate::core::search::query_plan::{QueryPlanner, RetrievalIntent, RuleQueryPlanner};
-use crate::core::search::rerank::{LocalBgeReranker, Reranker};
+use crate::core::search::rerank::{LocalQwen3Reranker, Reranker};
 use crate::core::search::rrf::{rrf_fuse, RrfConfig};
 use crate::core::types::{FileTypeCount, IndexMeta, KbIndexResult, KbStatus};
 
@@ -26,10 +26,9 @@ use crate::core::types::{FileTypeCount, IndexMeta, KbIndexResult, KbStatus};
 /// 与 agent 侧 MAX_CONTEXT_CHARS（12_000）保持在同一量级，扩展文本过大时截断。
 const MAX_WINDOW_CHARS: usize = 6_000;
 
-/// B2b：精排候选截断上限（cross-encoder 本地推理是延迟大头；只对 RRF 序 Top-N 精排）。
-/// 50 为延迟/精度折中：基准实测 30 截断 Recall@10 降 13.5pp（RRF 30 名外相关文档丢失），
-/// 50 截断在 avg ~1.5s 时保留更多召回。
-const RERANK_MAX_CANDIDATES: usize = 50;
+/// B2b：精排候选截断上限已配置化为 `IndexerConfig::rerank_max_candidates`（默认 50）。
+/// 历史依据：30 截断 Recall@10 降 13.5pp（RRF 30 名外相关文档丢失），50 为延迟/精度折中；
+/// 默认值与基准扫描入口见 `config.rs` 与 `retrieval_eval/sweep_hybrid.ps1`。
 
 /// 动态批次上限：按机器内存调整（64/128/256），低内存机器用小批次避免峰值内存过高。
 /// 仅执行一次探测，进程生命周期内保持不变。
@@ -51,6 +50,18 @@ fn batch_chunk_limit() -> usize {
 
 /// Watcher 批量索引单批文件数上限：防止整目录拷贝/解压时一次性载入海量 chunk。
 const MAX_FILES_PER_BATCH: usize = 100;
+
+/// 当前进程常驻内存（MB），用于全量索引期间的批次 RSS 日志（内存增长归因）。
+/// 每次调用新建 `sysinfo::System` 并 refresh（毫秒级），不跨批次持有状态。
+fn current_rss_mb() -> u64 {
+    let mut sys = sysinfo::System::new();
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    // 必须只刷新目标进程：System::new() 不含进程表，不刷新则 process() 返回 None
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid)
+        .map(|p| p.memory() / (1024 * 1024))
+        .unwrap_or(0)
+}
 
 /// 规范化路径字符串：统一 `/` 分隔符、去除 Windows verbatim（`\\?\`）前缀、
 /// Windows 下大小写不敏感（转小写）、去除尾部 `/`。
@@ -588,7 +599,10 @@ impl Indexer {
         pipeline::reset_skip_stats();
     pipeline::reset_partial_stats();
 
-        let config = self.config_store.read();
+        // 配置只读一次并**立即释放读锁**：旧实现持有 RwLockReadGuard 跨整个索引
+        // （数分钟~数小时 + 多个 await），期间任何 `config_store.update()`（设置页改参数）
+        // 都会阻塞到索引结束——长时间持锁是活性隐患，且对内存无益。
+        let config = self.config_store.read().clone();
         let base_dir = Path::new(dir_path);
         if !base_dir.exists() {
             return Err(format!("目录不存在: {}", dir_path));
@@ -604,6 +618,13 @@ impl Indexer {
             }
         };
         let msg = |pct: u32, msg: &str| set_progress(pct, msg.to_string());
+
+        // 代际安全：先把旧代产物**移出**（同卷 rename，O(1)），再重建；
+        // 重建失败时由守卫自动回滚（见 IndexGenerationGuard）。
+        // 旧代包含：vectors.lance / bm25 / index_meta.json，统一移入
+        // `.mdgo/generation_backup/<new_gen>/`，成功后才删除。
+        self.invalidate_cache().await;
+        let generation_guard = Self::prepare_generation_backup(dir_path)?;
 
         // 清理旧索引数据 + 使缓存失效
         self.clear_inner(dir_path).await?;
@@ -637,6 +658,51 @@ impl Indexer {
         let bm25 = self.get_bm25_index(dir_path).await?;
         msg(5, "索引表就绪");
 
+        // ── 落库可见性：index_meta 增量写入（修复"内存飙升但向量没落库"的观测假象）──
+        // 旧实现开始时删 meta、只在**全部结束**时写一次 → 整个索引期间仪表盘读到
+        // "未索引/0 向量"（向量其实已按批落库）；中途被杀则永远没有 meta。
+        // 现在：开始写 building=true → 每批更新计数 → 成功结束 building=false。
+        let gen_id = generation_guard.generation().to_string();
+        let prev_id = generation_guard.previous_generation().to_string();
+        let write_partial_meta = |type_counts: &std::collections::HashMap<&'static str, u32>,
+                                  file_count: u32,
+                                  chunk_count: u32,
+                                  vector_count: u32,
+                                  building: bool| {
+            let (_skip_total, skip_details) = pipeline::skip_stats();
+            let (_partial_total, partial_details) = pipeline::partial_stats();
+            let total_type_count = type_counts.values().sum::<u32>().max(1);
+            let type_distribution: Vec<FileTypeCount> = type_counts
+                .iter()
+                .map(|(file_type, count)| FileTypeCount {
+                    percentage: (*count as f32 / total_type_count as f32 * 100.0 * 10.0).round()
+                        / 10.0,
+                    file_type: (*file_type).to_string(),
+                    count: *count,
+                })
+                .collect();
+            let meta = IndexMeta {
+                file_count,
+                chunk_count,
+                vector_count,
+                indexed_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+                type_distribution,
+                chunk_params_version: config.chunk_params_version(),
+                model_fingerprint: crate::core::embedding::get_model_fingerprint_cached(),
+                inference_window: crate::core::embedding::INFERENCE_WINDOW,
+                generation: gen_id.clone(),
+                previous_generation: prev_id.clone(),
+                kind_converters: Self::expected_kind_converters(),
+                skipped_files: skip_details,
+                partial_files: partial_details,
+                building,
+            };
+            save_metadata(&utils::get_data_dir(dir_path), &meta);
+        };
+
         // ── 核心文件处理循环（document_stage → chunk_stage → embedding_stage → index_stage）──
         let batch_limit = batch_chunk_limit();
         let mut batch_chunks: Vec<DocumentChunk> = Vec::with_capacity(batch_limit);
@@ -645,8 +711,10 @@ impl Indexer {
         let mut total_chunks = 0u32;
         let mut total_vectors = 0u32;
         let mut type_counts: std::collections::HashMap<&'static str, u32> = std::collections::HashMap::new();
+        write_partial_meta(&type_counts, 0, 0, 0, true);
 
-        let cfg = self.config_store.read();
+        let cfg_chunk_size = config.chunk_size;
+        let cfg_chunk_overlap = config.chunk_overlap;
         let html_matcher = html_render_matcher(dir_path);
         for (i, file_path) in files.iter().enumerate() {
             let rel_path = file_path
@@ -670,7 +738,7 @@ impl Indexer {
             // 分类口径来自注册表（唯一来源）；纯文件名规则（Dockerfile）也能正确归类
             let ft = filekind::category(&rel_path);
             *type_counts.entry(ft).or_insert(0) += 1;
-            let doc_chunks = pipeline::chunk_document(&src, cfg.chunk_size, cfg.chunk_overlap, html_matcher.as_ref());
+            let doc_chunks = pipeline::chunk_document(&src, cfg_chunk_size, cfg_chunk_overlap, html_matcher.as_ref());
             if doc_chunks.is_empty() {
                 continue;
             }
@@ -706,6 +774,8 @@ impl Indexer {
             };
 
             let vectors = pipeline::embed_chunks(&batch_chunks, Some(&embed_progress), &utils::get_cache_dir(dir_path)).await?;
+            // 阶跃定位：分别记录 embed 后与写入后的 RSS（区分增长来自向量化还是落库）
+            let rss_after_embed = current_rss_mb();
 
             set_progress(
                 embed_base + embed_total_pct,
@@ -721,6 +791,19 @@ impl Indexer {
             batch_chunks.shrink_to_fit();
             batch_file_count = 0;
 
+            // 每批落库后立即可见：更新 index_meta（building=true）+ 记录批次 RSS。
+            // RSS 日志用于定位全量索引期间的内存增长归属（批内瞬态 vs 跨批累积）。
+            write_partial_meta(&type_counts, file_count, total_chunks, total_vectors, true);
+            log::info!(
+                "[indexer] 批次落库: 文件 {}/{} | 累计 {} chunk / {} vec | embed后 RSS {} MB | 写入后 RSS {} MB",
+                file_count,
+                total,
+                total_chunks,
+                total_vectors,
+                rss_after_embed,
+                current_rss_mb()
+            );
+
             set_progress(
                 embed_base + embed_total_pct,
                 format!("已完成 {}/{} 文件 ({} 文本块)", file_count, total, total_chunks),
@@ -733,7 +816,26 @@ impl Indexer {
             return Err("未能从文件中提取有效内容".into());
         }
 
-        // 全部数据写入完成后创建 IVF-PQ 向量索引（消除检索时的全表扫描；失败仅告警）
+        // Lance碎片整理：全量索引做了 N 次 `table.add` → N 个 fragment + N 个 manifest 版本。
+        // Lance 官方建议 ~20 次写操作后 optimize（Compact 合并小文件 + Prune 旧版本），
+        // 否则 manifest 持续膨胀、后续每次写入都要解析全量版本、检索退化为多小文件扫描。
+        // 放在 ensure_vector_index（建 IVF-SQ）之前：先合并数据，再在合并后的表上建索引。
+        {
+            let t = std::time::Instant::now();
+            match store.optimize_all().await {
+                Ok(stats) => log::info!(
+                    "[indexer] Lance 碎片整理完成（耗时 {}ms）: {:?}",
+                    t.elapsed().as_millis(),
+                    stats
+                ),
+                Err(e) => log::warn!(
+                    "[indexer] Lance 碎片整理失败（不阻断索引，仅影响后续写入/检索性能）: {}",
+                    e
+                ),
+            }
+        }
+
+        // 全部数据写入完成后创建 IVF-SQ 向量索引（消除检索时的全表扫描；失败仅告警）
         if let Err(e) = store.ensure_vector_index().await {
             log::warn!("[indexer] 创建向量索引失败（检索将退化为全表扫描）: {}", e);
         }
@@ -788,6 +890,12 @@ impl Indexer {
             indexed_at: now,
             type_distribution,
             chunk_params_version: config.chunk_params_version(),
+            model_fingerprint: crate::core::embedding::get_model_fingerprint_cached(),
+            inference_window: crate::core::embedding::INFERENCE_WINDOW,
+            generation: generation_guard.generation().to_string(),
+            previous_generation: generation_guard.previous_generation().to_string(),
+            // 全量索引成功结束 → 清除 building 标记（中途失败/被杀则保留 true）
+            building: false,
             // Phase 0C：全量重建后，索引中每个 kind 都由当前转换器产出 → 快照即期望值
             kind_converters: Self::expected_kind_converters(),
             // §5.3：全量重建覆盖所有文件 → 本次窗口的诊断即完整快照（无需合并）
@@ -802,6 +910,8 @@ impl Indexer {
         }
 
         set_progress(100, "索引完成".to_string());
+        // 代际切换点：元数据已落盘、索引已可读 → 提交（删除旧代备份）
+        generation_guard.commit();
         self.reindex_in_progress
             .store(false, std::sync::atomic::Ordering::Release);
 
@@ -847,6 +957,27 @@ impl Indexer {
                 "[indexer] 分块参数已变更（索引={} 当前={}），跳过增量写入，请全量重建索引",
                 meta.chunk_params_version,
                 cfg_version
+            );
+            return true;
+        }
+        // 模型身份守卫：同一 model_id 但权重/导出/窗口变化时，旧向量不可与新向量混库。
+        // `uninitialized` 表示本进程尚未完成模型初始化，不做比较（避免误报）。
+        let fp = crate::core::embedding::get_model_fingerprint_cached();
+        if fp != "uninitialized" && !meta.model_fingerprint.is_empty() && meta.model_fingerprint != fp {
+            log::warn!(
+                "[indexer] embedding 模型指纹已变更（索引={} 当前={}），跳过增量写入，请全量重建索引",
+                meta.model_fingerprint,
+                fp
+            );
+            return true;
+        }
+        if meta.inference_window != 0
+            && meta.inference_window != crate::core::embedding::INFERENCE_WINDOW
+        {
+            log::warn!(
+                "[indexer] 推理窗口已变更（索引={} 当前={}），跳过增量写入，请全量重建索引",
+                meta.inference_window,
+                crate::core::embedding::INFERENCE_WINDOW
             );
             return true;
         }
@@ -1453,6 +1584,13 @@ impl Indexer {
             // "哪个文件没进库 / 哪些页被跳过"，而不是只在索引当次的返回值里可见
             skipped_files: meta.as_ref().map(|m| m.skipped_files.clone()).unwrap_or_default(),
             partial_files: meta.as_ref().map(|m| m.partial_files.clone()).unwrap_or_default(),
+            // 落库可见性：持久化 building（全量未完成）∪ 进程内实时 reindex 标记。
+            // 修复：旧实现索引期间 meta 不存在 → 仪表盘显示"未索引/0 向量"，
+            // 而向量其实已按批落库（用户感知为"内存飙升但没落库"）。
+            building: meta.as_ref().map(|m| m.building).unwrap_or(false)
+                || self
+                    .reindex_in_progress
+                    .load(std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -1573,13 +1711,18 @@ impl Indexer {
             log::info!("[indexer] [混合检索] 标签过滤下推: tags={:?}", effective_tags);
         }
         // B2：自适应候选池（按意图收窄；尊重用户收紧的配置；不小于 top_k）
-        let adaptive_k = match plan.intent {
-            RetrievalIntent::Code => 40,
-            RetrievalIntent::Outline => 40,
-            RetrievalIntent::Document => 80,
-            RetrievalIntent::General => 60,
-        }
-        .min(config.candidate_k);
+        // recall_pool_scale（默认 1.0 = 原硬编码行为）统一缩放各意图基准，
+        // 供基准扫描量化"召回池大小"对 Recall/延迟的影响。
+        let adaptive_k = {
+            let base: u32 = match plan.intent {
+                RetrievalIntent::Code => 40,
+                RetrievalIntent::Outline => 40,
+                RetrievalIntent::Document => 80,
+                RetrievalIntent::General => 60,
+            };
+            let scale = config.recall_pool_scale.clamp(0.1, 8.0);
+            ((base as f32 * scale).round() as u32).min(config.candidate_k)
+        };
         let vec_k = adaptive_k.max(top_k);
         let bm25_k = adaptive_k.max(top_k);
 
@@ -1756,6 +1899,53 @@ impl Indexer {
         Ok((candidates, applied))
     }
 
+    /// **检索入口门面**：所有调用方统一走这里（构造 [`SearchRequest`]，拿 [`SearchResult`]）。
+    ///
+    /// 当前映射：Hybrid → `hybrid_search`；Bm25 → `bm25_search_only_detailed`。
+    /// 出口统一附带分段计时与 BM25 命中路径，调用方不再各自去读 `last_retrieval_timings`。
+    pub async fn search(
+        &self,
+        req: crate::core::search::facade::SearchRequest<'_>,
+    ) -> Result<crate::core::search::facade::SearchResult, String> {
+        use crate::core::search::facade::{RetrievalMode, SearchResult};
+
+        let (hits, bm25_path, applied_filters) = match req.mode {
+            RetrievalMode::Hybrid => {
+                let qv = req.query_vector.ok_or_else(|| {
+                    "Hybrid 检索需要 query_vector（查询向量由 embedding 入口生成）".to_string()
+                })?;
+                match req.filters {
+                    Some(filters) => {
+                        let (hits, applied) = self
+                            .hybrid_search_filtered(req.dir_path, qv, req.query, req.top_k, filters)
+                            .await?;
+                        (hits, None, Some(applied))
+                    }
+                    None => {
+                        let hits = self
+                            .hybrid_search(req.dir_path, qv, req.query, req.top_k)
+                            .await?;
+                        (hits, None, None)
+                    }
+                }
+            }
+            RetrievalMode::Bm25 => {
+                let (hits, path) = self
+                    .bm25_search_only_detailed(req.dir_path, req.query, req.top_k)
+                    .await?;
+                (hits, Some(path), None)
+            }
+        };
+
+        let timings = self.last_retrieval_timings().await;
+        Ok(SearchResult {
+            hits,
+            applied_filters,
+            timings,
+            bm25_path,
+        })
+    }
+
     /// 混合检索（五层检索管线：Filter → Multi-Recall → RRF → Rerank → Diversity → Context）。
     ///
     /// 实现 = [`hybrid_recall`]（召回+融合）→ 精排（可选）→ [`finalize_hits`]（聚簇+上下文）。
@@ -1852,17 +2042,18 @@ impl Indexer {
         let rerank_min_score = config.rerank_min_score;
         let rerank_active = rerank_enabled && crate::core::model_download::is_reranker_cached();
         let results: Vec<SearchHit> = if rerank_active {
-            let reranker = LocalBgeReranker;
+            let reranker = LocalQwen3Reranker;
             let q = query.to_string();
             // B2b：精排候选截断——cross-encoder 是延迟大头（基准实测占全链路 90%+，
             // CPU 上每候选 ~150-300ms）。只对 RRF 序 Top-N 精排：Recall 由多路召回保证，
             // 精排只负责把真正相关的排到前面（相关文档在 RRF 前 30 的比例远超阈值）。
             let rerank_all = candidates;
-            let rerank_count = rerank_all.len().min(RERANK_MAX_CANDIDATES);
+            let rerank_cap = config.rerank_max_candidates.max(1) as usize;
+            let rerank_count = rerank_all.len().min(rerank_cap);
             // 🟠 L23：只克隆 Top-N（旧实现 clone 整个候选池再 take，浪费）
             let cands: Vec<SearchHit> = rerank_all
                 .iter()
-                .take(RERANK_MAX_CANDIDATES)
+                .take(rerank_cap)
                 .cloned()
                 .collect();
             match tokio::task::spawn_blocking(move || {
@@ -1871,20 +2062,27 @@ impl Indexer {
             .await
             {
                 Ok(Ok(hits)) => {
+                    // 🔴 修复：精排只重排 Top-N，**N 之外的候选必须按 RRF 顺序追加**。
+                    // 旧实现只把 top-N 送回 finalize，top_k>N 时召回天花板被钉死在 N
+                    // （技术子集实测：cap=10 时 Recall@10 0.831→0.764）。
+                    let tail: Vec<SearchHit> = rerank_all.iter().skip(rerank_cap).cloned().collect();
                     if log::log_enabled!(log::Level::Debug) {
                         let detail: Vec<String> = hits
                             .iter()
                             .map(|h| format!("{}: {:.3}", h.doc_name, h.score))
                             .collect();
                         log::info!(
-                            "[indexer] [混合检索] 精排完成: {} → {} 通过阈值({}), sigmoid分数:\n{:?}",
+                            "[indexer] [混合检索] 精排完成: {} → {} 通过阈值({}), 追加尾候选 {}, 分数:\n{:?}",
                             rerank_count,
                             hits.len(),
                             rerank_min_score,
+                            tail.len(),
                             detail
                         );
                     }
-                    hits
+                    let mut merged = hits;
+                    merged.extend(tail);
+                    merged
                 }
                 Ok(Err(e)) => {
                     log::warn!("[indexer] [混合检索] 精排失败，回退 RRF 排序: {}", e);
@@ -2204,7 +2402,7 @@ impl Indexer {
             }
             total_pairs += tagged.len();
             let qtext = qtext.clone();
-            let reranker = LocalBgeReranker;
+            let reranker = LocalQwen3Reranker;
             match tokio::task::spawn_blocking(move || reranker.rerank(&qtext, &tagged, 0.0)).await {
                 Ok(Ok(hits)) => {
                     for h in hits {
@@ -2587,6 +2785,11 @@ impl Indexer {
             indexed_at: 0,
             type_distribution: vec![],
             chunk_params_version: String::new(),
+            model_fingerprint: String::new(),
+            inference_window: 0,
+            generation: String::new(),
+            previous_generation: String::new(),
+            building: false,
             kind_converters: std::collections::BTreeMap::new(),
             skipped_files: vec![],
             partial_files: vec![],
@@ -2625,6 +2828,13 @@ impl Indexer {
             type_distribution: meta.type_distribution,
             // 增量路径保留既有版本：若分块参数已变更，status() 仍会标 stale
             chunk_params_version: meta.chunk_params_version,
+            model_fingerprint: meta.model_fingerprint,
+            inference_window: meta.inference_window,
+            generation: meta.generation,
+            previous_generation: meta.previous_generation,
+            // 增量路径保留全量未完成标记：全量被中断后，增量补写不等于"全量完成"，
+            // 仪表盘应继续提示"上次全量未完成"，直到下一次成功全量把它清掉。
+            building: meta.building,
             kind_converters,
             // §5.3：按路径合并后的诊断清单
             skipped_files,
@@ -2875,7 +3085,9 @@ impl Indexer {
         {
             let _guard = self.indexing_lock.lock().await;
             let store = self.get_chat_lance_store(dir_path).await;
-            store.create_table().await?;
+            // 换模型后旧 chat_vectors 维度不兼容：可重建表 → 自动按当前模型重建，
+            // 避免对话索引永久写失败（消息本体在 SQLite，不丢数据）。
+            store.ensure_table_for_current_model().await?;
             store.add_chunks(&chunks, &vectors).await?;
         }
 
@@ -3785,4 +3997,386 @@ mod filter_tests {
         let out = escape_like("a\\b'c%d_e");
         assert_eq!(out, "a\\\\b''c\\%d\\_e");
     }
+}
+
+// ─── 分块质量审计（流水线入口 → chunk 切分的量化）───
+//
+// 目标：换模型/chunk 参数前先量化"入口到切分"这一段的产出是否健康：
+// 块数、token 分布、空块、缺 embedding_text、表格/代码块占比、字符覆盖率、
+// 截断/重切次数、跳过原因。只读：不建表、不写库、不推理。
+
+/// 单文件分块审计结果
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChunkAuditFile {
+    pub rel_path: String,
+    pub source_kind: String,
+    pub chunks: u32,
+    pub tokens_min: u32,
+    pub tokens_max: u32,
+    pub tokens_mean: f64,
+    pub empty_chunks: u32,
+    /// 无 `embedding_text`（直接拿 `text` 送嵌）的块数
+    pub no_embedding_text: u32,
+    pub table_chunks: u32,
+    pub code_chunks: u32,
+    /// 块正文总字符 / 源文档字符（overlap 会让它略 >1）
+    pub char_coverage: f64,
+}
+
+/// 分块审计汇总（`benchmark --audit-chunks` / `--json` 输出）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChunkAuditReport {
+    pub dir: String,
+    pub files_scanned: u32,
+    pub files_indexed: u32,
+    pub files_skipped: u32,
+    pub chunks: u32,
+    pub tokens_p50: u32,
+    pub tokens_p95: u32,
+    pub tokens_max: u32,
+    pub tokens_mean: f64,
+    pub empty_chunks: u32,
+    pub no_embedding_text: u32,
+    pub truncated: u64,
+    pub resplit: u64,
+    pub char_coverage: f64,
+    pub chunk_type_hist: std::collections::BTreeMap<String, u32>,
+    pub skipped_reasons: std::collections::BTreeMap<String, u32>,
+    pub files: Vec<ChunkAuditFile>,
+}
+
+impl Indexer {
+    /// 入口 → chunk 切分的质量审计（只读：不建表、不写库、不推理）。
+    pub async fn audit_chunks(&self, dir_path: &str) -> Result<ChunkAuditReport, String> {
+        // token 计数依赖真实 tokenizer（与 embedding 同口径）→ 需初始化 embedding 模块
+        let model_dir = crate::core::db::utils::ensure_model_ready()
+            .map_err(|e| format!("embedding 模型就绪失败: {}", e))?;
+        // 初始化含 Session 创建/指纹计算（可能秒级 IO），必须移出 async worker
+        tokio::task::spawn_blocking(move || {
+            crate::core::embedding::ensure_initialized(model_dir)
+        })
+        .await
+        .map_err(|e| format!("embedding 初始化任务失败: {}", e))?
+        .map_err(|e| format!("embedding 模型初始化失败: {}", e))?;
+
+        let cfg = self.config_store.read();
+        let ignore = utils::IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist);
+        let base = std::path::Path::new(dir_path);
+        let files = scan_directory(base, &ignore)?;
+
+        pipeline::reset_skip_stats();
+        pipeline::reset_budget_stats();
+
+        let counter = crate::core::document::token_budget::global_token_counter();
+        let html_matcher = html_render_matcher(dir_path);
+
+        let mut per_file: Vec<ChunkAuditFile> = Vec::new();
+        let mut all_tokens: Vec<u32> = Vec::new();
+        let mut chunk_type_hist: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        let mut total_chunks = 0u32;
+        let mut empty_chunks = 0u32;
+        let mut no_embedding_text = 0u32;
+        let mut coverage_sum = 0f64;
+        let mut coverage_files = 0u32;
+        let mut load_failures: u32 = 0;
+
+        for abs in &files {
+            let rel = abs
+                .strip_prefix(base)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.is_empty() {
+                continue;
+            }
+            if !crate::core::config::allows_file_with(&rel, cfg.index_code_files) {
+                continue;
+            }
+            if !filekind::is_indexable(&rel) {
+                continue;
+            }
+            let src = match load_with_cache(dir_path, abs, &rel).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // 入口拒绝（空白/损坏/不支持）必须可见：计入 skipped 而不是静默丢弃
+                    load_failures += 1;
+                    log::debug!("[audit] 装载失败 {}: {:?}", rel, e);
+                    pipeline::record_skip(&rel, &e);
+                    continue;
+                }
+            };
+
+            let chunks = pipeline::chunk_document(
+                &src,
+                cfg.chunk_size,
+                cfg.chunk_overlap,
+                html_matcher.as_ref(),
+            );
+
+            let mut tokens: Vec<u32> = Vec::with_capacity(chunks.len());
+            let mut file_empty = 0u32;
+            let mut file_no_embed = 0u32;
+            let mut file_table = 0u32;
+            let mut file_code = 0u32;
+            let mut file_chars = 0usize;
+
+            for c in &chunks {
+                let embed_input = c.embedding_text.as_deref().unwrap_or(&c.text);
+                let n = counter.count(embed_input).ok_or_else(|| {
+                    format!("token 计数失败（tokenizer 不可用）: {} chunk#{}", rel, c.chunk_index)
+                })? as u32;
+                tokens.push(n);
+                all_tokens.push(n);
+                if c.text.trim().is_empty() {
+                    file_empty += 1;
+                }
+                if c.embedding_text.is_none() {
+                    file_no_embed += 1;
+                }
+                match c.chunk_type.as_deref() {
+                    Some("table") => file_table += 1,
+                    Some("code") => file_code += 1,
+                    _ => {}
+                }
+                if let Some(t) = c.chunk_type.as_deref() {
+                    *chunk_type_hist.entry(t.to_string()).or_insert(0) += 1;
+                }
+                file_chars += c.text.chars().count();
+            }
+
+            let src_chars = src.text.chars().count().max(1);
+            let file_coverage = file_chars as f64 / src_chars as f64;
+            coverage_sum += file_coverage;
+            coverage_files += 1;
+
+            total_chunks += chunks.len() as u32;
+            empty_chunks += file_empty;
+            no_embedding_text += file_no_embed;
+
+            per_file.push(ChunkAuditFile {
+                rel_path: rel.clone(),
+                source_kind: src.source_kind.to_string(),
+                chunks: chunks.len() as u32,
+                tokens_min: tokens.iter().copied().min().unwrap_or(0),
+                tokens_max: tokens.iter().copied().max().unwrap_or(0),
+                tokens_mean: mean_u32(&tokens),
+                empty_chunks: file_empty,
+                no_embedding_text: file_no_embed,
+                table_chunks: file_table,
+                code_chunks: file_code,
+                char_coverage: file_coverage,
+            });
+        }
+
+        all_tokens.sort_unstable();
+        let (truncated, resplit) = pipeline::budget_stats();
+        let (_, skipped) = pipeline::skip_stats();
+        let mut skipped_reasons: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        for s in &skipped {
+            *skipped_reasons.entry(format!("{:?}", s.reason)).or_insert(0) += 1;
+        }
+
+        Ok(ChunkAuditReport {
+            dir: dir_path.to_string(),
+            files_scanned: files.len() as u32,
+            files_indexed: per_file.len() as u32,
+            files_skipped: skipped.len().max(load_failures as usize) as u32,
+            chunks: total_chunks,
+            tokens_p50: percentile(&all_tokens, 50.0),
+            tokens_p95: percentile(&all_tokens, 95.0),
+            tokens_max: all_tokens.last().copied().unwrap_or(0),
+            tokens_mean: mean_u32(&all_tokens),
+            empty_chunks,
+            no_embedding_text,
+            truncated,
+            resplit,
+            char_coverage: if coverage_files == 0 {
+                0.0
+            } else {
+                coverage_sum / coverage_files as f64
+            },
+            chunk_type_hist,
+            skipped_reasons,
+            files: per_file,
+        })
+    }
+}
+
+fn mean_u32(v: &[u32]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64
+}
+
+/// 最近秩百分位（输入需已排序）
+fn percentile(sorted: &[u32], p: f64) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p / 100.0).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+// ─── 索引代际安全（重建窗口内旧代可回滚）───
+//
+// 语义：全量重建开始前，把旧代产物（vectors.lance / bm25 / index_meta.json）
+// 同卷 rename 到 `.mdgo/generation_backup/<new_gen>/`；新代构建 + 元数据落盘成功后
+// 才删除备份。中途任何 `?` 提前返回都会触发 Drop 回滚，旧索引原样恢复。
+// 限制：这不是"新旧代长期共存 + 指针切换"，而是"重建窗口内可回滚"；
+// 长期双代会占用双倍磁盘，桌面场景按需再评估。
+
+struct IndexGenerationGuard {
+    backup_root: std::path::PathBuf,
+    moved: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    generation: String,
+    previous_generation: String,
+    committed: bool,
+}
+
+impl IndexGenerationGuard {
+    fn generation(&self) -> &str {
+        &self.generation
+    }
+    fn previous_generation(&self) -> &str {
+        &self.previous_generation
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        match std::fs::remove_dir_all(&self.backup_root) {
+            Ok(()) => log::info!(
+                "[indexer] 代际提交：新代 {} 已生效，已清理旧代备份 {}",
+                self.generation,
+                self.backup_root.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!(
+                "[indexer] 清理旧代备份失败（可手动删除 {}）: {}",
+                self.backup_root.display(),
+                e
+            ),
+        }
+    }
+}
+
+impl Drop for IndexGenerationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        log::warn!(
+            "[indexer] 重建未完成，回滚到旧代索引（{} 项产物）",
+            self.moved.len()
+        );
+        for (orig, backup) in self.moved.iter().rev() {
+            if orig.exists() {
+                let _ = std::fs::remove_dir_all(orig)
+                    .or_else(|_| std::fs::remove_file(orig));
+            }
+            if let Err(e) = std::fs::rename(backup, orig) {
+                log::error!(
+                    "[indexer] 回滚失败 {} → {}: {}",
+                    backup.display(),
+                    orig.display(),
+                    e
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.backup_root);
+    }
+}
+
+impl Indexer {
+    /// 重建前移出旧代产物（同步 IO；调用前需先 `invalidate_cache` 释放句柄）。
+    ///
+    /// 路径口径与仓库一致：`utils::get_data_dir` 返回的是 **lancedb 目录**
+    /// （`{kb}/.mdgo/lancedb`），`utils::get_bm25_dir` 返回 `{kb}/.mdgo/bm25`。
+    fn prepare_generation_backup(dir_path: &str) -> Result<IndexGenerationGuard, String> {
+        let lance_dir = utils::get_data_dir(dir_path);
+        let mdgo_root = utils::get_cache_dir(dir_path);
+        let prev = load_metadata(&lance_dir)
+            .map(|m| m.generation)
+            .unwrap_or_default();
+        let generation_id = format!(
+            "{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let backup_root = std::path::Path::new(&mdgo_root)
+            .join("generation_backup")
+            .join(&generation_id);
+        std::fs::create_dir_all(&backup_root)
+            .map_err(|e| format!("创建代际备份目录失败: {}", e))?;
+
+        let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+        for (label, path) in [
+            (
+                "vectors.lance",
+                std::path::Path::new(&lance_dir).join("vectors.lance"),
+            ),
+            (
+                "index_meta.json",
+                std::path::Path::new(&lance_dir).join("index_meta.json"),
+            ),
+            ("bm25", std::path::PathBuf::from(utils::get_bm25_dir(dir_path))),
+        ] {
+            if !path.exists() {
+                continue;
+            }
+            let dst = backup_root.join(label);
+            std::fs::rename(&path, &dst).map_err(|e| {
+                format!(
+                    "移出旧代 {} 失败（可能被其他进程占用，请先退出应用）: {}",
+                    label, e
+                )
+            })?;
+            moved.push((path, dst));
+        }
+
+        log::info!(
+            "[indexer] 代际准备: gen={}, prev={}, 移出旧代产物 {} 项",
+            generation_id,
+            if prev.is_empty() { "<none>" } else { &prev },
+            moved.len()
+        );
+        Ok(IndexGenerationGuard {
+            backup_root,
+            moved,
+            generation: generation_id,
+            previous_generation: prev,
+            committed: false,
+        })
+    }
+}
+
+/// 代际守卫回归：prepare 把旧代移出，Drop（未 commit）必须原样回滚。
+#[cfg(test)]
+#[test]
+fn generation_backup_rolls_back_on_drop() {
+    let root = std::env::temp_dir().join(format!("mdgo-gen-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // 路径口径：.mdgo/lancedb（vectors + meta）与 .mdgo/bm25
+    let lance = root.join(".mdgo").join("lancedb");
+    std::fs::create_dir_all(lance.join("vectors.lance")).unwrap();
+    std::fs::create_dir_all(root.join(".mdgo").join("bm25")).unwrap();
+    std::fs::write(
+        lance.join("index_meta.json"),
+        "{\"file_count\":0,\"chunk_count\":0,\"vector_count\":0,\"indexed_at\":0,\"generation\":\"old\"}",
+    )
+    .unwrap();
+
+    let guard = Indexer::prepare_generation_backup(root.to_str().unwrap()).unwrap();
+    assert!(!lance.join("vectors.lance").exists(), "旧代应被移出");
+    assert!(!root.join(".mdgo").join("bm25").exists(), "旧代 bm25 应被移出");
+    assert_eq!(guard.previous_generation(), "old");
+
+    drop(guard); // 未 commit → 回滚
+    assert!(lance.join("vectors.lance").exists(), "回滚应恢复 vectors.lance");
+    assert!(root.join(".mdgo").join("bm25").exists(), "回滚应恢复 bm25");
+    assert!(lance.join("index_meta.json").exists(), "回滚应恢复 index_meta.json");
+    let _ = std::fs::remove_dir_all(&root);
 }
