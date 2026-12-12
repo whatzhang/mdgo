@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -722,12 +722,21 @@ async fn run_debounce_loop(
                     }
                 }
 
-                // 全量索引进行中：跳过整批增量处理（避免元数据竞态）
+                // 全量索引进行中：本轮增量事件**重新排队**（不是丢弃）。
+                //
+                // 旧实现直接跳过：索引期间被修改的文件如果已被全量扫描过，它的新内容
+                // 就永远不会入库（直到用户下次再改它）——"改一次没生效"的隐蔽 bug。
+                // 重新入队并刷新时间戳，等全量结束后再走防抖处理，行为与"晚到的事件"一致。
                 if indexer.is_reindex_in_progress() {
                     log::info!(
-                        "[watcher] 全量索引进行中，跳过 {} 条增量事件",
+                        "[watcher] 全量索引进行中，{} 条增量事件延后处理",
                         to_process.len()
                     );
+                    let now2 = std::time::Instant::now();
+                    for (path, is_remove, is_dir) in to_process {
+                        pending.insert(path, (now2, is_remove, is_dir));
+                    }
+                    continue;
                 } else {
                     // 收集本次实际发生变更的相对路径（含目录事件），防抖合并后统一通知前端刷新
                     let mut changed_paths: Vec<String> = dir_changes;

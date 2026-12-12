@@ -1,4 +1,4 @@
-use arrow_array::{
+﻿use arrow_array::{
     Array, FixedSizeListArray, Float32Array, RecordBatch, StringArray, UInt32Array,
     types::Float32Type,
 };
@@ -202,6 +202,9 @@ pub struct LanceStore {
     db: Mutex<Option<lancedb::connection::Connection>>,
     /// 代码符号名缓存（首次查询全量加载，写操作后自动失效）
     symbol_cache: std::sync::Mutex<Option<Vec<SymbolEntry>>>,
+    /// 向量索引存在性缓存 `(采样时刻, 是否有索引)`：避免每次检索都查一次元数据。
+    /// TTL 60s；索引构建/重建后由 `ensure_vector_index` 主动失效。
+    vector_index_cache: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
 }
 
 impl LanceStore {
@@ -211,6 +214,7 @@ impl LanceStore {
             table_name: table_name.to_string(),
             db: Mutex::new(None),
             symbol_cache: std::sync::Mutex::new(None),
+            vector_index_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -467,6 +471,11 @@ impl LanceStore {
         .map_err(|_| "创建向量索引超时 (1800s)，训练任务可能仍在后台继续，下次启动将自动跳过已建索引".to_string())?
         .map_err(|e| format!("创建向量索引失败: {}", e))?;
         log::info!("[lance] IVF-SQ 向量索引创建完成");
+        // 索引状态缓存失效：下一次检索重新探测（否则最长 60s 仍以为无索引）
+        *self
+            .vector_index_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 
@@ -679,24 +688,44 @@ impl LanceStore {
             }
         }
 
-        // 诊断：输出当前向量索引状态（元数据读取，开销极小），
-        // 用于确认是否因缺少向量索引而退化为全表暴力扫描
-        match table.list_indices().await {
-            Ok(indices) => {
-                let has_vector = indices
-                    .iter()
-                    .any(|idx| idx.columns.iter().any(|c| c == "vector"));
-                log::info!(
-                    "[lance] search_vectors 索引状态: has_vector_index={} indices={}",
-                    has_vector,
-                    indices
-                        .iter()
-                        .map(|i| i.columns.join(","))
-                        .collect::<Vec<_>>()
-                        .join("; ")
+        // 向量索引存在性：**缓存 60s**（旧实现每次检索都 list_indices 走一次元数据往返）。
+        // 缺索引 = 全表暴力扫描，属于需要告警的性能退化；有索引时只在 debug 打点。
+        {
+            let cached = self
+                .vector_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(60))
+                .map(|(_, has)| *has);
+            let has_vector = match cached {
+                Some(v) => v,
+                None => match table.list_indices().await {
+                    Ok(indices) => {
+                        let has = indices
+                            .iter()
+                            .any(|idx| idx.columns.iter().any(|c| c == "vector"));
+                        *self
+                            .vector_index_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some((std::time::Instant::now(), has));
+                        has
+                    }
+                    Err(e) => {
+                        log::debug!("[lance] search_vectors 读取索引状态失败: {}", e);
+                        true // 探测失败时按"有索引"处理，避免误报刷日志
+                    }
+                },
+            };
+            if has_vector {
+                log::debug!("[lance] search_vectors: 向量索引就绪");
+            } else {
+                log::warn!(
+                    "[lance] search_vectors 无向量索引，退化为全表扫描（table={}）",
+                    self.table_name
                 );
             }
-            Err(e) => log::info!("[lance] search_vectors 读取索引状态失败: {}", e),
         }
 
         let mut query_builder = table

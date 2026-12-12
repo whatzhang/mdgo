@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Emitter, Manager};
+﻿use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::skill::SkillScope;
 use crate::core::types::{FileTypeCount, IndexMeta};
@@ -282,7 +282,13 @@ pub async fn kb_update_indexer_config(
     if let Some(v) = vec_min_score { cfg.vec_min_score = v.clamp(0.0, 1.0); }
     if let Some(v) = rerank_min_score { cfg.rerank_min_score = v.clamp(0.0, 1.0); }
     if let Some(v) = bm25_msm_ratio { cfg.bm25_msm_ratio = v.clamp(0.0, 1.0); }
-    if let Some(v) = reranker_enabled { cfg.reranker_enabled = v; }
+    if let Some(v) = reranker_enabled {
+        cfg.reranker_enabled = v;
+        // 关闭精排 → 立即卸载常驻的精排会话（释放约 1GB 显存）；重新启用时按需重建。
+        if !v && crate::core::search::rerank::unload_now() {
+            log::info!("[knowledge] 精排已关闭，会话已卸载并释放显存");
+        }
+    }
     if let Some(v) = evidence_check_enabled { cfg.evidence_check_enabled = v; }
     state.config_store.update(cfg);
     Ok(())

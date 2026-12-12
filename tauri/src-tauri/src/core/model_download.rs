@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+﻿use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ─── 下载源配置 ───
@@ -17,24 +17,25 @@ pub const HF_ENDPOINT_MIRROR: &str = "https://hf-mirror.com";
 /// ModelScope 首选源（HF 仓库镜像，URL 模板为 /models/{repo}/resolve/master/{path}）
 pub const HF_ENDPOINT_MODELSCOPE: &str = "https://modelscope.cn";
 
-// ─── Embedding 模型（Qwen3-Embedding-0.6B）───
+// ─── Embedding 模型（BGE-M3，2026-12-12 由 Qwen3-Embedding-0.6B 切换）───
 
 /// 模型名称（缓存目录名，与仓库目录一致）
-pub const MODEL_NAME: &str = "qwen3-embedding-0.6b";
-/// HuggingFace 仓库（onnx-community 提供的 ONNX 导出版，含外部权重 `model.onnx_data`）
-pub const MODEL_REPO: &str = "onnx-community/Qwen3-Embedding-0.6B-ONNX";
+pub const MODEL_NAME: &str = "bge-m3";
+/// HuggingFace 仓库（Xenova 导出版；24 层 XLM-R，1024 维，原生窗口 8194）
+pub const MODEL_REPO: &str = "Xenova/bge-m3";
 /// 固定 revision（commit SHA）：避免默认分支漂移导致不同用户拿到不同权重。
 /// 镜像（hf-mirror）同样支持 `resolve/{sha}/`；ModelScope 无该 commit 时回退 master。
-pub const MODEL_REVISION: &str = "c25a394dd583836952667c12f008335071b3f43d";
+pub const MODEL_REVISION: &str = "4de13258303883538bd53b696b452bf8099f0858";
 /// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
 ///
-/// 注意：Qwen3 的 ONNX 权重是**外部数据**形态（`model.onnx` + `model.onnx_data`），
+/// 注意：BGE-M3 的 ONNX 权重是**外部数据**形态（`model.onnx` 0.6MB + `model.onnx_data` 2.16GB），
 /// 两个文件必须同目录，ORT 会按 `<model>.onnx_data` 约定自动加载。
 pub const MODEL_FILES: &[(&str, &str)] = &[
     ("config.json", "config.json"),
     ("tokenizer.json", "tokenizer.json"),
     ("tokenizer_config.json", "tokenizer_config.json"),
     ("special_tokens_map.json", "special_tokens_map.json"),
+    ("sentencepiece.bpe.model", "sentencepiece.bpe.model"),
     ("onnx/model.onnx", "model.onnx"),
     ("onnx/model.onnx_data", "model.onnx_data"),
 ];
@@ -49,26 +50,26 @@ const REQUIRED_FILES: [&str; 6] = [
     "special_tokens_map.json",
 ];
 
-// ─── Reranker 模型（Qwen3-Reranker-0.6B）───
+// ─── Reranker 模型（bge-reranker-base，XLM-R cross-encoder，FP32）───
 
 /// Reranker 模型名称（缓存目录名）
-pub const RERANKER_MODEL_NAME: &str = "qwen3-reranker-0.6b";
-/// HuggingFace 仓库（onnx-community 导出版；官方未提供 FP32 ONNX，只有 INT8/Q4）
-pub const RERANKER_MODEL_REPO: &str = "onnx-community/Qwen3-Reranker-0.6B-ONNX";
+pub const RERANKER_MODEL_NAME: &str = "bge-reranker-base";
+/// HuggingFace 仓库（Xenova 导出版；XLM-R base，FP32 单文件约 1.06GB）
+pub const RERANKER_MODEL_REPO: &str = "Xenova/bge-reranker-base";
 /// 固定 revision（commit SHA）：精排分数缓存键也引用它，换权重即失效
 pub const RERANKER_MODEL_REVISION: Option<&str> =
-    Some("9995c50e2310679108a55f5ccd16ba8be9f17c20");
+    Some("280bcc27a84e0b898c251e06fddb25171bd9b101");
 /// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
 ///
-/// 注意：该仓库只提供 `model_quantized.onnx`（INT8 动态量化）与 `model_q4.onnx`，
-/// **没有 FP32 导出**；embedding 侧保持 FP32，reranker 侧用 INT8。
+/// 说明：
+/// 打分：`sigmoid([B,1] logits)`，输出极小、可 batch 16。
 /// 本地统一命名 `model.onnx`，与 `rerank::ensure_initialized` 的完整性检查一致。
 pub const RERANKER_MODEL_FILES: &[(&str, &str)] = &[
     ("config.json", "config.json"),
     ("tokenizer.json", "tokenizer.json"),
     ("tokenizer_config.json", "tokenizer_config.json"),
     ("special_tokens_map.json", "special_tokens_map.json"),
-    ("onnx/model_quantized.onnx", "model.onnx"),
+    ("onnx/model.onnx", "model.onnx"),
 ];
 
 /// Reranker 完整性必需文件（与 search::rerank::ensure_initialized 一致）
@@ -371,6 +372,8 @@ fn build_download_url(endpoint: &str, repo: &str, revision: Option<&str>, hf_pat
 /// min_size: 最小字节数阈值，小于此值视为异常响应（如 CDN 错误页面）；传 1 表示仅要求非空
 /// timeout: 本次请求整体超时（含 body 传输）
 fn download_file(url: &str, dest: &Path, min_size: u64, timeout: Duration) -> Result<(), String> {
+    use std::io::{Read, Write};
+
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(CONNECT_TIMEOUT)
@@ -378,38 +381,87 @@ fn download_file(url: &str, dest: &Path, min_size: u64, timeout: Duration) -> Re
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
-    let mut resp = client
-        .get(url)
+    // ── 断点续传：已有部分文件时带 Range 请求 ──
+    // 背景：bge-m3 的 model.onnx_data 有 2.16GB，慢网/代理抖动下极易中途 EOF；
+    // 旧实现每次重试都从 0 开始（三个源 × 2 次 = 最多重下 12GB）。
+    let mut resume_from = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if resume_from > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={}-", resume_from));
+    }
+    let mut resp = req
         .send()
         .map_err(|e| format!("下载失败 ({}): {}", url, e))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("下载失败: HTTP {} ({})", resp.status(), url));
+    let status = resp.status();
+    // 206 = 服务器接受续传；200 = 从头返回（需要截断重写）
+    let append = status == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !status.is_success() && !append {
+        return Err(format!("下载失败: HTTP {} ({})", status, url));
+    }
+    if !append && resume_from > 0 {
+        resume_from = 0;
+        let _ = std::fs::remove_file(dest);
+    }
+    // 服务器声明的最终总大小（206 时在 Content-Range 里，200 时在 Content-Length 里）
+    let total_size: Option<u64> = if append {
+        resp.headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit('/').next())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    } else {
+        resp.content_length()
+    };
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .open(dest)
+        .map_err(|e| format!("创建文件失败 {}: {}", dest.display(), e))?;
+
+    let mut written = resume_from;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = match resp.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                // 保留部分文件：下一次重试/换源可以继续续传（不删！）
+                return Err(format!(
+                    "读取响应失败（已保留 {} bytes 以便续传）: {}",
+                    written, e
+                ));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写入文件失败 {}: {}", dest.display(), e))?;
+        written += n as u64;
+    }
+    let _ = file.sync_all();
+
+    if let Some(total) = total_size {
+        if written < total {
+            return Err(format!(
+                "下载不完整（{}/{} bytes，已保留以便续传）: {}",
+                written, total, url
+            ));
+        }
     }
 
-    let mut file = std::fs::File::create(dest)
-        .map_err(|e| format!("创建文件失败 {}: {}", dest.display(), e))?;
-    std::io::copy(&mut resp, &mut file)
-        .map_err(|e| {
-            // 写入失败时删除已创建的部分文件
-            let _ = std::fs::remove_file(dest);
-            format!("写入文件失败 {}: {}", dest.display(), e)
-        })?;
-
-    let size = std::fs::metadata(dest)
-        .map(|m| m.len())
-        .unwrap_or(0);
-
     // 文件大小校验：小于阈值视为异常响应（如 CDN 错误页面）
-    if size < min_size {
+    if written < min_size {
         let _ = std::fs::remove_file(dest);
         return Err(format!(
             "下载文件大小异常 ({} bytes < {}): 可能是错误响应，URL: {}",
-            size, min_size, url
+            written, min_size, url
         ));
     }
 
-    log::info!("[model_download] 下载完成: {} ({} bytes)", url, size);
+    log::info!("[model_download] 下载完成: {} ({} bytes)", url, written);
     Ok(())
 }
 

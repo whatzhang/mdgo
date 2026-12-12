@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+﻿use std::sync::{Arc, RwLock};
 use serde::Serialize;
 
 /// 索引器配置，定义索引时需要排除的目录和文件黑名单，以及分块/检索参数
@@ -35,6 +35,8 @@ pub struct IndexerConfig {
     /// 默认 50 为延迟/精度折中（与原硬编码 `RERANK_MAX_CANDIDATES` 一致），
     /// 配置化以便 `retrieval_eval/sweep_hybrid.ps1` 扫描。
     pub rerank_max_candidates: u32,
+    /// 精排与 RRF 的融合权重 α：score = (1-α)·归一化RRF + α·sigmoid（0=纯 RRF，1=纯精排）
+    pub rerank_blend: f32,
     /// 自适应候选池缩放：每路召回池 = clamp(intent 基准 × scale) 后与
     /// `candidate_k` 取小、与 `top_k` 取大。intent 基准（Code/Outline 40、
     /// Document 80、General 60）原为硬编码；scale=1.0 即原行为，
@@ -136,17 +138,25 @@ impl Default for IndexerConfig {
             candidate_k: 100,
             rrf_k: 60,
             vec_min_score: 0.35,
-            // 技术子集校准：P(yes) 阈值取 0（不按精排分丢弃候选，改由融合排序决定位置）
+            // 精排 sigmoid 阈值：0 = 不按精排分丢弃候选（由融合排序决定位置）。
+            // 实测 0.15 在技术集更好（MRR +0.6pp）、在通用集更差（-3.3pp），取 0 保持两侧对称。
             rerank_min_score: 0.0,
-            // 全词表 logits 导出单次前向成本高，候选截断到 10（精排 top-N + 尾候选追加）
+            // 精排候选截断：10 在扫描中同时优于 20（R@10 0.939 vs 0.872~0.889，延迟低 40%）；
+            // 只精排 RRF 序 Top-N，N 之后的候选按 RRF 顺序追加（保召回）。
             rerank_max_candidates: 10,
+            // 融合权重 α（修正"RRF 二次归一化"后重扫 0.3/0.5/0.7：0.5 最优，MRR 0.776 / NDCG 0.783）
+            rerank_blend: 0.5,
             // 技术子集实测：召回池 ×2（intent 基准 40/40/80/60 → 80/80/160/120，
             // 受 candidate_k=100 约束）带来 Recall@10 +2.5pp、MRR +1.0pp；×3 无进一步收益。
             recall_pool_scale: 2.0,
             bm25_msm_ratio: 0.6,
-            // 精排模型已回退为 bge-reranker-base（Qwen3-Reranker 实测更慢且更差，
-            // 见 docs/Embedding Pipeline V2-最优技术方案（Qwen3-0.6B）.md §8）。
-            reranker_enabled: true,
+            // 精排默认**关闭**（2026-12-12 Phase 5 三套评测集实测，见迁移方案 §5.4）：
+            //   tech(30q)   R@10 0.856→0.939、MRR 0.736→0.776、zero 3.3%→0%（+8.3pp，值得开）
+            //   robust(52q) R@10 0.699→0.795、MRR 0.737→0.741、zero 19.2%→11.5%（+9.6pp，值得开）
+            //   general(30q)R@10 0.817→0.733、zero 16.7%→26.7%（-8.4pp，仍伤）
+            // 均值 R@10 +3pp，但 zero-hit 均值 12.7% vs 13.2% 持平、延迟 475ms vs 152ms（3×）；
+            // 短笔记语料（关键词式查询）Rerank 反而丢召回 → 默认关，设置页可开（文档型知识库建议开）。
+            reranker_enabled: false,
             evidence_check_enabled: false,
             index_code_files: false,
         }

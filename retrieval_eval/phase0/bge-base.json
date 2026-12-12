@@ -1,0 +1,36 @@
+{
+  "chunks": 2230,
+  "chunks_per_sec": 59.28801212346795,
+  "dim": 768,
+  "docs": 44,
+  "embed_ms": 37613,
+  "ep": "gpu",
+  "load_ms": 5545,
+  "model": "bge-base",
+  "queries": 36,
+  "query_embed_ms_p50": 47.0,
+  "truncate_limit": 512,
+  "vec_only": {
+    "mrr": 0.6569444444444444,
+    "ndcg10": 0.669535342455119,
+    "recall10": 0.8194444444444444,
+    "recall5": 0.8055555555555556,
+    "zero_hit": 0.08333333333333333
+  },
+  "vram_base_mb": 548,
+  "vram_delta_mb": 3624,
+  "vram_peak_mb": 4172,
+  "window": 512,
+  "with_rerank": {
+    "en_recall10": 0.875,
+    "enabled": true,
+    "mrr": 0.6986111111111111,
+    "ndcg10": 0.7064521144584526,
+    "recall10": 0.8194444444444444,
+    "recall5": 0.8194444444444444,
+    "rerank_ms_p50": 423.0,
+    "rerank_ms_p95": 440.0,
+    "zero_hit": 0.08333333333333333,
+    "zh_recall10": 0.8125
+  }
+}

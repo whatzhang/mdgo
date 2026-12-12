@@ -1,4 +1,4 @@
-//! 邮件相关 Tauri 命令（P0）。
+﻿//! 邮件相关 Tauri 命令（P0）。
 
 use std::sync::Arc;
 
@@ -1418,7 +1418,7 @@ pub async fn knowledge_search_all(
         std::collections::HashMap::new();
 
     if !query_vec.is_empty() {
-        if let Ok((docs, _)) = state
+        if let Ok((docs, _, _)) = state
             .indexer
             .hybrid_search_filtered(
                 &dir_path,

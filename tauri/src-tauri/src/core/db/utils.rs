@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+﻿use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
@@ -395,17 +395,15 @@ pub fn get_model_dir() -> Result<&'static Path, String> {
     ensure_model_ready()
 }
 
-/// Qwen3-Embedding 查询端指令（**只加在查询侧**，文档端保持原文）。
+/// 构造查询端送嵌文本。
 ///
-/// 格式来自模型卡：`Instruct: {task}\nQuery: {query}`。
-/// task 用官方检索指令；是否换成问答式/本地知识库指令由 A/B 实验决定
-/// （见 docs/Embedding Pipeline V2，`instruction_version` 会随模板变化进缓存键）。
-const QWEN3_RETRIEVAL_TASK: &str =
-    "Given a web search query, retrieve relevant passages that answer the query";
-
-/// 构造查询端送嵌文本（指令 + 原始查询）。
+/// 指令模板由 crate::core::embedding::QUERY_INSTRUCTION 单一提供：
+/// - BGE-M3：无指令（原样返回）；
+/// - Qwen3-Embedding：`Instruct: ...\nQuery: ...`（A/B 时改常量即可）。
+///
+/// 模板变化必须同时 bump `EMBCFG_VERSION`，否则查询向量缓存会跨模板串用。
 fn build_query_instruction(query: &str) -> String {
-    format!("Instruct: {}\nQuery: {}", QWEN3_RETRIEVAL_TASK, query)
+    crate::core::embedding::prepend_query_instruction(query)
 }
 
 /// 统一文档端 embedding 入口（返回带统计的 `EmbeddedBatch`）。

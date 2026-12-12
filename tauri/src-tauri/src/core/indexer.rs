@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+﻿use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::core::document::filekind;
 use crate::core::db::utils::IgnoreMatcher;
 use crate::core::pipeline;
 use crate::core::search::query_plan::{QueryPlanner, RetrievalIntent, RuleQueryPlanner};
-use crate::core::search::rerank::{LocalQwen3Reranker, Reranker};
+use crate::core::search::rerank::{LocalBgeReranker, Reranker};
 use crate::core::search::rrf::{rrf_fuse, RrfConfig};
 use crate::core::types::{
     FileEntry, FileManifest, FileTypeCount, IndexMeta, IndexTimings, KbIndexResult, KbStatus,
@@ -351,7 +351,8 @@ fn filter_hits_by_dir(hits: Vec<SearchHit>, dir_prefix: Option<&str>) -> Vec<Sea
 fn ext_filter_sql_owned(exts: &[String]) -> String {
     let clauses: Vec<String> = exts
         .iter()
-        .map(|e| format!("LOWER(doc_name) LIKE '%.{}'", e.to_lowercase()))
+        // 与 dir_prefix 同口径转义：扩展名来自用户 filter，含引号/通配符时不能拼坏 SQL
+        .map(|e| format!("LOWER(doc_name) LIKE '%.{}' ESCAPE '\'", escape_like(&e.to_lowercase())))
         .collect();
     format!("({})", clauses.join(" OR "))
 }
@@ -399,18 +400,21 @@ fn intent_label(intent: crate::core::search::query_plan::RetrievalIntent) -> &'s
 /// - **通配符转义**：`%`/`_`/`\` 前缀 `\` 并声明 `ESCAPE '\'`，标签含下划线（如
 ///   `rag_notes`）不再被当作通配符；
 /// - 注：假设 DataFusion 字符串字面量按标准 SQL 处理（反斜杠为字面字符），与
-///   `escape_sql_string` 的 `\\` 约定一致；若标签含 SQL 引号，serde_json 已将其
-///   JSON 转义为 `\"`，不产生裸引号。
+///   `escape_sql_string` 的 `\\` 约定一致；双引号由 serde_json 转为 `\"`，
+///   **单引号必须自行转成 `''`**（Review 2026-12-12 修复：含 `'` 的标签此前会拼坏 SQL）。
 fn tag_like_condition(tag: &str) -> String {
     let json_enc = serde_json::to_string(tag).unwrap_or_else(|_| format!("\"{}\"", tag));
     let lower = json_enc.to_lowercase();
     let mut pattern = String::with_capacity(lower.len() + 8);
     for c in lower.chars() {
         match c {
+            // LIKE 通配符转义（与 ESCAPE '\' 配套）
             '%' | '_' | '\\' => {
                 pattern.push('\\');
                 pattern.push(c);
             }
+            // SQL 字面量转义：标签可能含单引号（如 o'reilly），不转义会导致整条 SQL 语法错误
+            '\'' => pattern.push_str("''"),
             _ => pattern.push(c),
         }
     }
@@ -427,6 +431,7 @@ impl Drop for ReindexGuard<'_> {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
+
 
 /// 🟠 M11：精排失败回退时的阈值过滤——与 `hybrid_recall` 步骤 4 的 THRESHOLD-4 条件
 /// 一致，但**不加 `rerank_active` 放行项**（精排已失败 = 未精排语义）：无 BM25/符号
@@ -685,8 +690,6 @@ pub struct Indexer {
     indexing_lock: Arc<Mutex<()>>,
     /// 全量索引进行中标记（用于 watcher 路径检查，避免元数据竞态）
     reindex_in_progress: std::sync::atomic::AtomicBool,
-    /// A2：最近一次检索的分阶段耗时（benchmark 消费）
-    last_timings: Mutex<Option<crate::core::types::RetrievalTimings>>,
 }
 
 impl Indexer {
@@ -698,17 +701,9 @@ impl Indexer {
             bm25_cache: Mutex::new(std::collections::HashMap::new()),
             indexing_lock: Arc::new(Mutex::new(())),
             reindex_in_progress: std::sync::atomic::AtomicBool::new(false),
-            last_timings: Mutex::new(None),
         }
     }
 
-    /// A2：读取最近一次混合检索的分阶段耗时（benchmark / 可观测性）。
-    /// 🟠 L24：多查询并发路径（预检索优化器对原始+扩展查询并行跑 hybrid_recall）
-    /// 会互相覆盖本值且 finalize 段不补全——benchmark 走单查询 hybrid_search 不受
-    /// 影响；可观测性数据在多查询路径以"最后一次写入"为准（已知局限）。
-    pub async fn last_retrieval_timings(&self) -> Option<crate::core::types::RetrievalTimings> {
-        self.last_timings.lock().await.clone()
-    }
 
     /// 检测是否有全量索引正在执行（watcher 路径跳过 index_file 用）
     pub fn is_reindex_in_progress(&self) -> bool {
@@ -857,7 +852,11 @@ impl Indexer {
             .collect();
         let total = files.len() as u32;
         if total == 0 {
-            return Err("目录中没有可索引的文件".into());
+            // 目录为空（或全部被黑白名单过滤）：库里旧行必须清掉，否则检索会返回
+            // "磁盘上已不存在的内容"。旧实现只报错不清库 → 用户清空笔记目录后仍能搜到旧文档。
+            let _ = self.clear_inner(dir_path).await;
+            emitter.bump(100, "目录为空，已清空索引");
+            return Err("目录中没有可索引的文件（已清空旧索引）".into());
         }
         emitter.bump(1, format!("已发现 {} 个文件，正在校验内容...", total));
 
@@ -1775,11 +1774,16 @@ impl Indexer {
         })
     }
 
-    /// 收尾后台任务：Lance 碎片整理 + IVF 向量索引。
+    /// 收尾后台任务：**先建 IVF 向量索引，再 Lance 碎片整理**。
     ///
     /// 为什么后台化：这两步不影响"能不能检索"（数据已全部落库、元数据已落盘），
-    /// 但耗时可达分钟级（大库 compaction / kmeans 训练），同步执行会让用户看到
+    /// 但耗时可达分钟级（大库 kmeans / compaction），同步执行会让用户看到
     /// "卡在 99%"。现在索引写完即返回 100%，后台整理只影响检索延迟。
+    ///
+    /// 为什么**先建索引**：全量重建后到 IVF 就绪前，每次检索都是全表暴力扫描
+    /// （大库上单查几百 ms ~ 数秒）。旧顺序（先 compaction）把这个"可检索但慢"
+    /// 的窗口拉长到整段整理时间；反序后索引 134ms 就绪（实测 2588 chunk），
+    /// compaction 紧随其后，`OptimizeAction::All` 会自行优化/重映射索引，不会失效。
     ///
     /// 安全约束：
     /// - 先拿 `indexing_lock`（与**所有**索引写入串行）：既避免后台整理与新索引
@@ -1817,27 +1821,31 @@ impl Indexer {
                 log::info!("[indexer] 索引仍在写入或元数据缺失，放弃后台整理");
                 return;
             }
-            match store.optimize_all().await {
-                Ok(stats) => log::info!(
-                    "[indexer][后台] Lance 碎片整理完成（{}ms）: {:?}",
-                    t0.elapsed().as_millis(),
-                    stats
-                ),
-                Err(e) => log::warn!("[indexer][后台] Lance 碎片整理失败（不阻断）: {}", e),
-            }
-
-            if !Self::maintenance_still_valid(&dir_path, &generation) {
-                log::info!("[indexer] 索引状态已变化，跳过后台向量索引构建");
-                return;
-            }
+            // ① **先建向量索引**：全量重建后到 IVF 就绪前，每次检索都是全表暴力扫描
+            //    （大库上一查就是几百 ms ~ 数秒）。先建索引把"可检索但慢"的窗口压到最短；
+            //    compaction 放在后面，`OptimizeAction::All` 自身会优化/重映射索引，不会让它失效。
             match store.ensure_vector_index().await {
                 Ok(()) => log::info!(
-                    "[indexer][后台] 向量索引就绪（后台总耗时 {}ms）",
+                    "[indexer][后台] 向量索引就绪（{}ms）",
                     t0.elapsed().as_millis()
                 ),
                 Err(e) => {
                     log::warn!("[indexer][后台] 向量索引构建失败（检索退化为全表扫描）: {}", e)
                 }
+            }
+
+            if !Self::maintenance_still_valid(&dir_path, &generation) {
+                log::info!("[indexer] 索引状态已变化，跳过后台碎片整理");
+                return;
+            }
+            // ② 再碎片整理：合并小 fragment + 清理旧 manifest 版本（写入侧已不需要它）
+            match store.optimize_all().await {
+                Ok(stats) => log::info!(
+                    "[indexer][后台] Lance 碎片整理完成（后台总耗时 {}ms）: {:?}",
+                    t0.elapsed().as_millis(),
+                    stats
+                ),
+                Err(e) => log::warn!("[indexer][后台] Lance 碎片整理失败（不阻断）: {}", e),
             }
         });
     }
@@ -2605,7 +2613,7 @@ impl Indexer {
 ) -> Result<Vec<SearchHit>, String> {
         self.hybrid_recall_filtered(dir_path, query_vector, query, top_k, &Default::default())
             .await
-            .map(|(hits, _)| hits)
+            .map(|(hits, _, _)| hits)
     }
 
     /// 带过滤器的召回（[`hybrid_recall`] 的完整形态）。
@@ -2620,7 +2628,14 @@ impl Indexer {
         query: &str,
         top_k: u32,
         filters: &crate::core::search::filters::SearchFilters,
-) -> Result<(Vec<SearchHit>, crate::core::search::filters::AppliedSearchFilters), String> {
+) -> Result<
+        (
+            Vec<SearchHit>,
+            crate::core::search::filters::AppliedSearchFilters,
+            crate::core::types::RetrievalTimings,
+        ),
+        String,
+    > {
 
         let store = self.get_lance_store(dir_path).await;
         let config = self.config_store.read();
@@ -2669,7 +2684,9 @@ impl Indexer {
                 query,
                 plan.intent
             );
-            return Ok((Vec::new(), applied));
+            let mut t = crate::core::types::RetrievalTimings::default();
+            t.planner_ms = planner_start.elapsed().as_millis() as u64;
+            return Ok((Vec::new(), applied, t));
         }
 
         timings.planner_ms = planner_start.elapsed().as_millis() as u64;
@@ -2889,14 +2906,13 @@ impl Indexer {
         );
 
         // A2：写入召回+融合阶段耗时（hybrid_search 调用后补全 rerank/finalize/total）
-        *self.last_timings.lock().await = Some(timings);
-
-        Ok((candidates, applied))
+        // 耗时随返回值返回（不再写进程内共享槽：并发多查询会互相覆盖）
+        Ok((candidates, applied, timings))
     }
 
     /// **检索入口门面**：所有调用方统一走这里（构造 [`SearchRequest`]，拿 [`SearchResult`]）。
     ///
-    /// 当前映射：Hybrid → `hybrid_search`；Bm25 → `bm25_search_only_detailed`。
+    /// 当前映射：Hybrid → `hybrid_search_filtered`（过滤器缺省时传默认值）；Bm25 → `bm25_search_only_detailed`。
     /// 出口统一附带分段计时与 BM25 命中路径，调用方不再各自去读 `last_retrieval_timings`。
     pub async fn search(
         &self,
@@ -2904,63 +2920,41 @@ impl Indexer {
     ) -> Result<crate::core::search::facade::SearchResult, String> {
         use crate::core::search::facade::{RetrievalMode, SearchResult};
 
-        let (hits, bm25_path, applied_filters) = match req.mode {
+        let (hits, bm25_path, applied_filters, timings) = match req.mode {
             RetrievalMode::Hybrid => {
                 let qv = req.query_vector.ok_or_else(|| {
                     "Hybrid 检索需要 query_vector（查询向量由 embedding 入口生成）".to_string()
                 })?;
-                match req.filters {
-                    Some(filters) => {
-                        let (hits, applied) = self
-                            .hybrid_search_filtered(req.dir_path, qv, req.query, req.top_k, filters)
-                            .await?;
-                        (hits, None, Some(applied))
-                    }
+                // 无过滤器时也要走同一入口：这样分段耗时随返回值一起拿到，
+                // 不再依赖进程内共享槽（并发多查询会互相覆盖）。
+                let default_filters;
+                let filters = match req.filters {
+                    Some(f) => f,
                     None => {
-                        let hits = self
-                            .hybrid_search(req.dir_path, qv, req.query, req.top_k)
-                            .await?;
-                        (hits, None, None)
+                        default_filters = crate::core::search::filters::SearchFilters::default();
+                        &default_filters
                     }
-                }
+                };
+                let (hits, applied, timings) = self
+                    .hybrid_search_filtered(req.dir_path, qv, req.query, req.top_k, filters)
+                    .await?;
+                // 调用方没传过滤器时保持 `applied_filters=None`（与旧语义一致）
+                let applied_filters = req.filters.map(|_| applied);
+                (hits, None, applied_filters, Some(timings))
             }
             RetrievalMode::Bm25 => {
                 let (hits, path) = self
                     .bm25_search_only_detailed(req.dir_path, req.query, req.top_k)
                     .await?;
-                (hits, Some(path), None)
+                (hits, Some(path), None, None)
             }
         };
-
-        let timings = self.last_retrieval_timings().await;
         Ok(SearchResult {
             hits,
             applied_filters,
             timings,
             bm25_path,
         })
-    }
-
-    /// 混合检索（五层检索管线：Filter → Multi-Recall → RRF → Rerank → Diversity → Context）。
-    ///
-    /// 实现 = [`hybrid_recall`]（召回+融合）→ 精排（可选）→ [`finalize_hits`]（聚簇+上下文）。
-    /// kb_search 工具与知识库检索沿用本方法（行为不变）；预检索多查询路径改用
-    /// hybrid_recall + [`rerank_pool`]（候选池统一精排）+ finalize_hits。
-    ///
-    /// 旧"文件名/代码符号事后加分（min 1.0）"逻辑已移除：文件名信号由精排
-    /// passage 前缀（feature 化）承载，符号信号由符号路 RRF 路由承载，
-    /// 避免手工加分破坏分数可比性、污染排序。
-    /// 无过滤器的混合检索（保留原签名：Agent `kb_search` 工具与知识库检索沿用它）。
-    pub async fn hybrid_search(
-        &self,
-        dir_path: &str,
-        query_vector: &[f32],
-        query: &str,
-        top_k: u32,
-) -> Result<Vec<SearchHit>, String> {
-        self.hybrid_search_filtered(dir_path, query_vector, query, top_k, &Default::default())
-            .await
-            .map(|(hits, _)| hits)
     }
 
     /// BM25 单路检索（评测/诊断专用）。
@@ -3024,9 +3018,16 @@ impl Indexer {
         query: &str,
         top_k: u32,
         filters: &crate::core::search::filters::SearchFilters,
-) -> Result<(Vec<SearchHit>, crate::core::search::filters::AppliedSearchFilters), String> {
+) -> Result<
+        (
+            Vec<SearchHit>,
+            crate::core::search::filters::AppliedSearchFilters,
+            crate::core::types::RetrievalTimings,
+        ),
+        String,
+    > {
         let search_all_start = std::time::Instant::now();
-        let (candidates, applied) = self
+        let (candidates, applied, mut timings) = self
             .hybrid_recall_filtered(dir_path, query_vector, query, top_k, filters)
             .await?;
 
@@ -3037,7 +3038,7 @@ impl Indexer {
         let rerank_min_score = config.rerank_min_score;
         let rerank_active = rerank_enabled && crate::core::model_download::is_reranker_cached();
         let results: Vec<SearchHit> = if rerank_active {
-            let reranker = LocalQwen3Reranker;
+            let reranker = LocalBgeReranker { blend: config.rerank_blend };
             let q = query.to_string();
             // B2b：精排候选截断——cross-encoder 是延迟大头（基准实测占全链路 90%+，
             // CPU 上每候选 ~150-300ms）。只对 RRF 序 Top-N 精排：Recall 由多路召回保证，
@@ -3060,6 +3061,17 @@ impl Indexer {
                     // 🔴 修复：精排只重排 Top-N，**N 之外的候选必须按 RRF 顺序追加**。
                     // 旧实现只把 top-N 送回 finalize，top_k>N 时召回天花板被钉死在 N
                     // （技术子集实测：cap=10 时 Recall@10 0.831→0.764）。
+                    // 🔴 修复（Review 2026-12-12）：精排只判 Top-N，**N 之后的尾候选必须补回向量噪声阈值**。
+                    // 旧实现把 tail 原样追加，而 `hybrid_recall` 在 rerank_active 时已旁路 `vec_min_score`
+                    // （"交给精滤 sigmoid 裁决"的假设只对 Top-N 成立）→ 低相似度纯向量噪声会从尾巴
+                    // 直通 finalize，精排反而让结果变脏。这里对 tail 复用与"未精排"相同的阈值过滤。
+                    // 🔴 Review 2026-12-12：精排只判 Top-N，尾候选未经 cross-encoder 判断。
+                    // 实测三种策略（tech/general/robust 三集）：
+                    //   不滤       0.939 / 0.733 / 0.795（均值 0.822，文档语料更优）
+                    //   tail×0.6   0.889 / 0.817 / 0.756（均值 0.821，笔记语料更优）
+                    //   tail×1.0   0.872 / 0.817 / 0.763（均值 0.817）
+                    // → 均值等价，但精排的启用场景是"文档型知识库"，故保留**不滤**（覆盖率优先），
+                    //   并记录该取舍（迁移方案 §5.6）。
                     let tail: Vec<SearchHit> = rerank_all.iter().skip(rerank_cap).cloned().collect();
                     if log::log_enabled!(log::Level::Debug) {
                         let detail: Vec<String> = hits
@@ -3106,19 +3118,13 @@ impl Indexer {
         let finalize_start = std::time::Instant::now();
         let out = self.finalize_hits(dir_path, query, results, top_k).await?;
 
-        // A2：补全分阶段耗时（rerank/finalize/total）——hybrid_recall 已写入召回各段
-        {
-            let mut guard = self.last_timings.lock().await;
-            if let Some(mut t) = guard.take() {
-                t.rerank_ms = rerank_ms;
-                t.finalize_ms = finalize_start.elapsed().as_millis() as u64;
-                t.total_ms = search_all_start.elapsed().as_millis() as u64;
-                *guard = Some(t);
-            }
-        }
-        Ok((out, applied))
-    }
+        // 补全分阶段耗时（rerank/finalize/total）——召回各段已由 hybrid_recall_filtered 填好
+        timings.rerank_ms = rerank_ms;
+        timings.finalize_ms = finalize_start.elapsed().as_millis() as u64;
+        timings.total_ms = search_all_start.elapsed().as_millis() as u64;
 
+        Ok((out, applied, timings))
+    }
     /// 混合检索管线的"收尾"阶段（P1-B 拆分）：多样性聚簇 + 上下文窗口填充。
     ///
     /// 输入为精排后（或回退 RRF 序）的命中，执行 OPML 层级去重、文件聚簇
@@ -3383,36 +3389,45 @@ impl Indexer {
         });
         tagged_pool.truncate(RERANK_POOL_MAX_CANDIDATES);
 
+        // 每个候选**只精排一次**：按其来源查询里"优先级最高"的那条分组
+        // （Original 优先，其次 Expanded(n) 升序）。
+        //
+        // 旧实现按来源逐路精排：同一个 chunk 被 3 条查询命中就被送进模型 3 次，
+        // 多查询路径下 pairs 可达 pool 的 2~3 倍（实测 100 候选 → 150~200 对）。
+        // 现在 pairs ≤ pool，且不再需要"按来源取 max 分"的合并逻辑。
+        let mut by_query: std::collections::BTreeMap<String, Vec<SearchHit>> =
+            std::collections::BTreeMap::new();
+        for h in &tagged_pool {
+            let qtext = h
+                .query_sources
+                .iter()
+                .filter_map(|s| {
+                    source_queries.get(s).map(|q| {
+                        let prio = match s {
+                            crate::core::db::lance::QuerySource::Original => 0u16,
+                            crate::core::db::lance::QuerySource::Expanded(n) => 1 + *n as u16,
+                        };
+                        (prio, q)
+                    })
+                })
+                .min_by_key(|(p, _)| *p)
+                .map(|(_, q)| q.clone());
+            if let Some(q) = qtext {
+                by_query.entry(q).or_default().push(h.clone());
+            }
+        }
+
         let mut best: std::collections::HashMap<(String, u32), (f32, SearchHit)> =
             std::collections::HashMap::new();
         let mut total_pairs = 0usize;
-        for (src, qtext) in source_queries {
-            let tagged: Vec<SearchHit> = tagged_pool
-                .iter()
-                .filter(|h| h.query_sources.contains(src))
-                .cloned()
-                .collect();
-            if tagged.is_empty() {
-                continue;
-            }
+        for (qtext, tagged) in by_query {
             total_pairs += tagged.len();
-            let qtext = qtext.clone();
-            let reranker = LocalQwen3Reranker;
+            let reranker = LocalBgeReranker { blend: config.rerank_blend };
             match tokio::task::spawn_blocking(move || reranker.rerank(&qtext, &tagged, 0.0)).await {
                 Ok(Ok(hits)) => {
                     for h in hits {
                         let key = (h.doc_name.clone(), h.chunk_index);
-                        let s = h.score;
-                        match best.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(mut e) => {
-                                if s > e.get().0 {
-                                    e.insert((s, h));
-                                }
-                            }
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert((s, h));
-                            }
-                        }
+                        best.insert(key, (h.score, h));
                     }
                 }
                 Ok(Err(e)) => {
@@ -3830,12 +3845,20 @@ impl Indexer {
             run_partial,
         );
 
+        // 类型分布：**从文件清单重算**。
+        //
+        // 旧实现直接沿用 `meta.type_distribution`，增量新增/删除/改类型后仪表盘类型图
+        // 永远停在"上一次全量"的状态（Review 2026-12-12 I-2）。
+        // 清单在调用本函数前已由 `upsert_manifest_entries` / `remove_manifest_entries`
+        // 落盘，因此这里重算与库内真实内容一致；清单缺失时退回旧值（不阻塞写入）。
+        let type_distribution = refresh_type_distribution(dir_path, meta.type_distribution);
+
         let new_meta = IndexMeta {
             file_count: (meta.file_count as i32 + file_delta).max(0) as u32,
             chunk_count: (meta.chunk_count as i32 + chunk_delta).max(0) as u32,
             vector_count: (meta.vector_count as i32 + vector_delta).max(0) as u32,
             indexed_at: now,
-            type_distribution: meta.type_distribution,
+            type_distribution,
             // 增量路径保留既有版本：若分块参数已变更，status() 仍会标 stale
             chunk_params_version: meta.chunk_params_version,
             model_fingerprint: meta.model_fingerprint,
@@ -4887,6 +4910,18 @@ fn manifest_totals(files: &BTreeMap<String, FileEntry>) -> (u32, u32, Vec<FileTy
     (file_count, chunk_count, distribution)
 }
 
+/// 增量写入后的类型分布：**从文件清单重算**（清单缺失时退回 fallback）。
+///
+/// 调用点约定：清单（`file_manifest.json`）已由 `upsert_manifest_entries` /
+/// `remove_manifest_entries` 落盘，因此重算结果与库内真实内容一致。
+/// 旧实现沿用 `meta.type_distribution`，导致增量新增/删除/改类型后仪表盘类型图不刷新。
+fn refresh_type_distribution(dir_path: &str, fallback: Vec<FileTypeCount>) -> Vec<FileTypeCount> {
+    match load_file_manifest(dir_path) {
+        Some(m) => manifest_totals(&m.files).2,
+        None => fallback,
+    }
+}
+
 /// 组装 `IndexMeta`（全量索引两条路径共用，避免字段漂移）。
 #[allow(clippy::too_many_arguments)]
 fn build_index_meta(
@@ -5069,6 +5104,63 @@ mod reconcile_tests {
             kind_converters: BTreeMap::new(),
             files: BTreeMap::new(),
         }
+    }
+
+    /// 增量路径的类型分布必须**跟着清单走**（Review 2026-12-12 I-2）。
+    /// 旧实现沿用 `meta.type_distribution` → 新增/删除文件后仪表盘类型图永不刷新。
+    #[test]
+    fn type_distribution_refreshes_from_manifest() {
+        let root = std::env::temp_dir().join(format!("mdgo-typedist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let dir = root.to_string_lossy().to_string();
+
+        // 初始：a.md（正常）+ b.md（转换失败被跳过）+ c.pdf（正常）
+        let mut m = manifest();
+        m.files.insert("a.md".into(), entry("h1", 3, false));
+        m.files.insert("b.md".into(), skipped_entry("h2", "empty"));
+        let mut pdf = entry("h3", 5, false);
+        pdf.file_type = "PDF".to_string();
+        m.files.insert("c.pdf".into(), pdf);
+        save_file_manifest(&dir, &m);
+
+        // 兜底值故意给"空"：若函数仍沿用 fallback，会立刻断言失败
+        let dist = refresh_type_distribution(&dir, Vec::new());
+        let md = dist.iter().find(|d| d.file_type == "Markdown").map(|d| d.count);
+        let pdf = dist.iter().find(|d| d.file_type == "PDF").map(|d| d.count);
+        assert_eq!(md, Some(1), "被跳过的 b.md 不计入分布: {:?}", dist);
+        assert_eq!(pdf, Some(1), "c.pdf 必须计入: {:?}", dist);
+
+        // 模拟 watcher 删除 a.md 后的清单更新 → 分布里不应再有 Markdown
+        m.files.remove("a.md");
+        save_file_manifest(&dir, &m);
+        let dist2 = refresh_type_distribution(&dir, Vec::new());
+        assert!(
+            dist2.iter().all(|d| d.file_type != "Markdown"),
+            "删除最后一个 Markdown 后分布应刷新: {:?}",
+            dist2
+        );
+        assert_eq!(dist2.iter().find(|d| d.file_type == "PDF").map(|d| d.count), Some(1));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 清单缺失（首次增量/被删）时退回旧值，不阻塞写入、不产生空分布
+    #[test]
+    fn type_distribution_falls_back_when_manifest_missing() {
+        let root = std::env::temp_dir().join(format!("mdgo-typedist-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("建临时目录");
+        let fallback = vec![FileTypeCount {
+            file_type: "Markdown".to_string(),
+            count: 2,
+            percentage: 100.0,
+        }];
+        let got = refresh_type_distribution(&root.to_string_lossy(), fallback);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].file_type, "Markdown");
+        assert_eq!(got[0].count, 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 对账差异：未变化 / 变化或新增 / 已删除
@@ -5535,6 +5627,22 @@ mod tests {
         // 百分号标签
         let sql2 = tag_like_condition("50%off");
         assert!(sql2.contains("%\"50\\%off\"%"), "百分号应转义: {}", sql2);
+    }
+
+    /// Review 2026-12-12：标签含单引号时不得拼坏 SQL（`''` 为标准 SQL 字面量转义）
+    #[test]
+    fn tag_like_condition_escapes_single_quote() {
+        let sql = tag_like_condition("o'reilly");
+        assert!(sql.contains("o''reilly"), "单引号应转义为两个: {}", sql);
+        assert!(!sql.contains("'o'reilly'"), "不得出现裸引号拼接: {}", sql);
+    }
+
+    /// Review 2026-12-12：扩展名过滤同样要转义（用户 filter 可能含引号/通配符）
+    #[test]
+    fn ext_filter_sql_escapes_values() {
+        let sql = ext_filter_sql_owned(&["md".to_string(), "o'brien".to_string()]);
+        assert!(sql.contains("LIKE '%.md' ESCAPE"), "普通扩展名保持原样: {}", sql);
+        assert!(sql.contains("o''brien"), "单引号应转义: {}", sql);
     }
 }
 

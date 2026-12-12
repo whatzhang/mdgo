@@ -1,4 +1,4 @@
-use std::path::Path;
+﻿use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -56,19 +56,19 @@ pub fn get_embedding_dimension() -> usize {
     get_hidden_size()
 }
 
-/// 模型显示名称（从 MODEL_DIR 目录名提取，如 qwen3-embedding-0.6b）
+/// 模型显示名称（从 MODEL_DIR 目录名提取，如 bge-m3）
 pub fn get_model_name() -> String {
     MODEL_DIR
         .get()
         .and_then(|d| std::path::Path::new(d).file_name())
         .and_then(|n| n.to_str())
-        .unwrap_or("qwen3-embedding-0.6b")
+        .unwrap_or("bge-m3")
         .to_string()
 }
 
 /// embedding 配置版本：pooling / 归一化 / 查询指令模板的组合版本。
 /// 任何一项变化都必须让缓存键失效（与 `model_fingerprint` 一起构成完整身份）。
-pub const EMBCFG_VERSION: &str = "qwen3-lasttoken-l2-instr-v1";
+pub const EMBCFG_VERSION: &str = "bge-m3-cls-l2-v1";
 
 /// 进程内模型指纹缓存（首次初始化时由 `MODEL_DIR` 计算，避免每个缓存键都读盘）
 static MODEL_FINGERPRINT: OnceLock<String> = OnceLock::new();
@@ -206,17 +206,17 @@ fn on_group_failure(tier: usize, failed_len: usize) {
     }
 }
 
-/// 是否处于"因 GPU OOM 降级到 CPU EP"的状态（进程级，但**只影响当次调用**：
+/// 降级状态（可恢复 + 冷却）：一次 OOM 只影响当次调用，冷却后自动重试 GPU。
 /// 下次 `call_embedding_parallel` 会尝试重建 GPU session 并恢复）。
-static CPU_DOWNGRADED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static CPU_DOWNGRADE: crate::core::onnx::DowngradeGuard =
+    crate::core::onnx::DowngradeGuard::new(std::time::Duration::from_secs(30));
 
 /// 一条待推理样本：(原始下标, input_ids, attention_mask, 有效 token 数)
 type Item = (usize, Vec<i64>, Vec<i64>, usize);
 
-/// 推理窗口（token 数）：模型原生窗口 32768，但 0.6B 在长序列上的成本陡增，
-/// 且实际 chunk 远小于 1k。**分块 hard cap 与截断兜底都以本值为准**，
-/// 原生 32k 窗口只作为文档事实记录，永不参与分块与截断计算。
+/// 推理窗口（token 数）：BGE-M3 原生窗口 8194，但本项目分块目标 448 / 硬上限 1024，
+/// 保持 1024 可让分块与 Qwen3 时代完全一致（换模型不改分块，只改向量）。**分块 hard cap 与截断兜底都以本值为准**，
+/// 原生 8k 窗口只作为文档事实记录，永不参与分块与截断计算。
 /// （512/1024/2048 三档由基准实验定型，见 docs/Embedding Pipeline V2）
 pub(crate) const INFERENCE_WINDOW: usize = 1024;
 
@@ -225,35 +225,68 @@ pub(crate) const INFERENCE_WINDOW: usize = 1024;
 /// 从右向左查找最后一个非零位置，因此**不使用 `sum(mask)-1`**（左填充下会取错）。
 const PADDING_SIDE_RIGHT: bool = true;
 
+/// 池化方式。
+///
+/// - [`Pooling::Cls`]：取第 0 个 token（BERT / XLM-R / BGE 系官方口径）——**当前默认**；
+/// - [`Pooling::LastToken`]：从右向左取最后一个有效 token（Qwen3 decoder 系）。
+///
+/// 语义直接决定向量质量：BGE 用 mean/last 会掉点，Qwen3 用 CLS 会取到无意义的首 token。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pooling {
+    Cls,
+    /// Qwen3 系的 last-token pooling：当前默认 Cls，保留以便 A/B 回切。
+    #[allow(dead_code)]
+    LastToken,
+}
+
+/// 当前模型的池化方式（换模型只改这一处）。
+const POOLING: Pooling = Pooling::Cls;
+
+/// 查询端指令前缀（**只加在查询侧**，文档端保持原文）。
+///
+/// - BGE-M3：官方无需 instruction → `None`；
+/// - Qwen3-Embedding：`Some("Instruct: ...\nQuery: ")`。
+///
+/// 变更此常量必须同时 bump [`EMBCFG_VERSION`]（否则查询缓存会跨模板串用）。
+pub(crate) const QUERY_INSTRUCTION: Option<&str> = None;
+
+/// 按当前模型的指令模板拼查询文本。
+pub(crate) fn prepend_query_instruction(query: &str) -> String {
+    match QUERY_INSTRUCTION {
+        Some(prefix) => format!("{prefix}{query}"),
+        None => query.to_string(),
+    }
+}
+
 // ─── 全局缓存 ───
 
 /// 首次初始化时缓存 tokenizer.json 原始字节（每线程按需解析）
 static TOKENIZER_JSON: OnceLock<Vec<u8>> = OnceLock::new();
 /// 模型文件目录（用于编译时找 model.onnx）
 static MODEL_DIR: OnceLock<String> = OnceLock::new();
-/// 全局 Session（Mutex 封装以支持 &mut self 的 run 调用，线程安全）
+/// 会话槽（惰性加载 + 空闲 20 分钟自动卸载；取用期间持锁，卸载不会打断推理）
 ///
 /// ort 的 `run(&'s mut self)` 需要可变引用，因此通过 Mutex 序列化访问。
 /// GPU 批处理本身提供足够的加速，Mutex 争用极小。
-static GLOBAL_SESSION: OnceLock<Mutex<SessionType>> = OnceLock::new();
+static SESSION: crate::core::onnx::idle::IdleSlot<SessionType> =
+    crate::core::onnx::idle::IdleSlot::new("embedding");
 
-/// 线程级 Tokenizer 缓存
+/// 进程级 Tokenizer（`Tokenizer::encode(&self)` 线程安全，rayon 并行分词可共享）。
+///
+/// 早先是 `thread_local!`：分词跑在 rayon 线程池 + `spawn_blocking` 上，线程轮换会
+/// 反复解析 tokenizer.json（bge-m3 的 16MB 版本在 debug 构建下 ~200-400ms/次）。
 fn with_tokenizer<F, R>(f: F) -> R
 where
     F: FnOnce(&tokenizers::Tokenizer) -> R,
 {
-    thread_local! {
-        static TOKENIZER: OnceLock<tokenizers::Tokenizer> = OnceLock::new();
-    }
-    TOKENIZER.with(|cache| {
-        let tok = cache.get_or_init(|| {
-            tokenizers::Tokenizer::from_bytes(
-                TOKENIZER_JSON.get().expect("模型尚未初始化，请先调用 ensure_initialized"),
-            )
-            .expect("tokenizer.json 解析失败，请检查模型文件完整性")
-        });
-        f(tok)
-    })
+    static TOKENIZER: OnceLock<tokenizers::Tokenizer> = OnceLock::new();
+    let tok = TOKENIZER.get_or_init(|| {
+        tokenizers::Tokenizer::from_bytes(
+            TOKENIZER_JSON.get().expect("模型尚未初始化，请先调用 ensure_initialized"),
+        )
+        .expect("tokenizer.json 解析失败，请检查模型文件完整性")
+    });
+    f(tok)
 }
 
 /// 用本地 tokenizer 精确计数（与推理同口径 `encode(text, true)`），**不构建偏移表**。
@@ -338,52 +371,31 @@ pub fn tokenize_with_offsets(text: &str) -> Option<(usize, Vec<usize>)> {
 }
 
 // ─── ONNX Session 创建 ───
+// ─── ONNX Session 创建 ───
 
-/// 全局 ONNX Runtime Environment（rc.14+ 要求 Session::builder(&Environment)；
-/// 每个进程只允许一个 Environment，embedding 与 rerank 共用）。
-static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+/// embedding 的显存闸门（MiB）：bge-m3 权重 2.16GB + 激活，低于 2600MiB 直接走 CPU
+/// （宁可慢，也不要 WDDM 超卖换页导致的整体卡顿）。
+pub(crate) const EMBED_MIN_FREE_VRAM_MB: u64 = 2600;
 
-pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment, String> {
-    if let Some(env) = ORT_ENV.get() {
-        return Ok(env);
-    }
-    let env = ort::init()
-        .build()
-        .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {}", e))?;
-    let _ = ORT_ENV.set(env);
-    ORT_ENV
-        .get()
-        .ok_or_else(|| "ONNX Runtime 环境初始化失败".to_string())
+/// 建 embedding Session：统一走 `core::onnx`（EP 策略 + 显存闸门 + CPU 回落）。
+fn create_session(model_path: &Path) -> Result<SessionType, String> {
+    crate::core::onnx::build_session(&crate::core::onnx::SessionSpec {
+        model_path,
+        label: "embedding",
+        ep: crate::core::onnx::EpPolicy::Auto,
+        min_free_vram_mb: EMBED_MIN_FREE_VRAM_MB,
+    })
 }
 
-/// 创建原生 ONNX Runtime Session（Windows / macOS Apple Silicon GPU 后端）。
-fn create_session(model_path: &Path) -> Result<SessionType, String> {
-    let mut builder = ort::session::Session::builder(ort_environment()?)
-        .map_err(|e| format!("创建 ONNX Runtime 配置失败: {}", e))?;
-
-    // Windows：DirectML GPU 加速
-    #[cfg(target_os = "windows")]
-    {
-        builder = builder
-            .with_execution_providers([ort::ep::DirectML::default().build()])
-            .map_err(|e| format!("设置 DirectML GPU 执行提供者失败: {}", e))?;
-        log::info!("[ort_embedding] 启用 windows embedding 模型驱动");
-    }
-
-    // macOS Apple Silicon（M 系列）：CoreML GPU 加速
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        builder = builder
-            .with_execution_providers([ort::ep::CoreML::default().build()])
-            .map_err(|e| format!("设置 CoreML GPU 执行提供者失败: {}", e))?;
-        log::info!("[ort_embedding] 启用 macos embedding 模型驱动");
-    }
-
-    let session = builder
-        .commit_from_file(model_path)
-        .map_err(|e| format!("加载 ONNX 模型失败: {}", e))?;
-
-    log::info!("[ort_embedding] embedding session 创建成功, 模型路径: {}", model_path.display());
+/// 建/重建 embedding 会话：**会话与文件校验的唯一入口**（空闲卸载后由 `SESSION.acquire` 调用）。
+fn build_embedding_session() -> Result<SessionType, String> {
+    let dir = MODEL_DIR
+        .get()
+        .ok_or_else(|| "模型未初始化，请先调用 ensure_initialized".to_string())?;
+    let model_path = Path::new(dir).join("model.onnx");
+    let session = create_session(&model_path)?;
+    // 加载期契约校验：输入/输出不符合适配器预期时立即失败（每次加载都校验一次，成本可忽略）
+    validate_model_contract(&session, get_hidden_size())?;
     Ok(session)
 }
 
@@ -412,57 +424,19 @@ fn run_batch(
     valid_counts: &[usize],
 ) -> Result<Vec<Vec<f32>>, String> {
     let (batch, seq_len) = input_ids.dim();
-    let declared: Vec<String> = session
-        .inputs()
-        .iter()
-        .map(|i| i.name().to_string())
-        .collect();
+    let declared = crate::core::onnx::feed::input_names(session);
     // 输出名必须在 run 之前取：run 返回的 SessionOutputs 会独占借用 session
-    let out_names: Vec<String> = session
-        .outputs()
-        .iter()
-        .map(|o| o.name().to_string())
-        .collect();
+    let out_names = crate::core::onnx::feed::output_names(session);
 
-    let mut feeds: Vec<(String, ort::session::SessionInputValue<'static>)> =
-        Vec::with_capacity(declared.len());
-    for name in &declared {
-        let value: ort::session::SessionInputValue<'static> = if name == "input_ids" {
-            ort::value::Tensor::<i64>::from_array(input_ids.clone())
-                .map_err(|e| format!("创建输入张量 input_ids 失败: {}", e))?
-                .into_dyn()
-                .into()
-        } else if name == "attention_mask" {
-            ort::value::Tensor::<i64>::from_array(attention_mask.clone())
-                .map_err(|e| format!("创建输入张量 attention_mask 失败: {}", e))?
-                .into_dyn()
-                .into()
-        } else if name == "position_ids" {
-            ort::value::Tensor::<i64>::from_array(position_ids.clone())
-                .map_err(|e| format!("创建输入张量 position_ids 失败: {}", e))?
-                .into_dyn()
-                .into()
-        } else if name == "token_type_ids" {
-            ort::value::Tensor::<i64>::from_array(Array2::<i64>::zeros((batch, seq_len)))
-                .map_err(|e| format!("创建输入张量 token_type_ids 失败: {}", e))?
-                .into_dyn()
-                .into()
-        } else if name.starts_with("past_key_values.") {
-            // Qwen3 ONNX 导出物带 KV cache 输入：喂**零长度**历史（past_len = 0），
-            // 不参与注意力；用长度 1 会污染上下文，必须为 0。
-            let kv = ndarray::Array4::<f32>::zeros((batch, kv_heads(), 0, kv_head_dim()));
-            ort::value::Tensor::<f32>::from_array(kv)
-                .map_err(|e| format!("创建 KV cache 张量 {} 失败: {}", name, e))?
-                .into_dyn()
-                .into()
-        } else {
-            return Err(format!(
-                "ONNX 模型含未支持的输入 `{}`（支持 input_ids/attention_mask/position_ids/token_type_ids/past_key_values.*）",
-                name
-            ));
-        };
-        feeds.push((name.clone(), value));
-    }
+    let feeds = crate::core::onnx::feed::build(
+        &declared,
+        crate::core::onnx::feed::BatchTensors {
+            input_ids,
+            attention_mask,
+            position_ids,
+            kv: Some((kv_heads(), kv_head_dim())),
+        },
+    )?;
 
     let outputs = session
         .run(feeds)
@@ -480,10 +454,7 @@ fn run_batch(
     );
 
     // 按名字取 last_hidden_state（若不存在则退回首个输出）
-    let output = match out_names.iter().position(|n| n == "last_hidden_state") {
-        Some(idx) => &outputs[idx],
-        None => &outputs[0],
-    };
+    let output = &outputs[crate::core::onnx::feed::select_output(&out_names, "last_hidden_state")];
     let hidden = output
         .try_extract_array::<f32>()
         .map_err(|e| format!("解析输出张量失败: {}", e))?;
@@ -499,7 +470,7 @@ fn run_batch(
 /// 只执行一次完整初始化，其余调用等待后复用已缓存的 Session。
 pub(crate) fn ensure_initialized(models_dir: &Path) -> Result<(), String> {
     // 快速路径（无锁）：已初始化直接返回，避免每次调用抢锁
-    if GLOBAL_SESSION.get().is_some() && MODEL_DIR.get().is_some() {
+    if MODEL_DIR.get().is_some() {
         return Ok(());
     }
 
@@ -508,7 +479,7 @@ pub(crate) fn ensure_initialized(models_dir: &Path) -> Result<(), String> {
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 双检锁：获取锁后可能已被其他线程初始化，直接复用
-    if GLOBAL_SESSION.get().is_some() && MODEL_DIR.get().is_some() {
+    if MODEL_DIR.get().is_some() {
         return Ok(());
     }
 
@@ -571,18 +542,14 @@ pub(crate) fn ensure_initialized(models_dir: &Path) -> Result<(), String> {
     let _ = KV_HEADS.set(config["num_key_value_heads"].as_u64().unwrap_or(8) as usize);
     let _ = KV_HEAD_DIM.set(config["head_dim"].as_u64().unwrap_or(128) as usize);
 
-    let model_path = models_dir.join("model.onnx");
-    let session = create_session(&model_path)?;
-
-    // 加载期契约校验：输入/输出不符合适配器预期时立即失败，不等首次检索
-    validate_model_contract(&session, hs)?;
-
     let model_dir_str = models_dir.to_string_lossy().to_string();
 
     // OnceLock::set 仅首次成功，后续静默失败，保证幂等
     let _ = TOKENIZER_JSON.set(tokenizer_raw);
     let _ = MODEL_DIR.set(model_dir_str.clone());
-    let _ = GLOBAL_SESSION.set(Mutex::new(session));
+    crate::core::onnx::idle::register(&SESSION);
+    // 首次加载：建会话 + 契约校验（失败即初始化失败，语义与旧实现一致）
+    drop(SESSION.acquire(build_embedding_session)?);
     // 指纹在模型文件已就绪后计算（安装时已写过 .model_fingerprint，直接读缓存文件）
     let _ = MODEL_FINGERPRINT.set(get_model_fingerprint(models_dir));
 
@@ -722,21 +689,26 @@ fn post_process_batch(
             ));
         }
 
-        // last-token pooling：从右向左找最后一个 mask>0 的位置取向量。
-        // ⚠ 禁止用 `sum(mask)-1`：它只在右填充时等于最后有效位置，左填充会取错。
-        let last_valid = (0..masks[i].len())
-            .rev()
-            .find(|&j| masks[i][j] > 0)
-            .ok_or_else(|| {
-                format!(
-                    "[embedding] 第 {} 条文本 attention_mask 全为 0，无法做 last-token pooling",
-                    i + 1
-                )
-            })?;
-        let last_valid = last_valid.min(seq_len.saturating_sub(1));
+        // 池化：按模型口径取一行向量。
+        // - CLS（BGE/XLM-R）：固定第 0 个 token（右填充下永远是 [CLS]，与 mask 无关）；
+        // - LastToken（Qwen3）：从右向左找最后一个 mask>0 的位置。
+        //   ⚠ 禁止用 `sum(mask)-1`：它只在右填充时等于最后有效位置，左填充会取错。
+        let token_pos = match POOLING {
+            Pooling::Cls => 0usize,
+            Pooling::LastToken => (0..masks[i].len())
+                .rev()
+                .find(|&j| masks[i][j] > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "[embedding] 第 {} 条文本 attention_mask 全为 0，无法做 last-token pooling",
+                        i + 1
+                    )
+                })?,
+        };
+        let token_pos = token_pos.min(seq_len.saturating_sub(1));
 
         let mut embedding: Vec<f32> = hidden_3d
-            .slice(s![i, last_valid, 0..hidden_size])
+            .slice(s![i, token_pos, 0..hidden_size])
             .to_vec();
 
         // L2 normalize
@@ -810,9 +782,6 @@ pub fn call_embedding_parallel(
     // ── 1. 初始化（文件检查 + tokenizer 缓存 + Session 创建）──
     ensure_initialized(models_dir)?;
 
-    let session_mutex = GLOBAL_SESSION
-        .get()
-        .ok_or_else(|| "ONNX Runtime 未初始化，请先调用 ensure_initialized".to_string())?;
 
     // ── 2. 并行分词 ──
     // 元组：(原始下标, input_ids, attention_mask, 有效 token 数)。
@@ -911,29 +880,24 @@ pub fn call_embedding_parallel(
         }
     }
 
-    // ── 4. 获取 Session（持有 MutexGuard 以支持 &mut self 的 run 调用）──
-    let mut session = session_mutex
-        .lock()
-        .unwrap_or_else(|e| {
-            log::warn!("[ort_embedding] ORT session mutex 锁获取失败，已恢复（session 可能处于不一致状态）");
-            e.into_inner()
-        });
-
-    // 上次调用若因 OOM 降级到 CPU EP：本次索引开始时尝试重建 GPU session 恢复
-    // （降级只影响当次调用，不再让整个进程余生都跑 CPU）。
-    restore_gpu_session_if_needed(&mut session);
-
     let mut results = vec![vec![0.0f32; get_embedding_dimension()]; texts.len()];
 
-    // ── 5. 批量推理（ORT 需要 &mut self，各组串行执行；
-    //       失败先整体降级 CPU EP，再二分重试）──
+    // ── 4/5. 逐组推理（**每组重新取锁**，失败先整体降级 CPU EP，再二分重试）──
+    //
+    // 为什么按组取锁而不是整批持有：喂模型的是 GPU，一批几百组要跑几十秒；
+    // 整批持锁会让并发的"查询向量"排在整库索引后面（用户侧表现为检索卡住）。
+    // 每组一把锁后，查询可以向两组之间插队（未争用时锁开销 ~100ns）。
     let mut cpu_fallback = false;
     for (gi, group) in groups.iter().enumerate() {
         if let Some(p) = progress.as_ref() {
             p(gi + 1, total_groups, &format!("向量化中 {}/{}", gi + 1, total_groups));
         }
         let tier = tier_of(group.first().map(|it| it.1.len()).unwrap_or(0));
-        match run_group_resilient(group, tier, &mut session, &mut results) {
+        // 取用会话：已卸载（空闲超时）则在此重建；guard 持锁到本组推理结束
+        let mut session = SESSION.acquire(build_embedding_session)?;
+        // 上次调用若因 OOM 降级到 CPU EP：冷却结束后尝试重建 GPU session 恢复
+        restore_gpu_session_if_needed(&mut *session);
+        match run_group_resilient(group, tier, &mut *session, &mut results) {
             Ok(()) => on_group_success(tier),
             Err(e) => {
                 if cpu_fallback {
@@ -945,9 +909,9 @@ pub fn call_embedding_parallel(
                     total_groups,
                     e
                 );
-                switch_to_cpu_session(&mut session)?;
+                switch_to_cpu_session(&mut *session)?;
                 cpu_fallback = true;
-                run_group_resilient(group, tier, &mut session, &mut results)?;
+                run_group_resilient(group, tier, &mut *session, &mut results)?;
                 on_group_success(tier);
             }
         }
@@ -992,29 +956,21 @@ fn run_group_resilient(
     }
 }
 
-/// 创建纯 CPU Session（DirectML/CoreML 在运行期 OOM 时降级用）。
-fn create_cpu_session(model_path: &Path) -> Result<SessionType, String> {
-    ort::session::Session::builder(ort_environment()?)
-        .map_err(|e| format!("创建 ONNX Runtime 配置失败（CPU）: {}", e))?
-        .commit_from_file(model_path)
-        .map_err(|e| format!("加载 ONNX 模型失败（CPU）: {}", e))
-}
-
 /// 运行期降级：把全局 Session 换成 CPU EP（**仅本次调用有效**）。
 ///
 /// GPU EP 的 OOM（如 DirectML `8007000E`）不是"模型坏了"，重试同一 EP 只会重复失败；
 /// 换成 CPU 能保证本次索引跑完（慢一些），避免整库重建被一批拖死。
 /// 旧实现会把这个 CPU session 永久留在 `GLOBAL_SESSION` 里——后续所有索引/检索都
-/// 走 CPU，表现为"某次之后全量索引突然慢数倍"。现在置 `CPU_DOWNGRADED` 标记，
+/// 走 CPU，表现为"某次之后全量索引突然慢数倍"。现在置降级标记（`DowngradeGuard`，带 30s 冷却），
 /// 下次调用入口会尝试重建 GPU session 恢复。
 fn switch_to_cpu_session(session: &mut SessionType) -> Result<(), String> {
     let dir = MODEL_DIR
         .get()
         .ok_or_else(|| "模型未初始化，无法切换 CPU".to_string())?;
     let model_path = Path::new(dir).join("model.onnx");
-    let cpu = create_cpu_session(&model_path)?;
+    let cpu = crate::core::onnx::cpu_session(&model_path, "embedding")?;
     *session = cpu;
-    CPU_DOWNGRADED.store(true, Ordering::Relaxed);
+    CPU_DOWNGRADE.mark();
     log::warn!("[ort_embedding] 已切换到 CPU EP（本次调用剩余批次走 CPU，下次调用会尝试恢复 GPU）");
     Ok(())
 }
@@ -1023,7 +979,7 @@ fn switch_to_cpu_session(session: &mut SessionType) -> Result<(), String> {
 ///
 /// 失败（模型文件损坏/驱动不可用）时保留当前 CPU session 并继续告警——不阻断索引。
 fn restore_gpu_session_if_needed(session: &mut SessionType) {
-    if !CPU_DOWNGRADED.load(Ordering::Relaxed) {
+    if !CPU_DOWNGRADE.should_retry_gpu() {
         return;
     }
     let Some(dir) = MODEL_DIR.get() else {
@@ -1033,7 +989,7 @@ fn restore_gpu_session_if_needed(session: &mut SessionType) {
     match create_session(&model_path) {
         Ok(gpu) => {
             *session = gpu;
-            CPU_DOWNGRADED.store(false, Ordering::Relaxed);
+            CPU_DOWNGRADE.clear();
             log::info!("[ort_embedding] 已恢复 GPU EP（上次 OOM 降级仅影响上一次调用）");
         }
         Err(e) => {

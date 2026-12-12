@@ -1,4 +1,4 @@
-//! Retrieval Benchmark（P0-3）：对知识库检索质量与延迟的度量闭环。
+﻿//! Retrieval Benchmark（P0-3）：对知识库检索质量与延迟的度量闭环。
 //!
 //! 用法（在 `tauri/src-tauri` 下）：
 //! ```text
@@ -218,6 +218,15 @@ fn apply_override(cfg: &mut IndexerConfig, kv: &str) -> Result<(), String> {
             cfg.rerank_max_candidates = val
                 .parse()
                 .map_err(|_| format!("--set rerank_max_candidates 非法整数: {}", val))?;
+        }
+        "rerank_blend" => {
+            let x: f32 = val
+                .parse()
+                .map_err(|_| format!("--set rerank_blend 非法数值: {}", val))?;
+            if !(0.0..=1.0).contains(&x) {
+                return Err(format!("rerank_blend 需要 0.0~1.0，收到 {}", x));
+            }
+            cfg.rerank_blend = x;
         }
         "reranker_enabled" => {
             cfg.reranker_enabled = val

@@ -20,6 +20,12 @@ name = "benchmark"
 path = "src/bin/benchmark.rs"
 required-features = ["bench"]
 
+# Phase 0：换模型前的独立对照实验（不参与生产构建）
+[[bin]]
+name = "bench_models"
+path = "src/bin/bench_models.rs"
+required-features = ["bench"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

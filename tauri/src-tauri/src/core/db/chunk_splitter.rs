@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -638,7 +638,11 @@ fn build_file_overview_text(text: &str) -> Option<String> {
 
     // 收集导入语句（前 30 行）
     let lines: Vec<&str> = text.lines().collect();
-    let import_re = Regex::new(r"^\s*(?:import\s|from\s|use\s|#include|require\b|pub\s+use|using\b)").unwrap();
+    static IMPORT_RE: OnceLock<Regex> = OnceLock::new();
+    let import_re = IMPORT_RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:import\s|from\s|use\s|#include|require\b|pub\s+use|using\b)")
+            .expect("import 正则字面量必然合法")
+    });
     let mut imports: Vec<&str> = Vec::new();
     for line in lines.iter().take(30) {
         if import_re.is_match(line) {
