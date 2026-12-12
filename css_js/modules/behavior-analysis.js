@@ -1,5 +1,5 @@
 ﻿/**
- * ===== 文档库分析页（行为分析）· 图表与 KPI 渲染 =====
+ * ===== 文档库行为分析页（行为分析）· 图表与 KPI 渲染 =====
  *
  * 【职责】把 `.mdgo/mdgo.db` 里的 `usage_daily / usage_hourly / usage_file_daily`
  *         渲染成 KPI + 6 张图；AI 分析区块仍由 main.html 负责（渲染/存储/重算）。

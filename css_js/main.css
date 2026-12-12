@@ -8586,7 +8586,7 @@ table.wikitable {
 
 /* Cron 虚拟事件样式 */
 .todo-month-event.todo-cron-event {
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     opacity: 0.85;
     border-left: 2px solid currentColor;
 }
@@ -8608,7 +8608,7 @@ table.wikitable {
 
 /* 单点提醒（闹钟）样式 */
 .todo-month-event.todo-reminder-event {
-    font-size: 0.6875rem;
+    font-size: 0.75rem;
     border-left: 2px dotted currentColor;
     background-image: linear-gradient(45deg, rgba(255, 255, 255, 0.25) 25%, transparent 25%, transparent 50%, rgba(255, 255, 255, 0.25) 50%, rgba(255, 255, 255, 0.25) 75%, transparent 75%, transparent);
     background-size: 8px 8px;
@@ -8717,9 +8717,10 @@ table.wikitable {
 .todo-gantt-listhead .todo-gantt-listhead-time { margin-left: auto; }
 .todo-gantt-rows { flex: 1; overflow-y: auto; overflow-x: hidden; }
 .todo-gantt-row {
-    height: 2.125rem; display: flex; align-items: center; gap: 0.5rem;
+    height: 34px; display: flex; align-items: center; gap: 0.5rem;
     padding: 0 0.75rem; border-bottom: 1px solid var(--color-border-light);
     font-size: 0.75rem; cursor: pointer;
+    box-sizing: border-box;
 }
 .todo-gantt-row:hover { background: var(--todo-bg-hover); }
 .todo-gantt-row.todo-gantt-row-sel { background: var(--todo-primary-light); }
@@ -8816,6 +8817,7 @@ table.wikitable {
     display: flex; align-items: center; height: 100%; line-height: 1;
     margin-left: auto; color: var(--color-text-tertiary); font-size: 0.625rem; white-space: nowrap;
 }
+
 /* 行 ↔ 节点双向高亮：hover 左侧行时右侧同日程的条形/菱形同步描边 */
 .todo-gantt-bar.todo-gantt-node-active,
 .todo-gantt-diamond.todo-gantt-node-active {
@@ -9077,7 +9079,7 @@ table.wikitable {
     font-size: 13px;
     font-weight: 600;
     color: var(--t1);
-    margin-bottom: 6px;
+    margin: 6px 0;
     word-break: break-word;
 }
 
@@ -9861,7 +9863,6 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .timeline-stat-number {
     font-weight: 600;
     color: var(--text-primary);
-    font-size: 0.938rem;
 }
 
 .timeline-heatmap-container {

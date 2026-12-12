@@ -460,7 +460,7 @@
                     <!-- 页头：标题 + 时间范围 + 重新分析 / 刷新 -->
                     <div class="ba-header">
                         <div class="ba-header-left">
-                            <div class="ba-title">文档库分析</div>
+                            <div class="ba-title">文档库行为分析</div>
                             <div class="ba-sub">使用视角：浏览 / 编辑节奏与阅读覆盖</div>
                         </div>
                         <div class="ba-header-right">
@@ -3429,7 +3429,7 @@
             { key: '文件图谱', value: 'toggleFile("fileGraph")', display: true, type: 'B' },
             { key: '文档关联图谱', value: 'toggleFile("noteGraph")', display: true, type: 'B' },
             { key: '文件时间线', value: 'toggleFile("timeline")', display: true, type: 'B' },
-            { key: '文档库分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'B' },
+            { key: '文档库行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'B' },
             { key: '文件类型分布', value: 'toggleFile("fileType")', display: true, type: 'B' },
             { key: '目录空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'B' },
 
@@ -29972,13 +29972,40 @@
             }
         });
 
+        /**
+         * 全局外部链接路由（capture 阶段，先于其它 handler）：
+         * 带 http(s)/mailto/tel 的 <a> 点击 → 系统默认浏览器（Tauri 走 open_url 命令；
+         * 浏览器预览回退 window.open），并阻止 WebView 在当前页面打开外网。
+         * 内链（#锚点 / 相对路径 / 内部协议）不拦截，交由既有逻辑处理
+         * （bindInternalLinks 打开本地文件、页内锚点跳转等）。
+         * 顺带修复旧实现：原 handler 对 .markdown-body 内所有链接 preventDefault 后
+         * 什么都不做，导致 markdown 外链"点了没反应"。
+         */
         document.addEventListener('click', function (e) {
-            const mdLink = e.target.closest('.markdown-body a');
-            if (!mdLink) return;
-            const link = e.target.closest('a');
-            if (!link) return;
+            if (e.defaultPrevented) return;                       // 已有 handler 处理过
+            if (e.button !== 0) return;                           // 仅左键
+            const t = e.target;
+            const a = (t && t.closest) ? t.closest('a[href]') : null;
+            if (!a) return;
+            const href = a.getAttribute('href');
+            if (!href) return;
+            let external = false;
+            try {
+                const u = new URL(href, window.location.href);
+                external = /^(http|https|mailto|tel)$/i.test(u.protocol.replace(':', ''));
+            } catch (err) { /* 非法 URL 交给默认行为 */ }
+            if (!external) return;                                 // 内链放行
             e.preventDefault();
-        }, false);
+            e.stopPropagation();                                   // 避免 onclick=openExternalLink 等二次打开
+            const url = href;
+            if (typeof window.__tauriOpenUrl === 'function') {
+                window.__tauriOpenUrl(url);
+            } else if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+                window.__TAURI__.core.invoke('open_url', { url }).catch((err) => console.warn('[link] 打开外部链接失败:', err));
+            } else {
+                try { window.open(url, '_blank', 'noopener,noreferrer'); } catch (err) { /* ignore */ }
+            }
+        }, true);
 
         async function startBridgeTauri() {
             if (!isTauriVisit()) return;
@@ -30262,7 +30289,7 @@
             });
         }
         /** 渲染 AI 总结面板（手风琴） */
-        // ─── 文档库分析：知识库级持久化（`.mdgo/mdgo.db` 的 ai_summary 表）───
+        // ─── 文档库行为分析：知识库级持久化（`.mdgo/mdgo.db` 的 ai_summary 表）───
         // 语义：进入页面只读「上一次结果」；「重新分析」成功后才覆盖写入，失败不动旧结果。
         // 旧实现（localStorage + 每日有效期）已废弃，仅保留一次性迁移逻辑。
         const AI_SUMMARY_SLOT = 'doc_analysis';
@@ -30560,7 +30587,7 @@
         /** 组装 Markdown（复制/导出用） */
         function buildAiSummaryMarkdown(payload) {
             if (!payload) return '';
-            const lines = ['# 文档库分析', ''];
+            const lines = ['# 文档库行为分析', ''];
             if (payload.rangeDays) lines.push('- 分析窗口：' + aiRangeLabel(payload.rangeDays));
             if (payload.generatedAt) lines.push('- 生成时间：' + new Date(payload.generatedAt).toLocaleString());
             lines.push('');

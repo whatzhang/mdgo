@@ -2296,6 +2296,7 @@ let _todoGanttResizeTimer = null;
 let _todoGanttSearchTimer = null;
 
 const _TODO_GANTT_ROW_H = 34;
+let _todoGanttZoomX = 3; // 时间轴缩放倍数（默认 3 倍，滚轮 1–12 动态调节）
 
 function _todoGanttStartOfDay(d) {
     const x = new Date(d);
@@ -2373,6 +2374,19 @@ function _todoGanttRows(win) {
             rows.push({ ev: todoE, occ: null });
         }
     });
+    // 需求：日视图按「当天发生时间」0–23 点排序（cron 取当天首次发生时间，避免按
+    // 重复区间起点排错位）；周/月视图按绝对开始时间排序
+    if (win.scale === 'day') {
+        const dayKey = (row) => {
+            if (row.ev.cron && row.occ && row.occ.length) {
+                const t = row.occ[0].start;
+                return t.getHours() * 60 + t.getMinutes();
+            }
+            const s = new Date(row.ev.start);
+            return s.getHours() * 60 + s.getMinutes();
+        };
+        return rows.sort((a, b) => dayKey(a) - dayKey(b) || new Date(a.ev.start) - new Date(b.ev.start));
+    }
     return rows.sort((a, b) => new Date(a.ev.start) - new Date(b.ev.start));
 }
 
@@ -2394,6 +2408,39 @@ function _todoGanttSetScale(scale) {
     _todoGanttScale = scale;
     _todoGanttSyncViewButtons();
     todoRenderGantt();
+}
+
+/**
+ * 滚轮缩放时间刻度：向上滚放大、向下滚缩小（1–12 倍）。
+ * 以鼠标指针下的时刻为锚点——缩放后该时刻仍停留在指针位置，便于围绕感兴趣的时间放大。
+ * Ctrl/Cmd/Shift 修饰键不拦截（保留浏览器原生行为：页面缩放/横向滚动）。
+ */
+function _todoGanttWheelZoom(e) {
+    const ctx = _todoGanttCtx;
+    if (!ctx || !ctx.win || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const next = Math.min(12, Math.max(1, _todoGanttZoomX * factor));
+    if (next === _todoGanttZoomX) return;
+    _todoGanttZoomX = next;
+
+    const rect = ctx.scroll.getBoundingClientRect();
+    const mouseX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const oldW = Math.max(1, ctx.width);
+    // 鼠标下的时刻在总宽中的比例（缩放前后保持）
+    const frac = (ctx.scroll.scrollLeft + mouseX) / oldW;
+
+    ctx.width = rect.width * _todoGanttZoomX;
+    ctx.viewW = rect.width;
+    ctx.pxPerMs = ctx.width / Math.max(1, ctx.win.end - ctx.win.start);
+    ctx.xOf = (t) => (t - ctx.win.start) * ctx.pxPerMs;
+    _todoGanttDrawAxis(ctx);
+    _todoGanttDrawBars(ctx);
+
+    const maxScroll = Math.max(0, ctx.scroll.scrollWidth - ctx.scroll.clientWidth);
+    ctx.scroll.scrollLeft = Math.max(0, Math.min(maxScroll, frac * ctx.width - mouseX));
+    const axisWrap = ctx.axis.parentElement;
+    if (axisWrap) axisWrap.scrollLeft = ctx.scroll.scrollLeft;
+    e.preventDefault();
 }
 
 /** 甘特图前后翻页：日 ±1 天，周 ±7 天，月 ±1 月 */
@@ -2509,11 +2556,13 @@ function todoRenderGantt() {
     const rowsEl = todo$('todo-ganttRows');
     if (!scroll || !axis || !canvas || !rowsEl) return;
 
-    const width = Math.max(320, scroll.clientWidth);
+    const viewW = Math.max(320, scroll.clientWidth);
+    // 时间轴总宽 = 可视宽度 × 当前缩放（默认 3 倍；滚轮 1–12 动态调整）
+    const width = viewW * _todoGanttZoomX;
     const pxPerMs = width / Math.max(1, win.end - win.start);
     const ctx = {
         win, rows, allRows, scroll, axis, canvas, rowsEl,
-        width, rowH: _TODO_GANTT_ROW_H, pxPerMs,
+        width, viewW, rowH: _TODO_GANTT_ROW_H, pxPerMs,
         xOf: (t) => (t - win.start) * pxPerMs
     };
     _todoGanttCtx = ctx;
@@ -2543,6 +2592,24 @@ function todoRenderGantt() {
     rowsEl.addEventListener('scroll', () => {
         scroll.scrollTop = rowsEl.scrollTop;
     });
+
+    // ── 横向滚动：时间轴刻度随画布同步 ──
+    // 刻度在 axiswrap（overflow:hidden）里不随滚动容器走；宽度放大后必须手动同步
+    // scrollLeft，否则刻度停死在 0 点区域、与画布错位。
+    const axisWrap = axis.parentElement;
+    const syncAxisX = () => { if (axisWrap) axisWrap.scrollLeft = scroll.scrollLeft; };
+    // 初始位置：日视图定位到「当前时间」所在视口（默认停在 0 点会让用户以为只有早上）
+    if (win.scale === 'day') {
+        const now = new Date();
+        const frac = (now.getHours() * 60 + now.getMinutes()) / 1440;
+        const maxScroll = Math.max(0, scroll.scrollWidth - scroll.clientWidth);
+        scroll.scrollLeft = Math.max(0, Math.min(maxScroll, frac * width - viewW / 2));
+    }
+    scroll.addEventListener('scroll', syncAxisX);
+    syncAxisX();
+    // 滚轮缩放时间刻度（普通滚轮=缩放；Ctrl/Cmd/Shift 修饰键保留浏览器原生行为）
+    scroll.addEventListener('wheel', _todoGanttWheelZoom, { passive: false });
+    axis.addEventListener('wheel', _todoGanttWheelZoom, { passive: false });
 
     const searchInput = todo$('todo-ganttSearch');
     if (searchInput) {
@@ -2614,7 +2681,7 @@ function _todoGanttDrawAxis(ctx) {
     if (now >= win.start && now < win.end) {
         const pill = document.createElement('div');
         pill.className = 'todo-gantt-today-pill';
-        pill.textContent = '今天';
+        pill.textContent = '现在';
         pill.style.left = xOf(now) + 'px';
         axis.appendChild(pill);
     }
@@ -2722,6 +2789,10 @@ function _todoGanttDrawBars(ctx) {
                 bar.style.top = y + 'px';
                 bar.style.width = w + 'px';
                 bar.dataset.cronTime = String(occ.start.getTime());
+                // 需求：cron 发生条同样显示标题
+                const span = document.createElement('span');
+                span.textContent = todoE.title;
+                bar.appendChild(span);
                 bindBar(bar, todoE);
                 canvas.appendChild(bar);
             });
@@ -2737,11 +2808,10 @@ function _todoGanttDrawBars(ctx) {
         bar.style.left = left + 'px';
         bar.style.top = y + 'px';
         bar.style.width = w + 'px';
-        if (w >= 84) {
-            const span = document.createElement('span');
-            span.textContent = todoE.title;
-            bar.appendChild(span);
-        }
+        // 需求：每个事件标签都要显示标题（窄条用省略号截断，hover 可看完整 title）
+        const span = document.createElement('span');
+        span.textContent = todoE.title;
+        bar.appendChild(span);
         bindBar(bar, todoE);
         canvas.appendChild(bar);
     });

@@ -92,6 +92,13 @@ pub(crate) fn environment() -> Result<&'static Environment, String> {
 pub(crate) fn free_vram_mb() -> Option<u64> {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
+    // Windows：CREATE_NO_WINDOW，避免从 GUI 进程 spawn 控制台程序时闪现黑色终端窗口
+    //（与 commands::system 的 apply_no_window 同策略；macOS/Linux 无此问题）
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     // 子进程输出可能阻塞：用线程 + 超时兜底（不引入额外依赖）
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
