@@ -144,7 +144,7 @@ pub fn budget_from_config(chunk_size: usize, chunk_overlap: usize) -> ChunkBudge
 }
 
 /// 给定模型窗口下的 `chunk_size` 合法上限（硬上限 = 窗口 - special tokens 预留）。
-/// 供配置校验（`kb_update_indexer_config`）与前端提示使用。
+/// 供配置校验（系统设置 rag 段的应用逻辑）与前端提示使用。
 pub fn max_chunk_tokens(max_position_embeddings: usize) -> usize {
     max_position_embeddings.saturating_sub(DEFAULT_SPECIAL_RESERVE)
 }

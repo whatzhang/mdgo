@@ -21,6 +21,7 @@ pub mod tree;
 pub mod vector;
 
 use rusqlite::Connection;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ─── 状态（简单三态） ───
 pub const STATUS_PENDING: &str = "pending"; // 已入库，等待后台处理
@@ -94,6 +95,9 @@ pub struct BookmarkStats {
 }
 
 /// BookmarkStore：单连接（WAL），AppState 层以 `Arc<Mutex<BookmarkStore>>` 共享。
+/// 进程内 id 序号（保证同一进程生成的 id 唯一）
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub struct BookmarkStore {
     conn: Connection,
     dir_path: String,
@@ -188,13 +192,14 @@ impl BookmarkStore {
             .unwrap_or(0)
     }
 
-    /// 生成新 id（bm_<毫秒>_<随机后缀>）
+    /// 生成新 id：`bm_<毫秒>_<进程内序号>`。
+    ///
+    /// 旧实现用 `bm_<毫秒>_<nanos % 1_000_000>`：Windows 时钟粒度较粗时，同一毫秒内
+    /// 连续生成会得到完全相同的后缀 → 批量导入（5 万条）撞 UNIQUE 约束、整批回滚。
+    /// 改用进程内单调递增序号，保证同一进程内绝不重复。
     pub fn new_id() -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("bm_{}_{}", Self::now_ms(), nanos % 1_000_000)
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("bm_{}_{}", Self::now_ms(), seq)
     }
 }
 
@@ -268,6 +273,16 @@ pub fn escape_like(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：id 必须在同一毫秒内连续生成时也不重复（旧实现 nanos%1e6 会撞 UNIQUE，
+    /// 5 万条批量导入整批回滚）。
+    #[test]
+    fn new_id_is_unique_under_burst() {
+        let mut seen = std::collections::HashSet::with_capacity(50_000);
+        for _ in 0..50_000 {
+            assert!(seen.insert(BookmarkStore::new_id()), "生成的 id 不应重复");
+        }
+    }
 
     fn open_temp() -> (tempfile::TempDir, BookmarkStore) {
         let dir = tempfile::tempdir().expect("创建临时目录失败");

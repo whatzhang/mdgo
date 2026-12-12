@@ -1,4 +1,4 @@
-﻿use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::skill::SkillScope;
 use crate::core::types::{FileTypeCount, IndexMeta};
@@ -62,7 +62,7 @@ pub struct McpStats {
 /// 索引当前目录（全量重建）
 ///
 /// 使用本地模型，无需 API 配置。黑名单控制哪些目录/文件跳过。
-/// P0-1 分块参数校验（🟠 M27 修复：`kb_index` / `kb_update_indexer_config` 共用同一规则，
+/// P0-1 分块参数校验（🟠 M27 修复：`kb_index` / 系统设置 rag 段共用同一规则，
 /// 杜绝双份复制漂移；并新增 **size+overlap 联合校验**，对齐 I-budget-2 不变式）。
 ///
 /// - `chunk_size` 必须在 [64, 窗口−8]（token）；
@@ -70,7 +70,7 @@ pub struct McpStats {
 /// - `chunk_size + chunk_overlap ≤ 窗口−8`：否则 `ChunkBudget::from_config` 会把 overlap
 ///   静默钳到 0（用户设置被悄悄丢弃），此处改为显式拒绝；
 /// - 返回最终生效的 `(chunk_size, chunk_overlap)`（未提供的参数沿用当前配置值参与校验）。
-fn validate_chunk_params(
+pub(crate) fn validate_chunk_params(
     chunk_size: Option<usize>,
     chunk_overlap: Option<usize>,
     current_size: usize,
@@ -247,52 +247,6 @@ pub async fn kb_get_indexer_config(app: AppHandle) -> Result<IndexerConfig, Stri
     Ok(state.config_store.read())
 }
 
-/// 更新索引器配置（不影响当前索引状态）
-#[tauri::command]
-pub async fn kb_update_indexer_config(
-    app: AppHandle,
-    chunk_size: Option<usize>,
-    chunk_overlap: Option<usize>,
-    top_k: Option<u32>,
-    min_score: Option<f32>,
-    fusion_alpha: Option<f32>,
-    max_context_docs: Option<usize>,
-    max_chunks_per_doc: Option<usize>,
-    candidate_k: Option<u32>,
-    rrf_k: Option<u32>,
-    vec_min_score: Option<f32>,
-    rerank_min_score: Option<f32>,
-    bm25_msm_ratio: Option<f32>,
-    reranker_enabled: Option<bool>,
-    evidence_check_enabled: Option<bool>,
-) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let mut cfg = state.config_store.read();
-
-    let (size, overlap) = validate_chunk_params(chunk_size, chunk_overlap, cfg.chunk_size, cfg.chunk_overlap)?;
-    cfg.chunk_size = size;
-    cfg.chunk_overlap = overlap;
-    if let Some(v) = top_k { cfg.top_k = v; }
-    if let Some(v) = min_score { cfg.min_score = v; }
-    if let Some(v) = fusion_alpha { cfg.fusion_alpha = v.clamp(0.0, 1.0); }
-    if let Some(v) = max_context_docs { cfg.max_context_docs = v.max(1); }
-    if let Some(v) = max_chunks_per_doc { cfg.max_chunks_per_doc = v.max(1); }
-    if let Some(v) = candidate_k { cfg.candidate_k = v.max(10); }
-    if let Some(v) = rrf_k { cfg.rrf_k = v.max(1); }
-    if let Some(v) = vec_min_score { cfg.vec_min_score = v.clamp(0.0, 1.0); }
-    if let Some(v) = rerank_min_score { cfg.rerank_min_score = v.clamp(0.0, 1.0); }
-    if let Some(v) = bm25_msm_ratio { cfg.bm25_msm_ratio = v.clamp(0.0, 1.0); }
-    if let Some(v) = reranker_enabled {
-        cfg.reranker_enabled = v;
-        // 关闭精排 → 立即卸载常驻的精排会话（释放约 1GB 显存）；重新启用时按需重建。
-        if !v && crate::core::search::rerank::unload_now() {
-            log::info!("[knowledge] 精排已关闭，会话已卸载并释放显存");
-        }
-    }
-    if let Some(v) = evidence_check_enabled { cfg.evidence_check_enabled = v; }
-    state.config_store.update(cfg);
-    Ok(())
-}
 
 /// 混合检索（向量 + BM25 + RRF）
 ///
@@ -595,21 +549,30 @@ mod tests {
     /// 🟠 M27：分块参数校验——范围 / overlap 上限 / size+overlap 联合校验
     #[test]
     fn validate_chunk_params_range_and_joint() {
-        // 窗口 512 → max_ok = 504
+        // 预算随模型窗口变化（bge-m3 = 1024 → max_ok = 窗口−8），这里按实际窗口取上界，
+        // 避免把"窗口 512 时代的 504"写死（换模型后会让断言失效）。
+        let max_ok = crate::core::db::token_budget::max_chunk_tokens(crate::core::get_max_seq_len());
+        assert!(max_ok > 448, "当前模型窗口应能容纳默认分块（max_ok={}）", max_ok);
+
         // 合法值
         let ok = validate_chunk_params(Some(448), Some(56), 448, 56).unwrap();
         assert_eq!(ok, (448, 56));
 
         // chunk_size 超窗口
-        assert!(validate_chunk_params(Some(600), None, 448, 56).is_err());
+        assert!(validate_chunk_params(Some(max_ok + 1), None, 448, 56).is_err());
         // chunk_size 低于下限
         assert!(validate_chunk_params(Some(32), None, 448, 56).is_err());
         // overlap ≥ size/2
         assert!(validate_chunk_params(Some(448), Some(224), 448, 56).is_err());
-        // 联合校验：448 + 100 > 504 → 拒绝（旧实现会通过并静默钳 overlap 到 0）
-        assert!(validate_chunk_params(Some(448), Some(100), 448, 56).is_err());
-        // 边界：恰好等于预算
+        // 联合校验：size + overlap 超预算 → 拒绝（旧实现会通过并静默钳 overlap 到 0）
+        assert!(validate_chunk_params(Some(max_ok), Some(1), 448, 56).is_err());
+        // 边界：size + overlap 恰好等于预算 → 通过
+        assert!(validate_chunk_params(Some(max_ok - 10), Some(10), 448, 56).is_ok());
         assert!(validate_chunk_params(Some(448), Some(56), 448, 56).is_ok());
+        // 回归：模型窗口 1024 时，512 合法（旧实现兜底 512 窗口会把 >504 误判为非法）
+        if max_ok >= 520 {
+            assert!(validate_chunk_params(Some(512), Some(56), 448, 56).is_ok());
+        }
     }
 }
 

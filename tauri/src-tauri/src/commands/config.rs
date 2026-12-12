@@ -4,6 +4,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_store::StoreExt;
 
+use crate::core::IndexerConfig;
 use crate::AppState;
 use crate::LlmConfig;
 
@@ -201,6 +202,110 @@ fn merge_settings_file(existing: &Value, incoming: &Value) -> Value {
     Value::Object(base)
 }
 
+/// RAG 检索参数的写入 DTO（系统设置面板以 camelCase 提交，字段全部可选）。
+///
+/// 与 `IndexerConfig` 的 snake_case 序列化不同：设置面板的 JSON 走 camelCase（与其它系统设置一致），
+/// 这里显式反序列化 + 逐字段 clamp，避免"面板里能填非法值、后端静默接受"。
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RagSettingDto {
+    // 统一用 f64 接收：面板/手写 JSON 里出现 12.5、448.0 这类数值时不至于让整段解析失败
+    // （旧实现用 u32，一个字段类型不符 → 整段 rag 被丢弃、参数静默不生效）。
+    top_k: Option<f64>,
+    min_score: Option<f64>,
+    chunk_size: Option<f64>,
+    chunk_overlap: Option<f64>,
+    fusion_alpha: Option<f64>,
+    max_context_docs: Option<f64>,
+    max_chunks_per_doc: Option<f64>,
+    candidate_k: Option<f64>,
+    rrf_k: Option<f64>,
+    vec_min_score: Option<f64>,
+    rerank_min_score: Option<f64>,
+    rerank_max_candidates: Option<f64>,
+    rerank_blend: Option<f64>,
+    bm25_msm_ratio: Option<f64>,
+    reranker_enabled: Option<bool>,
+    evidence_check_enabled: Option<bool>,
+}
+
+/// 把 `setting.json` 里的 `rag` 段应用到内存配置（**后端从此文件获取的唯一入口**）。
+/// 纯函数：把 `rag` 段应用到配置（可单测，不依赖 AppState）。
+/// 纯函数：把 `rag` 段应用到配置（可单测，不依赖 AppState）。
+///
+/// 返回是否解析成功；分块参数复用 `validate_chunk_params`，非法值只保留原值（不阻断其它参数）。
+/// 数值字段的容错转换：四舍五入 + clamp；非有限值（NaN/inf）视为未提供。
+fn as_u32(v: Option<f64>, lo: u32, hi: u32) -> Option<u32> {
+    v.filter(|x| x.is_finite())
+        .map(|x| (x.round() as i64).clamp(lo as i64, hi as i64) as u32)
+}
+
+fn as_usize(v: Option<f64>, lo: usize, hi: usize) -> Option<usize> {
+    v.filter(|x| x.is_finite())
+        .map(|x| (x.round() as i64).clamp(lo as i64, hi as i64) as usize)
+}
+
+fn as_f32(v: Option<f64>, lo: f32, hi: f32) -> Option<f32> {
+    v.filter(|x| x.is_finite()).map(|x| (x as f32).clamp(lo, hi))
+}
+
+fn apply_rag_to_config(cfg: &mut IndexerConfig, rag: &Value) -> bool {
+    let dto: RagSettingDto = match serde_json::from_value(rag.clone()) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("[config] setting.json 的 rag 段解析失败（忽略）: {}", e);
+            return false;
+        }
+    };
+    if let Some(v) = as_u32(dto.top_k, 1, 100) { cfg.top_k = v; }
+    if let Some(v) = as_u32(dto.candidate_k, 10, 500) { cfg.candidate_k = v; }
+    if let Some(v) = as_u32(dto.rrf_k, 1, 200) { cfg.rrf_k = v; }
+    if let Some(v) = as_u32(dto.rerank_max_candidates, 1, 100) { cfg.rerank_max_candidates = v; }
+    if let Some(v) = as_usize(dto.max_context_docs, 1, 20) { cfg.max_context_docs = v; }
+    if let Some(v) = as_usize(dto.max_chunks_per_doc, 1, 20) { cfg.max_chunks_per_doc = v; }
+    if let Some(v) = as_f32(dto.min_score, 0.0, 1.0) { cfg.min_score = v; }
+    if let Some(v) = as_f32(dto.fusion_alpha, 0.0, 1.0) { cfg.fusion_alpha = v; }
+    if let Some(v) = as_f32(dto.vec_min_score, 0.0, 1.0) { cfg.vec_min_score = v; }
+    if let Some(v) = as_f32(dto.rerank_min_score, 0.0, 1.0) { cfg.rerank_min_score = v; }
+    if let Some(v) = as_f32(dto.rerank_blend, 0.0, 1.0) { cfg.rerank_blend = v; }
+    if let Some(v) = as_f32(dto.bm25_msm_ratio, 0.0, 1.0) { cfg.bm25_msm_ratio = v; }
+    if let Some(v) = dto.reranker_enabled { cfg.reranker_enabled = v; }
+    if let Some(v) = dto.evidence_check_enabled { cfg.evidence_check_enabled = v; }
+    let want_size = as_usize(dto.chunk_size, 64, 4000);
+    let want_overlap = as_usize(dto.chunk_overlap, 0, 500);
+    if want_size.is_some() || want_overlap.is_some() {
+        match crate::commands::knowledge::validate_chunk_params(
+            want_size,
+            want_overlap,
+            cfg.chunk_size,
+            cfg.chunk_overlap,
+        ) {
+            Ok((size, overlap)) => {
+                cfg.chunk_size = size;
+                cfg.chunk_overlap = overlap;
+            }
+            Err(e) => log::warn!("[config] 设置里的分块参数非法（保留原值）: {}", e),
+        }
+    }
+    true
+}
+
+/// 把 `setting.json` 的 `rag` 段应用到内存配置（**后端从此文件获取的唯一入口**）。
+fn apply_rag_setting(state: &AppState, rag: &Value) -> bool {
+    let mut cfg = state.config_store.read();
+    let was_enabled = cfg.reranker_enabled;
+    if !apply_rag_to_config(&mut cfg, rag) {
+        return false;
+    }
+    let turned_off = was_enabled && !cfg.reranker_enabled;
+    state.config_store.update(cfg);
+    if turned_off {
+        // 仅在"开 → 关"时卸载（每次 load 都调 force_unload 会白抢一次会话锁）
+        crate::core::search::rerank::unload_now();
+    }
+    true
+}
+
 /// 保存全量设置（O5：Tauri 模式统一配置入口）。
 ///
 /// 写 `{dir}/.mdgo/setting.json`（**合并写**：未提交的键保持原值）。
@@ -211,7 +316,7 @@ fn merge_settings_file(existing: &Value, incoming: &Value) -> Value {
 /// 本地模式（无 Tauri）不调用本命令，由前端 File System Access 直写 JSON 保持现状。
 #[tauri::command]
 pub async fn kb_save_setting(
-    _state: State<'_, AppState>,
+    state: State<'_, AppState>,
     dir_path: String,
     settings: serde_json::Value,
 ) -> Result<(), String> {
@@ -232,6 +337,13 @@ pub async fn kb_save_setting(
         .map_err(|e| format!("序列化配置失败: {}", e))?;
     std::fs::write(&setting_path, &json_str)
         .map_err(|e| format!("写入配置文件失败: {}", e))?;
+
+    // RAG 检索参数：从同一份 setting.json 应用（后端唯一读取入口，见 apply_rag_setting）
+    if let Some(rag) = merged.get("rag") {
+        if apply_rag_setting(&state, rag) {
+            log::info!("[config] RAG 检索参数已从 setting.json 应用");
+        }
+    }
 
     log::info!("[config] 全量设置已保存（合并写）: {}", setting_path.display());
     Ok(())
@@ -391,11 +503,81 @@ pub async fn kb_load_setting(
             };
         }
     }
+    // RAG 检索参数：**后端从 setting.json 读取**（不依赖前端推送）——
+    // 设置面板保存时已写入 `rag` 段；应用启动/打开目录时 load 一次即完成同步。
+    if let Some(rag) = config.get("rag") {
+        if apply_rag_setting(&state, rag) {
+            log::info!("[config] RAG 检索参数已从 setting.json 加载");
+        }
+    }
+
     Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// RAG 设置段：camelCase 解析 + 缺字段容忍（前端只提交自己编辑过的键）
+    #[test]
+    fn rag_setting_dto_parses_camel_case_and_tolerates_missing() {
+        let v = serde_json::json!({
+            "topK": 12,
+            "rerankMinScore": 0.0,
+            "rerankBlend": 0.35,
+            "rerankerEnabled": false,
+            "chunkSize": 448,
+            "chunkOverlap": 56,
+            "bogusKey": "ignored"
+        });
+        let dto: RagSettingDto = serde_json::from_value(v).expect("camelCase 应可解析");
+        assert_eq!(dto.top_k, Some(12.0));
+        assert_eq!(dto.rerank_min_score, Some(0.0));
+        assert_eq!(dto.rerank_blend, Some(0.35));
+        assert_eq!(dto.reranker_enabled, Some(false));
+        assert_eq!(dto.chunk_size, Some(448.0));
+        assert_eq!(dto.rerank_max_candidates, None, "缺字段应为 None（保留后端原值）");
+    }
+
+    /// 应用 `rag` 段：camelCase 生效、越界值被 clamp、非法分块参数保留原值（不阻断）
+    #[test]
+    fn rag_setting_applies_clamps_and_keeps_invalid_chunk() {
+        let mut cfg = crate::core::config::IndexerConfig::default();
+        let before_size = cfg.chunk_size;
+        let before_overlap = cfg.chunk_overlap;
+        let v = serde_json::json!({
+            "topK": 999,            // clamp 到 100
+            "minScore": -1.0,       // clamp 到 0
+            "rerankBlend": 0.5,
+            "rerankMaxCandidates": 0, // clamp 到 1
+            "rerankerEnabled": true,
+            "chunkSize": 999999,    // 非法（超模型窗口）→ 保留原值
+            "chunkOverlap": 56
+        });
+        assert!(apply_rag_to_config(&mut cfg, &v));
+        assert_eq!(cfg.top_k, 100);
+        assert_eq!(cfg.min_score, 0.0);
+        assert_eq!(cfg.rerank_blend, 0.5);
+        assert_eq!(cfg.rerank_max_candidates, 1);
+        assert!(cfg.reranker_enabled);
+        assert_eq!(cfg.chunk_size, before_size, "非法分块参数必须保留原值");
+        assert_eq!(cfg.chunk_overlap, before_overlap);
+
+        // 解析失败（类型不符）→ 返回 false 且不改动配置
+        let mut cfg2 = crate::core::config::IndexerConfig::default();
+        assert!(!apply_rag_to_config(&mut cfg2, &serde_json::json!({"topK": "abc"})));
+        assert_eq!(cfg2.top_k, 10);
+    }
+
+    /// 数值容错：小数（12.5 / 448.6）不会让整段 rag 解析失败，按四舍五入 + clamp 落地
+    #[test]
+    fn rag_setting_tolerates_fractional_numbers() {
+        let mut cfg = crate::core::config::IndexerConfig::default();
+        let v = serde_json::json!({ "topK": 12.5, "chunkSize": 448.6, "chunkOverlap": 56.2, "minScore": 1.7 });
+        assert!(apply_rag_to_config(&mut cfg, &v), "小数不应导致整段解析失败");
+        assert_eq!(cfg.top_k, 13, "12.5 四舍五入");
+        assert_eq!(cfg.chunk_size, 449);
+        assert_eq!(cfg.min_score, 1.0, "越界值被 clamp 到 1.0");
+    }
     use super::*;
 
     /// 核心回归：合并写**必须保留**前端未提交的键。

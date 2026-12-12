@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 
 <head>
@@ -15796,13 +15796,6 @@
                                         style="display:none;">Agent</button>
                                     <button id="chat-mode-normal" class="btn btn-sm btn-mode active"
                                         onclick="setChatMode('normal')">Chat</button>
-                                    <button id="rag-settings-btn" class="rag-settings-btn" onclick="openRagSettings()"
-                                        title="RAG 检索参数设置">
-                                        <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                                            <path
-                                                d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z" />
-                                        </svg>
-                                    </button>
                                 </div>
                             </div>
                             <div id="chat-header-actions">
@@ -15812,112 +15805,6 @@
                                     title="新建对话">新建对话</button>
                                 <button class="btn btn-primary btn-sm" id="toggle-history-btn"
                                     onclick="toggleChatHistory()" title="展开历史面板">对话历史</button>
-                            </div>
-                        </div>
-                        <!-- RAG 设置面板 -->
-                        <div id="rag-settings-overlay" class="modal-overlay" style="display:none;"
-                            onclick="closeRagSettings()">
-                            <div class="todo-modal" onclick="event.stopPropagation()" style="width:20rem">
-                                <div class="todo-modal-header">
-                                    <div class="todo-modal-title">RAG 检索参数</div>
-                                    <button class="todo-modal-close" onclick="closeRagSettings()">×</button>
-                                </div>
-                                <div class="todo-modal-body">
-                                    <div class="rag-settings-row">
-                                        <label>Top-K</label>
-                                        <input type="number" id="rag-setting-topk" min="1" max="50" step="1" value="10">
-                                        <span class="setting-help"
-                                            data-tippy-content="控制每次检索从知识库中返回的最相关结果数量。较大的值（如 20）会提供更多候选结果，但可能引入噪声；较小的值（如 5）更精确但可能遗漏相关信息。默认值 10 在多数场景下表现良好。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>最低分数</label>
-                                        <input type="number" id="rag-setting-min-score" min="0" max="1" step="0.05"
-                                            value="0.3">
-                                        <span class="setting-help"
-                                            data-tippy-content="相关性分数的过滤阈值（0~1）。只有得分 ≥ 此值的检索结果才会被送入 LLM 作为上下文。较高的阈值（如 0.5）可以过滤掉低质量匹配，但可能减少可用上下文；较低的阈值（如 0.1）会保留更多结果但可能引入噪声。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>分块大小</label>
-                                        <input type="number" id="rag-setting-chunk-size" min="64" max="4000" step="50"
-                                            value="448">
-                                        <span class="setting-help"
-                                            data-tippy-content="文档被切分成索引块时的目标 token 数（P0-2 起按 token 预算计，而非字符）。默认值按本地嵌入模型的 token 窗口自动对齐（512 窗口 → 448 token）。最终硬上限由 TokenBudgetValidator 按模型窗口裁决：超限块自动重切，无法重切的原子块（如超宽表格）会显式计数告警，不再静默截断。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>分块重叠</label>
-                                        <input type="number" id="rag-setting-chunk-overlap" min="0" max="500" step="10"
-                                            value="56">
-                                        <span class="setting-help"
-                                            data-tippy-content="相邻文档块之间重叠的 token 数（须小于分块大小的一半）。用于在索引期拼接前块尾部，保持跨块上下文完整；对超长块的二次拆分同样生效。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>语义融合权重</label>
-                                        <input type="number" id="rag-setting-fusion-alpha" min="0" max="1" step="0.05"
-                                            value="0.6">
-                                        <span class="setting-help"
-                                            data-tippy-content="向量/关键词融合权重 α（0~1）。越高越偏向语义向量检索，越低越偏向关键词（BM25）匹配。短查询会自动在基准值上略微降低向量权重以利用关键词精确匹配；长查询略微提高。默认 0.6 兼顾两者。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>最大文档数</label>
-                                        <input type="number" id="rag-setting-max-docs" min="1" max="10" step="1"
-                                            value="4">
-                                        <span class="setting-help"
-                                            data-tippy-content="送入 LLM 上下文的最大文档数。较大的值（如 6）提供更多来源但消耗更多上下文窗口；较小的值（如 2）更聚焦但可能遗漏次要来源。默认 4。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>单文档块数</label>
-                                        <input type="number" id="rag-setting-max-chunks" min="1" max="10" step="1"
-                                            value="3">
-                                        <span class="setting-help"
-                                            data-tippy-content="单篇文档最多送入 LLM 上下文的块数。较大的值（如 5）保留更完整的文档片段；较小的值（如 2）减少冗余。默认 3。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>候选池大小</label>
-                                        <input type="number" id="rag-setting-candidate-k" min="10" max="500" step="10"
-                                            value="100">
-                                        <span class="setting-help"
-                                            data-tippy-content="向量/关键词每路召回的候选数上限，再经 RRF 融合。较大的值召回更全但精排/融合耗时更长；较小的值更快但可能漏召回。默认 100。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>RRF 常数 K</label>
-                                        <input type="number" id="rag-setting-rrf-k" min="1" max="200" step="1"
-                                            value="60">
-                                        <span class="setting-help"
-                                            data-tippy-content="RRF 融合常数（业界标准 k=60）。越小越放大排名靠前结果的权重，越大越平滑。默认 60。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>向量最低分</label>
-                                        <input type="number" id="rag-setting-vec-min-score" min="0" max="1" step="0.05"
-                                            value="0.35">
-                                        <span class="setting-help"
-                                            data-tippy-content="向量路候选的余弦相似度阈值（0~1），低于此值的结果直接丢弃（精排启用时交由精排阈值裁决）。默认 0.35。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>精排最低分</label>
-                                        <input type="number" id="rag-setting-rerank-min-score" min="0" max="1"
-                                            step="0.05" value="0.2">
-                                        <span class="setting-help"
-                                            data-tippy-content="Cross-Encoder 精排后 sigmoid 相关性阈值（0~1），低于此值的结果被丢弃。启用精排时取代向量阈值做最终裁决。默认 0.2。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>关键词命中比例</label>
-                                        <input type="number" id="rag-setting-bm25-msm" min="0" max="1" step="0.05"
-                                            value="0.6">
-                                        <span class="setting-help"
-                                            data-tippy-content="BM25 minimum_should_match：查询词中至少多大比例的词命中才算候选。0.6 表示 10 词需命中 6 词，过滤掉只命中单个虚词的低相关文档。默认 0.6。">ⓘ</span>
-                                    </div>
-                                    <div class="rag-settings-row">
-                                        <label>启用精排</label>
-                                        <input type="checkbox" id="rag-setting-reranker-enabled" checked
-                                            style="width:auto;margin:0;">
-                                        <span class="setting-help"
-                                            data-tippy-content="启用本地 bge-reranker Cross-Encoder 对候选结果精排。首次启用会自动后台下载模型（约 1.1GB），下载完成前自动降级为 RRF 排序，检索永不阻断。">ⓘ</span>
-                                    </div>
-                                </div>
-                                <div class="todo-modal-footer">
-                                    <button class="btn btn-sm" onclick="closeRagSettings()">取消</button>
-                                    <button class="btn btn-sm btn-primary" onclick="saveRagSettings()">保存</button>
-                                </div>
                             </div>
                         </div>
                         <div class="chat-messages" id="chat-messages"></div>

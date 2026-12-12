@@ -85,7 +85,7 @@ impl BookmarkStore {
                     continue;
                 }
                 // 3. 新书签入库（status=pending，由 Worker 处理）
-                let b = Bookmark {
+                let mut b = Bookmark {
                     id: BookmarkStore::new_id(),
                     url: entry.url.trim().to_string(),
                     canonical_url: Some(canonical.clone()),
@@ -105,13 +105,24 @@ impl BookmarkStore {
                     created_at: now,
                     updated_at: now,
                 };
-                let affected = stmt
-                    .execute(params![
+                // id 唯一性兜底：极端情况（同毫秒 + 序号重置/旧数据）撞 UNIQUE 时重生成一次
+                let mut attempts = 0u8;
+                let affected = loop {
+                    let res = stmt.execute(params![
                         b.id, b.url, b.canonical_url, b.title, b.browser_folder, b.added_at,
                         b.source_file, b.category, b.summary, b.tags, b.raw_content, b.embedding_text,
                         b.status, i64::from(b.dead), b.last_error, b.revision, b.created_at, b.updated_at
-                    ])
-                    .map_err(|e| format!("插入书签失败: {}", e))?;
+                    ]);
+                    match res {
+                        Ok(n) => break n,
+                        Err(e) if attempts == 0 && e.to_string().contains("UNIQUE") => {
+                            attempts += 1;
+                            log::warn!("[bookmark] 插入撞 UNIQUE 约束，重新生成 id 后重试: {}", e);
+                            b.id = BookmarkStore::new_id();
+                        }
+                        Err(e) => return Err(format!("插入书签失败: {}", e)),
+                    }
+                };
                 if affected == 1 {
                     // 插入成功 → 同步登记到 existing，保证后续相同 URL 走跳过路径
                     existing.insert(canonical);
