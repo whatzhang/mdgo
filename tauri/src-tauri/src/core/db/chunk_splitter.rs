@@ -923,8 +923,8 @@ impl ChunkSplitter for HtmlChunkSplitter {
             return Vec::new();
         }
         let parser = crate::core::document::html_ast::HtmlDocumentParser;
-        let document = match parser.parse(text) {
-            Ok(doc) => doc,
+        let (document, meta) = match parser.parse_with_meta(text) {
+            Ok(v) => v,
             Err(_) => {
                 // 解析失败降级为纯文本分块
                 return PlainTextChunkSplitter.split(text, max_chars, overlap);
@@ -940,11 +940,21 @@ impl ChunkSplitter for HtmlChunkSplitter {
             budget.prefix_max_tokens,
             crate::core::document::token_budget::global_token_counter(),
         );
-        engine
+        let mut chunks: Vec<ChunkResult> = engine
             .build(&document)
             .into_iter()
             .map(ChunkResult::from)
-            .collect()
+            .collect();
+        // v2 R5：`<title>` → doc_title（走既有 metadata 通道，不进 text/embedding_text；
+        // BM25 title 字段消费，缺失时检索侧回退文件名）。
+        if let Some(title) = meta.title {
+            for c in &mut chunks {
+                if c.doc_title.is_none() {
+                    c.doc_title = Some(title.clone());
+                }
+            }
+        }
+        chunks
     }
 }
 
@@ -1869,5 +1879,247 @@ mod factory_tests {
             &CODE_SYMBOL_RE,
         );
         assert_eq!(name3.as_deref(), Some("MAX_CHUNKS_PER_DOC"));
+    }
+}
+
+// ─── v2 量化测试：HTML chunk 清洗/结构契约（真实 chunk_document 管线）───
+//
+// 目的：把"空字符 / 格式不正确"从主观描述变成可断言的量化指标：
+// 不可见字符 = 0、段落空白异常 = 0、空块 = 0、有表头表格 100% 提取表头、
+// 无表头表格不虚构表头、`<pre>` 保真、列表层级保留、行内边界忠实 DOM。
+
+#[cfg(test)]
+mod html_quality_tests {
+    use crate::core::db::lance::DocumentChunk;
+    use crate::core::document::text_sanitizer::count_invisible_chars;
+
+    fn chunk_html(rel_path: &str, html: &str) -> Vec<DocumentChunk> {
+        let src = crate::core::document::loader::DocumentSource::for_test(rel_path, html);
+        crate::core::pipeline::chunk_document(&src, 448, 56, None)
+    }
+
+    /// 段落类 chunk 中"源码缩进残留"的异常块数（列表/代码/表格缩进是结构性的，不计）。
+    fn is_ws_anomaly(c: &DocumentChunk) -> bool {
+        matches!(
+            c.chunk_type.as_deref(),
+            Some("paragraph" | "section" | "heading" | "html" | "root")
+        ) && crate::core::document::text_sanitizer::has_source_indent_residue(&c.text)
+    }
+
+    /// 固定样本集：覆盖 v2 评审要求的全部形态。
+    fn samples() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "minified.html",
+                "<html><body><article><h1>压缩页面</h1><p>正文第一句<strong>加粗</strong>和第二句<i>斜体</i>结尾</p><p>第二段<a href='#'>链接</a>内容</p></article></body></html>",
+            ),
+            (
+                "pretty_printed.html",
+                "<html><body><article>\n  <h1>格式化页面</h1>\n  <p>\n    这是第一行内容\n    继续第二行，<span>行内标记</span>\n    第三行收尾。\n  </p>\n</article></body></html>",
+            ),
+            (
+                "zero_width.html",
+                "<html><body><article><h1>零宽页面</h1><p>这是&#8203;一段&#8203;含零宽空格&#8203;的文字</p><p>这是&nbsp;&nbsp;连续nbsp&nbsp;的段落 &amp; 符号 &#8203; 结尾</p></article></body></html>",
+            ),
+            (
+                "nested.html",
+                "<html><body><article><h1>嵌套页面</h1><ul><li>外层一<ul><li>内层甲</li><li>内层乙</li></ul></li><li>外层二</li></ul><p>尾部<img alt='示意图'/>图片后<br/>换行后文字</p></article></body></html>",
+            ),
+            (
+                "code_block.html",
+                "<html><body><article><h1>代码页面</h1><pre>fn main() {\n    println!(\"hi\");\n}</pre></article></body></html>",
+            ),
+            (
+                "table_with_header.html",
+                "<html><body><article><h1>有表头表格</h1><table><thead><tr><th>列A</th><th>列B</th></tr></thead><tbody><tr><td>值1</td><td>值2</td></tr></tbody></table></article></body></html>",
+            ),
+            (
+                "table_without_header.html",
+                "<html><body><article><h1>无表头表格</h1><table><tr><td>值1</td><td>值2</td></tr><tr><td>值3</td><td>值4</td></tr></table></article></body></html>",
+            ),
+        ]
+    }
+
+    #[test]
+    fn html_chunk_quality_metrics() {
+        let mut total_chunks = 0usize;
+        let mut total_invisible = 0usize;
+        let mut ws_anomaly = 0usize;
+        let mut empty = 0usize;
+        let mut header_table_chunks = 0usize;
+        let mut header_extracted = 0usize;
+        let mut headerless_table_chunks = 0usize;
+        let mut headerless_with_fake_header = 0usize;
+        let mut per_file: Vec<(String, usize)> = Vec::new();
+
+        for (name, html) in samples() {
+            let chunks = chunk_html(&format!("web/{}", name), html);
+            assert!(!chunks.is_empty(), "{} 应产出 chunk", name);
+            per_file.push((name.to_string(), chunks.len()));
+            total_chunks += chunks.len();
+            for c in &chunks {
+                total_invisible += count_invisible_chars(&c.text);
+                if c.text.trim().is_empty() {
+                    empty += 1;
+                }
+                if is_ws_anomaly(c) {
+                    ws_anomaly += 1;
+                }
+                if c.chunk_type.as_deref() == Some("table") {
+                    if name == "table_without_header.html" {
+                        headerless_table_chunks += 1;
+                        if c.table_headers.is_some() {
+                            headerless_with_fake_header += 1;
+                        }
+                    } else {
+                        header_table_chunks += 1;
+                        if c.table_headers.is_some() {
+                            header_extracted += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── 量化输出（`cargo test -- --nocapture` 可见）──
+        let mut table_rate = 0.0;
+        if header_table_chunks > 0 {
+            table_rate = header_extracted as f64 / header_table_chunks as f64;
+        }
+        println!(
+            "[量化] chunks={} per_file={:?} invisible={} ws_anomaly={} empty={} table_chunks(有表头)={} headers_extracted={} rate={:.2} headerless_table_chunks={} fake_headers={}",
+            total_chunks,
+            per_file,
+            total_invisible,
+            ws_anomaly,
+            empty,
+            header_table_chunks,
+            header_extracted,
+            table_rate,
+            headerless_table_chunks,
+            headerless_with_fake_header
+        );
+
+        // ── 断言（v2 §5.2 量化目标）──
+        assert_eq!(total_invisible, 0, "不可见字符残留必须为 0");
+        assert_eq!(ws_anomaly, 0, "段落类 chunk 不得有源码缩进残留（换行+空格）");
+        assert_eq!(empty, 0, "不得产出空 chunk");
+        assert!(header_table_chunks > 0, "样本应包含有表头表格");
+        assert_eq!(
+            header_extracted, header_table_chunks,
+            "有表头表格的 table_headers 提取率必须 100%"
+        );
+        assert!(headerless_table_chunks > 0, "样本应包含无表头表格");
+        assert_eq!(headerless_with_fake_header, 0, "无表头表格不得虚构 table_headers");
+    }
+
+    /// 结构保真：列表层级、pre 缩进、行内边界（中文粘连 / 显式空格）、img alt / br 分隔。
+    #[test]
+    fn html_structure_contracts() {
+        let list = chunk_html(
+            "web/list.html",
+            "<ul><li>外层一<ul><li>内层甲</li><li>内层乙</li></ul></li><li>外层二</li></ul>",
+        );
+        let list_text = list.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(list_text.contains("  - 内层甲"), "嵌套列表层级必须保留: {:?}", list_text);
+        assert!(!list_text.contains("外层一内层甲"), "列表项不得粘连");
+
+        let code = chunk_html(
+            "web/code.html",
+            "<pre>fn main() {\n    println!(\"hi\");\n}</pre>",
+        );
+        let code_text = code.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(code_text.contains("    println!"), "pre 缩进必须保留: {:?}", code_text);
+
+        let zh = chunk_html("web/zh.html", "<p>这是<strong>重要</strong>内容</p>");
+        assert!(zh.iter().any(|c| c.text.contains("这是重要内容")), "中文行内文本不得被插空格");
+
+        let en = chunk_html("web/en.html", "<p>hello <strong>world</strong></p>");
+        assert!(en.iter().any(|c| c.text.contains("hello world")), "显式空格必须保留");
+
+        let alt = chunk_html(
+            "web/alt.html",
+            "<p>尾部<img alt='示意图'/>后<br/>换行</p>",
+        );
+        let alt_text = alt.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(alt_text.contains("示意图"), "img alt 必须保留: {:?}", alt_text);
+    }
+
+    /// 文档级元信息：`<title>` → doc_title（metadata 通道，不进正文/向量文本）。
+    #[test]
+    fn html_title_flows_to_doc_title() {
+        let chunks = chunk_html(
+            "web/title.html",
+            "<html><head><title>知识库 页面</title></head><body><p>正文内容</p></body></html>",
+        );
+        assert!(!chunks.is_empty());
+        assert!(
+            chunks.iter().all(|c| c.doc_title.as_deref() == Some("知识库 页面")),
+            "所有 chunk 应共享 doc_title: {:?}",
+            chunks.iter().map(|c| c.doc_title.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            chunks.iter().all(|c| !c.text.contains("知识库 页面")),
+            "title 不得混入 chunk 正文"
+        );
+    }
+
+    // ── v3 残留风险修复（chunk 级闭环）──
+
+    /// R2：`<caption>` 文本进入 chunk，且表格块仍成功提取表头（不改 table_headers 条件）。
+    #[test]
+    fn caption_text_preserved_and_table_headers_kept() {
+        let chunks = chunk_html(
+            "web/caption.html",
+            "<table><caption>销售数据</caption><thead><tr><th>列A</th><th>列B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
+        );
+        let table_chunk = chunks
+            .iter()
+            .find(|c| c.chunk_type.as_deref() == Some("table"))
+            .expect("应产出 table 类型 chunk");
+        assert!(table_chunk.text.contains("销售数据"), "caption 必须进入 chunk: {:?}", table_chunk.text);
+        let headers: Vec<String> =
+            serde_json::from_str(table_chunk.table_headers.as_deref().expect("表头必须提取"))
+                .unwrap();
+        assert_eq!(headers, vec!["列A", "列B"], "caption 不得挤掉表头元数据");
+    }
+
+    /// R1：混合容器裸文本进入 chunk（按顺序、不粘连）。
+    #[test]
+    fn mixed_container_bare_text_enters_chunk() {
+        let chunks = chunk_html("web/mixed.html", "<div>前缀<p>段落</p>后缀</div>");
+        let text = chunks.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(text.contains("前缀"), "前导裸文本丢失: {:?}", text);
+        assert!(text.contains("后缀"), "后置裸文本丢失: {:?}", text);
+        assert!(text.contains("段落"), "块级内容丢失: {:?}", text);
+        assert!(!text.contains("前缀段落"), "裸文本不得与块级内容粘连");
+    }
+
+    /// R3：单元格内嵌套列表在 chunk 文本中以分隔符保留边界。
+    #[test]
+    fn nested_list_in_cell_kept_in_chunk_text() {
+        let chunks = chunk_html(
+            "web/nested_cell.html",
+            "<table><thead><tr><th>项</th></tr></thead><tbody><tr><td><ul><li>甲</li><li>乙</li></ul></td></tr></tbody></table>",
+        );
+        let text = chunks.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(text.contains("甲；乙"), "嵌套列表条目应在 chunk 文本中分隔: {:?}", text);
+    }
+
+    /// R4：无 alt 图片的拉丁词边界修复在 chunk 文本中生效，中文保持不插空格。
+    #[test]
+    fn img_without_alt_boundary_in_chunk_text() {
+        let en = chunk_html("web/en_img.html", "<p>before<img src='x.png'>after</p>");
+        assert!(
+            en.iter().any(|c| c.text.contains("before after")),
+            "英文词边界应修复: {:?}",
+            en.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
+        let zh = chunk_html("web/zh_img.html", "<p>请点击<img src='x.png'>按钮</p>");
+        assert!(
+            zh.iter().any(|c| c.text.contains("请点击按钮")),
+            "中文不得被插空格: {:?}",
+            zh.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
     }
 }

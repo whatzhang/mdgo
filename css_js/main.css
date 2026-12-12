@@ -4577,49 +4577,6 @@ summary:hover .file-item-more-btn {
     color: var(--color-primary);
 }
 
-.graphql-container {
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-}
-
-.graphql-container p,
-.graphql-container a,
-.graphql-container h1,
-.graphql-container h2,
-.graphql-container h3,
-.graphql-container h4,
-.graphql-container ul,
-.graphql-container pre,
-.graphql-container code {
-    margin: 0;
-    padding: 0;
-    color: inherit;
-}
-
-.graphql-container a:active,
-.graphql-container a:focus,
-.graphql-container button:focus,
-.graphql-container input:focus {
-    outline: none;
-}
-
-.graphql-container input,
-.graphql-container button,
-.graphql-container submit {
-    border: none;
-}
-
-.graphql-container input,
-.graphql-container button,
-.graphql-container pre {
-    font-family: var(--font-mono);
-}
-
-.graphql-container code {
-    font-family: var(--font-mono);
-}
-
 /* ===== AI 聊天面板样式 ===== */
 
 .chat-with-history {
@@ -6698,12 +6655,12 @@ svg[viewBox*="0 0 2412 512"] {
 .mermaid-directory-search-box {
     position: relative;
     flex: 1;
+    margin-bottom: 0.25rem;
 }
 
 .mermaid-directory-search-input {
     width: 100%;
     padding: 0.375rem 1.625rem 0.375rem 0.625rem;
-    margin-bottom: 0.25rem;
     border: 1px solid var(--color-border);
     border-radius: 0.375rem;
     font-size: 0.8125rem;
@@ -6730,15 +6687,12 @@ svg[viewBox*="0 0 2412 512"] {
     color: var(--color-text-white);
     border-radius: 50%;
     font-size: 0.625rem;
+    line-height: 1;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 0;
-    align-items: center;
-    justify-items: center;
-    align-content: center;
-    justify-content: center;
     transition: background-color var(--transition-normal);
 }
 
@@ -6833,22 +6787,28 @@ details[open]>.mermaid-directory-summary:not(.mermaid-directory-summary-leaf)::b
     justify-content: center;
     align-items: center;
     box-sizing: border-box;
+    width: 100%;
+    margin-bottom: 0.5rem;
 }
 
 .heatmap-left {
     flex: 0 0 auto;
+    min-width: 0;
+    box-sizing: border-box;
 }
 
 .heatmap-right {
     flex: 0 0 auto;
+    min-width: 0;
+    box-sizing: border-box;
 }
 
 .file-sum-heatmap {
-    padding: 5px;
     border-radius: 15px;
     background: var(--color-bg);
-    width: 950px;
+    width: 100%;
     height: 150px;
+    box-sizing: border-box;
 }
 
 .ai-file-summary {
@@ -11621,86 +11581,6 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     }
 }
 
-.urlEncoder-container {
-    width: 100%;
-    height: 100%;
-    background: var(--color-bg-secondary);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    column-gap: 1rem;
-    padding: 2rem 4rem;
-    box-sizing: border-box;
-}
-
-.urlEncoder-card {
-    width: 100%;
-    height: 60%;
-    background: var(--color-bg);
-    border-radius: 0.75rem;
-    padding: 1rem;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
-    transition: all 0.2s ease;
-}
-
-.urlEncoder-card-title {
-    font-size: 1rem;
-    font-weight: 500;
-    color: var(--color-text);
-    margin-bottom: 1rem;
-}
-
-.urlEncoder-textarea {
-    display: flex;
-    width: calc(100% - 2rem);
-    height: calc(100% - 5rem);
-    border: 1px solid #E5E6EB;
-    border-radius: 0.5rem;
-    padding: 0.75rem 1rem;
-    font-size: 0.875rem;
-    line-height: 1.5;
-    outline: none;
-    resize: vertical;
-    color: var(--t1);
-    resize: none;
-    background-color: var(--color-bg-secondary);
-}
-
-.urlEncoder-textarea:focus {
-    border-color: #2373E8;
-}
-
-.urlEncoder-tip {
-    font-size: 0.75rem;
-    color: #86909C;
-    margin-top: 0.5rem;
-}
-
-.urlEncoder-btn-group {
-    display: flex;
-    gap: 0.75rem;
-    margin: 1rem 0;
-    justify-content: center;
-}
-
-.urlEncoder-footer {
-    text-align: center;
-    margin-top: 1rem;
-    font-size: 12px;
-    color: var(--color-text-tertiary);
-}
-
-.urlEncoder-footer p {
-    margin: 0.25rem;
-}
-
-.urlEncoder-footer code {
-    background: var(--color-bg-hover);
-    padding: 0.125rem 0.25rem;
-    border-radius: 0.25rem;
-}
-
 .btn-lg {
     padding: 0.25rem 0.5rem;
     font-weight: 500;
@@ -11723,6 +11603,50 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .btn-snake svg {
     width: 0.75rem;
     height: 0.75rem;
+}
+
+/* 新增文件热力图：半年 / 一年 时间范围切换（位于板块标题栏右上角） */
+.heatmap-range-switch {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.125rem;
+    padding: 0.125rem;
+    border-radius: 0.25rem;
+    background: var(--color-bg-secondary);
+    border: 1px solid var(--color-border-light);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.04);
+    flex: 0 0 auto;
+}
+
+.heatmap-range-btn {
+    padding: 0.0625rem 0.5rem;
+    height: 1.1rem;
+    border: none;
+    outline: none;
+    border-radius: 0.25rem;
+    background: transparent;
+    color: var(--color-text-tertiary);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1.1rem;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+
+.heatmap-range-btn:hover {
+    color: var(--color-text);
+    background: var(--color-hover-subtle);
+}
+
+.heatmap-range-btn.is-active {
+    background: var(--color-bg);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.heatmap-range-btn:focus-visible {
+    box-shadow: 0 0 0 2px rgba(22, 91, 250, 0.25);
 }
 
 
@@ -12153,7 +12077,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     flex-direction: column;
     justify-content: center;
     background: var(--color-bg);
-    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
     transition: all 0.2s ease;
 }
 

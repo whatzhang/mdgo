@@ -234,14 +234,21 @@ impl ReSplitStrategy for TableReSplitStrategy {
         if lines.len() <= 3 {
             return None;
         }
-        let header = format!("{}\n{}", lines[0], lines[1]);
+        // v2：只认「第二行是 GFM 分隔行」为表头。无表头表格（HTML 数据表序列化结果）
+        // 不得虚构表头，直接按数据行切分（与 `chunk_engine::split_oversize_table` 同口径）。
+        let has_header = crate::core::document::chunk_engine::is_gfm_separator_row(lines[1]);
+        let (header, body): (String, &[&str]) = if has_header {
+            (format!("{}\n{}", lines[0], lines[1]), &lines[2..])
+        } else {
+            (String::new(), &lines[..])
+        };
         let header_chars = header.chars().count();
         if header_chars > char_budget {
             return None; // 表头本身超限：原子块
         }
         // 最小分片 = 表头 + 单行数据；若最小分片都超预算 → 表格过宽，整体视为
         // 原子块（显式降级一次），避免产出"注定再超限"的分片逐片截断刷屏。
-        let min_row_chars = lines[2..]
+        let min_row_chars = body
             .iter()
             .map(|r| r.chars().count() + 1)
             .min()
@@ -252,10 +259,13 @@ impl ReSplitStrategy for TableReSplitStrategy {
         let mut pieces: Vec<String> = Vec::new();
         let mut current: Vec<&str> = Vec::new();
         let mut current_chars = 0usize;
-        for row in &lines[2..] {
+        for row in body {
             let row_chars = row.chars().count() + 1; // +1 换行
             if !current.is_empty() && header_chars + current_chars + row_chars > char_budget {
-                pieces.push(format!("{}\n{}", header, current.join("\n")));
+                pieces.push(crate::core::document::chunk_engine::join_table_piece(
+                    &header,
+                    &current,
+                ));
                 current.clear();
                 current_chars = 0;
             }
@@ -263,7 +273,10 @@ impl ReSplitStrategy for TableReSplitStrategy {
             current_chars += row_chars;
         }
         if !current.is_empty() {
-            pieces.push(format!("{}\n{}", header, current.join("\n")));
+            pieces.push(crate::core::document::chunk_engine::join_table_piece(
+                &header,
+                &current,
+            ));
         }
         if pieces.len() <= 1 {
             return None;

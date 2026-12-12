@@ -11,8 +11,7 @@ name = "mdgo_lib"
 crate-type = ["lib", "cdylib"]
 
 [features]
-default = ["pdf-extract"]
-pdf-extract = ["dep:pdf-extract"]
+default = []
 bench = []
 
 [[bin]]
@@ -49,7 +48,6 @@ open = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
-mime_guess = "2"
 base64 = "0.22"
 sysinfo = "0.39.5"
 arboard = "3"
@@ -92,7 +90,6 @@ jsonschema = { version = "0.49", default-features = false }
 
 # 日志
 log = "0.4"
-simplelog = "0.12"
 # 可观测性:捕获 LLM 内部 tracing span;tracing-log 桥接现有 log:: 宏
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
@@ -124,15 +121,15 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["onig"]
 notify = { version = "8", features = ["macos_kqueue"] }
 # PDF 提取
 #
-# Plan B v2 / Phase 1：主用 pdf-inspector（纯 Rust、MIT、逐页 Markdown + 页码 provenance +
-# OCR 路由），`pdf-extract` 保留为可回退后端（决策 Q7 / `Converter::LegacyPdf`）。
+# Plan B v2 / Phase 1：pdf-inspector（纯 Rust、MIT、逐页 Markdown + 页码 provenance +
+# OCR 路由）是**唯一** PDF 后端；旧 `pdf-extract` 回退后端已移除（其 `Converter::LegacyPdf`
+# 分支从未被注册表构造，属死代码，已随依赖一并清除）。
 # 版本口径：anydoc 依赖 `pdf-inspector ^1.14.2`，此处声明 `=1.19.0` 让 cargo 统一为**单份**依赖。
 # **精确锁定**（而非 caret）：`ConverterInfo::PDF_INSPECTOR.version` 是手写常量，它同时是
 # 转换缓存主键与 `IndexMeta.kind_converters` 失效快照的一部分。若用 caret，`cargo update`
 # 静默升到 1.19.x 就会换了转换实现而常量不变 → 旧转换结果继续命中缓存且**不会提示 stale**。
 # 锁成精确版本后，升级必须显式改这一行，常量与 Cargo.lock 才能被迫同步（与 anydoc 同口径）。
 pdf-inspector = "=1.19.0"
-pdf-extract = { version = "0.7", optional = true }
 # Office/旧格式/ODF/RTF/EPUB → Markdown（Plan B v2 / Phase 2）。
 #
 # 精确锁定：anydoc 仍处 0.2.x 快速迭代期（0.1.7→0.2.4 约 5 周），且上游**没有 feature flag**
@@ -155,9 +152,6 @@ sha2 = "0.11"
 async-trait = "0.1"
 percent-encoding = "2"
 keyring = { version = "3", features = ["windows-native"] }
-# JSON Schema 结构化输出（CompletionRequest.output_schema 类型）
-schemars = "1"
-anyhow = "1.0.104"
 # 类型化错误（PRD §5.2：错误类型化 thiserror）；依赖树已有 2.x，零新增 crate 版本
 thiserror = "2"
 

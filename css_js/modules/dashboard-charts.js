@@ -40,6 +40,8 @@
             // 构建热力图数据 (从 stats 中直接取，无需二次遍历)
             const heatmapData = {
                 monthData: stats.heatmapMonthData,
+                // 完整日期(YYYY-MM-DD)新增计数：半年视图跨年时按真实日期取数
+                countByDate: stats.heatmapCountByDate,
                 year: stats.year,
                 filesByDate: stats.heatmapFilesByDate
             };
@@ -183,6 +185,7 @@
             const filesByDateTop10 = {};
             const heatmapFilesByDate = {};       // 热力图用：全量文件，不过滤 mdgo_trash
             const heatmapMonthData = {};         // 热力图用：monthData（不含 deleted）
+            const heatmapCountByDate = {};       // 热力图用：完整日期(YYYY-MM-DD)计数（不含 deleted），支持跨年半年视图
             const dirFileCountMap = {};          // treemap 数量图用：目录→文件计数
             let deletedCount = 0;
             let docCount = 0, codeCount = 0, imgCount = 0;  // 性能面板用: isDoc/isCode/isImage 分类
@@ -224,6 +227,9 @@
 
                 // 今日编辑/新增：时间戳比较比 toDateString 快 3-5 倍
                 if (editTs >= todayStart && editTs < tomorrowStart) todayEdit++;
+
+                // 热力图：按完整日期累计新增量（半年视图可跨年取数）
+                heatmapCountByDate[createDateKey] = (heatmapCountByDate[createDateKey] || 0) + 1;
 
                 // 今年数据：按日/月统计新增量
                 if (cYear === year) {
@@ -291,7 +297,7 @@
                 typeMap, extMap, docExtMap,
                 filesByDateTop10, fileSizeRangeMap,
                 // 热力图数据
-                heatmapMonthData, heatmapFilesByDate,
+                heatmapMonthData, heatmapFilesByDate, heatmapCountByDate,
                 // treemap 数量图数据
                 dirFileCountMap,
                 // 活动列表预排序数据
@@ -351,45 +357,202 @@
             };
         }
 
+        // ===== 热力图时间范围（半年 / 一年） =====
+        const HEATMAP_HALF_MONTHS = 6;          // 「半年」视图展示的月份数（含当前月）
+        const MS_PER_DAY = 86400000;
+        const HEATMAP_SNAKE_FIXED_LEN = 6;      // 贪吃蛇初始节数
+        const HEATMAP_SNAKE_SPEED = 200;        // 贪吃蛇移动间隔(ms)
+        const HEATMAP_CAL_LEFT = 35;            // 日历左侧星期标签留白
+        const HEATMAP_CAL_RIGHT = 1;            // 日历右侧留白
+        const HEATMAP_CAL_TOP = 20;
+        const HEATMAP_CELL_SIZE = 17.05;        // 正方形小方格固定边长(px)：与 Git 提交前一年视图格宽(约17.06px)一致
+        const HEATMAP_CHART_PADDING_X = 10;     // .file-sum-heatmap 左右 padding(5px×2)，算元素宽度用
+        let _heatmapRangeMode = 'half';         // 'half' = 最近半年（默认） | 'year' = 全年
+        let _heatmapLastData = null;            // 最近一次热力图数据，切换范围时复用
+        let _heatmapMonthKey = '';              // 当前热力图所属月份（YYYY-MM），跨月时自动重算半年窗口
+
+        function pad2Num(n) {
+            return n < 10 ? '0' + n : String(n);
+        }
+
+        function formatDateKey(date) {
+            return date.getFullYear() + '-' + pad2Num(date.getMonth() + 1) + '-' + pad2Num(date.getDate());
+        }
+
+        function getMonthKey(date) {
+            const d = date || new Date();
+            return d.getFullYear() + '-' + pad2Num(d.getMonth() + 1);
+        }
+
+        /** 当前热力图时间范围：半年 = 当前月 + 往前推 5 个月（共 6 个月，如 1 月 → 8、9、10、11、12、1 月）；一年 = 当前自然年 12 个月 */
+        function getHeatmapRange() {
+            const now = new Date();
+            const year = now.getFullYear();
+            if (_heatmapRangeMode === 'year') {
+                return { mode: 'year', year: year, start: new Date(year, 0, 1), end: new Date(year, 11, 31) };
+            }
+            const start = new Date(year, now.getMonth() - (HEATMAP_HALF_MONTHS - 1), 1);
+            const end = new Date(year, now.getMonth() + 1, 0);
+            return { mode: 'half', year: year, start: start, end: end };
+        }
+
+        /** 日历网格首格 = 范围起始日所在周的周一（与 ECharts calendar 的 firstDay = 1 对齐） */
+        function getCalendarGridStart(date) {
+            const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+            d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+            return d;
+        }
+
+        function diffDays(from, to) {
+            return Math.round((Date.UTC(to.getFullYear(), to.getMonth(), to.getDate()) -
+                Date.UTC(from.getFullYear(), from.getMonth(), from.getDate())) / MS_PER_DAY);
+        }
+
+        /** 时钟热力图几何上下文：半年 / 一年视图共用的日历坐标参数 */
+        function getClockRangeContext(range) {
+            const gridStart = getCalendarGridStart(range.start);
+            return {
+                mode: range.mode,
+                start: range.start,
+                end: range.end,
+                gridStart: gridStart,
+                weekCols: Math.floor(diffDays(gridStart, range.end) / 7) + 1
+            };
+        }
+
+        /**
+         * 固定尺寸的正方形小方格：边长恒为 HEATMAP_CELL_SIZE（与 Git 提交前一年视图的格宽一致，约 17.06px），
+         * 日历宽度 = 列数 × 边长、高度 = 7 × 边长，所以方格永远一样大且是正方形。
+         * 热力图元素宽度按“日历内容 + 星期标签留白 + 内边距”计算，由 flex 布局居中 / 换行，不再拉伸。
+         */
+        function getFixedCalendarFrame(weekCols) {
+            const cellsW = weekCols * HEATMAP_CELL_SIZE;
+            return {
+                cellsW: cellsW,
+                // 元素总宽 = 格子宽 + 左侧星期标签 + 右侧留白 + .file-sum-heatmap 左右 padding(5px×2)
+                chartWidth: cellsW + HEATMAP_CAL_LEFT + HEATMAP_CAL_RIGHT + HEATMAP_CHART_PADDING_X,
+                left: HEATMAP_CAL_LEFT,
+                width: cellsW,
+                height: HEATMAP_CELL_SIZE * 7
+            };
+        }
+
+        /** 同步右上角「半年 / 一年」切换按钮的选中态 */
+        function updateHeatmapRangeSwitch() {
+            const halfBtn = document.getElementById('heatmapRangeHalf');
+            const yearBtn = document.getElementById('heatmapRangeYear');
+            if (halfBtn) {
+                halfBtn.classList.toggle('is-active', _heatmapRangeMode === 'half');
+                halfBtn.setAttribute('aria-pressed', _heatmapRangeMode === 'half' ? 'true' : 'false');
+            }
+            if (yearBtn) {
+                yearBtn.classList.toggle('is-active', _heatmapRangeMode === 'year');
+                yearBtn.setAttribute('aria-pressed', _heatmapRangeMode === 'year' ? 'true' : 'false');
+            }
+        }
+
+        /** 跨月自动重算：应用长时间停留在 Dashboard 时，半年窗口要跟着当前月份滚动 */
+        function checkHeatmapMonthChange() {
+            if (!_heatmapMonthKey || _heatmapMonthKey === getMonthKey()) return;
+            // 不在 Dashboard 页面时不重绘，等下次进入时按新月份渲染
+            if (typeof dashboardContainer !== 'undefined' && dashboardContainer &&
+                dashboardContainer.style.display === 'none') return;
+            if (_heatmapLastData) renderDashHeatmap(_heatmapLastData);
+            renderDashAiHeatmap().catch(() => { });
+        }
+
+        /** 切换热力图时间范围：重建两张热力图（贪吃蛇 / 时钟动画按新范围重新初始化） */
+        function setHeatmapRange(mode) {
+            if (mode !== 'half' && mode !== 'year') return;
+            if (_heatmapRangeMode === mode) return;
+            _heatmapRangeMode = mode;
+            updateHeatmapRangeSwitch();
+            // 停掉旧范围下的动画与自动暂停计时器，重绘时会重新建立
+            TimerManager.clear('snakeGame');
+            if (_snakeAutoPauseTimer) { clearTimeout(_snakeAutoPauseTimer); _snakeAutoPauseTimer = null; }
+            if (_timeShowAutoPauseTimer) { clearTimeout(_timeShowAutoPauseTimer); _timeShowAutoPauseTimer = null; }
+            if (window._heatmapClockTimer) { clearInterval(window._heatmapClockTimer); window._heatmapClockTimer = null; }
+            if (_heatmapLastData) renderDashHeatmap(_heatmapLastData);
+            renderDashAiHeatmap().catch(e => console.warn('[mdgo] 切换热力图范围失败:', e));
+        }
+
         async function renderDashHeatmap(heatmapData) {
             // 每次渲染重置贪吃蛇暂停状态
             _snakePaused = false;
-            const { monthData, year, filesByDate } = heatmapData;
+            _heatmapLastData = heatmapData;
+            updateHeatmapRangeSwitch();
+            const snakeBtn = document.getElementById('snakeToggleBtn');
+            const snakeIcon = document.getElementById('snake-pause-icon');
+            if (snakeBtn && snakeIcon) {
+                snakeIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
+                snakeBtn.title = '暂停贪吃蛇动画';
+            }
+            const { filesByDate } = heatmapData;
+            const monthData = heatmapData.monthData || {};
+            const countByDate = heatmapData.countByDate || null;
+            const range = getHeatmapRange();
+            _heatmapMonthKey = getMonthKey();
+            const rangeStart = range.start;
+            const rangeEnd = range.end;
+            const rangeStartKey = formatDateKey(rangeStart);
+            const rangeEndKey = formatDateKey(rangeEnd);
             const heatmapDataArr = [];
-            const start = new Date(year, 0, 1);
-            const end = new Date(year, 11, 31);
-            for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-                // mNum/dayNum 不补零，与 monthData 的 key 格式 "M-D" 一致
-                const mNum = d.getMonth() + 1;
-                const dayNum = d.getDate();
-                const dateStr = `${year}-${String(mNum).padStart(2, '0')}-${String(dayNum).padStart(2, '0')}`;
-                const count = monthData[`${mNum}-${dayNum}`] || 0;
+            for (let d = new Date(rangeStart); d <= rangeEnd; d.setDate(d.getDate() + 1)) {
+                const dateStr = formatDateKey(d);
+                let count = 0;
+                if (countByDate) {
+                    // 完整日期 key（YYYY-MM-DD），支持半年窗口跨年
+                    count = countByDate[dateStr] || 0;
+                } else if (range.mode === 'year') {
+                    // 兼容旧数据结构：monthData 的 key 为 "M-D"，且只统计当前年
+                    count = monthData[`${d.getMonth() + 1}-${d.getDate()}`] || 0;
+                }
                 heatmapDataArr.push([dateStr, count]);
             }
             const heatmapContainer = document.getElementById('file-sum-heatmap');
+            // 与 ECharts calendar 网格对齐：首格为范围起始日所在周的周一，首列即周一
+            const gridStart = getCalendarGridStart(rangeStart);
+            const calWeekCols = Math.floor(diffDays(gridStart, rangeEnd) / 7) + 1;
+            // 固定正方形方格：先按“列数 × 固定边长”算出元素宽度，再 init（元素宽度不随窗口拉伸）
+            const calFrame = getFixedCalendarFrame(calWeekCols);
+            heatmapContainer.style.width = calFrame.chartWidth + 'px';
             if (dashboardCharts.heatmapChart) dashboardCharts.heatmapChart.dispose();
             dashboardCharts.heatmapChart = echarts.init(heatmapContainer);
             const heatmapChart = dashboardCharts.heatmapChart;
             // 日历热力图上的蛇形填充动画
-            const FIXED_LEN = 6;
-            const SPEED = 200;
+            const FIXED_LEN = HEATMAP_SNAKE_FIXED_LEN;
+            const SPEED = HEATMAP_SNAKE_SPEED;
             const dateList = [];
-            for (let d = new Date(year, 0, 1); d <= new Date(year, 11, 31); d.setDate(d.getDate() + 1)) {
+            for (let d = new Date(gridStart); d <= rangeEnd; d.setDate(d.getDate() + 1)) {
                 dateList.push(new Date(d));
             }
             const totalDays = dateList.length;
-            const firstDayOffset = (new Date(year, 0, 1).getDay() + 6) % 7;
+            // 范围起始日之前的半个星期在日历上不渲染，蛇不能进入（视为墙）
+            const rangeStartTs = rangeStart.getTime();
+            const rangeEndTs = rangeEnd.getTime();
+
+            function isPlayable(idx) {
+                if (idx < 0 || idx >= totalDays) return false;
+                const ts = dateList[idx].getTime();
+                return ts >= rangeStartTs && ts <= rangeEndTs;
+            }
+
+            // 可渲染格索引（食物投放 / 初始落点用）
+            const playableIdxs = [];
+            for (let i = 0; i < totalDays; i++) {
+                if (isPlayable(i)) playableIdxs.push(i);
+            }
 
             function getRow(idx) {
-                return Math.floor((idx + firstDayOffset) / 7);
+                return Math.floor(idx / 7);
+            }
+
+            function getCol(idx) {
+                return idx % 7;
             }
 
             function getDistance(idx1, idx2) {
-                const row1 = getRow(idx1);
-                const col1 = (dateList[idx1].getDay() + 6) % 7;
-                const row2 = getRow(idx2);
-                const col2 = (dateList[idx2].getDay() + 6) % 7;
-                return Math.abs(row1 - row2) + Math.abs(col1 - col2);
+                return Math.abs(getRow(idx1) - getRow(idx2)) + Math.abs(getCol(idx1) - getCol(idx2));
             }
 
             function getSafeMoves(headIdx, bodyIdxs, currentDir) {
@@ -399,7 +562,7 @@
                 for (const [dir, delta] of Object.entries(deltas)) {
                     if (dir === opposites[currentDir]) continue;
                     const nextIdx = headIdx + delta;
-                    if (nextIdx < 0 || nextIdx >= totalDays) continue;
+                    if (!isPlayable(nextIdx)) continue;
                     if ((dir === 'LEFT' || dir === 'RIGHT') && getRow(headIdx) !== getRow(nextIdx)) continue;
                     let hitBody = false;
                     for (let i = 0; i < bodyIdxs.length - 1; i++) {
@@ -424,11 +587,10 @@
             }
 
             function spawnFood() {
-                let idx;
-                do {
-                    idx = Math.floor(Math.random() * totalDays);
-                } while (snakeIdxs.includes(idx));
-                return idx;
+                // 只在可渲染区域内投放食物（范围外的前后半个星期视为墙）
+                const candidates = playableIdxs.filter(i => !snakeIdxs.includes(i));
+                if (candidates.length === 0) return playableIdxs.length ? playableIdxs[0] : 0;
+                return candidates[Math.floor(Math.random() * candidates.length)];
             }
 
             function idxToDateStr(idx) {
@@ -436,12 +598,23 @@
                 return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
             }
 
+            // 起点放在第二周（首周可能因范围起始日不是周一而不完整），保证整条蛇都在可渲染区域内
+            const SPAWN_IDX = Math.min(7, Math.max(0, totalDays - FIXED_LEN));
             let snakeIdxs = [];
             for (let i = 0; i < FIXED_LEN; i++) {
-                snakeIdxs.push(i);
+                snakeIdxs.push(SPAWN_IDX + i);
             }
             let direction = 'RIGHT';
             let foodIdx = spawnFood();
+
+            function resetSnake() {
+                snakeIdxs = [];
+                for (let i = 0; i < FIXED_LEN; i++) {
+                    snakeIdxs.push(SPAWN_IDX + i);
+                }
+                direction = 'RIGHT';
+                foodIdx = spawnFood();
+            }
             // 日历格子大小
             const CALENDAR_CELL = 20;
             // 蛇与食物大小
@@ -501,7 +674,13 @@
                 direction = aiDirection();
                 const headIdx = snakeIdxs[0];
                 const deltas = { UP: -7, DOWN: 7, LEFT: -1, RIGHT: 1 };
-                const nextIdx = headIdx + deltas[direction];
+                const nextIdx = headIdx + (deltas[direction] || 0);
+                // 撞墙 / 钻入死角：回到初始位置，避免越界索引导致渲染报错
+                if (!isPlayable(nextIdx)) {
+                    resetSnake();
+                    renderSnake();
+                    return;
+                }
                 snakeIdxs.unshift(nextIdx);
                 if (nextIdx === foodIdx) {
                     foodIdx = spawnFood();
@@ -557,10 +736,11 @@
                     ]
                 },
                 calendar: {
-                    top: 20,
-                    left: 35,
-                    right: 1,
-                    bottom: 10,
+                    // 宽度 = 列数 × 正方形边长（固定），整体水平居中；高度 = 7 × 边长
+                    top: HEATMAP_CAL_TOP,
+                    left: calFrame.left,
+                    width: calFrame.width,
+                    height: calFrame.height,
                     cellSize: [CALENDAR_CELL, CALENDAR_CELL],
                     itemStyle: {
                         borderRadius: 4,
@@ -572,7 +752,8 @@
                         show: false,
                         lineStyle: { color: '#b7b8baff', width: 1 }
                     },
-                    range: year,
+                    // 半年 → [起始月1日, 当前月最后一天]；一年 → 当前自然年
+                    range: range.mode === 'year' ? range.year : [rangeStartKey, rangeEndKey],
                     yearLabel: { show: false },
                     monthLabel: { color: '#666', fontSize: 10 },
                     dayLabel: {
@@ -633,6 +814,8 @@
             heatmapChart.setOption(option);
             renderSnake();
             TimerManager.set('snakeGame', tick, SPEED);
+            // 每分钟检查一次是否跨月（跨月时按新的“当前月”重算 6 个月窗口）
+            TimerManager.set('heatmapMonthCheck', checkHeatmapMonthChange, 60000);
 
             // dashboard 打开后默认运行 1 分钟，之后自动暂停
             function _scheduleAutoPause() {
@@ -970,7 +1153,14 @@
         async function renderDashAiHeatmap() {
             const heatmapContainer = document.getElementById('ai-sum-heatmap');
             if (!heatmapContainer) return;
-            const year = new Date().getFullYear();
+            // 每次渲染重置时钟动画的暂停状态（与贪吃蛇一致）
+            _timeShowPaused = false;
+            const timeBtn = document.getElementById('timeShowToggleBtn');
+            const timeIcon = document.getElementById('timeShow-pause-icon');
+            if (timeBtn && timeIcon) {
+                timeIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
+                timeBtn.title = '暂停时钟热力图动画';
+            }
             let stats = null;
             // 每次进 dashboard 都重新取统计：后端有 30s 缓存，前端不再长期缓存，
             // 否则 AI 使用后 token 数会一直是上次的旧值（常见为 0）。
@@ -983,7 +1173,11 @@
             } catch (e) {
                 console.warn('[mdgo] AI 用量统计获取失败:', e);
             }
-            // 2. 初始化图表
+            // 2. 初始化图表（先按固定方格算出元素宽度，再 init）
+            const range = getHeatmapRange();
+            const clockCtx = getClockRangeContext(range);
+            const calFrame = getFixedCalendarFrame(clockCtx.weekCols);
+            heatmapContainer.style.width = calFrame.chartWidth + 'px';
             if (dashboardCharts.aiHeatmapChart) dashboardCharts.aiHeatmapChart.dispose();
             dashboardCharts.aiHeatmapChart = echarts.init(heatmapContainer);
             const heatmapChart = dashboardCharts.aiHeatmapChart;
@@ -993,9 +1187,12 @@
             const tokenByDate = new Map(stats ? stats.daily.map(d => [d.date, d.tokens]) : []);
             const msgByDate = new Map(stats ? stats.daily.map(d => [d.date, d.messages]) : []);
 
+            // 与文件热力图共享同一时间范围：半年 = 最近 6 个月（默认），一年 = 当前自然年
+            const rangeStartKey = formatDateKey(range.start);
+            const rangeEndKey = formatDateKey(range.end);
             const heatmapDataArr = [];
-            for (let d = new Date(year, 0, 1); d <= new Date(year, 11, 31); d.setDate(d.getDate() + 1)) {
-                const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            for (let d = new Date(range.start); d <= range.end; d.setDate(d.getDate() + 1)) {
+                const dateStr = formatDateKey(d);
                 heatmapDataArr.push([dateStr, callByDate.get(dateStr) || 0]);
             }
 
@@ -1039,10 +1236,11 @@
                     ]
                 },
                 calendar: {
-                    top: 20,
-                    left: 35,
-                    right: 1,
-                    bottom: 10,
+                    // 宽度 = 列数 × 正方形边长（固定），整体水平居中；高度 = 7 × 边长
+                    top: HEATMAP_CAL_TOP,
+                    left: calFrame.left,
+                    width: calFrame.width,
+                    height: calFrame.height,
                     cellSize: [CALENDAR_CELL, CALENDAR_CELL],
                     itemStyle: {
                         borderRadius: 4,
@@ -1051,7 +1249,8 @@
                         backgroundColor: 'transparent'
                     },
                     splitLine: { show: false },
-                    range: year,
+                    // 半年 → [起始月1日, 当前月最后一天]；一年 → 当前自然年
+                    range: range.mode === 'year' ? range.year : [rangeStartKey, rangeEndKey],
                     yearLabel: { show: false },
                     monthLabel: { color: '#666', fontSize: 10 },
                     dayLabel: {
@@ -1084,7 +1283,7 @@
                         // 图层 2: 动态时钟热力图
                         type: 'heatmap',
                         coordinateSystem: 'calendar',
-                        data: getClockHeatmapData(year), // 初始时间
+                        data: getClockHeatmapData(clockCtx), // 初始时间（半年只显示时:分）
                         itemStyle: {
                             color: 'RGB(204,204,255)', // 更浅的紫色
                             shadowBlur: 3,
@@ -1115,9 +1314,9 @@
                 todoUpdateDay(timeDisplay);
                 window._heatmapClockTimer = setInterval(() => {
                     if (heatmapChart && !heatmapChart.isDisposed()) {
-                        // 每秒只更新 series[1] 的数据
+                        // 每秒只更新 series[1] 的数据（半年视图为 时:分，一年视图为 时:分:秒）
                         heatmapChart.setOption({
-                            series: [{}, { data: getClockHeatmapData(year) }]
+                            series: [{}, { data: getClockHeatmapData(clockCtx) }]
                         });
                     } else {
                         clearInterval(window._heatmapClockTimer);
@@ -1162,7 +1361,7 @@
                     // 恢复：立即重绘时钟像素（不等下一秒）
                     setClockTimer();
                     heatmapChart.setOption({
-                        series: [{}, { data: getClockHeatmapData(year) }]
+                        series: [{}, { data: getClockHeatmapData(clockCtx) }]
                     });
                     pauseIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
                     btn.title = '暂停时钟热力图动画';
@@ -1184,6 +1383,8 @@
     window.renderDashCharts = renderDashCharts;
     window.resizeDashboardCharts = resizeDashboardCharts;
     window.renderDashAiHeatmap = renderDashAiHeatmap;
+    // 热力图时间范围切换（标题栏右侧按钮 onclick 调用）
+    window.setHeatmapRange = setHeatmapRange;
 
-    window.MdDashboardCharts = { renderLight: renderDashboardLight, renderStats: renderDashStats, renderCharts: renderDashCharts, renderAiHeatmap: renderDashAiHeatmap, resize: resizeDashboardCharts };
+    window.MdDashboardCharts = { renderLight: renderDashboardLight, renderStats: renderDashStats, renderCharts: renderDashCharts, renderAiHeatmap: renderDashAiHeatmap, setHeatmapRange: setHeatmapRange, resize: resizeDashboardCharts };
 })();

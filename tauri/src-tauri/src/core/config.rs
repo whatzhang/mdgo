@@ -99,13 +99,16 @@ impl IndexerConfig {
         // 同一进程里 status() 前后会得到两个版本串 → 误报 stale。改用与初始化无关的
         // 稳定常量（模型名 + 推理窗口常量）。
         format!(
-            "budget-v2:{}:{}:{}:{}:{}:registry-{}",
+            "budget-v2:{}:{}:{}:{}:{}:registry-{}:html-extractor-{}",
             crate::core::db::utils::CHUNK_IDENTITY_VERSION,
             crate::core::embedding::get_model_name(),
             crate::core::embedding::INFERENCE_WINDOW,
             self.chunk_size,
             self.chunk_overlap,
             crate::core::document::filekind::REGISTRY_VERSION,
+            // v2：HTML 提取/清洗逻辑版本——提取器行为变化必须递增，
+            // 让旧索引被判 stale（整库全量重建），避免新旧 chunk 混用。
+            crate::core::document::html_ast::HTML_EXTRACTOR_VERSION,
         )
     }
 }

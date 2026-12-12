@@ -9,7 +9,7 @@
     <script type="module" src="tauri/src/adapters/index.js"></script>
     <link rel="icon" type="image/svg+xml"
         href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiMxYTU2ZGIiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjM2I4MmY2Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSIyIiB5PSIyIiB3aWR0aD0iNjAiIGhlaWdodD0iNjAiIHJ4PSIxNCIgcnk9IjE0IiBmaWxsPSJ1cmwoI2JnKSIvPgogIDxyZWN0IHg9IjE4IiB5PSIxMiIgd2lkdGg9IjQiIGhlaWdodD0iNDAiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMSIvPgogIDxyZWN0IHg9IjI2IiB5PSIxMiIgd2lkdGg9IjIwIiBoZWlnaHQ9IjQiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMC45Ii8+CiAgPHJlY3QgeD0iMjYiIHk9IjIxIiB3aWR0aD0iMTciIGhlaWdodD0iNCIgcng9IjIiIGZpbGw9IndoaXRlIiBvcGFjaXR5PSIwLjgiLz4KICA8cmVjdCB4PSIyNiIgeT0iMzAiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0IiByeD0iMiIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuNyIvPgogIDxyZWN0IHg9IjI2IiB5PSIzOSIgd2lkdGg9IjExIiBoZWlnaHQ9IjQiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMC42Ii8+CiAgPHJlY3QgeD0iMjYiIHk9IjQ4IiB3aWR0aD0iOCIgaGVpZ2h0PSI0IiByeD0iMiIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuNSIvPgo8L3N2Zz4=">
-    <!-- 第三方 CSS 库：编辑器、代码高亮、Markdown 渲染、GraphQL、思维导图等 -->
+    <!-- 第三方 CSS 库：编辑器、代码高亮、Markdown 渲染、思维导图等 -->
     <link rel="stylesheet" href="./css_js/cdn/atom-one-dark.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsonTree.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/editor.main.css" media="print" onload="this.media='all'" />
@@ -55,7 +55,6 @@
     <script src="./css_js/cdn/d3-force.min.js"></script>
     <script src="./css_js/cdn/swagger-editor-standalone-preset.min.js"></script>
     <script src="./css_js/cdn/swagger-editor-bundle.js"></script>
-    <script src="./css_js/cdn/graphql-playground.js"></script>
     <!-- Prettier: 必须在 Monaco 之前同步加载，避免 AMD define 冲突 -->
     <script src="./css_js/cdn/prettier/standalone.js"></script>
     <script src="./css_js/cdn/prettier/parser-babel.js"></script>
@@ -788,8 +787,17 @@
                                 fill="currentColor" id="timeShow-pause-icon">
                                 <path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />
                             </svg></button>
+                        <!-- 热力图时间范围切换（默认「半年」）：半年 → 最近 6 个月；一年 → 当前自然年 12 个月 -->
+                        <div class="heatmap-range-switch" id="heatmapRangeSwitch" role="group"
+                            aria-label="热力图时间范围">
+                            <button type="button" class="heatmap-range-btn is-active" id="heatmapRangeHalf"
+                                data-range="half" aria-pressed="true" onclick="setHeatmapRange('half')"
+                                title="显示最近半年（含当月共 6 个月）">半年</button>
+                            <button type="button" class="heatmap-range-btn" id="heatmapRangeYear" data-range="year"
+                                aria-pressed="false" onclick="setHeatmapRange('year')" title="显示当前自然年 12 个月">一年</button>
+                        </div>
                     </div>
-                    <div class="heatmap-container">
+                    <div class="heatmap-container" id="heatmap-container">
                         <div class="heatmap-left">
                             <div id="file-sum-heatmap" class="file-sum-heatmap"></div>
                         </div>
@@ -1067,8 +1075,6 @@
                     </div>
                 </div>
             </div>
-            <!-- GraphQL Playground（备用 IDE） -->
-            <div id="graphql-playground-container" class="graphql-container" style="display: none;"></div>
             <!-- OpenResty Nginx 配置编辑器 -->
             <div id="openresty-editor-container" class="openresty-editor-container" style="display: none;"></div>
             <!-- 通用 iframe（嵌入外部页面） -->
@@ -3045,7 +3051,6 @@
         })(window.mdgo.core);
 
         // ====== 后端服务地址 ======
-        let GRAPHQL_ENDPOINT = 'http://localhost:8091/graphql';
         let HOLIDAY_API = 'https://timor.tech/api/holiday/year/'; // 节假日接口，拼接年份使用
         // ====== 本地 LLM 配置 ======
         let LOCAL_LLM_ENDPOINT = 'http://192.168.31.152:12345/v1/chat/completions';
@@ -3413,13 +3418,11 @@
                 tauriDisplay: true,
                 dropdown: true,
                 items: [
-                    { key: 'GraphQL', value: 'toggleFile("graphQLPlayground")', display: true, type: 'A' },
                     { key: 'OpenResty', value: 'toggleFile("openRestyEditor")', display: false, type: 'A' },
                     { key: 'Swagger', value: 'toggleFile("swaggerDemo")', display: true, type: 'A' },
                     { key: '正则表达式', value: 'toggleFile("regexTest")', display: true, type: 'A' },
                     { key: 'Cron', value: 'toggleFile("cron")', display: true, type: 'A' },
                     { key: 'Raw查看', value: 'toggleFile("raw")', display: true, type: 'A' },
-                    { key: 'url编解码', value: 'toggleFile("urlEncoder")', display: true, type: 'A' },
                     { key: '视频播放器', value: 'toggleFile("video")', display: true, type: 'A' },
                 ]
             },
@@ -3839,7 +3842,7 @@
         let aiHistory = [];                 // AI 历史记录数组
         let excalidrawAPI = null;           // excalidraw 实例
         let rootExcalidraw = null;          // 根目录的 excalidraw 实例
-        let _cardCheckboxDebounce = false;  // 卡片勾选去抖（与 GraphQL 无关，勿删）
+        let _cardCheckboxDebounce = false;  // 卡片勾选去抖（勿删）
         // 图片布局相关
         let currentPhotoDirData = [];       // 当前目录图片数据
         let _treeLoadDuration = null;       // 文件树加载耗时(ms)
@@ -4150,7 +4153,6 @@
         const behaviorAnalysisContainer = document.getElementById('behavior-analysis-container');
         const dashboardContainer = document.getElementById('dashboard-container');
         const dashboardButtons = document.getElementById('tools-buttons-container');
-        const graphqlPlaygroundContainer = document.getElementById('graphql-playground-container');
         const openrestyEditorContainer = document.getElementById('openresty-editor-container');
         const iframeCommonContainer = document.getElementById('iframe-common-container');
         // VPN 视图容器（原生模块，css_js/modules/vpn.js 通过 window.vpnApp.mount 挂载）
@@ -4189,7 +4191,7 @@
             contentMain, contentEdit, contentCommonContainer, dashboardContainer,
             skillContainer, openrestyEditorContainer, graphViewContainer,
             iframeCommonContainer, vpnContainer, mermaidAppContainer, timelineAppContainer,
-            graphqlPlaygroundContainer, regexTestContainer, calendarContainer,
+            regexTestContainer, calendarContainer,
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
             mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer,
@@ -4405,8 +4407,6 @@
             } else if (type === 'renderFile') {
                 await renderFile(data.relativePath, data.fileSpan);
                 openHistory.addItem('renderFile', '', data.relativePath, { 'relativePath': data.relativePath });
-            } else if (type === 'graphQLPlayground') {
-                await window.MdToolbox.graphql.open(); openHistory.addItem('graphQLPlayground');
             } else if (type === 'openRestyEditor') {
                 await openOpenRestyEditor(); openHistory.addItem('openRestyEditor');
             } else if (type === 'swaggerDemo') {
@@ -4429,8 +4429,6 @@
                 await openVideoPlayer(); openHistory.addItem('video');
             } else if (type === 'raw') {
                 await window.MdToolbox.raw.open(); openHistory.addItem('raw');
-            } else if (type === 'urlEncoder') {
-                await window.MdToolbox.urlEncoder.open(); openHistory.addItem('urlEncoder');
             } else if (type === 'wordCloud') {
                 await openWordCloudFile(); openHistory.addItem('wordCloud');
             } else if (type === 'gitRecords') {
@@ -30912,21 +30910,47 @@
             ' ': ['000', '000', '000', '000', '000']
         };
 
-        // 根据当前时间生成时钟热力图数据
-        function getClockHeatmapData(year) {
+        /**
+         * 根据当前时间生成时钟热力图数据。
+         * @param {Object} ctx 热力图时间范围上下文（由 dashboard-charts.js 的 getClockRangeContext 提供）：
+         *   mode: 'half'（最近半年，只显示 时:分）| 'year'（全年，显示 时:分:秒）
+         *   start/end: 日历可见范围的首尾日期；gridStart: 日历首格（范围起始日所在周的周一）
+         *   weekCols: 日历总列数（周数）
+         */
+        function getClockHeatmapData(ctx) {
             const now = new Date();
             const h = String(now.getHours()).padStart(2, '0');
             const m = String(now.getMinutes()).padStart(2, '0');
             const s = String(now.getSeconds()).padStart(2, '0');
-            const timeStr = `${h}:${m}:${s}`; // 12个字符
+            const mode = (ctx && ctx.mode === 'half') ? 'half' : 'year';
+            // 半年视图只显示「时」和「分」，一年视图维持「时:分:秒」
+            const timeStr = mode === 'half' ? `${h}:${m}` : `${h}:${m}:${s}`;
 
-            // 找到当年1月1日所在的周的周一
-            const jan1 = new Date(year, 0, 1);
-            const dayOfWeek = jan1.getDay();
-            const firstMondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-            const firstMonday = new Date(year, 0, 1 + firstMondayOffset);
+            // 日历首格：范围起始日所在周的周一（与 ECharts calendar 的 firstDay = 1 对齐）
+            let firstMonday;
+            if (ctx && ctx.gridStart) {
+                const g = new Date(ctx.gridStart);
+                firstMonday = new Date(g.getFullYear(), g.getMonth(), g.getDate());
+            } else {
+                const startDate = (ctx && ctx.start) ? new Date(ctx.start) : new Date(now.getFullYear(), 0, 1);
+                const dayOfWeek = startDate.getDay();
+                firstMonday = new Date(startDate.getFullYear(), startDate.getMonth(),
+                    startDate.getDate() + (dayOfWeek === 0 ? -6 : 1 - dayOfWeek));
+            }
+            const rangeStart = (ctx && ctx.start) ? new Date(ctx.start) : null;
+            const rangeEnd = (ctx && ctx.end) ? new Date(ctx.end) : null;
+            const clockCols = timeStr.length * 4 - 1; // 每个字符宽3列，字符间隔1列
+            const weekCols = (ctx && ctx.weekCols) || 53;
+            // 一年视图沿用原来的位置（第10列起，放得下 时:分:秒）；半年视图只有约26列，居中放置 时:分
+            let baseCol = 10;
+            if (mode === 'half') {
+                baseCol = Math.max(1, Math.min(
+                    Math.floor((weekCols - clockCols) / 2),
+                    weekCols - clockCols - 1
+                ));
+            }
+
             const clockData = [];
-            // 每个字符宽3列，间隔1列，共需 12*4 = 48列。日历一般有53周，足够放下。
             for (let i = 0; i < timeStr.length; i++) {
                 const char = timeStr[i];
                 const matrix = DOT_FONT[char];
@@ -30935,10 +30959,14 @@
                     for (let c = 0; c < 3; c++) {
                         if (matrix[r][c] === '1') {
                             // 计算在日历上的位置：列(周)和行(星期)
-                            const weekCol = i * 4 + c + 10;
+                            const weekCol = baseCol + i * 4 + c;
                             const dayRow = r + 1; // 0-4行，对应周一到周五，避免遮挡下方的月份标签
                             const date = new Date(firstMonday);
                             date.setDate(date.getDate() + weekCol * 7 + dayRow);
+
+                            // 范围外的日期在日历上不可见，跳过（避免画出界）
+                            if (rangeStart && date < rangeStart) continue;
+                            if (rangeEnd && date > rangeEnd) continue;
 
                             // 格式化为 YYYY-MM-DD
                             const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -31244,12 +31272,10 @@
     <!-- GitHub 星标原生视图（挂载到 #githubstars-container） -->
     <script src="./css_js/modules/githubstars.js"></script>
     <!-- 工具箱模块（已从 main.html 拆出，按需打开；统一挂到 window.MdToolbox） -->
-    <script src="./css_js/modules/toolbox/graphql.js"></script>
     <script src="./css_js/modules/toolbox/swagger.js"></script>
     <script src="./css_js/modules/toolbox/regex.js"></script>
     <script src="./css_js/modules/toolbox/cron.js"></script>
     <script src="./css_js/modules/toolbox/raw.js"></script>
-    <script src="./css_js/modules/toolbox/url-encoder.js"></script>
     <!-- 大功能视图模块（已从 main.html 拆出；保留原全局入口兼容） -->
     <script src="./css_js/modules/git-view.js"></script>
     <script src="./css_js/modules/mermaid-editor.js"></script>

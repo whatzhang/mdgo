@@ -21,6 +21,7 @@ pub mod loader;
 pub mod markdown;
 pub mod node;
 pub mod parser;
+pub mod text_sanitizer;
 pub mod text_split;
 pub mod token_budget;
 

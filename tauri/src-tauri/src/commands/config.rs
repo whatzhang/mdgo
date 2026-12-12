@@ -21,7 +21,7 @@ const LLM_CONFIG_FILE: &str = "llm_config.json";
 /// 读取所有配置（返回 key-value Map）
 ///
 /// 可用配置项：
-/// - graphql_endpoint, nginx_conf_path
+/// - nginx_conf_path
 /// - local_llm_endpoint, local_llm_token, local_llm_model, local_llm_context_length
 /// - dir_blacklist, file_blacklist, random_dir_blacklist, html_code_show_blacklist
 #[tauri::command]

@@ -909,6 +909,19 @@ async fn run_chunk_audit(indexer: &Indexer, args: &Args) -> Result<(), String> {
         "质量告警      : 空块={} 无embedding_text={} 截断={} 重切={}",
         r.empty_chunks, r.no_embedding_text, r.truncated, r.resplit
     );
+    let hdr_rate = if r.header_table_chunks > 0 {
+        r.table_headers_extracted as f64 / r.header_table_chunks as f64 * 100.0
+    } else {
+        100.0
+    };
+    println!(
+        "HTML 清洗    : 不可见字符={} 空白异常块={} 表头提取={}/{} ({:.0}%)",
+        r.invisible_chars,
+        r.whitespace_anomaly_chunks,
+        r.table_headers_extracted,
+        r.header_table_chunks,
+        hdr_rate
+    );
     println!("字符覆盖率    : {:.3}（块正文/源文档，overlap 会略 >1）", r.char_coverage);
     if !r.chunk_type_hist.is_empty() {
         println!("chunk 类型    : {:?}", r.chunk_type_hist);

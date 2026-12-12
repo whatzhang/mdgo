@@ -240,8 +240,8 @@ FrontendBridge.register('open-ui', async (action, args) => {
     const OPEN_PAGES = [
         'fileGraph', 'noteGraph', 'dashboard', 'calendar', 'knowledge', 'skill', 'mcp',
         'timeline', 'canvas', 'whiteboard', 'mermaid', 'wordCloud', 'gitRecords', 'pomodoro',
-        'tempEditor', 'urlEncoder', 'video', 'raw', 'regexTest', 'cron', 'bookmarks',
-        'dirSpace', 'swaggerDemo', 'graphQLPlayground', 'openRestyEditor', 'fileType',
+        'tempEditor', 'video', 'raw', 'regexTest', 'cron', 'bookmarks',
+        'dirSpace', 'swaggerDemo', 'openRestyEditor', 'fileType',
     ];
     switch (action) {
         case 'open_file': {

@@ -364,7 +364,13 @@ pub fn load_document_bytes(
                 .to_string();
             (text, ConverterInfo::NATIVE)
         }
-        Converter::LegacyPdf => (convert_legacy_pdf(abs_path)?, ConverterInfo::PDF_EXTRACT),
+        // 旧 pdf-extract 后端已移除：`LegacyPdf` 只是历史枚举值（注册表不会再产生），
+        // 显式报 Unsupported 而不是静默读字节（二进制容器直读会乱码）。
+        Converter::LegacyPdf => {
+            return Err(SkipReason::Unsupported {
+                ext: "pdf".to_string(),
+            });
+        }
         Converter::PdfInspector => {
             let pdf = convert_pdf_inspector(bytes)?;
             return Ok(DocumentSource {
@@ -448,35 +454,8 @@ pub fn load_document_bytes(
     })
 }
 
-/// Phase 0A/0B 过渡：既有 `pdf-extract` 分支（Phase 1 由 pdf-inspector 取代）。
-#[cfg(feature = "pdf-extract")]
-fn convert_legacy_pdf(path: &Path) -> Result<String, SkipReason> {
-    match pdf_extract::extract_text(path) {
-        Ok(text) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                // 扫描件/图片型 PDF 的典型表现：提取为空
-                Err(SkipReason::EmptyContent)
-            } else {
-                Ok(trimmed.to_string())
-            }
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            let lower = msg.to_lowercase();
-            if lower.contains("encrypt") || lower.contains("password") {
-                Err(SkipReason::Encrypted)
-            } else {
-                Err(SkipReason::Malformed { detail: msg })
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "pdf-extract"))]
-fn convert_legacy_pdf(_path: &Path) -> Result<String, SkipReason> {
-    Err(SkipReason::Unsupported { ext: "pdf".to_string() })
-}
+/// Phase 0A/0B 过渡：旧 `pdf-extract` 分支已随依赖移除（Phase 1 起 pdf-inspector 为唯一后端）。
+/// 保留 `Converter::LegacyPdf` 枚举值只为兼容 `IndexMeta.kind_converters` 的历史快照。
 
 // ──────────────────────────── Phase 1：pdf-inspector ────────────────────────────
 

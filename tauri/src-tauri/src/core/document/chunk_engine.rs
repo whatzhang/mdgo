@@ -707,15 +707,53 @@ fn dominant_type(blocks: &[BlockEntry]) -> String {
     best_type.to_string()
 }
 
+/// GFM 表格行切分：按**未转义**的 `|` 分隔单元格（`\|` 是单元格内的字面管道符）。
+///
+/// 统一 `is_gfm_separator_row` / `extract_table_headers`（以及 `db::token_budget`
+/// 的表格重切策略）的切分口径——HTML 表格序列化时会把单元格内 `|` 转义为 `\|`，
+/// 若仍按裸 `|` 切分会把转义符误当列分隔。
+///
+/// 单管道符输入（合法 GFM 表格）下与旧实现（`trim_matches('|').split('|')`）**逐项等价**，
+/// 因此 Markdown 表格的既有行为不受影响；连续管道符（畸形表格）会按更严格语义
+/// 切出空单元格（旧实现会把它们吞掉），空单元格在表头提取时被过滤。
+pub(crate) fn split_table_row(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    let bytes = t.as_bytes();
+    let mut cells: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            // `\|`：跳过转义序列，不切分（ASCII 字节判定，切片位置必为字符边界）
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                i += 2;
+            }
+            b'|' => {
+                cells.push(&t[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    cells.push(&t[start..]);
+    cells
+}
+
 /// GFM 表格分隔行判定：形如 `| --- | :--: |`（只含 `-`、`:` 与管道符）。
-fn is_gfm_separator_row(line: &str) -> bool {
+///
+/// `pub(crate)`：`db::token_budget::TableReSplitStrategy` 复用同一判定，
+/// 避免"无表头表格"在两处口径不一致。
+pub(crate) fn is_gfm_separator_row(line: &str) -> bool {
     let t = line.trim();
     if !t.starts_with('|') {
         return false;
     }
-    let inner = t.trim_matches('|');
-    !inner.is_empty()
-        && inner.split('|').all(|c| {
+    let cells = split_table_row(t);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
             let c = c.trim();
             !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
         })
@@ -740,14 +778,13 @@ fn extract_table_headers(body: &str) -> Option<String> {
         if !is_gfm_separator_row(next) {
             continue;
         }
-        let cols: Vec<String> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
+        let cols: Vec<String> = split_table_row(line)
+            .into_iter()
+            .map(|c| c.trim().replace("\\|", "|"))
             .collect();
-        if cols.is_empty() {
+        // v2 残留修复 R6：**保留空单元格**以对齐列位置（旧实现过滤空串会把
+        // `| A |  | C |` 压成 `["A","C"]`，与数据列错位）。仅整行全空才判为非表头。
+        if cols.iter().all(|c| c.is_empty()) {
             return None;
         }
         // 列名进 metadata：序列化为 JSON 数组，与 path_json/tags 的既有约定一致
@@ -773,10 +810,15 @@ fn split_oversize_table(text: &str, max_chars: usize) -> Vec<String> {
         );
         return vec![text.to_string()];
     }
-    // 表头 = 表头行 + 分隔行（GFM 表格前两行）
-    let header = format!("{}\n{}", lines[0], lines[1]);
+    // 表头 = 表头行 + 分隔行（GFM 表格前两行）；**无表头表格**（第二行不是分隔行）
+    // 不重复任何"表头"（v2：不虚构表头，HTML 无表头表格按数据行切分）。
+    let has_header = is_gfm_separator_row(lines[1]);
+    let (header, body): (String, Vec<&str>) = if has_header {
+        (format!("{}\n{}", lines[0], lines[1]), lines[2..].to_vec())
+    } else {
+        (String::new(), lines.to_vec())
+    };
     let header_chars = header.chars().count();
-    let body: Vec<&str> = lines[2..].to_vec();
 
     let mut chunks: Vec<String> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
@@ -784,7 +826,7 @@ fn split_oversize_table(text: &str, max_chars: usize) -> Vec<String> {
     for row in body {
         let row_chars = row.chars().count() + 1; // +1 换行
         if !current.is_empty() && header_chars + current_chars + row_chars > max_chars {
-            chunks.push(format!("{}\n{}", header, current.join("\n")));
+            chunks.push(join_table_piece(&header, &current));
             current.clear();
             current_chars = 0;
         }
@@ -792,7 +834,7 @@ fn split_oversize_table(text: &str, max_chars: usize) -> Vec<String> {
         current_chars += row_chars;
     }
     if !current.is_empty() {
-        chunks.push(format!("{}\n{}", header, current.join("\n")));
+        chunks.push(join_table_piece(&header, &current));
     }
     if chunks.is_empty() {
         chunks.push(text.to_string());
@@ -800,12 +842,23 @@ fn split_oversize_table(text: &str, max_chars: usize) -> Vec<String> {
     log::info!(
         "[chunk_engine]   表格切分: 总行数={} 数据行={} 表头={}字 上限={}字 → {} 片(每片重复表头)",
         lines.len(),
-        lines.len().saturating_sub(2),
+        if has_header { lines.len().saturating_sub(2) } else { lines.len() },
         header_chars,
         max_chars,
         chunks.len()
     );
     chunks
+}
+
+/// 拼接一个表格分片：有表头时重复表头 + 数据行；无表头时只拼数据行（不产生前导空行）。
+///
+/// `pub(crate)`：`db::token_budget::TableReSplitStrategy` 复用同一拼接口径。
+pub(crate) fn join_table_piece(header: &str, rows: &[&str]) -> String {
+    if header.is_empty() {
+        rows.join("\n")
+    } else {
+        format!("{}\n{}", header, rows.join("\n"))
+    }
 }
 
 // ─── P0-3 测试：token 感知引擎不变量（fake counter 注入，离线可跑） ───
@@ -1047,5 +1100,55 @@ mod tests {
         // 内容覆盖抽查
         let merged: String = chunks.iter().map(|c| c.text.as_str()).collect();
         assert!(merged.contains("用于分块性能测试"), "内容不应丢失");
+    }
+
+    // ── v2：表格行切分（转义 `\|`）与无表头表格 ──
+
+    #[test]
+    fn split_table_row_ignores_escaped_pipe() {
+        assert_eq!(split_table_row("| a | b |"), vec![" a ", " b "]);
+        assert_eq!(split_table_row("| a\\|b | c |"), vec![" a\\|b ", " c "]);
+        assert_eq!(split_table_row("|"), vec![""]);
+        // 无转义输入与旧切分逐项等价
+        assert_eq!(
+            "| a | b |".trim_matches('|').split('|').collect::<Vec<_>>(),
+            split_table_row("| a | b |")
+        );
+    }
+
+    /// 单元格内转义管道符：表头提取后还原为字面 `|`，且不被误切列。
+    #[test]
+    fn extract_table_headers_unescapes_pipe() {
+        assert_eq!(
+            extract_table_headers("| a\\|b | c |\n|---|---|\n| 1 | 2 |").as_deref(),
+            Some(r#"["a|b","c"]"#)
+        );
+    }
+
+    /// 无表头表格（第二行不是分隔行）：超长切分不得虚构"表头"+不得产生前导空行。
+    #[test]
+    fn headerless_oversize_table_splits_without_fake_header() {
+        let lines: Vec<String> = (0..30).map(|i| format!("| 值{} | 数据内容{} |", i, i)).collect();
+        let text = lines.join("\n");
+        let pieces = split_oversize_table(&text, 60);
+        assert!(pieces.len() >= 2, "超长无表头表格应分片: {}", pieces.len());
+        for p in &pieces {
+            assert!(!p.starts_with('\n'), "无表头分片不得以空行开头: {:?}", p);
+            assert!(!p.contains("---"), "无表头不得虚构分隔行: {:?}", p);
+        }
+    }
+
+    /// v3 残留修复 R6：空表头单元格必须保留以对齐列位置（不得被过滤）。
+    #[test]
+    fn extract_table_headers_keeps_empty_cells() {
+        assert_eq!(
+            extract_table_headers("| A |  | C |\n|---|---|---|\n| 1 | 2 | 3 |").as_deref(),
+            Some(r#"["A","","C"]"#)
+        );
+        // 全空表头行仍判为非表头
+        assert_eq!(
+            extract_table_headers("|  |  |\n|---|---|\n| 1 | 2 |"),
+            None
+        );
     }
 }

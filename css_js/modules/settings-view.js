@@ -255,13 +255,9 @@
                                 </div>
                             </div>
                         </div>
-                        <div class="setting-section">
+                        <div class="setting-section" ${nginxDisplay ? '' : 'style="display: none;"'}>
                             <div class="setting-section-title">服务配置</div>
                             <div class="setting-section-body">
-                                <div class="setting-row">
-                                    <label>GraphQL 地址</label>
-                                    <input class="setting-text" id="${inputId('graphql')}" value="${escapeHtml(GRAPHQL_ENDPOINT || '')}" autocomplete="off">
-                                </div>
                                 <div class="setting-row" ${nginxDisplay ? '' : 'style="display: none;"'}>
                                     <label>Nginx 路径</label>
                                     <input class="setting-text" id="${inputId('nginx')}" value="${escapeHtml(NGINX_CONF_PATH || '')}" autocomplete="off">
@@ -503,13 +499,6 @@
 
             document.getElementById(inputId('save')).addEventListener('click', async () => {
                 try {
-                    const graphqlVal = document.getElementById(inputId('graphql')).value.trim();
-                    // URL 格式校验
-                    const urlPattern = /^https?:\/\/.+/i;
-                    if (graphqlVal && !urlPattern.test(graphqlVal)) {
-                        showNotification('✗ GraphQL 地址格式不正确，需以 http:// 或 https:// 开头', 'warning');
-                        return;
-                    }
                     if (isInit) {
                         const dirDom = document.getElementById(inputId('currentRootPath'))
                         let trimmedPath = dirDom.value.trim();
@@ -548,7 +537,6 @@
                             window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', { enabled: false, dirPath: null }).catch(() => { });
                         }, 800);
                     }
-                    GRAPHQL_ENDPOINT = graphqlVal;
                     NGINX_CONF_PATH = document.getElementById(inputId('nginx')).value.trim();
                     // 模型接入：由模型管理区（+新增模型模态）实时保存，此处将活跃模型同步到全局镜像与后端。
                     // 顺序重要：先等后端配置落定，再写 setting.json，避免两个命令并发覆盖内存配置。
@@ -599,7 +587,6 @@
                         }
                     }
                     const settingsJson = JSON.stringify({
-                        graphqlEndpoint: GRAPHQL_ENDPOINT,
                         nginxConfPath: NGINX_CONF_PATH,
                         localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                         localLlmToken: LOCAL_LLM_TOKEN,
@@ -833,9 +820,6 @@
         async function loadSetting() {
             try {
                 const setting = await loadAppSettings();
-                GRAPHQL_ENDPOINT = (typeof setting.graphqlEndpoint === 'string')
-                    ? setting.graphqlEndpoint.trim()
-                    : GRAPHQL_ENDPOINT;
                 NGINX_CONF_PATH = (typeof setting.nginxConfPath === 'string')
                     ? setting.nginxConfPath
                     : NGINX_CONF_PATH;
@@ -887,7 +871,6 @@
 
         function getDefaultSetting() {
             return {
-                graphqlEndpoint: GRAPHQL_ENDPOINT,
                 nginxConfPath: NGINX_CONF_PATH,
                 localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                 localLlmToken: LOCAL_LLM_TOKEN,

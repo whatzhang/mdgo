@@ -5728,7 +5728,15 @@ pub struct ChunkAuditFile {
     /// 无 `embedding_text`（直接拿 `text` 送嵌）的块数
     pub no_embedding_text: u32,
     pub table_chunks: u32,
+    /// 文本中含 GFM 分隔行（即确有表头行）的表格块数——表头提取率的分母
+    pub header_table_chunks: u32,
+    /// 表格块中成功提取表头 metadata 的数量（v2：有表头表格应 100% 命中）
+    pub table_headers_extracted: u32,
     pub code_chunks: u32,
+    /// 不可见字符残留总数（仅统计 HTML 来源；v2：健康态 0）
+    pub invisible_chars: u64,
+    /// 段落类 chunk 中"源码缩进残留"的异常块数（仅统计 HTML 来源；v2：健康态 0）
+    pub whitespace_anomaly_chunks: u32,
     /// 块正文总字符 / 源文档字符（overlap 会让它略 >1）
     pub char_coverage: f64,
 }
@@ -5750,6 +5758,14 @@ pub struct ChunkAuditReport {
     pub truncated: u64,
     pub resplit: u64,
     pub char_coverage: f64,
+    /// 有表头表格块数（表头提取率分母）
+    pub header_table_chunks: u32,
+    /// 有表头表格中表头提取成功数（v2 §5.2）
+    pub table_headers_extracted: u32,
+    /// 不可见字符残留总数（仅 HTML 来源；v2 健康态 0）
+    pub invisible_chars: u64,
+    /// 段落类 chunk 空白异常块数（仅 HTML 来源；v2 健康态 0）
+    pub whitespace_anomaly_chunks: u32,
     pub chunk_type_hist: std::collections::BTreeMap<String, u32>,
     pub skipped_reasons: std::collections::BTreeMap<String, u32>,
     pub files: Vec<ChunkAuditFile>,
@@ -5787,6 +5803,10 @@ impl Indexer {
         let mut total_chunks = 0u32;
         let mut empty_chunks = 0u32;
         let mut no_embedding_text = 0u32;
+        let mut total_header_tables = 0u32;
+        let mut total_table_hdr = 0u32;
+        let mut total_invisible = 0u64;
+        let mut total_ws_anomaly = 0u32;
         let mut coverage_sum = 0f64;
         let mut coverage_files = 0u32;
         let mut load_failures: u32 = 0;
@@ -5822,12 +5842,19 @@ impl Indexer {
                 cfg.chunk_overlap,
                 html_matcher.as_ref(),
             );
+            // v2：HTML 清洗指标只统计 HTML 来源（Markdown 用户内容里的 ZWSP / 代码缩进
+            // 不属于本指标口径，避免在代码/纯文本 KB 上产生假阳性）。
+            let is_html_src = src.form == crate::core::document::filekind::DocumentForm::Html;
 
             let mut tokens: Vec<u32> = Vec::with_capacity(chunks.len());
             let mut file_empty = 0u32;
             let mut file_no_embed = 0u32;
             let mut file_table = 0u32;
+            let mut file_header_tables = 0u32;
+            let mut file_table_hdr = 0u32;
             let mut file_code = 0u32;
+            let mut file_invisible = 0u64;
+            let mut file_ws_anomaly = 0u32;
             let mut file_chars = 0usize;
 
             for c in &chunks {
@@ -5843,10 +5870,36 @@ impl Indexer {
                 if c.embedding_text.is_none() {
                     file_no_embed += 1;
                 }
-                match c.chunk_type.as_deref() {
-                    Some("table") => file_table += 1,
-                    Some("code") => file_code += 1,
-                    _ => {}
+                if c.chunk_type.as_deref() == Some("table") {
+                    file_table += 1;
+                    // 分母只算"文本里确有表头行（含 GFM 分隔行）"的表格：
+                    // 无表头表格不虚构表头，不应稀释提取率。
+                    if c.text
+                        .lines()
+                        .any(crate::core::document::chunk_engine::is_gfm_separator_row)
+                    {
+                        file_header_tables += 1;
+                    }
+                    if c.table_headers.is_some() {
+                        file_table_hdr += 1;
+                    }
+                }
+                if c.chunk_type.as_deref() == Some("code") {
+                    file_code += 1;
+                }
+                if is_html_src {
+                    // v2 量化：不可见字符残留（健康态 0）
+                    file_invisible += crate::core::document::text_sanitizer::count_invisible_chars(
+                        &c.text,
+                    ) as u64;
+                    // v2 量化：段落类 chunk 的"源码缩进残留"（列表/代码/表格缩进是结构性的，不计）
+                    if matches!(
+                        c.chunk_type.as_deref(),
+                        Some("paragraph" | "section" | "heading" | "html" | "root")
+                    ) && crate::core::document::text_sanitizer::has_source_indent_residue(&c.text)
+                    {
+                        file_ws_anomaly += 1;
+                    }
                 }
                 if let Some(t) = c.chunk_type.as_deref() {
                     *chunk_type_hist.entry(t.to_string()).or_insert(0) += 1;
@@ -5862,6 +5915,10 @@ impl Indexer {
             total_chunks += chunks.len() as u32;
             empty_chunks += file_empty;
             no_embedding_text += file_no_embed;
+            total_header_tables += file_header_tables;
+            total_table_hdr += file_table_hdr;
+            total_invisible += file_invisible;
+            total_ws_anomaly += file_ws_anomaly;
 
             per_file.push(ChunkAuditFile {
                 rel_path: rel.clone(),
@@ -5873,7 +5930,11 @@ impl Indexer {
                 empty_chunks: file_empty,
                 no_embedding_text: file_no_embed,
                 table_chunks: file_table,
+                header_table_chunks: file_header_tables,
+                table_headers_extracted: file_table_hdr,
                 code_chunks: file_code,
+                invisible_chars: file_invisible,
+                whitespace_anomaly_chunks: file_ws_anomaly,
                 char_coverage: file_coverage,
             });
         }
@@ -5906,6 +5967,10 @@ impl Indexer {
             } else {
                 coverage_sum / coverage_files as f64
             },
+            table_headers_extracted: total_table_hdr,
+            header_table_chunks: total_header_tables,
+            invisible_chars: total_invisible,
+            whitespace_anomaly_chunks: total_ws_anomaly,
             chunk_type_hist,
             skipped_reasons,
             files: per_file,
