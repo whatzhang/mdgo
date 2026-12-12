@@ -1,4 +1,4 @@
-﻿// ─── 平台收敛：仅支持 Windows 与 macOS Apple Silicon ───
+// ─── 平台收敛：仅支持 Windows 与 macOS Apple Silicon ───
 // Intel Mac / Linux 的 tract-onnx 后端已删除；在不支持的平台上构建时
 // 直接给出明确报错，而不是满屏 unresolved import。
 #[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
@@ -807,8 +807,7 @@ pub fn run() {
             commands::usage::usage_summary,
             commands::usage::usage_files,
             commands::knowledge::kb_get_indexer_config,
-            commands::knowledge::kb_update_indexer_config,
-            commands::config::kb_config_read,
+                    commands::config::kb_config_read,
             commands::config::kb_config_write,
             commands::config::kb_config_delete,
             commands::config::kb_update_llm_config,

@@ -1,4 +1,4 @@
-﻿use std::path::Path;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -20,11 +20,14 @@ static HIDDEN_SIZE: OnceLock<usize> = OnceLock::new();
 fn get_hidden_size() -> usize {
     *HIDDEN_SIZE.get().unwrap_or(&512)
 }
-/// 从 config.json 加载的实际 max_position_embeddings，初始化为 512 作为安全默认值
+/// 从 config.json 加载的实际 max_position_embeddings（初始化时写入）
 static MAX_SEQ_LEN: OnceLock<usize> = OnceLock::new();
-/// 从 config.json 读取 max_position_embeddings，未初始化时返回 512
+/// 模型窗口（token）：已初始化取 config 值，未初始化按推理窗口兜底（1024）。
 pub(crate) fn get_max_seq_len() -> usize {
-    *MAX_SEQ_LEN.get().unwrap_or(&512)
+    // 兜底不能用 512：`validate_chunk_params` 据此判定 chunk_size 上限，
+    // 512 兜底会让 >504 的合法值（bge-m3 窗口 1024）在启动早期被静默拒绝，
+    // 表现为"设置里存了 512、重启后却不生效"。
+    *MAX_SEQ_LEN.get().unwrap_or(&INFERENCE_WINDOW)
 }
 
 // ─── 截断可观测性（P0-1：消灭静默截断）───
@@ -394,6 +397,9 @@ fn build_embedding_session() -> Result<SessionType, String> {
         .ok_or_else(|| "模型未初始化，请先调用 ensure_initialized".to_string())?;
     let model_path = Path::new(dir).join("model.onnx");
     let session = create_session(&model_path)?;
+    // 全新加载成功 = 已回到可用 EP（GPU 优先）：清掉历史降级标记，
+    // 避免随后 `restore_gpu_session_if_needed` 再白重建一次会话。
+    CPU_DOWNGRADE.clear();
     // 加载期契约校验：输入/输出不符合适配器预期时立即失败（每次加载都校验一次，成本可忽略）
     validate_model_contract(&session, get_hidden_size())?;
     Ok(session)

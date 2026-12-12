@@ -5,6 +5,10 @@
 (function () {
     'use strict';
 
+    // 设置面板通用：字段 id 前缀与开关样式（模板与模块级 helper 共用，必须放模块作用域）
+    const settingSwitchClass = (on) => 'vpn-switch vpn-switch-sm' + (on ? ' on' : '');
+    const settingInputId = (id) => 'setting-' + id;
+
         function openSetting(isInit = false) {
             if (!isRootHandleAvailable()) return;
             if (document.querySelector('.setting-modal-overlay')) return;
@@ -57,10 +61,10 @@
             const treeSettings = (typeof MdTreeCompletion !== 'undefined')
                 ? MdTreeCompletion.getSettings()
                 : { enabled: true, autoChild: true, debounceMs: 400, candidateCount: 2, length: 'medium', language: 'auto', style: 'follow_document' };
-            const switchClass = (on) => 'vpn-switch vpn-switch-sm' + (on ? ' on' : '');
+            const switchClass = settingSwitchClass;
             const overlay = document.createElement('div');
             overlay.className = 'setting-modal-overlay';
-            const inputId = (id) => 'setting-' + id;
+            const inputId = settingInputId;
             overlay.innerHTML = `
                 <div class="setting-modal">
                     <div class="setting-modal-header">
@@ -264,6 +268,95 @@
                                 </div>
                             </div>
                         </div>
+                        <div class="setting-section" id="setting-rag-section">
+                            <div class="setting-section-title">RAG 检索参数 <span class="setting-help setting-help-md" data-tippy-content="检索链路分四段（召回 → 融合 → 精排 → 聚合），三个阈值各管一段，分数域不同、不能互相比较：\n① 向量最低分（默认 0.35，余弦域）：召回阶段过滤只命中向量、无 BM25/符号佐证的噪声，越大越严。\n② 最低分数（默认 0.3，RRF 归一化域）：聚合阶段最后一道过滤；RRF 已按本批最高分归一到 0~1，衡量离本批最佳结果多近，不是语义相似度。\n③ 精排最低分（默认 0，sigmoid 域）：仅启用精排时生效，作用在 Cross-Encoder 的 sigmoid(logit) 上；0 表示不按精排分丢弃。\n调参顺序：查不到 → 先降「最低分数」；结果太杂 → 升「向量最低分」；开精排后召回变差 → 先把「精排最低分」调回 0。">ⓘ</span><button type="button" class="rag-reset-btn" id="${inputId('ragReset')}" title="恢复本区所有参数为默认值">恢复默认</button></div>
+                            <div class="setting-section-body">
+                                <div id="setting-rag-grid">
+                                    <div class="setting-row">
+                                        <label>Top-K</label>
+                                        <input class="setting-number" id="${inputId('ragTopK')}" type="number" min="1" max="50" step="1" value="10">
+                                        <span class="setting-help" data-tippy-content="每次检索返回的结果数（默认 10）">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>最低分数</label>
+                                        <input class="setting-number" id="${inputId('ragMinScore')}" type="number" min="0" max="1" step="0.05" value="0.3">
+                                        <span class="setting-help" data-tippy-content="融合分（RRF 归一化域）的聚合下限（默认 0.3）；查不到结果时优先调低它">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>分块大小</label>
+                                        <input class="setting-number" id="${inputId('ragChunkSize')}" type="number" min="64" max="4000" step="50" value="448">
+                                        <span class="setting-help" data-tippy-content="索引块目标 token 数（默认 448）；修改后旧索引需要重建">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>分块重叠</label>
+                                        <input class="setting-number" id="${inputId('ragChunkOverlap')}" type="number" min="0" max="500" step="10" value="56">
+                                        <span class="setting-help" data-tippy-content="相邻块重叠 token（默认 56），须小于分块大小的一半">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>语义融合权重</label>
+                                        <input class="setting-number" id="${inputId('ragFusionAlpha')}" type="number" min="0" max="1" step="0.05" value="0.6">
+                                        <span class="setting-help" data-tippy-content="向量/BM25 融合权重 α（默认 0.6）：越高越偏语义">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>最大文档数</label>
+                                        <input class="setting-number" id="${inputId('ragMaxDocs')}" type="number" min="1" max="10" step="1" value="4">
+                                        <span class="setting-help" data-tippy-content="送入上下文的文档数上限（默认 4）">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>单文档块数</label>
+                                        <input class="setting-number" id="${inputId('ragMaxChunks')}" type="number" min="1" max="10" step="1" value="3">
+                                        <span class="setting-help" data-tippy-content="每篇文档最多保留的片段数（默认 3）">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>候选池大小</label>
+                                        <input class="setting-number" id="${inputId('ragCandidateK')}" type="number" min="10" max="500" step="10" value="100">
+                                        <span class="setting-help" data-tippy-content="每路召回的候选上限（默认 100）">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>RRF 常数 K</label>
+                                        <input class="setting-number" id="${inputId('ragRrfK')}" type="number" min="1" max="200" step="1" value="60">
+                                        <span class="setting-help" data-tippy-content="RRF 平滑常数（默认 60）：越小越强调头部排名">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>向量最低分</label>
+                                        <input class="setting-number" id="${inputId('ragVecMinScore')}" type="number" min="0" max="1" step="0.05" value="0.35">
+                                        <span class="setting-help" data-tippy-content="余弦域噪声阈值（默认 0.35）：只命中向量且无 BM25/符号佐证的候选低于此值被丢弃">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>精排最低分</label>
+                                        <input class="setting-number" id="${inputId('ragRerankMinScore')}" type="number" min="0" max="1" step="0.05" value="0">
+                                        <span class="setting-help" data-tippy-content="sigmoid 域阈值（默认 0 = 不丢弃）；仅在启用精排时生效">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>精排候选数</label>
+                                        <input class="setting-number" id="${inputId('ragRerankCap')}" type="number" min="1" max="100" step="5" value="10">
+                                        <span class="setting-help" data-tippy-content="送进 Cross-Encoder 的候选条数（默认 10），每条约 20-40ms">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>精排融合权重</label>
+                                        <input class="setting-number" id="${inputId('ragRerankBlend')}" type="number" min="0" max="1" step="0.05" value="0.5">
+                                        <span class="setting-help" data-tippy-content="精排分与 RRF 分的融合 α（默认 0.5）：0 = 纯 RRF，1 = 纯精排">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row">
+                                        <label>关键词命中比例</label>
+                                        <input class="setting-number" id="${inputId('ragBm25Msm')}" type="number" min="0" max="1" step="0.05" value="0.6">
+                                        <span class="setting-help" data-tippy-content="BM25 minimum_should_match（默认 0.6）：查询词至少命中多大比例才算候选">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row rag-switch-row">
+                                        <label>启用精排</label>
+                                        <button type="button" class="${switchClass(false)}" id="${inputId('ragRerankerEnabled')}" role="switch" aria-checked="false"></button>
+                                        <span class="setting-switch-state">已关闭</span>
+                                        <span class="setting-help" data-tippy-content="启用本地 bge-reranker Cross-Encoder 精排（文档型知识库建议开，短笔记语料可能掉召回）；关闭会立即卸载模型释放显存">ⓘ</span>
+                                    </div>
+                                    <div class="setting-row rag-switch-row">
+                                        <label>证据校验</label>
+                                        <button type="button" class="${switchClass(false)}" id="${inputId('ragEvidenceCheck')}" role="switch" aria-checked="false"></button>
+                                        <span class="setting-switch-state">已关闭</span>
+                                        <span class="setting-help" data-tippy-content="启用后，回答末尾会标注无证据支撑的断言（LLM 判定），帮助区分检索支撑与模型推断">ⓘ</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                      <div class="setting-modal-footer">
                          <button class="confirm-modal-btn confirm-modal-btn-cancel" id="${inputId('cancel')}">取消</button>
@@ -272,6 +365,8 @@
                 </div>
             `;
             document.body.appendChild(overlay);
+            // RAG 检索参数：从后端内存配置回填（后端已从 setting.json 的 rag 段加载）
+            void hydrateRagSettings();
             // 渲染模型接入列表（v2：多模型配置）
             renderSettingModelList();
             // AI 内联建议设置回填
@@ -430,6 +525,14 @@
                         if (!await checkDirPath()) {
                             return;
                         }
+                // 切换目录：先按新目录的 setting.json 重新应用 RAG 参数（后端配置是全局的，
+                // 不重载会把上一个目录的参数带过来），再回填表单
+                try {
+                    await window.__TAURI__.core.invoke('kb_load_setting', { dirPath: currentRootPath });
+                    await hydrateRagSettings();
+                } catch (e) {
+                    console.warn('[settings] 切换目录后加载 RAG 参数失败:', e);
+                }
                         showGlobalLoading('正在扫描目录文件...');
                         await clearOldData();
                         safeLocalStorageSet("ROOT_DIR", currentRootPath);
@@ -487,6 +590,14 @@
                     RANDOM_DIR_BLACKLIST = randomDirItems;
                     HTML_CODE_SHOW_BLACKLIST = htmlShowItems;
                     // 持久化设置到 .mdgo/setting.json
+                    // 先做前端校验：空值/越界直接拦下，避免"提交了但后端 clamp/拒绝"
+                    if (ragHydrated) {
+                        const ragErr = validateRagSettings();
+                        if (ragErr) {
+                            showNotification(`RAG 参数校验失败：${ragErr}`, 'error');
+                            return;
+                        }
+                    }
                     const settingsJson = JSON.stringify({
                         graphqlEndpoint: GRAPHQL_ENDPOINT,
                         nginxConfPath: NGINX_CONF_PATH,
@@ -502,10 +613,25 @@
                         fileBlacklist: FILE_BLACKLIST,
                         randomDirBlacklist: RANDOM_DIR_BLACKLIST,
                         htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
+                        ...(ragHydrated ? { rag: collectRagSettings() } : {}),
                         inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : null),
                         treeCompletion: (typeof MdTreeCompletion !== 'undefined' ? MdTreeCompletion.getSettings() : null)
                     }, null, 4);
-                    await saveAppSettings(settingsJson);
+                    const savedOk = await saveAppSettings(settingsJson);
+                    if (savedOk === false) {
+                        // 写盘/后端失败：保持弹窗，避免"以为保存了其实没写"
+                        showNotification('保存设置失败：未写入 setting.json，请重试', 'error');
+                        return;
+                    }
+                    // 回读校验：确认后端真的应用了 RAG 参数（防止前后端版本不一致时"静默不生效"）
+                    const applied = await window.refreshRagSettingsFromBackend?.();
+                    const submitted = ragHydrated ? collectRagSettings() : null;
+                    if (submitted && applied) {
+                        const mismatch = [];
+                        if (applied.top_k !== undefined && applied.top_k !== submitted.topK) mismatch.push(`Top-K 提交 ${submitted.topK} / 生效 ${applied.top_k}`);
+                        if (applied.chunk_size !== undefined && applied.chunk_size !== submitted.chunkSize) mismatch.push(`分块大小 提交 ${submitted.chunkSize} / 生效 ${applied.chunk_size}`);
+                        if (mismatch.length) showNotification(`RAG 参数未完全生效：${mismatch.join('；')}（可能被窗口预算拒绝），详见日志`, 'warning');
+                    }
                     compileAllRules();
                     await closeModal(true);
                     const data = await scanDashboardData(true);
@@ -531,15 +657,167 @@
             document.addEventListener('keydown', onKeydown);
         }
 
+        // ─── RAG 检索参数（系统设置内的唯一入口；持久化到 setting.json 的 rag 段）───
+        const RAG_FIELDS = [
+            ['ragTopK', 'topK', 10], ['ragMinScore', 'minScore', 0.3],
+            ['ragChunkSize', 'chunkSize', 448], ['ragChunkOverlap', 'chunkOverlap', 56],
+            ['ragFusionAlpha', 'fusionAlpha', 0.6], ['ragMaxDocs', 'maxContextDocs', 4],
+            ['ragMaxChunks', 'maxChunksPerDoc', 3], ['ragCandidateK', 'candidateK', 100],
+            ['ragRrfK', 'rrfK', 60], ['ragVecMinScore', 'vecMinScore', 0.35],
+            ['ragRerankMinScore', 'rerankMinScore', 0], ['ragRerankCap', 'rerankMaxCandidates', 10],
+            ['ragRerankBlend', 'rerankBlend', 0.5], ['ragBm25Msm', 'bm25MsmRatio', 0.6]
+        ];
+
+
+        // 整数字段：提交前四舍五入，避免在 setting.json 里留下 12.5 这类值（后端也会做同样的收敛）
+        const RAG_INT_FIELDS = new Set(['topK', 'chunkSize', 'chunkOverlap', 'maxContextDocs', 'maxChunksPerDoc', 'candidateK', 'rrfK', 'rerankMaxCandidates']);
+
+        // 与输入框 min/max 一致的校验范围（前端先拦，避免提交后才被后端 clamp/拒绝）
+        const RAG_RANGES = {
+            topK: [1, 50], minScore: [0, 1], chunkSize: [64, 4000], chunkOverlap: [0, 500],
+            fusionAlpha: [0, 1], maxContextDocs: [1, 10], maxChunksPerDoc: [1, 10],
+            candidateK: [10, 500], rrfK: [1, 200], vecMinScore: [0, 1], rerankMinScore: [0, 1],
+            rerankMaxCandidates: [1, 100], rerankBlend: [0, 1], bm25MsmRatio: [0, 1]
+        };
+
+        /// 校验 RAG 表单：返回错误文案（null = 通过）。空值/非数字/越界/分块重叠关系都在这里拦。
+        function validateRagSettings() {
+            for (const [id, field] of RAG_FIELDS) {
+                const el = document.getElementById(settingInputId(id));
+                if (!el) continue;
+                const raw = String(el.value).trim();
+                const v = parseFloat(raw);
+                const label = el.parentNode?.querySelector('label')?.textContent?.trim() || field;
+                if (raw === '' || !Number.isFinite(v)) return `${label} 未填写或不是数字`;
+                const [lo, hi] = RAG_RANGES[field] || [-Infinity, Infinity];
+                if (v < lo || v > hi) return `${label} 需在 ${lo}~${hi} 之间（当前 ${v}）`;
+            }
+            const size = ragNum('ragChunkSize', 448);
+            const overlap = ragNum('ragChunkOverlap', 56);
+            if (overlap >= Math.floor(size / 2)) {
+                return `分块重叠需小于分块大小的一半（当前 ${size} / ${overlap}）`;
+            }
+            return null;
+        }
+        // 是否已成功从后端回填（失败时不能把默认值当成"用户配置"写回 setting.json）
+        let ragHydrated = false;
+
+        /// 数值解析：只有 NaN 才回退默认值（0 是合法值：阈值/权重/比例都可能取 0）
+        function ragNum(id, fallback) {
+            const el = document.getElementById(settingInputId(id));
+            if (!el) return fallback;
+            const v = parseFloat(el.value);
+            return Number.isFinite(v) ? v : fallback;
+        }
+
+        function bindRagSwitch(id) {
+            const el = document.getElementById(settingInputId(id));
+            if (!el || el.dataset.bound === '1') return;
+            el.dataset.bound = '1';
+            const stateEl = el.parentNode && el.parentNode.querySelector('.setting-switch-state');
+            const sync = () => {
+                const on = el.classList.contains('on');
+                el.setAttribute('aria-checked', String(on));
+                if (stateEl) stateEl.textContent = on ? '已开启' : '已关闭';
+            };
+            el.addEventListener('click', () => { el.classList.toggle('on'); sync(); });
+            sync();
+        }
+
+        function setRagSwitch(id, on) {
+            const el = document.getElementById(settingInputId(id));
+            if (!el) return;
+            // 基础类固定为 vpn-switch vpn-switch-sm（与其它系统设置开关同一套样式）
+            el.className = settingSwitchClass(!!on);
+            el.setAttribute('aria-checked', String(!!on));
+            const stateEl = el.parentNode && el.parentNode.querySelector('.setting-switch-state');
+            if (stateEl) stateEl.textContent = on ? '已开启' : '已关闭';
+        }
+
+        /// 从后端生效配置回填面板（后端是唯一事实来源：setting.json → config_store）
+        async function hydrateRagSettings() {
+            // 每次打开都重新判定：本次回填失败时不得把"默认值"当用户配置提交
+            ragHydrated = false;
+            bindRagSwitch('ragRerankerEnabled');
+            bindRagSwitch('ragEvidenceCheck');
+            bindRagReset();
+            // 先填默认值：后端不可用时输入框也不会是空白（便于排查）
+            for (const [id, , fb] of RAG_FIELDS) {
+                const el = document.getElementById(settingInputId(id));
+                if (el) el.value = fb;
+            }
+            try {
+                if (!window.__TAURI__?.core?.invoke) return;
+                const cfg = await window.__TAURI__.core.invoke('kb_get_indexer_config');
+                const backendToField = {
+                    topK: 'top_k', minScore: 'min_score', chunkSize: 'chunk_size', chunkOverlap: 'chunk_overlap',
+                    fusionAlpha: 'fusion_alpha', maxContextDocs: 'max_context_docs',
+                    maxChunksPerDoc: 'max_chunks_per_doc', candidateK: 'candidate_k', rrfK: 'rrf_k',
+                    vecMinScore: 'vec_min_score', rerankMinScore: 'rerank_min_score',
+                    rerankMaxCandidates: 'rerank_max_candidates', rerankBlend: 'rerank_blend', bm25MsmRatio: 'bm25_msm_ratio'
+                };
+                for (const [id, field] of RAG_FIELDS) {
+                    const el = document.getElementById(settingInputId(id));
+                    if (!el) continue;
+                    const v = cfg[backendToField[field]];
+                    if (v !== undefined && v !== null) el.value = v;
+                }
+                setRagSwitch('ragRerankerEnabled', !!cfg.reranker_enabled);
+                setRagSwitch('ragEvidenceCheck', !!cfg.evidence_check_enabled);
+                ragHydrated = true;
+            } catch (e) {
+                console.warn('[settings] 加载 RAG 参数失败（保留默认值）:', e);
+            }
+        }
+
+        /// 收集面板值（camelCase，与 setting.json 的 rag 段一致）
+        function collectRagSettings() {
+            const out = {};
+            for (const [id, field, fb] of RAG_FIELDS) {
+                const v = ragNum(id, fb);
+                out[field] = RAG_INT_FIELDS.has(field) ? Math.round(v) : v;
+            }
+            out.rerankerEnabled = !!document.getElementById(settingInputId('ragRerankerEnabled'))?.classList.contains('on');
+            out.evidenceCheckEnabled = !!document.getElementById(settingInputId('ragEvidenceCheck'))?.classList.contains('on');
+            return out;
+        }
+
+        /// 恢复本区所有参数为默认值（只改表单，点「确认」后随设置一起落盘生效）
+        function resetRagSettings() {
+            for (const [id, , fb] of RAG_FIELDS) {
+                const el = document.getElementById(settingInputId(id));
+                if (el) el.value = fb;
+            }
+            setRagSwitch('ragRerankerEnabled', false);
+            setRagSwitch('ragEvidenceCheck', false);
+            if (typeof showNotification === 'function') {
+                showNotification('RAG 参数已恢复默认值，点击「确认」保存生效', 'info');
+            }
+        }
+
+        function bindRagReset() {
+            const btn = document.getElementById(settingInputId('ragReset'));
+            if (!btn || btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                resetRagSettings();
+            });
+        }
+
+
+        /// 返回是否真的写入后端（失败时调用方必须提示用户，不能静默关闭弹窗）
         async function saveAppSettings(settingsJson) {
             try {
                 await window.__TAURI__.core.invoke('kb_save_setting', {
                     dirPath: currentRootPath,
                     settings: JSON.parse(settingsJson),
                 });
-                return;
+                return true;
             } catch (e) {
-                console.warn('Tauri 保存设置到后端失败，回退本地文件:', e);
+                console.warn('Tauri 保存设置到后端失败:', e);
+                return false;
             }
         }
 

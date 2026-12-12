@@ -476,7 +476,93 @@ reranker_enabled=false  rerank_max_candidates=10  rerank_blend=0.5  rerank_min_s
 
 ---
 
+### 5.11 模型生命周期：空闲 20 分钟卸载（2026-12-12）
+
+#### A. 改造前的生命周期（调研结论）
+
+| 模型 | 加载时机 | 释放时机 |
+|---|---|---|
+| embedding | 首次索引/检索（以及启动预热 `call_embedding_batch(["warmup"])`）→ `ensure_initialized` 建 Session | **仅进程退出**（`static GLOBAL_SESSION: OnceLock<Mutex<Session>>`，无卸载路径） |
+| reranker | 首次检索且 `reranker_enabled && is_reranker_cached()` → `ensure_initialized` | **仅进程退出**；关闭设置开关也不释放 |
+
+后果：8GB 卡上"启动预热就把 bge-m3（2.16GB 权重 + DML 工作区）钉死"，用户几十分钟不检索也在占用；
+reranker 一旦启用过同样常驻。
+
+#### B. 新机制：`core::onnx::idle::IdleSlot`
+
+- 会话载体从 `OnceLock<Mutex<Session>>` 改为 `IdleSlot<Session>`：`Mutex<Option<Session>>` + `last_used_ms` + 空闲阈值；
+- `acquire(build)`：无会话则调 `build` 建（持锁，避免并发重复建）；返回的 `IdleGuard` **持有锁直到推理结束**，
+  `Drop` 时刷新"最近使用"——所以清理线程不会误杀在途推理，也不会把"刚用完"判成空闲；
+- 后台清理线程 `mdgo-model-reaper`（进程内单例，首次 `register` 时自动启动）周期性调用 `unload_if_idle()`：
+  超过阈值 → `*session = None` → ORT Session 析构 → DirectML/CPU 显存释放；
+- 下次取用自动重建（重新做一次 EP 决策 + 显存闸门 + 契约校验），代价约几百 ms~1s。
+
+**默认参数**：空闲阈值 **20 分钟**、清理周期 **60 秒**；可用环境变量覆盖（便于验证）：
+
+```text
+MDGO_MODEL_IDLE_SECS=1200   # 空闲阈值（秒）
+MDGO_MODEL_REAP_SECS=60     # 清理周期（秒）
+```
+
+**显式卸载**：关闭精排开关时（系统设置保存 → `kb_save_setting` 的 `rag` 段带 `rerankerEnabled=false`）立即 `force_unload()`，
+不再等空闲超时——回答"取消勾选会不会卸载"：**现在会**（改造前不会）。
+
+#### C. 验收
+
+| 项 | 结果 |
+|---|---|
+| 单测（`core::onnx::idle`） | 7 个：只加载一次、空闲卸载后重建、未超时不卸载、强制卸载、加载失败不污染槽、注册表只回收空闲槽、后台线程端到端（卸载→重建） |
+| 全量单测 | **867 passed / 0 failed / 3 ignored** |
+| 回归（两个模型都实际加载） | 默认参数 tech R@10 **0.856** / MRR 0.736 / 170ms；开精排 **0.939** / MRR 0.776 / 480ms —— 与改造前逐位一致 |
+| 未做 | 真实 20 分钟等待的端到端（需要跑 GUI 应用）；用 `MDGO_MODEL_IDLE_SECS=60` 启动应用、放置 1 分钟后检索，可在日志看到 `[onnx] ... 空闲 60s（阈值 60s），已卸载并释放显存` 与下一次 `会话已加载（…ms）` |
+
+### 5.12 RAG 参数迁入系统设置 + 持久化到 setting.json（2026-12-12）
+
+#### A. 入口收敛
+
+- 删除 Agent 聊天栏的 ⚙ 按钮（`#rag-settings-btn`）与 `#rag-settings-overlay` 弹窗；
+- 删除 `agent.js` 里的 `openRagSettings / closeRagSettings / saveRagSettings / ragNum / ragSettingsTippy`；
+- RAG 参数整体迁入**系统设置面板**（`settings-view.js` 的 `setting-rag-section`），唯一入口 = 主界面「设置」。
+
+#### B. 持久化链路（与其它系统设置一致）
+
+```text
+系统设置「确认」 → settingsJson { ..., rag: {...} }（camelCase）
+  → kb_save_setting(dirPath, settings)
+  → {dir}/.mdgo/setting.json（合并写，rag 段落盘）
+  → apply_rag_to_config() → config_store.update()      // 后端立即生效
+启动/切目录：loadSetting() → kb_load_setting(dirPath)
+  → 读 setting.json → 存在 rag 段 → apply_rag_to_config() → 内存同步
+```
+
+- 后端是**唯一事实来源**：面板只回填 `kb_get_indexer_config`；保存后前端再取一次（`refreshRagSettingsFromBackend`），Top-K 等无需重启生效。
+- 所有字段逐个 clamp；分块参数复用 `validate_chunk_params`（非法值只记日志、保留原值，不阻断其它参数）。
+- 关闭精排 → 立即 `rerank::unload_now()` 释放显存。
+
+#### C. 三个阈值的作用域（面板内同样有说明）
+
+| 参数 | 默认 | 分数域 | 作用阶段 | 语义 |
+|---|---|---|---|---|
+| 向量最低分 | 0.35 | 余弦 (0~1) | 召回（dense 后） | 仅向量路命中、无 BM25/符号佐证的候选，余弦低于此值视为噪声丢弃 |
+| 最低分数 | 0.3 | RRF 归一化 (0~1) | 聚合（finalize 后） | 融合分已按本批最高分归一，衡量"离本批最佳结果多近"，不是语义相似度 |
+| 精排最低分 | 0 | sigmoid (0~1) | 精排（仅启用时） | Cross-Encoder 的 `sigmoid(logit)`；0 = 不按精排分丢弃 |
+
+调参顺序：**查不到 → 先降「最低分数」；结果太杂 → 升「向量最低分」；开精排后召回变差 → 先把「精排最低分」调回 0**。
+
+#### D. 验收
+
+| 项 | 结果 |
+|---|---|
+| 新增单测 | DTO camelCase 解析、apply 的 clamp 与"非法分块保留原值" |
+| 全量单测 | **869 passed / 0 failed / 3 ignored** |
+| 回归 | tech R@10 **0.856** / MRR 0.736 / 172ms（与迁移前一致） |
+| JS | `node --check` 通过（agent.js / settings-view.js） |
+
+---
+
 ## 6. 参数校准方案（必须做，不能拍脑袋）
+
+
 
 校准集：`retrieval_eval/tech_subset`（42 条，含 4 条英文、10 条 code 类）+ `corpus_general` + `robust`。
 
@@ -506,7 +592,7 @@ reranker_enabled=false  rerank_max_candidates=10  rerank_blend=0.5  rerank_min_s
 
 ### 6.3 精排路由（若全量开启仍不划算）
 
-按查询意图（`RetrievalIntent`）路由：`semantic` / 长查询 / 零命中 → 开精排；`code` / `entity` / `tag` → 不开（实测 Qwen3 在这些类上零收益）。实现点：`indexer::hybrid_search_filtered` 已能拿到 `plan.intent`。
+按查询意图（`RetrievalIntent`）路由：`semantic` / 长查询 / 零命中 → 开精排；`code` / `entity` / `tag` → 不开（实测 Qwen3 在这些类上零收益）。实现点：`indexer::hybrid_search_filtered` 已能拿到 `plan.intent`，按意图决定是否调用精排。
 
 ---
 

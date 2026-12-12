@@ -1538,6 +1538,9 @@
         if (state.enrichBusy[id]) return;
         state.enrichBusy[id] = true;
         renderDrawer();
+        const before = findRepo(id);
+        const beforeSummary = before ? before.summary : '';
+        const beforeStatus = before ? before.status : '';
         const res = await safe(call('enrichStart', { ids: [id] }));
         if (!res.ok) {
             state.enrichBusy[id] = false;
@@ -1546,14 +1549,52 @@
             return;
         }
         notify('已加入分析队列（L2），完成后自动更新', 'success');
-        // 后台富化是异步的：稍后刷新一次，让用户看到结果
-        setTimeout(async () => {
-            state.enrichBusy[id] = false;
-            if (!mounted) return;
-            await refreshRepo(id);
-            renderDrawer();
-            renderList();
-          }, 4000);
+        // 后台富化是异步的（抓 README + LLM 摘要，常见 3~20s），固定 4s 单次刷新经常
+        // 赶不上：用户看到仍是旧摘要，只能去点主页面「刷新」。改为**轮询直到摘要变化**，
+        // 最多 ~15s；仍未变化时提示"稍后点刷新"，不再假装已完成。
+        await pollEnriched(id, beforeSummary, beforeStatus);
+    }
+
+    /// 轮询富化结果：摘要变化、或"进入 pending 后重新落定（ready/failed）"即视为完成。
+    ///
+    /// 为什么不能只看"状态变了"：`enrichStart({ids})` 会先把这些条目重置为 `pending`，
+    /// 那是"开始"信号不是"完成"信号，第一轮就会误判成已完成、把 pending 当结果显示。
+    /// 另外轮询期间**不重渲染抽屉**——每 3s 重建 DOM 会打断用户正在编辑的分类输入框。
+    async function pollEnriched(id, beforeSummary, beforeStatus) {
+        const MAX_TICKS = 5;
+        const INTERVAL = 3000;
+        let sawPending = false;
+        for (let tick = 1; tick <= MAX_TICKS; tick++) {
+            await sleep(INTERVAL);
+            if (!mounted) {
+                state.enrichBusy[id] = false;
+                return;
+            }
+            const repo = await refreshRepo(id);
+            if (!repo) continue;
+            if (repo.status === 'pending') {
+                sawPending = true;   // 已入队/进行中：继续等，别当成结果
+                continue;
+            }
+            const settled = repo.status === 'ready' || repo.status === 'failed';
+            const changed = repo.summary !== beforeSummary
+                || (settled && (sawPending || repo.status !== beforeStatus));
+            if (changed) {
+                state.enrichBusy[id] = false;
+                renderDrawer();
+                renderList();
+                if (repo.summary !== beforeSummary) notify('AI 摘要已更新', 'success');
+                else if (repo.status === 'failed') notify('分析失败：' + (repo.lastError || '详见日志'), 'error');
+                return;
+            }
+        }
+        state.enrichBusy[id] = false;
+        renderDrawer();
+        notify('分析仍在后台进行，稍后点「刷新」查看结果', 'info');
+    }
+
+    function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     async function runDeepIngest(id) {
@@ -1651,7 +1692,7 @@
         const act = action.getAttribute('data-gs-act');
         const id = action.getAttribute('data-id');
         switch (act) {
-            case 'refresh': loadRepos(); refreshStats(); break;
+            case 'refresh': refresh(); break;   // 统一走 refresh()：列表 + 统计 + 已开抽屉
             case 'go-settings': switchTab('settings'); break;
             case 'toggle-filters': event.stopPropagation(); toggleFilters(event); break;
             case 'apply-filters': applyFilters(); break;
@@ -1757,6 +1798,35 @@
 
     // ═══════════════════════════ 生命周期 ═══════════════════════════
 
+    /// 主动刷新（主页面「刷新」按钮 / 外部触发调用）。
+    ///
+    /// 为什么必须有：`mount()` 在「已挂载且容器相同」时是幂等的（早退，不重拉数据），
+    /// 而主页面刷新只重扫文件树、不会重拉本模块数据。于是「重新分析后点刷新」
+    /// 列表仍是旧摘要，必须切到 Dashboard 再进来（走 unmount→mount）才看到新内容。
+    /// 这里显式重拉列表 + 统计，并同步刷新已打开的抽屉。
+    async function refresh() {
+        if (!mounted) return false;
+        await loadRepos();
+        if (!mounted) return false;
+        if (state.tab === 'settings') {
+            // 设置页：重拉同步/Token/统计状态（用户未保存的表单编辑会被覆盖，
+            // 与「刷新」语义一致——想保留编辑就先别刷新）
+            await loadSettings();
+        } else {
+            // 列表页：只重拉统计，不必触碰设置页表单
+            await refreshStats();
+        }
+        if (!mounted) return false;
+        // 抽屉若打开：当前仓库的摘要/状态可能已变，重新取一次并重渲染
+        if (state.drawerId) {
+            await refreshRepo(state.drawerId);
+            renderDrawer();
+        }
+        renderList();
+        renderHero();
+        return true;
+    }
+
     function mount(container, opts) {
         if (!container) return;
         if (mounted && root === container) return;
@@ -1809,6 +1879,7 @@
         mount: mount,
         unmount: unmount,
         destroy: unmount,
+        refresh: refresh,
         isMounted: function () { return mounted; },
     };
 })();
