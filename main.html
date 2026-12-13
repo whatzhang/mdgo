@@ -14738,11 +14738,10 @@
                     if (activePath && (activePath === np || activePath.startsWith(np + SLASH))) {
                         toggleDashboardView(false);
                     }
-                    // 重建目录树（垃圾箱中会出现新目录）
-                    await scanDashboardData(true);
-                    await renderDirectory(getRootHandle(), _scanData, true);
+                    await refreshTree(false);
                     showNotification(`✓ 目录已移动到 ${DELETED_DIR_NAME} 目录`, 'success');
                 } catch (err) {
+                    console.error('移动目录到垃圾箱失败:', err);
                     showNotification('✗ 移动目录到垃圾箱失败: ' + (err && err.message ? err.message : err), 'error');
                 }
             });
@@ -14759,11 +14758,10 @@
                     const originalPath = await window.__TAURI__.core.invoke('restore_dir_from_trash', { path: np });
                     await clearMarker(np, true);
                     recordOperation(basename(originalPath), originalPath, OPERATION_TYPES.RESTORE);
-                    // 重建目录树（原位置出现还原的目录）
-                    await scanDashboardData(true);
-                    await renderDirectory(getRootHandle(), _scanData, true);
+                    await refreshTree(false);
                     showNotification(`✓ 目录已还原: ${originalPath}`, 'success');
                 } catch (err) {
+                    console.error('还原目录失败:', err);
                     showNotification('✗ 还原目录失败: ' + (err && err.message ? err.message : err), 'error');
                 }
             });
@@ -14791,10 +14789,10 @@
                     if (activePath && (activePath === np || activePath.startsWith(np + SLASH))) {
                         toggleDashboardView(false);
                     }
-                    await scanDashboardData(true);
-                    await renderDirectory(getRootHandle(), _scanData, true);
+                    await refreshTree(false);
                     showNotification(`✓ 目录 "${dirName}" 已永久删除`, 'success');
                 } catch (err) {
+                    console.error('永久删除目录失败:', err);
                     showNotification('✗ 永久删除目录失败: ' + (err && err.message ? err.message : err), 'error');
                 }
             });
@@ -30277,11 +30275,10 @@
                 if (!confirmed) return;
                 try {
                     let count = await window.__TAURI__.core.invoke('clear_trash', { path: np });
-                    // 重建目录树（垃圾箱被清空，删除记录被重置）
-                    await scanDashboardData(true);
-                    await renderDirectory(getRootHandle(), _scanData, true);
+                    await refreshTree(false);
                     showNotification(`✓ 垃圾箱已清空（${count} 项）`, 'success');
                 } catch (err) {
+                    console.error('清空垃圾箱失败:', err);
                     showNotification('✗ 清空垃圾箱失败: ' + (err && err.message ? err.message : err), 'error');
                 }
             });
@@ -30805,7 +30802,7 @@
                         }
                     }
                 }
-                if (this.openHistory.length >= 50) {
+                if (this.openHistory.length >= 30) {
                     this.openHistory.pop();
                     openHistoryContainer.removeChild(openHistoryContainer.lastChild);
                 }

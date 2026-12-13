@@ -278,22 +278,42 @@ kanban-plugin: basic
             const container = document.createElement('div');
             container.id = 'kanban-container';
             container.className = 'kanban-container';
-            //标题
-            const title = kanbanData[0].topic || '';
-            const titleEl = document.createElement('div');
-            titleEl.style.fontSize = '1.125rem';
-            titleEl.style.fontWeight = 'bold';
-            titleEl.style.color = 'var(--color-warning)';
-            titleEl.style.position = 'absolute';
-            titleEl.style.top = '0.45rem';
-            titleEl.style.left = '1.25rem';
-            titleEl.innerHTML = escapeHtml(title);
-            container.appendChild(titleEl);
+            //标题栏（左侧渐变竖条 + 右侧 meta 胶囊）
+            let title = kanbanData[0].topic || '';
+            title = title.replaceAll('#', '').trim();
+            const totalCards = kanbanData.reduce((sum, col) => sum + (col.cards ? col.cards.length : 0), 0);
+            const totalCols = kanbanData.length;
+            const headerEl = document.createElement('div');
+            headerEl.className = 'kanban-board-header';
+            headerEl.innerHTML = `
+                <h1 class="kanban-board-title">${escapeHtml(title)}</h1>
+                <div class="kanban-board-meta">
+                    <span>共 ${totalCards} 个任务</span>
+                    <span>${totalCols} 列</span>
+                </div>
+            `;
+            container.appendChild(headerEl);
+
+            // 列行（横向滚动容器）
+            const columnsRow = document.createElement('div');
+            columnsRow.className = 'kanban-columns-row';
+
             for (const column of kanbanData) {
                 const colIndex = kanbanData.indexOf(column);
                 const colEl = document.createElement('div');
                 colEl.className = 'kanban-column';
-                colEl.innerHTML = `<h2>${escapeHtml(column.title)}</h2><div class="kanban-cards" data-col-index="${colIndex}"></div>`;
+                // 根据列名推断状态类型（todo/doing/done/review/blocked），用于圆点和徽章配色
+                const colKind = _kanbanColumnKind(column.title);
+                if (colKind) colEl.classList.add(colKind);
+                const cardCount = column.cards ? column.cards.length : 0;
+                colEl.innerHTML = `
+                    <div class="kanban-column-header">
+                        <span class="kanban-column-dot ${colKind || ''}"></span>
+                        <h2>${escapeHtml(column.title)}</h2>
+                        <span class="kanban-column-count">${cardCount}</span>
+                    </div>
+                    <div class="kanban-cards" data-col-index="${colIndex}"></div>
+                `;
                 const cardsContainer = colEl.querySelector('.kanban-cards');
                 for (const card of column.cards) {
                     const cardIndex = column.cards.indexOf(card);
@@ -312,8 +332,9 @@ kanban-plugin: basic
                                 </svg>`;
                 addBtn.dataset.colIndex = colIndex;
                 colEl.appendChild(addBtn);
-                container.appendChild(colEl);
+                columnsRow.appendChild(colEl);
             }
+            container.appendChild(columnsRow);
             contentMain.appendChild(container);
             initKanbanDrag();
             initKanbanCheckboxClick();
@@ -321,6 +342,20 @@ kanban-plugin: basic
             initKanbanMoreMenu();
             initKanbanPan();
             postProcessCodeAndDiagrams(contentMain);
+        }
+
+        /**
+         * 根据列名推断状态类型：todo(待办)/doing(进行中)/done(已完成)/review(评审)/blocked(阻塞)
+         * 返回空字符串表示无法识别，使用默认灰色。
+         */
+        function _kanbanColumnKind(title) {
+            const t = (title || '').toLowerCase();
+            if (/待办|todo|backlog|backlog|未开始|pending|待处理|需求/.test(t)) return 'todo';
+            if (/进行中|doing|in.progress|in.progress|wip|开发中|处理中|active/.test(t)) return 'doing';
+            if (/已完成|done|complete|finished|已结束|完成|closed/.test(t)) return 'done';
+            if (/评审|review|测试|testing|qa|待审核/.test(t)) return 'review';
+            if (/阻塞|blocked|blocked|阻碍|卡住|归档/.test(t)) return 'blocked';
+            return '';
         }
 
         function initKanbanCheckboxClick(dom = document) {
@@ -701,9 +736,9 @@ kanban-plugin: basic
                 });
                 sortableInstances.push(sortable);
             });
-            const kanbanContainer = document.getElementById('kanban-container');
-            if (kanbanContainer) {
-                const columnSortable = new Sortable(kanbanContainer, {
+            const columnsRow = document.querySelector('.kanban-columns-row');
+            if (columnsRow) {
+                const columnSortable = new Sortable(columnsRow, {
                     animation: 150,
                     ghostClass: 'dragging',
                     handle: '.kanban-column h2',

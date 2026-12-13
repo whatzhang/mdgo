@@ -2267,8 +2267,9 @@ iframe {
 
 .kanban-container {
     display: flex;
-    padding: 35px 20px 15px 15px;
-    gap: 16px;
+    padding: 15px;
+    padding-top: 0;
+    gap: 12px;
     align-items: flex-start;
     overflow: auto;
     white-space: nowrap;
@@ -2278,6 +2279,7 @@ iframe {
     box-sizing: border-box;
     cursor: grab;
     user-select: none;
+    flex-direction: column;
 }
 
 .kanban-container.grabbing {
@@ -2289,43 +2291,145 @@ iframe {
     pointer-events: none;
 }
 
+/* 看板顶部标题栏（左侧渐变竖条 + 右侧 meta 胶囊） */
+.kanban-board-header {
+    display: flex;
+    align-items: center;
+    justify-content: start;
+    padding:5px 40px 8px 0;
+    white-space: normal;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.kanban-board-title {
+    font-size: 20px;
+    font-weight: 700;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--color-text);
+}
+
+.kanban-board-title::before {
+    content: "";
+    width: 4px;
+    height: 20px;
+    border-radius: 2px;
+    background: linear-gradient(180deg, #3370ff, #7b61ff);
+    flex-shrink: 0;
+}
+
+.kanban-board-meta {
+    font-size: 11px;
+    color: var(--t2);
+    display: flex;
+    gap: 8px;
+    margin-left: 16px;
+}
+
+.kanban-board-meta span {
+    background: var(--color-bg);
+    padding: 2px 10px;
+    border-radius: 10px;
+}
+
+/* 列容器：从无背景变成轻量卡片 */
+.kanban-columns-row {
+    display: flex;
+    gap: 16px;
+    align-items: flex-start;
+    overflow-x: auto;
+    padding-bottom: 8px;
+}
+
 .kanban-column {
-    background-color: var(--color-bg);
-    border-radius: 1rem;
-    min-width: 20rem;
-    max-width: 30rem;
+    width: 22rem;
     padding: 0.75rem;
     overflow-x: hidden;
     overflow-y: visible;
     position: relative;
     white-space: normal;
-    /* box-shadow: 0 4px 10px rgba(0, 0, 0, 0.15); */border: 1px solid var(--color-border-light);
     transition: all 0.2s ease;
     user-select: none;
     -webkit-user-select: none;
+    background: rgba(255, 255, 255, 0.5);
+    border-radius: 12px;
+    border: 1px solid rgba(227, 230, 234, 0.6);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
 }
 
-.kanban-column>h2 {
-    font-size: 15px;
-    font-weight: bold;
-    margin: 0 0 0.5rem 0;
-    padding: 0.36rem 0;
-    color: var(--color-text, #1f2328);
+.kanban-column:hover {
+    background: var(--color-bg);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.04);
+}
+
+/* 列头：圆点 + 列名 + 数量徽章 */
+.kanban-column-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 4px;
+}
+
+.kanban-column-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #9ca3af;
+}
+
+.kanban-column-dot.todo { background: #3370ff; }
+.kanban-column-dot.doing { background: #f59e0b; }
+.kanban-column-dot.done { background: #10b981; }
+.kanban-column-dot.review { background: #8b5cf6; }
+.kanban-column-dot.blocked { background: #ef4444; }
+
+.kanban-column-header>h2 {
+    font-size: 14px;
+    font-weight: 700;
+    margin: 0;
+    padding: 0;
+    color: var(--color-text);
     border-radius: 4px;
     transition: background-color 0.2s ease;
     border-bottom: none;
     cursor: grab;
     user-select: none;
-    color: var(--color-primary);
+    flex: 1;
+    text-align: left;
 }
 
-.kanban-column h2:active {
+.kanban-column-header>h2:active {
     cursor: grabbing;
 }
 
-.kanban-column.dragging h2 {
+.kanban-column-header.dragging h2 {
     cursor: grabbing;
 }
+
+/* 列右侧数量徽章 */
+.kanban-column-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--t2);
+    background: rgba(0, 0, 0, 0.05);
+    padding: 2px 8px;
+    border-radius: 10px;
+    min-width: 24px;
+    text-align: center;
+    user-select: none;
+}
+
+.kanban-column.todo .kanban-column-count { background: rgba(51, 112, 255, 0.1); color: #3370ff; }
+.kanban-column.doing .kanban-column-count { background: rgba(245, 158, 11, 0.1); color: #d97706; }
+.kanban-column.done .kanban-column-count { background: rgba(16, 185, 129, 0.1); color: #059669; }
+.kanban-column.review .kanban-column-count { background: rgba(139, 92, 246, 0.1); color: #7c3aed; }
+.kanban-column.blocked .kanban-column-count { background: rgba(239, 68, 68, 0.1); color: #dc2626; }
 
 .kanban-cards {
     gap: 0.75rem;
@@ -2353,8 +2457,12 @@ iframe {
     overflow: visible !important;
     white-space: normal;
     word-wrap: break-word;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
-    transition: all 0.2s ease;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    transition: all 0.15s ease;
+}
+
+.kanban-card:hover {
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.3);
 }
 
 .kanban-card input,
