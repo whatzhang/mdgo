@@ -15220,7 +15220,7 @@
             const k = 1024;
             const s = ['B', 'KB', 'MB', 'GB', 'TB'];
             const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), s.length - 1);
-            return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + s[i];
+            return Math.round(bytes / Math.pow(k, i)) + ' ' + s[i];
         }
 
         function clearContainer(id) {
@@ -28700,11 +28700,12 @@
                 });
                 renderChatHistoryWindow({ scrollToBottom: true });
                 updateTurnCounter();
-                // 加载后立即显示上下文使用率（token_usage 已持久化在 chat_sessions 中）
-                const sessionTokenUsage = session ? session.token_usage || 0 : 0;
-                if (sessionTokenUsage > 0) {
-                    updateContextUsage(sessionTokenUsage, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
-                } else if (chatMessages.length > 0) {
+                // 加载后立即显示上下文使用率。
+                // ⚠️ 不能用 session.token_usage：那是全会话 prompt+completion 的**累计消耗**，
+                // 语义不是"当前上下文占用"——会随轮次虚高、甚至超过模型窗口总数。
+                // 上下文占用 = 下一次请求将要发送的历史规模（估算），与流式期间
+                // rag:done/llm:done 用"最后一个 step 的 prompt_tokens"口径对齐。
+                if (chatMessages.length > 0) {
                     updateContextUsage(estimateMessagesTokens(chatMessages), LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
                 } else {
                     // 空会话：重置为 0，避免残留上个模式/会话的用量显示
@@ -28876,8 +28877,9 @@
         // 各模式独立记录（normal=普通对话；rag=Agent/RAG），切换模式时显示各自的值。
         // 注：mdgo 的 prompt_tokens 天然等于三桶之和（provider 口径，DeepSeek/Anthropic 均如此），
         // 故分母直接取 prompt_tokens，与 DSH 的 billedInputTokens 等价。
-        // 命中率记录持久化到 localStorage：视图切换 / 页面刷新 / 重启后恢复上次的值
-        // （用户可见的"本次会话累计命中率"记忆，不随会话销毁丢失）。
+        // 【显示语义（2026-12-14 用户确认）】始终显示**最近一轮**的命中率：每轮 done 时整体
+        // 替换记录（非跨轮累计）。记录持久化到 localStorage：视图切换 / 页面刷新 / 重启后
+        // 恢复的是"上一次那一轮"的值，不随视图销毁丢失。
         const _cacheRateByMode = {};
         const _CACHE_RATE_STORAGE_KEY = 'chat_cache_rate_by_mode';
 
@@ -28909,7 +28911,11 @@
             return chatMode === 'rag' ? 'rag' : 'normal';
         }
 
-        /** 记录某模式的命中率并渲染当前模式。usage 为 null 时清除该模式记录（删除消息等场景）。 */
+        /**
+         * 记录某模式的命中率并渲染当前模式。
+         * 语义：**最近一轮**（整体替换，不跨轮累计）——每轮 done 传入该轮的累计值覆盖旧记录。
+         * usage 为 null 时清除该模式记录（删除消息等场景）。
+         */
         function updateCacheRate(usage, mode) {
             if (!usage) {
                 delete _cacheRateByMode[mode];

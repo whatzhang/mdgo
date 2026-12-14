@@ -576,6 +576,53 @@ impl LoopAgent {
                 }
             }
 
+            // ── 尾部 usage drain（🔴 token 统计根因修复）──
+            // OpenAI 规范（stream_options.include_usage）在 finish_reason 块**之后**才单独发一个
+            // `choices: []` 的 usage 块；Anthropic 的 message_delta usage 也在 stop_reason 之后。
+            // 上面的 while 收到 Finish 即退出，尾部 usage 会被静默丢弃 → LoopEvent::Usage 从不触发
+            // → 会话 token_usage / dashboard 热力图只能靠前端"输出长度估算"兜底（≈3000），
+            // 与供应商实扣（含大 prompt，≈20000）严重不符（日志佐证：有 ttft 无 [loop] usage）。
+            // 这里在 Finish 之后有界等待（3s；流正常结束立即返回）把尾部 usage 收进来。
+            if finished && !cancelled && step_failed.is_none() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let remaining =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        log::warn!(
+                            "[loop] 等待尾部 usage 超时（网关 finish 后未上报用量）turn={} step={} request_id={}",
+                            turn, steps, request_id
+                        );
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, stream.next()).await {
+                        Ok(Some(Ok(StreamEvent::Usage(u)))) => {
+                            log::debug!(
+                                "[loop] 尾部 usage 命中 turn={} step={} prompt={} completion={}",
+                                turn, steps, u.prompt_tokens, u.completion_tokens
+                            );
+                            // 收尾后的 usage 即最终完整快照（OpenAI 单块 / Anthropic message_delta
+                            // 累计值），拿到即可结束 drain，不为"可能还有更多尾部事件"多等
+                            step_usage = Some(u);
+                            break;
+                        }
+                        // 尾部其余事件（重复 Finish / 残留 delta）忽略
+                        Ok(Some(Ok(_))) => {}
+                        // 尾部读取错误/流结束/超时：不影响已产出内容，直接收尾
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                    }
+                }
+                if step_usage.is_none() {
+                    log::warn!(
+                        "[loop] step 结束仍未收到 usage：网关可能不支持 stream_options.include_usage，token 统计将回退前端估算 turn={} step={} request_id={}",
+                        turn, steps, request_id
+                    );
+                }
+            }
+
             // ── 收尾处理 ──
             // 本 step 的用量统一在此回调一次（多上报只取最后一份），并累加进 turn 总量：
             // 一次 turn 的 `TurnOutcome.usage` 是**全部 step 之和**，不是最后一步。
@@ -1068,6 +1115,47 @@ mod tests {
             agent.session().events().iter().find(|e| matches!(&e.event, SessionEvent::TurnEnd { reason: TurnEndReason::Completed, .. })),
             Some(_)
         ));
+    }
+
+    /// 🔴 token 统计根因回归：OpenAI 规范（stream_options.include_usage）在 finish_reason 块
+    /// **之后**才单独发 `choices: []` 的 usage 块；Anthropic 的 message_delta usage 也在
+    /// stop_reason 之后。旧实现收到 Finish 即停止消费流 → 尾部 usage 被静默丢弃 →
+    /// `LoopEvent::Usage` 从不触发 → 会话 token_usage / dashboard 热力图只能靠前端
+    /// "输出长度估算"兜底（实测：日志有 ttft 无 [loop] usage，界面 3000 vs 供应商 20000）。
+    #[tokio::test]
+    async fn trailing_usage_after_finish_is_captured() {
+        let adapter = Arc::new(MockAdapter::new(vec![vec![
+            StreamEvent::TextDelta("回答".into()),
+            StreamEvent::Finish(FinishReason::Stop),
+            StreamEvent::Usage(TokenUsage {
+                prompt_tokens: 17_000,
+                completion_tokens: 3_000,
+                total_tokens: 20_000,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            }),
+        ]]));
+        let config = LoopConfig::new(10, "你是助手");
+        let mut agent = LoopAgent::new(adapter, config, "s-usage");
+        let mut events: Vec<LoopEvent> = Vec::new();
+        let outcome = agent
+            .turn(
+                "r-usage",
+                LlmMessage::text(LlmRole::User, "hi"),
+                CancellationToken::new(),
+                &mut |e| events.push(e),
+            )
+            .await;
+
+        assert!(
+            events.iter().any(|e| matches!(e, LoopEvent::Usage(u)
+                if u.prompt_tokens == 17_000 && u.completion_tokens == 3_000)),
+            "Finish 之后的尾部 usage 必须触发 LoopEvent::Usage"
+        );
+        let u = outcome.usage().expect("turn usage 不应为 None");
+        assert_eq!(u.prompt_tokens, 17_000);
+        assert_eq!(u.completion_tokens, 3_000);
+        assert_eq!(u.total_tokens, 20_000);
     }
 
     #[tokio::test]

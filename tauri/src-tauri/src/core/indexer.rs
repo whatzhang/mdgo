@@ -1,4 +1,4 @@
-﻿use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -780,6 +780,9 @@ impl Indexer {
     }
 
     /// 使文档缓存失效（clear 或 index_all 后调用）
+    ///
+    /// 全量/增量索引结束后调用：释放 LanceDB 连接句柄与 BM25 writer/reader，
+    /// 避免这些内部缓冲区长期驻留导致 RSS 只升不降。下次检索/写入会自动重建。
     async fn invalidate_cache(&self) {
         *self.lance_cache.lock().await = None;
         // 只丢弃「无外部引用」的 BM25 实例：在途任务（watcher 批处理）仍持有的实例
@@ -788,6 +791,11 @@ impl Indexer {
         // 下次 get 又会新建一个，重新出现两个实例写同一目录。
         let mut cache = self.bm25_cache.lock().await;
         cache.retain(|_, v| Arc::strong_count(v) > 1);
+        // 主动把留在缓存里的 BM25 writer 释放掉（关键修复：writer 持有 MB 级索引缓冲区）
+        for v in cache.values() {
+            v.reset_writer();
+            v.invalidate_reader();
+        }
     }
 
     /// ─── 全量索引（对账式优先；身份变化时强制重建）───
@@ -4300,7 +4308,7 @@ impl Indexer {
         pipeline::reset_budget_stats();
         // N3：跳过原因统计窗口开始
         pipeline::reset_skip_stats();
-    pipeline::reset_partial_stats();
+        pipeline::reset_partial_stats();
 
         // Phase 0C：按类型失效——过期类型的新文件本次不增量（等该类型重建）
         let stale_kinds = self.mismatched_kinds(dir_path);
@@ -4319,22 +4327,14 @@ impl Indexer {
 
         progress(0, "正在扫描目录...");
         let ignore = IgnoreMatcher::new(&config.dir_blacklist, &config.file_blacklist);
-        let files = scan_directory(base_dir, &ignore)?.0;
-        let total = files.len() as u32;
-        if total == 0 {
-            return Err("目录中没有可索引的文件".into());
-        }
-        progress(3, &format!("共有 {} 个文件，正在检查已索引状态...", total));
+        let (files, scan_complete) = scan_directory(base_dir, &ignore)?;
 
-        // 确保 LanceDB 表存在
-        let store = self.get_lance_store(dir_path).await;
-        store.create_table().await?;
+        // ── 对账源：manifest（权威清单）而非 LanceDB doc_name（有 limit 截断风险）──
+        let manifest = load_file_manifest(dir_path);
 
-        // 批量获取已索引文档名（一次查询而非逐文件检查）
-        progress(5, &format!("正在检查 {} 个文件的索引状态...", total));
-        let existing_docs = store.list_document_names().await.unwrap_or_default();
-
-        let mut unindexed_paths: Vec<(String, String)> = Vec::new();
+        // ── 预先过滤：把代码开关 + stale_kinds 都在"算 unindexed 集合"前就做完，
+        //    避免进度条 total 虚高（与全量 index_all 的过滤口径一致）──
+        let mut on_disk: Vec<(String, String, bool)> = Vec::new(); // (rel, abs, allows_file)
         for file_path in files.iter() {
             let rel = file_path
                 .strip_prefix(base_dir)
@@ -4342,20 +4342,97 @@ impl Indexer {
                 .to_string_lossy()
                 .to_string()
                 .replace('\\', "/");
-            // 代码文件索引开关：关闭时不参与增量扫描
-            if !config.allows_file(&rel) {
+            if !filekind::is_indexable(&rel) {
                 continue;
             }
-            if existing_docs.contains(&rel) {
-                continue;
-            }
+            let allows = config.allows_file(&rel);
             let abs = file_path.to_string_lossy().to_string();
-            unindexed_paths.push((rel, abs));
+            on_disk.push((rel, abs, allows));
+        }
+        let total = on_disk.len() as u32;
+        if total == 0 {
+            return Err("目录中没有可索引的文件".into());
+        }
+        progress(3, &format!("共有 {} 个文件，正在对账已索引状态...", total));
+
+        // 确保 LanceDB 表存在
+        let store = self.get_lance_store(dir_path).await;
+        store.create_table().await?;
+
+        // ── 计算需要写入的新文件 / 需要删除的已不允许文件 ──
+        // 决策点1: 代码开关关闭时，manifest 里已有的代码条目 → 只要 hash 不变就**保留**（用户关闭开关不代表要删数据）
+        // 决策点5: manifest 里有但磁盘已不存在 → 删除 LanceDB + BM25 + manifest 条目
+        let manifest_files: std::collections::BTreeMap<String, FileEntry> =
+            manifest.as_ref().map(|m| m.files.clone()).unwrap_or_default();
+
+        let mut unindexed_paths: Vec<(String, String)> = Vec::new();
+        let mut removed_docs: Vec<String> = Vec::new(); // 磁盘已删除 / 已不允许且需清理
+        let mut on_disk_rels: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for (rel, abs, allows) in &on_disk {
+            on_disk_rels.insert(rel.clone());
+            match manifest_files.get(rel) {
+                Some(_entry) => {
+                    // 已在 manifest 里：
+                    //   - 如果允许索引 → 保留（manifest 里有，说明已索引）
+                    //   - 如果不再允许索引（代码开关关闭）→ 决策点1: 保留 LanceDB 行，不主动删
+                    //     （hash 没变化时不删；hash 变了说明用户改了代码但开关关着 → 下次开开关时再增量）
+                    if !allows {
+                        // 代码开关关了但文件还在 → 不处理（不新增、不删除）
+                        continue;
+                    }
+                    // 允许索引且已在 manifest → 已索引，跳过
+                }
+                None => {
+                    // 不在 manifest 里：
+                    //   - 允许索引 → 需要增量索引
+                    //   - 不允许索引（代码开关关闭）→ 跳过（不进库）
+                    if !allows {
+                        continue;
+                    }
+                    // stale_kinds 过滤（决策点4：进度条数字真实）
+                    if !stale_kinds.is_empty() {
+                        let my_kind = filekind::lookup(rel).map(|k| k.caps.source_kind).unwrap_or("");
+                        if !my_kind.is_empty() && stale_kinds.iter().any(|k| k == my_kind) {
+                            continue;
+                        }
+                    }
+                    unindexed_paths.push((rel.clone(), abs.clone()));
+                }
+            }
+        }
+
+        // 决策点5：manifest 里有但磁盘已不存在的 doc → 清理 LanceDB + BM25 + manifest
+        if scan_complete {
+            for rel in manifest_files.keys() {
+                if !on_disk_rels.contains(rel) {
+                    removed_docs.push(rel.clone());
+                }
+            }
+        } else {
+            log::warn!(
+                "[indexer] [增量索引] 扫描不完整，本次推迟 {} 个疑似删除文件的清理",
+                manifest_files.len().saturating_sub(on_disk_rels.len())
+            );
         }
 
         let unindexed_count = unindexed_paths.len() as u32;
-        if unindexed_count == 0 {
+        let removed_count = removed_docs.len() as u32;
+
+        // 先清理被删除的文档（不与新文件写入冲突）
+        if removed_count > 0 {
+            progress(5, &format!("正在清理 {} 个已删除文档...", removed_count));
+            let bm25 = self.get_bm25_index(dir_path).await?;
+            store.delete_documents_batch(&removed_docs).await?;
+            bm25.delete_documents_batch(&removed_docs)?;
+            remove_manifest_entries(dir_path, &removed_docs);
+            log::info!("[indexer] [增量索引] 清理磁盘已删除文档 {} 个", removed_count);
+        }
+
+        if unindexed_count == 0 && removed_count == 0 {
             progress(100, "所有文件均已索引，无需增量");
+            // 即便本次没处理文件也释放一次缓存（避免多次点"增量"不做事但缓存累积）
+            self.invalidate_cache().await;
             return Ok(KbIndexResult {
                 file_count: 0,
                 chunk_count: 0,
@@ -4363,16 +4440,20 @@ impl Indexer {
                 indexed_at: 0,
                 truncated_chunks: 0,
                 resplit_chunks: 0,
-                // 无文件被处理 → 诊断清单不动（保留上次索引的结果，避免"问题凭空消失"）
                 skipped_files: vec![],
                 partial_files: vec![],
                 timings: IndexTimings::default(),
-            reused_files: 0,
-            rebuilt_files: 0,
-            removed_files: 0,
+                reused_files: 0,
+                rebuilt_files: 0,
+                removed_files: removed_count,
             });
         }
-        log::info!("[indexer] [增量索引] 共发现 {} 个未索引文件, 共 {} 个文件", unindexed_count, total);
+        if unindexed_count > 0 {
+            log::info!(
+                "[indexer] [增量索引] 共发现 {} 个未索引文件, 清理 {} 个已删除, 总磁盘 {} 个",
+                unindexed_count, removed_count, total
+            );
+        }
 
         // 流式分批：读一批 → 分块 → 向量化 → 写库 → 释放。
         //
@@ -4475,6 +4556,7 @@ impl Indexer {
             progress(100, "增量索引完成（无有效内容）");
             let (_, skip_details) = pipeline::skip_stats();
             let (_, partial_details) = pipeline::partial_stats();
+            self.invalidate_cache().await;
             return Ok(KbIndexResult {
                 file_count: 0,
                 chunk_count: 0,
@@ -4487,7 +4569,7 @@ impl Indexer {
                 timings: IndexTimings::default(),
             reused_files: 0,
             rebuilt_files: 0,
-            removed_files: 0,
+            removed_files: removed_count,
             });
         }
 
@@ -4527,6 +4609,18 @@ impl Indexer {
                 resplit_chunks
             );
         }
+        // 索引结束后释放 BM25 writer/reader 缓冲区与 LanceDB 连接，避免 RSS 只升不降
+        self.invalidate_cache().await;
+        // 索引完成后触发后台整理（IVF + 碎片），与全量路径对齐
+        let meta_gen = load_metadata(&utils::get_data_dir(dir_path))
+            .map(|m| m.generation)
+            .unwrap_or_default();
+        Self::spawn_maintenance(
+            Arc::clone(&store),
+            Arc::clone(&self.indexing_lock),
+            dir_path.to_string(),
+            meta_gen,
+        );
         Ok(KbIndexResult {
             file_count,
             chunk_count: total_new_chunks,
@@ -4538,8 +4632,8 @@ impl Indexer {
             partial_files: partial_details,
             timings: IndexTimings::default(),
             reused_files: 0,
-            rebuilt_files: 0,
-            removed_files: 0,
+            rebuilt_files: file_count,
+            removed_files: removed_count,
         })
     }
 }

@@ -360,6 +360,11 @@ impl SseParser {
         // 用量块（含 stream_options.include_usage 的收尾块；无论是否已 finish 都解析）
         if chunk.get("usage").is_some() {
             let usage = parse_usage(chunk);
+            log::debug!(
+                "[openai] 解析 usage 块: prompt={} completion={} total={} cached={}（finish_seen={}）",
+                usage.prompt_tokens, usage.completion_tokens, usage.total_tokens,
+                usage.cached_input_tokens, self.finish_seen
+            );
             if !usage.is_empty() {
                 self.pending.push_back(StreamEvent::Usage(usage));
             }

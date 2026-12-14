@@ -242,15 +242,15 @@
 }
 
 .vpn-meta-item.is-ok b {
-    color: var(--color-success);
+    color: var(--green);
 }
 
 .vpn-meta-item.is-warn b {
-    color: var(--color-orange);
+    color: var(--yellow);
 }
 
 .vpn-meta-item.is-bad b {
-    color: var(--color-danger);
+    color: var(--red);
 }
 
 .vpn-dot {

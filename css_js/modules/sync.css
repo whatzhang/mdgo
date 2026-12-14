@@ -305,7 +305,7 @@
 .sync-view .sync-metric-value {
     margin-top: 7px;
     color: #263445;
-    font-size: 22px;
+    font-size: 18px;
     font-weight: 760;
     letter-spacing: -.4px;
     line-height: 1.1;
@@ -572,7 +572,7 @@
     display: inline-block;
     margin-top: 3px;
     color: #263445;
-    font-size: 21px;
+    font-size: 18px;
     font-weight: 760;
     line-height: 1.2;
 }

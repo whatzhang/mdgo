@@ -3383,11 +3383,20 @@ async fn kb_llm_query_anthropic(
                 cache_read_input_tokens,
                 cache_creation_input_tokens,
             } => {
+                // 归一化为 OpenAI 口径（与 core::loop::anthropic::AnthropicAdapter 一致）：
+                // Anthropic 的 input_tokens **只统计未命中缓存的输入**，prompt_tokens 必须
+                // = input + cache_read + cache_creation。旧实现直接透传 input_tokens：
+                // ① token 统计漏掉缓存读/写部分（供应商按三桶之和实扣 → 界面远小于实扣）；
+                // ② 缓存命中率 = cached / prompt 分母不含 cached，比值 >100%，
+                //    前端 Math.min(100) 截断后恒显示 100%，命中率完全失真。
+                let prompt_tokens = input_tokens
+                    .saturating_add(cache_read_input_tokens)
+                    .saturating_add(cache_creation_input_tokens);
                 let _ = app.emit(
                     "llm:usage",
                     serde_json::json!({
                         "request_id": request_id,
-                        "prompt_tokens": input_tokens,
+                        "prompt_tokens": prompt_tokens,
                         "completion_tokens": output_tokens,
                         "cached_input_tokens": cache_read_input_tokens,
                         "cache_creation_input_tokens": cache_creation_input_tokens,

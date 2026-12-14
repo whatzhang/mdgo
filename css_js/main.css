@@ -3366,7 +3366,7 @@ summary:hover .file-item-more-btn {
 .stat-card {
     flex: 1;
     background: var(--color-bg);
-    padding: 0.25rem 0.75rem;
+    padding: 0.75rem;
     border-radius: var(--radius-xl);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
     display: flex;
@@ -3426,7 +3426,7 @@ summary:hover .file-item-more-btn {
 }
 
 .stat-value {
-    font-size: 1.125rem;
+    font-size: 17px;
     font-weight: 700;
 }
 

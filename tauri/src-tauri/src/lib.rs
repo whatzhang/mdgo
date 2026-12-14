@@ -510,36 +510,16 @@ pub fn run() {
         }
     });
 
-    // ── 后台预热 Jieba 中文分词器 ──
-    // 词典加载约 1-2 秒，在启动时预热，避免首个 BM25 检索/索引请求被阻塞
-    std::thread::spawn(|| {
-        crate::core::db::bm25::warmup();
-    });
+    // ── 模型/词典均为懒加载（2026-12-14 内存评审决策 D1/D2）──
+    // embedding 会话与 Jieba 词典都不在启动时预热：首次检索/索引时按需加载
+    // （IdleSlot 惰性 acquire + Jieba get_or_init），避免启动即吃数百 MB 内存。
+    // embedding 会话加载后仍由下方 reaper 按空闲 20 分钟卸载（MDGO_MODEL_IDLE_SECS）。
+    // 模型文件的后台预下载（磁盘 IO，不加载进内存）保持不变，见上方 ensure_model_ready 线程。
 
     // ── 后台模型空闲清理线程 ──
     // embedding / reranker 的会话改为"按需加载 + 空闲 20 分钟卸载"（见 core::onnx::idle）。
     // 这里只启动清理线程；真正的加载/卸载由各模块的 IdleSlot 惰性完成（幂等）。
     crate::core::onnx::idle::spawn_reaper();
-
-    // ── 后台预热 embedding 会话 ──
-    // 首次检索/索引要付"建 Session + 首推 + 首次 tokenizer 解析"的固定成本
-    // （bge-m3 实测 ~2-3s），启动时跑一条 dummy 文本把它挪到用户看见之前。
-    // 仅在模型已缓存时执行（不触发首次下载），失败不影响启动，首次使用时自动重试。
-    std::thread::spawn(|| {
-        // 只在模型已缓存时预热：避免与"后台预下载"线程抢同一次下载
-        if !crate::core::model_download::is_model_cached() {
-            return;
-        }
-        let t = std::time::Instant::now();
-        match crate::core::db::utils::call_embedding_batch(&["warmup"], None) {
-            Ok(b) => log::info!(
-                "[startup] embedding 会话预热完成（{}ms, dim={}）",
-                t.elapsed().as_millis(),
-                b.dimension
-            ),
-            Err(e) => log::warn!("[startup] embedding 会话预热失败（首次检索时重试）: {}", e),
-        }
-    });
 
     // ── Skill 体系初始化 ──
     // 注册表（内存）+ 指标收集器。
