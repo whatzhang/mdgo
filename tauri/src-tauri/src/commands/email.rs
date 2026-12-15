@@ -92,6 +92,10 @@ pub async fn email_account_add(
     state: State<'_, crate::AppState>,
     req: AddAccountRequest,
 ) -> Result<EmailAccount, String> {
+    // 单账号模式：已有账号时直接拒绝，且在连接测试前检查，避免无谓的外部连接。
+    if !store(&state).accounts()?.is_empty() {
+        return Err("当前仅支持一个邮箱账号，请先移除现有账号后再添加".to_string());
+    }
     let account = req.clone().into_account();
     let provider = ImapSmtpProvider::new(
         account.clone(),

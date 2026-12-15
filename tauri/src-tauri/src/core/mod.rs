@@ -1,4 +1,4 @@
-﻿pub mod db;
+pub mod db;
 pub mod document;
 pub mod config;
 pub mod types;
@@ -18,6 +18,7 @@ pub mod subagent;
 pub mod trace;
 pub mod validation;
 pub mod schedule;
+pub mod agent_schedule;
 pub mod knowledge;
 pub mod git;
 pub mod vpn;

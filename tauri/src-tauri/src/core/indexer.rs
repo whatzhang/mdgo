@@ -2002,6 +2002,16 @@ impl Indexer {
         if !filekind::is_indexable(rel_path) {
             return Ok(());
         }
+        // 黑名单兜底（含「文档索引排除」）：watcher 启动时固定的过滤规则可能滞后，
+        // 入库前按 ConfigStore 最新配置再过滤一次（与 scan_directory 同口径）。
+        {
+            let cfg = self.config_store.read();
+            let ignore = IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist);
+            let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            if !ignore.is_kb_file_allowed(file_name, rel_path) {
+                return Ok(());
+            }
+        }
         // 代码文件索引开关：关闭时代码文件不入库（watcher 单文件路径同样适用）
         if !self.config_store.read().allows_file(rel_path) {
             return Ok(());
@@ -2146,6 +2156,10 @@ impl Indexer {
         let chunk_size = cfg.chunk_size;
         let chunk_overlap = cfg.chunk_overlap;
         let index_code_files = cfg.index_code_files;
+        // 目录/文件黑名单（含「文档索引排除」）：watcher 的事件过滤在启动时固定，
+        // 配置更新后不会重建 → 入库前按 ConfigStore 最新配置再过滤一次（与
+        // scan_directory 同口径），保证被排除目录的文件变更不会被 watcher 重新写回索引。
+        let ignore = IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist);
         drop(cfg);
         let html_matcher = html_render_matcher(dir_path);
 
@@ -2171,6 +2185,11 @@ impl Indexer {
             for (rel, abs) in files_chunk {
                 // D3：与全量扫描同口径，避免"增量入库 → 全量重建后消失"的不对称
                 if !filekind::is_indexable(rel) {
+                    continue;
+                }
+                // 黑名单兜底（含「文档索引排除」）：与 scan_directory 同口径
+                let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+                if !ignore.is_kb_file_allowed(file_name, rel) {
                     continue;
                 }
                 // 代码文件索引开关：关闭时代码文件不进批量增量

@@ -1457,6 +1457,9 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     // 前端桥接工具（pomodoro/raw-parse/open-ui，技能声明门控）+ 外部 HTTP 工具（配置驱动）
     register_bridge_tools(&mut reg, cfg.clone());
     register_external_tools(&mut reg, cfg.clone());
+    // 定时 Agent 任务管理（技能门控）+ 只读 AI 使用/usage 查询
+    reg.register(Arc::new(crate::core::agent::agent_schedule_tool::AgentScheduleTool::new(cfg.clone())));
+    reg.register(Arc::new(crate::core::agent::agent_schedule_tool::AiUsageTool::new(cfg.clone())));
     // 网络工具：web_search（搜索互联网，配置驱动）+ webfetch（抓取单页）
     reg.register(Arc::new(WebSearchTool::new(cfg.clone())));
     reg.register(Arc::new(WebfetchTool::new(cfg)));

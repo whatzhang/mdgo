@@ -658,6 +658,13 @@ pub fn run() {
                 let sched = app.state::<AppState>().schedule_scheduler.clone();
                 sched.spawn(app.handle().clone());
             }
+            // 定时 Agent 任务存储与后台调度器（独立于日历 active dir）
+            {
+                let store = crate::core::agent_schedule::store::AgentScheduleStore::open(app.handle())
+                    .expect("初始化定时 Agent 任务数据库失败");
+                app.manage(store);
+                crate::core::agent_schedule::scheduler::spawn(app.handle().clone());
+            }
 
             // 注入 skill:changed 事件：AppHandle 就绪后替换 watcher 回调
             let handle = app.handle().clone();
@@ -973,6 +980,19 @@ pub fn run() {
             commands::schedule::schedule_next_available,
             commands::schedule::schedule_set_active_dir,
             commands::schedule::schedule_clear_active_dir,
+            // 定时 Agent 任务
+            commands::agent_schedule::agent_schedule_allowed_tools,
+            commands::agent_schedule::agent_schedule_list_tasks,
+            commands::agent_schedule::agent_schedule_get_task,
+            commands::agent_schedule::agent_schedule_create_task,
+            commands::agent_schedule::agent_schedule_update_task,
+            commands::agent_schedule::agent_schedule_delete_task,
+            commands::agent_schedule::agent_schedule_set_enabled,
+            commands::agent_schedule::agent_schedule_run_now,
+            commands::agent_schedule::agent_schedule_retry_run,
+            commands::agent_schedule::agent_schedule_list_runs,
+            commands::agent_schedule::agent_schedule_get_run,
+            commands::agent_schedule::agent_schedule_run_notifications,
             commands::stats::stats_ai_usage,
             commands::web_search::web_search_config_get,
             commands::web_search::web_search_config_set,

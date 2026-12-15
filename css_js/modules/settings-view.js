@@ -231,7 +231,7 @@
                             </div>
                         </div>
                         <div class="setting-section">
-                            <div class="setting-section-title">其他过滤 <span class="setting-help" data-tippy-content="1.随机打开文件时，不会打开排除的目录的文件；2.HTML 渲染目录配置路径内的 HTML 文件正常渲染，其他目录默认打开代码，.gitignore 语法格式">ⓘ</span></div>
+                            <div class="setting-section-title">其他过滤 <span class="setting-help" data-tippy-content="1.随机打开文件时，不会打开排除的目录的文件；2.HTML 渲染目录配置路径内的 HTML 文件正常渲染，其他目录默认打开代码，.gitignore 语法格式；3.文档索引排除：全量/增量索引及后台文件监听都会跳过排除的目录（.gitignore 语法，如 ABC/ 排除，!ABC/ 为反向豁免）">ⓘ</span></div>
                             <div class="setting-section-body">
                                 <div class="setting-row" style="align-items:flex-start;">
                                     <label>随机打开排除</label>
@@ -248,7 +248,17 @@
                                     <div style="flex:1;">
                                         <div class="setting-tag-list" id="${inputId('htmlShowBlacklist')}"></div>
                                         <div class="setting-tag-add-row">
-                                            <input class="setting-text" id="${inputId('htmlShowBlacklistInput')}" placeholder="输入目录前缀" autocomplete="off">
+                                            <input class="setting-text" id="${inputId('htmlShowBlacklistInput')}" placeholder="输入目录路径" autocomplete="off">
+                                            <button class="setting-tag-add-btn">添加</button>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="setting-row" style="align-items:flex-start;">
+                                    <label>文档索引排除</label>
+                                    <div style="flex:1;">
+                                        <div class="setting-tag-list" id="${inputId('docIndexExclude')}"></div>
+                                        <div class="setting-tag-add-row">
+                                            <input class="setting-text" id="${inputId('docIndexExcludeInput')}" placeholder="输入目录路径" autocomplete="off">
                                             <button class="setting-tag-add-btn">添加</button>
                                         </div>
                                     </div>
@@ -433,10 +443,12 @@
             const dirBlacklistItems = [...DIR_BLACKLIST];
             const fileBlacklistItems = [...FILE_BLACKLIST];
             const randomDirItems = [...RANDOM_DIR_BLACKLIST];
+            const docIndexExcludeItems = [...DOC_INDEX_EXCLUDE];
             const htmlShowItems = [...HTML_CODE_SHOW_BLACKLIST];
             createTagList(document.getElementById(inputId('dirBlacklist')), dirBlacklistItems);
             createTagList(document.getElementById(inputId('fileBlacklist')), fileBlacklistItems);
             createTagList(document.getElementById(inputId('randomDirBlacklist')), randomDirItems);
+            createTagList(document.getElementById(inputId('docIndexExclude')), docIndexExcludeItems);
             createTagList(document.getElementById(inputId('htmlShowBlacklist')), htmlShowItems);
             // 标签添加逻辑
             function setupTagAdd(inputIdName, listIdName, items, addTrailingSlash = false) {
@@ -464,6 +476,7 @@
             setupTagAdd(inputId('dirBlacklistInput'), inputId('dirBlacklist'), dirBlacklistItems, true);
             setupTagAdd(inputId('fileBlacklistInput'), inputId('fileBlacklist'), fileBlacklistItems);
             setupTagAdd(inputId('randomDirBlacklistInput'), inputId('randomDirBlacklist'), randomDirItems, true);
+            setupTagAdd(inputId('docIndexExcludeInput'), inputId('docIndexExclude'), docIndexExcludeItems, true);
             setupTagAdd(inputId('htmlShowBlacklistInput'), inputId('htmlShowBlacklist'), htmlShowItems, true);
             const dirIpt = document.getElementById(inputId('currentRootPath'))
             if (dirIpt) dirIpt.focus();
@@ -576,6 +589,7 @@
                     DIR_BLACKLIST = dirBlacklistItems;
                     FILE_BLACKLIST = fileBlacklistItems;
                     RANDOM_DIR_BLACKLIST = randomDirItems;
+                    DOC_INDEX_EXCLUDE = docIndexExcludeItems;
                     HTML_CODE_SHOW_BLACKLIST = htmlShowItems;
                     // 持久化设置到 .mdgo/setting.json
                     // 先做前端校验：空值/越界直接拦下，避免"提交了但后端 clamp/拒绝"
@@ -599,6 +613,7 @@
                         dirBlacklist: DIR_BLACKLIST,
                         fileBlacklist: FILE_BLACKLIST,
                         randomDirBlacklist: RANDOM_DIR_BLACKLIST,
+                        docIndexExclude: DOC_INDEX_EXCLUDE,
                         htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
                         ...(ragHydrated ? { rag: collectRagSettings() } : {}),
                         inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : null),
@@ -620,6 +635,12 @@
                         if (mismatch.length) showNotification(`RAG 参数未完全生效：${mismatch.join('；')}（可能被窗口预算拒绝），详见日志`, 'warning');
                     }
                     compileAllRules();
+                    // 把含「文档索引排除」的最新黑名单同步到后端 ConfigStore：
+                    // 运行中的 watcher 事件过滤在启动时固定，但单文件入库路径（index_file）
+                    // 会按 ConfigStore 兜底过滤，保存后立即生效（无需重启监听器）。
+                    if (typeof startWatcherIfNeeded === 'function') {
+                        try { await startWatcherIfNeeded(); } catch (e) { console.warn('[settings] 同步 watcher 黑名单失败:', e); }
+                    }
                     await closeModal(true);
                     const data = await scanDashboardData(true);
                     if (isInit) {
@@ -839,6 +860,7 @@
                 DIR_BLACKLIST = Array.isArray(setting.dirBlacklist) ? setting.dirBlacklist : DIR_BLACKLIST;
                 FILE_BLACKLIST = Array.isArray(setting.fileBlacklist) ? setting.fileBlacklist : FILE_BLACKLIST;
                 RANDOM_DIR_BLACKLIST = Array.isArray(setting.randomDirBlacklist) ? setting.randomDirBlacklist : RANDOM_DIR_BLACKLIST;
+                DOC_INDEX_EXCLUDE = Array.isArray(setting.docIndexExclude) ? setting.docIndexExclude : DOC_INDEX_EXCLUDE;
                 HTML_CODE_SHOW_BLACKLIST = Array.isArray(setting.htmlCodeShowBlacklist) ? setting.htmlCodeShowBlacklist : HTML_CODE_SHOW_BLACKLIST;
                 compileAllRules();
                 // 初始化模型配置（含旧单配置迁移），再同步后端
@@ -882,6 +904,7 @@
                 dirBlacklist: DIR_BLACKLIST,
                 fileBlacklist: FILE_BLACKLIST,
                 randomDirBlacklist: RANDOM_DIR_BLACKLIST,
+                docIndexExclude: DOC_INDEX_EXCLUDE,
                 htmlCodeShowBlacklist: HTML_CODE_SHOW_BLACKLIST,
                 inlineSuggest: (typeof MdInlineSuggest !== 'undefined' ? MdInlineSuggest.getSettings() : {
                     enabled: true, autoTrigger: true, debounceMs: 300,

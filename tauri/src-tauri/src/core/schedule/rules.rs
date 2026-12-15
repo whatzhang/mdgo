@@ -157,6 +157,85 @@ pub fn next_cron_time(event: &ScheduleEvent, after: NaiveDateTime) -> Option<Nai
     schedule.after(&from).next().map(|t| t.naive_local())
 }
 
+/// 通用 Cron 下一次命中（不依赖 ScheduleEvent；供定时 Agent 任务使用）。
+///
+/// 与 [`next_cron_time`] 保持同一星期归一化与本地时区语义，只是把表达式作为
+/// 独立输入，便于任务定义、调度器与日历投影共用。
+pub fn next_cron_after(expr: &str, after: NaiveDateTime) -> Option<NaiveDateTime> {
+    let schedule = parse_cron(expr.trim()).ok()?;
+    let from = Local.from_local_datetime(&after).single()?;
+    schedule.after(&from).next().map(|t| t.naive_local())
+}
+
+/// 通用 Cron 区间命中（左闭右闭，最多返回 `limit` 条）。
+pub fn cron_occurrences_between(
+    expr: &str,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    limit: usize,
+) -> Vec<NaiveDateTime> {
+    if limit == 0 || to < from {
+        return Vec::new();
+    }
+    let Ok(schedule) = parse_cron(expr.trim()) else {
+        return Vec::new();
+    };
+    let start = from - Duration::seconds(1);
+    let Some(from_dt) = Local.from_local_datetime(&start).single() else {
+        return Vec::new();
+    };
+    schedule
+        .after(&from_dt)
+        .take_while(|t| t.naive_local() <= to)
+        .take(limit)
+        .map(|t| t.naive_local())
+        .collect()
+}
+
+/// 在 `[after, before]` 内找到最后一次 Cron 命中（本地时间）。
+///
+/// 调度器补跑时需要“最近一次”，不能简单对区间从前往后 `take(limit)`，否则高频
+/// Cron（例如每分钟）在较长离线后会截断掉真正的最近一次。这里按天从 `before`
+/// 向前扫描，并限制最多回看 8 年，覆盖闰日等低频表达式。每个自然日内最多 1440
+/// 分钟（夏令时回拨日最多 1500），因此单日取 2000 条足够。
+pub fn previous_cron_before(
+    expr: &str,
+    before: NaiveDateTime,
+    after: NaiveDateTime,
+) -> Option<NaiveDateTime> {
+    if before < after || expr.trim().is_empty() {
+        return None;
+    }
+    let schedule = parse_cron(expr.trim()).ok()?;
+    let mut day = before.date();
+    let first_day = after.date();
+    for _ in 0..(366 * 8 + 2) {
+        let day_start = day.and_hms_opt(0, 0, 0)?;
+        let day_end = day.and_hms_opt(23, 59, 59)?;
+        let window_start = day_start.max(after);
+        let window_end = day_end.min(before);
+        if window_start <= window_end {
+            let from = Local.from_local_datetime(&(window_start - Duration::seconds(1))).single()?;
+            let mut last = None;
+            for t in schedule.after(&from).take(2000) {
+                let n = t.naive_local();
+                if n > window_end {
+                    break;
+                }
+                last = Some(n);
+            }
+            if last.is_some() {
+                return last;
+            }
+        }
+        if day <= first_day {
+            break;
+        }
+        day = day.pred_opt()?;
+    }
+    None
+}
+
 /// 事件在 `now` 之后是否仍有安排（`list` 动作的「未来日程」语义）：
 /// - 普通事件 / 提醒（单点）：结束时间 >= now（进行中或未开始）；
 /// - Cron 事件：事件窗口 [start, end] 内、now 之后仍存在一次命中（窗口已关闭或

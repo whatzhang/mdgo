@@ -236,7 +236,8 @@ const TODO_COLORS = {
     purple: { primary: '#7B61FF', light: '#F0EBFF', weekBg: '#7B61FF', monthBg: '#F0EBFF', monthText: '#7B61FF' },
     green: { primary: '#10B981', light: '#D1FAE5', weekBg: '#10B981', monthBg: '#D1FAE5', monthText: '#059669' },
     orange: { primary: '#F59E0B', light: '#FFEDD5', weekBg: '#F59E0B', monthBg: '#FFEDD5', monthText: '#EA580C' },
-    red: { primary: '#EF4444', light: '#FEE2E2', weekBg: '#EF4444', monthBg: '#FEE2E2', monthText: '#DC2626' }
+    red: { primary: '#EF4444', light: '#FEE2E2', weekBg: '#EF4444', monthBg: '#FEE2E2', monthText: '#DC2626' },
+    agent: { primary: '#0D9488', light: '#CCFBF1', weekBg: '#0D9488', monthBg: '#CCFBF1', monthText: '#0F766E' }
 };
 
 // 日程事件数据（从本地 JSON 文件加载，默认为空）
@@ -336,6 +337,16 @@ function _expandCronEventsForDate(todoE, date) {
             }
         }
     }
+    // 高频定时 Agent 任务：单日只渲染前 23 个实例，再加一条聚合提示，避免月视图
+    // 被每分钟任务放大成数万节点。普通日程 Cron 保持既有行为。
+    if (todoE._isAgentTask && events.length > 24) {
+        const total = events.length;
+        const visible = events.slice(0, 23);
+        const aggregate = { ...events[23], _agentAggregated: true, _agentAggregatedCount: total };
+        aggregate.title = `… ${todoE.title} 当天共 ${total} 次（已截断显示）`;
+        visible.push(aggregate);
+        return visible;
+    }
     return events;
 }
 
@@ -405,11 +416,16 @@ function todo$(id) {
 // 初始化
 let _todoEarlyInitialized = false;
 let _todoModalClickBound = false;
+let _todoAgentTasks = [];
+let _todoAgentRuns = [];
+let _todoAgentRefreshSeq = 0;
+let _todoAgentEventBound = false;
 
 async function todoInit() {
     // 如果已通过 todoEarlyInit 初始化过，只需确保 SSE 连接和渲染
     if (!_todoEarlyInitialized) {
         await todoLoadFromFile();
+        await todoRefreshAgentTasks();
     }
     todoRenderAll();
     // 系统级定时器：页面隐藏时继续运行，确保时间线实时更新
@@ -667,11 +683,13 @@ function todoRenderMonthView() {
         dayEvents.forEach(todoE => {
             const isCronVirtual = todoE._isCronVirtual;
             const isReminder = todoE.event_type === 'reminder';
+            const isAgentTask = !!todoE._isAgentTask || todoE.event_type === 'agent_task';
             const eventTime = isCronVirtual ? todoFormatTime(todoE._cronTime) : '';
             const cronClass = isCronVirtual ? ' todo-cron-event' : '';
             const reminderClass = isReminder ? ' todo-reminder-event' : '';
+            const agentClass = isAgentTask ? ' todo-agent-task' : '';
             const onclick = ` onclick="event.stopPropagation(); todoEditEvent('${todoE.id}')"`;
-            html += `<div class="todo-month-event todo-${todoE.color || 'blue'}${cronClass}${reminderClass}"${_todoHoverAttrs(todoE)}${onclick}>${isCronVirtual ? eventTime + ' ' : ''}${escapeHtml(todoE.title)}</div>`;
+            html += `<div class="todo-month-event todo-${todoE.color || 'blue'}${cronClass}${reminderClass}${agentClass}"${_todoHoverAttrs(todoE)}${onclick}>${isAgentTask ? '🤖 ' : ''}${isCronVirtual ? eventTime + ' ' : ''}${escapeHtml(todoE.title)}</div>`;
         });
         html += `</div><div class="todo-add-event-hint">+</div>`;
         el.innerHTML = html;
@@ -869,7 +887,8 @@ function todoCreateWeekEvent(todoE, allDayEvents) {
     const duration = (eventEnd - eventTime) / (1000 * 60 * 60);
     const el = document.createElement('div');
     const isReminder = todoE.event_type === 'reminder';
-    el.className = `todo-week-event todo-${todoE.color}${isCronVirtual ? ' todo-cron-event' : ''}${isReminder ? ' todo-reminder-event' : ''}`;
+    const isAgentTask = !!todoE._isAgentTask || todoE.event_type === 'agent_task';
+    el.className = `todo-week-event todo-${todoE.color}${isCronVirtual ? ' todo-cron-event' : ''}${isReminder ? ' todo-reminder-event' : ''}${isAgentTask ? ' todo-agent-task' : ''}`;
     // 悬浮详情面板：用 data-* 关联事件（cron 虚拟实例额外记本次实例时间）
     el.dataset.eventId = todoE.id;
     if (isCronVirtual && todoE._cronTime instanceof Date) {
@@ -894,7 +913,7 @@ function todoCreateWeekEvent(todoE, allDayEvents) {
     }
     if (isCronVirtual) {
         el.innerHTML = `
-                    <div style="font-size:10px;opacity:0.8;">🔄 ${todoFormatTime(eventTime)}</div>
+                    <div style="font-size:10px;opacity:0.8;">${isAgentTask ? '🤖 定时 Agent' : '🔄'} ${todoFormatTime(eventTime)}</div>
                     <div style="font-size:11px;">${escapeHtml(todoE.title)}</div>
                 `;
         // 不再设置原生 title：悬浮已有详情面板，原生 tooltip 会与其重叠
@@ -935,6 +954,7 @@ function todoCreateWeekEvent(todoE, allDayEvents) {
 
 // 渲染今日事件侧边栏
 let _todoScheduleTab = 'today'; // today / history
+let _todoHistorySource = 'schedule'; // schedule / agent
 // 切换日程标签
 function todoSwitchScheduleTab(tab) {
     _todoScheduleTab = tab;
@@ -972,18 +992,20 @@ function todoRenderTodayEvents() {
     for (let i = 0; i < upcoming.length; i++) {
         const todoE = upcoming[i];
         const isCronVirtual = todoE._isCronVirtual;
+        const isAgentTask = !!todoE._isAgentTask || todoE.event_type === 'agent_task';
         const eventTime = isCronVirtual ? todoFormatTime(todoE._cronTime) : (todoE.start instanceof Date ? todoE.start : new Date(todoE.start));
         const endDate = isCronVirtual ? null : (todoE.end instanceof Date ? todoE.end : new Date(todoE.end));
         let timeStr;
         if (isCronVirtual) {
-            timeStr = '🔄 ' + eventTime;
+            timeStr = (isAgentTask ? '🤖 ' : '🔄 ') + eventTime;
         } else if (eventTime instanceof Date && !isNaN(eventTime) && endDate instanceof Date && !isNaN(endDate)) {
             timeStr = todoFormatTime(eventTime) + ' - ' + todoFormatTime(endDate);
         } else {
             timeStr = '';
         }
         const cronClass = isCronVirtual ? ' todo-cron-sidebar' : '';
-        html += '<div class="todo-event-item todo-' + (todoE.color || 'blue') + cronClass + '"' + _todoHoverAttrs(todoE) + ' onclick="todoEditEvent(\'' + todoE.id + '\')">' +
+        const agentClass = isAgentTask ? ' todo-agent-task' : '';
+        html += '<div class="todo-event-item todo-' + (todoE.color || 'blue') + cronClass + agentClass + '"' + _todoHoverAttrs(todoE) + ' onclick="todoEditEvent(\'' + todoE.id + '\')">' +
             '<div class="todo-event-time">' + timeStr + '</div>' +
             '<div class="todo-event-title">' + escapeHtml(todoE.title) + '</div>' +
             '</div>';
@@ -1001,11 +1023,26 @@ function todoRenderHistoryEvents() {
 
     const startFilter = startStr ? new Date(startStr + 'T00:00:00') : null;
     const endFilter = endStr ? new Date(endStr + 'T23:59:59') : null;
+    _todoSyncHistorySourceTabs();
+    const countEl = todo$('todo-historyCount');
+
+    // 历史按来源切换：日程 / 定时 Agent（D8＝A）。默认仍显示日程。
+    if (_todoHistorySource === 'agent') {
+        const agentRuns = _todoFilterAgentRuns(startFilter, endFilter, searchKeyword);
+        if (countEl) countEl.textContent = agentRuns.length;
+        if (!agentRuns.length) {
+            list.innerHTML = '<div class="todo-empty-state">暂无定时 Agent 历史</div>';
+            return;
+        }
+        list.innerHTML = _todoRenderAgentRunsHistory(agentRuns);
+        return;
+    }
 
     const now = Date.now();
     const historyMap = new Map();
     todoEvents.forEach(function (todoE) {
         if (_isSnoozeReminderEvent(todoE)) return; // 稍后提醒临时事件不显示在历史中
+        if (todoE._isAgentTask) return; // 定时 Agent 由运行记录单独展示
         if (todoE.cron) {
             const cronStart = todoE.start instanceof Date ? todoE.start : new Date(todoE.start);
             const cronEnd = todoE.end instanceof Date ? todoE.end : new Date(todoE.end);
@@ -1045,15 +1082,14 @@ function todoRenderHistoryEvents() {
         const bT = b._cronTime || b.start;
         return bT - aT; // 倒序，最新的在前
     });
-    const countEl = todo$('todo-historyCount');
     if (countEl) countEl.textContent = sorted.length;
 
     if (sorted.length === 0) {
         list.innerHTML = '<div class="todo-empty-state">暂无历史日程</div>';
         return;
     }
-    // 渲染历史事件
-    list.innerHTML = sorted.map(function (todoE) {
+    // 渲染历史事件（普通日程）
+    let html = sorted.map(function (todoE) {
         const isCronVirtual = todoE._isCronVirtual;
         const eventTime = isCronVirtual ? todoE._cronTime : (todoE.start instanceof Date ? todoE.start : new Date(todoE.start));
         const endDate = isCronVirtual ? null : (todoE.end instanceof Date ? todoE.end : new Date(todoE.end));
@@ -1077,6 +1113,58 @@ function todoRenderHistoryEvents() {
             '<div class="todo-event-title">' + escapeHtml(todoE.title) + '</div>' +
             '</div>';
     }).join('');
+    list.innerHTML = html;
+}
+
+function _todoSyncHistorySourceTabs() {
+    document.querySelectorAll('#todo-historySourceTabs .todo-history-source-tab').forEach((btn) => {
+        btn.classList.toggle('todo-history-source-tab-active', btn.dataset.historySource === _todoHistorySource);
+    });
+}
+
+function todoSwitchHistorySource(source) {
+    _todoHistorySource = source === 'agent' ? 'agent' : 'schedule';
+    todoRenderHistoryEvents();
+}
+
+function _todoAgentRunTime(run) {
+    return run.scheduled_for || run.started_at || run.created_at || 0;
+}
+
+function _todoFilterAgentRuns(startFilter, endFilter, keyword) {
+    const runs = Array.isArray(_todoAgentRuns) ? _todoAgentRuns : [];
+    return runs.filter(function (r) {
+        const ts = _todoAgentRunTime(r);
+        if (startFilter && ts < startFilter.getTime()) return false;
+        if (endFilter && ts > endFilter.getTime()) return false;
+        if (keyword) {
+            const hay = [r.task_title, r.result_summary, r.error_message, r.result_text].filter(Boolean).join(' ').toLowerCase();
+            if (!hay.includes(keyword)) return false;
+        }
+        return true;
+    }).sort(function (a, b) {
+        return _todoAgentRunTime(b) - _todoAgentRunTime(a);
+    });
+}
+
+function _todoRenderAgentRunsHistory(runs) {
+    const labels = { queued: '排队中', running: '运行中', success: '成功', failed: '失败', cancelled: '已取消', missed: '错过', interrupted: '已中断' };
+    return '<div class="todo-agent-history-section">' +
+        '<div class="todo-agent-history-title">🤖 定时 Agent 历史</div>' +
+        runs.map(function (r) {
+            const ts = _todoAgentRunTime(r);
+            const time = ts ? new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+            const summary = r.result_summary || r.error_message || '';
+            const cls = ['success', 'failed', 'interrupted', 'missed', 'cancelled', 'queued', 'running'].includes(r.status) ? r.status : 'idle';
+            return '<div class="todo-agent-run-item" data-agent-run-id="' + escapeHtml(String(r.id)) + '" onclick="if (typeof openAgentScheduleRunDetail === \'function\') openAgentScheduleRunDetail(\'' + escapeHtml(String(r.id)) + '\')">' +
+                '<div class="todo-agent-run-head">' +
+                '<div style="min-width:0"><div class="todo-agent-run-title">' + escapeHtml(r.task_title || '定时任务') + '</div>' +
+                '<div class="todo-agent-run-time">' + escapeHtml(time) + ' · ' + escapeHtml(({ schedule: '到点', catch_up: '补跑', manual: '手动', retry: '重试', missed: '错过' })[r.trigger] || r.trigger || '') + '</div></div>' +
+                '<span class="as-badge as-badge-' + escapeHtml(cls) + '">' + escapeHtml(labels[r.status] || r.status || '') + '</span></div>' +
+                (summary ? '<div class="todo-agent-run-summary">' + escapeHtml(summary) + '</div>' : '') +
+                '</div>';
+        }).join('') +
+        '</div>';
 }
 // 当前时间线
 function todoRenderCurrentTimeLine() {
@@ -1308,6 +1396,12 @@ function todoOpenModal(date = null) {
 function todoEditEvent(id) {
     const todoE = todoEvents.find(todoEv => todoEv.id === id);
     if (!todoE) return;
+    if (todoE._isAgentTask || todoE.event_type === 'agent_task') {
+        if (typeof openAgentScheduleTaskModal === 'function') {
+            openAgentScheduleTaskModal(todoE._agentTaskId || String(id).replace(/^agent:/, ''));
+        }
+        return;
+    }
     // 提醒（闹钟式单点事件）走独立提醒模态框
     if (todoE.event_type === 'reminder') {
         todoOpenReminderModal(todoE);
@@ -1583,6 +1677,7 @@ async function todoSyncToFile() {
             const list = await ScheduleService.list(currentRootPath);
             if (Array.isArray(list)) {
                 todoEvents = list.map(e => ({ ...e, start: new Date(e.start), end: new Date(e.end) }));
+                _todoApplyAgentTaskProjection();
                 _invalidateEventsCache();
                 todoRenderAll();
                 todoUpdateLocalScheduler();
@@ -1603,6 +1698,99 @@ async function todoLoadFromFile() {
         console.error('从 Rust 加载日程失败:', e);
     }
 }
+
+/** 定时 Agent 任务 → 日历合成事件。
+ *
+ * 不写入 schedule_events：每个任务映射为一个“从当前分钟开始的无限期 Cron 日程”，
+ * 让月/周/日、今日日程、迷你日历、甘特图、hover 浮层复用现有日程渲染。
+ * 点击分派在 todoEditEvent 中转到定时 Agent 编辑器；历史区另行展示真实运行记录。
+ */
+function _todoAgentStamp(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function _todoApplyAgentTaskProjection() {
+    // 先移除上一轮投影（只移标记过的，不影响真实日程）。
+    todoEvents = todoEvents.filter(e => !e._isAgentTask);
+    const latestByTask = new Map();
+    for (const r of (_todoAgentRuns || [])) {
+        if (r && r.task_id && !latestByTask.has(r.task_id)) latestByTask.set(r.task_id, r);
+    }
+    const now = new Date();
+    now.setSeconds(0, 0);
+    const end = new Date(now.getTime());
+    end.setFullYear(2099, 11, 31);
+    end.setHours(23, 59, 59, 999);
+    for (const task of (_todoAgentTasks || [])) {
+        if (!task || !task.enabled || !task.cron) continue;
+        todoEvents.push({
+            id: `agent:${task.id}`,
+            title: task.name,
+            start: now,
+            end,
+            color: 'agent',
+            desc: '定时 Agent 任务（无人值守）',
+            cron: task.cron,
+            notify: false,
+            notify_before: 0,
+            event_type: 'agent_task',
+            priority: '',
+            related: { docs: [], tasks: [], git: [] },
+            ai: {},
+            created_at: _todoAgentStamp(task.created_at),
+            updated_at: _todoAgentStamp(task.updated_at),
+            _isAgentTask: true,
+            _agentTaskId: task.id,
+            _agentTask: task,
+            _agentLatestRun: latestByTask.get(task.id) || null,
+        });
+    }
+    _invalidateEventsCache();
+}
+
+/** 从 Rust 拉取任务与运行记录并刷新日历投影。 */
+async function todoRefreshAgentTasks() {
+    if (!window.__TAURI__ || !window.__TAURI__.core || !currentRootPath) {
+        _todoAgentTasks = [];
+        _todoAgentRuns = [];
+        _todoApplyAgentTaskProjection();
+        if (_todoEarlyInitialized) todoRenderAll();
+        return;
+    }
+    const seq = ++_todoAgentRefreshSeq;
+    try {
+        const [tasks, runs] = await Promise.all([
+            window.__TAURI__.core.invoke('agent_schedule_list_tasks', { dirPath: currentRootPath }),
+            window.__TAURI__.core.invoke('agent_schedule_list_runs', { dirPath: currentRootPath, limit: 100 }),
+        ]);
+        if (seq !== _todoAgentRefreshSeq) return;
+        _todoAgentTasks = Array.isArray(tasks) ? tasks : [];
+        _todoAgentRuns = Array.isArray(runs) ? runs : [];
+    } catch (e) {
+        console.warn('[schedule] 读取定时 Agent 任务失败:', e);
+        return;
+    }
+    _todoApplyAgentTaskProjection();
+    if (_todoEarlyInitialized) todoRenderAll();
+}
+window.todoRefreshAgentTasks = todoRefreshAgentTasks;
+
+function _todoBindAgentEvents() {
+    if (_todoAgentEventBound || !window.__TAURI__ || !window.__TAURI__.event) return;
+    _todoAgentEventBound = true;
+    window.__TAURI__.event.listen('agent_schedule:changed', () => {
+        if (!_todoEarlyInitialized) return;
+        todoRefreshAgentTasks();
+    }).catch((e) => {
+        _todoAgentEventBound = false;
+        console.warn('[schedule] 绑定定时 Agent 事件失败:', e);
+    });
+}
+
 // 本地调度器检查函数：仅清理已过期的提醒记录（到点判定已由 Rust 调度器完成）
 function todoCheckScheduledEvents() {
     const now = new Date();
@@ -1618,6 +1806,7 @@ let _reminderListenerBound = false;
 function todoStartLocalScheduler() {
     if (!window.__TAURI__) return;
     ScheduleService.setActiveDir(currentRootPath).catch(e => console.error('激活日程提醒失败', e));
+    _todoBindAgentEvents();
     if (!_reminderListenerBound) {
         _reminderListenerBound = true;
         window.__TAURI__.event.listen('schedule:reminder', (ev) => {
@@ -1652,6 +1841,7 @@ function _reloadEventsFromRust() {
         _reloadEventsTimer = null;
         try {
             await todoLoadFromFile();
+            _todoApplyAgentTaskProjection();
             _invalidateEventsCache();
             if (_todoEarlyInitialized) {
                 todoRenderAll();
@@ -1941,7 +2131,8 @@ const _TODO_COLOR_HEX = {
     purple: '#7B61FF',
     green: '#10B981',
     orange: '#F59E0B',
-    red: '#EF4444'
+    red: '#EF4444',
+    agent: '#0D9488'
 };
 
 /** 悬浮面板锚点属性（data-event-id / data-cron-time）；cron 实例额外记本次实例时间戳 */
@@ -1984,7 +2175,7 @@ function _todoBaseName(path) {
 }
 
 function _todoTypeLabel(type) {
-    const map = { meeting: '会议', focus: '专注', personal: '个人', task: '任务', work: '工作', reminder: '提醒' };
+    const map = { meeting: '会议', focus: '专注', personal: '个人', task: '任务', work: '工作', reminder: '提醒', agent_task: '定时 Agent' };
     return map[String(type || '').toLowerCase()] || '日程';
 }
 
@@ -2048,6 +2239,7 @@ function _todoPopoverRow(icon, text) {
 function _todoPopoverRender(ctx) {
     const { ev, start, end, virtual } = ctx;
     const color = _TODO_COLOR_HEX[ev.color] || _TODO_COLOR_HEX.blue;
+    const isAgentTask = !!ev._isAgentTask || ev.event_type === 'agent_task';
 
     const chips = [`<span class="todo-popover-chip">${escapeHtml(_todoTypeLabel(ev.event_type))}</span>`];
     const pr = _todoPriorityChip(ev.priority);
@@ -2057,11 +2249,22 @@ function _todoPopoverRender(ctx) {
 
     const rows = [_todoPopoverRow('clock', _todoTimeRangeText(start, end, ev.event_type === 'reminder'))];
     if (ev.cron) {
-        const next = _findNextCronTime(ev, Date.now());
+        const serverNext = isAgentTask && ev._agentTask && ev._agentTask.next_run_at;
+        const next = serverNext || _findNextCronTime(ev, Date.now());
         const nextText = Number.isFinite(next) ? ` · 下次 ${_todoShortDateTime(new Date(next))}` : '';
         rows.push(_todoPopoverRow('repeat', `${todoParseCron(ev.cron)}${nextText}`));
     }
-    if (ev.event_type === 'reminder') {
+    if (isAgentTask) {
+        const at = ev._agentTask || {};
+        rows.push(_todoPopoverRow('sparkles', `定时 Agent · 工具 ${(at.tools || []).length} 个 · 技能 ${(at.skills || []).length} 个`));
+        const lr = ev._agentLatestRun;
+        if (lr) {
+            const stText = ({ success: '成功', failed: '失败', cancelled: '已取消', missed: '错过', interrupted: '已中断', running: '运行中', queued: '排队中' })[lr.status] || lr.status || '';
+            const sm = String(lr.result_summary || lr.error_message || '').replace(/\s+/g, ' ').trim();
+            rows.push(_todoPopoverRow('bell', `最近运行：${stText}${sm ? ' · ' + (sm.length > 80 ? sm.slice(0, 80) + '…' : sm) : ''}`));
+        }
+        rows.push(_todoPopoverRow('bell', '点击编辑/删除任务；完成后按任务设置通知'));
+    } else if (ev.event_type === 'reminder') {
         rows.push(_todoPopoverRow('bell', '到点弹窗提醒'));
     } else if (ev.notify === false) {
         rows.push(_todoPopoverRow('bellOff', '不提醒'));
@@ -2532,6 +2735,7 @@ function todoRenderGantt() {
                     <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.green.monthBg};border:1px solid ${TODO_COLORS.green.monthText};"></span>绿</span>
                     <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.orange.monthBg};border:1px solid ${TODO_COLORS.orange.monthText};"></span>橙</span>
                     <span class="todo-gantt-legend-k"><span class="todo-gantt-legend-sw" style="background:${TODO_COLORS.red.monthBg};border:1px solid ${TODO_COLORS.red.monthText};"></span>红</span>
+                    <span class="todo-gantt-legend-k"><span class="as-agent-swatch"></span>定时 Agent</span>
                     <span class="todo-gantt-legend-k">
                         <svg class="todo-gantt-legend-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="m17 2 4 4-4 4"></path>
@@ -2754,6 +2958,7 @@ function _todoGanttDrawBars(ctx) {
         const todoE = row.ev;
         const y = idx * rowH + 7;
         const colorKey = TODO_COLORS[todoE.color] ? todoE.color : 'blue';
+        const isAgentTask = !!todoE._isAgentTask || todoE.event_type === 'agent_task';
 
         // 提醒：菱形
         if (_todoGanttIsReminder(todoE) && !todoE.cron) {
@@ -2784,7 +2989,7 @@ function _todoGanttDrawBars(ctx) {
                 const left = xOf(s);
                 const w = Math.max(3, xOf(e) - left);
                 const bar = document.createElement('div');
-                bar.className = `todo-gantt-bar todo-month-event todo-${colorKey} todo-cron-event`;
+                bar.className = `todo-gantt-bar todo-month-event todo-${colorKey} todo-cron-event${isAgentTask ? ' todo-agent-task' : ''}`;
                 bar.style.left = left + 'px';
                 bar.style.top = y + 'px';
                 bar.style.width = w + 'px';
@@ -2804,7 +3009,7 @@ function _todoGanttDrawBars(ctx) {
         const left = xOf(s);
         const w = Math.max(2, xOf(e) - left);
         const bar = document.createElement('div');
-        bar.className = `todo-gantt-bar todo-month-event todo-${colorKey}`;
+        bar.className = `todo-gantt-bar todo-month-event todo-${colorKey}${isAgentTask ? ' todo-agent-task' : ''}`;
         bar.style.left = left + 'px';
         bar.style.top = y + 'px';
         bar.style.width = w + 'px';
@@ -2838,6 +3043,7 @@ function _todoGanttRenderRows(ctx) {
             ? `${_todoGanttFmtHM(s)}–${_todoGanttFmtHM(en)}`
             : `${s.getMonth() + 1}/${s.getDate()}–${en.getMonth() + 1}/${en.getDate()}`;
         const isReminder = _todoGanttIsReminder(todoE);
+        const isAgentTask = !!todoE._isAgentTask || todoE.event_type === 'agent_task';
         // 行尾：重复/提醒用图标；普通日程保留时间文字
         const icon = isReminder
             ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"></path><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path></svg>'
@@ -2845,9 +3051,10 @@ function _todoGanttRenderRows(ctx) {
                 ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m17 2 4 4-4 4"></path><path d="M3 11v-1a4 4 0 0 1 4-4h14"></path><path d="m7 22-4-4 4-4"></path><path d="M21 13v1a4 4 0 0 1-4 4H3"></path></svg>'
                 : _todoGanttEscape(timeText));
         const subTitle = isReminder ? `提醒 ${_todoGanttFmtHM(s)}` : (todoE.cron ? '重复日程' : timeText);
+        el.className = `todo-gantt-row${isAgentTask ? ' todo-agent-row' : ''}`;
         el.innerHTML = `<span class="todo-gantt-row-dot" style="background:${(TODO_COLORS[todoE.color] || TODO_COLORS.blue).monthText};"></span>
             <span class="todo-gantt-row-name">${_todoGanttEscape(todoE.title)}</span>
-            <span class="todo-gantt-row-sub" title="${_todoGanttEscape(subTitle)}">${icon}</span>`;
+            <span class="todo-gantt-row-sub" title="${_todoGanttEscape(isAgentTask ? '定时 Agent' : subTitle)}">${isAgentTask ? '🤖' : icon}</span>`;
         el.addEventListener('click', () => { _todoGanttHideTip(); todoEditEvent(todoE.id); });
         el.addEventListener('mouseenter', () => {
             el.classList.add('todo-gantt-row-sel');

@@ -198,6 +198,35 @@ impl ApprovalPolicy for DestructiveWritePolicy {
                     None
                 }
             }
+            "agent_schedule" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(action, "list" | "get" | "runs" | "run_detail") {
+                    None
+                } else {
+                    let verb = match action {
+                        "create" => "创建",
+                        "update" => "修改",
+                        "remove" => "删除",
+                        "set_enabled" => "启停",
+                        "run_now" => "立即执行",
+                        "retry" => "重试",
+                        _ => "操作",
+                    };
+                    Some(ApprovalRequest {
+                        tool: tool.to_string(),
+                        args: args.clone(),
+                        summary: format!(
+                            "{}定时 Agent 任务{}",
+                            verb,
+                            args.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| format!("「{s}」"))
+                                .unwrap_or_default()
+                        ),
+                        detail: "将修改当前知识库的定时 Agent 任务配置或立即触发运行。".to_string(),
+                    })
+                }
+            }
             _ => None,
         }
     }

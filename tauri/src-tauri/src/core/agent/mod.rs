@@ -122,6 +122,7 @@ pub fn load_agent_rules(app: &AppHandle, name: &str) -> String {
 pub mod tools;
 /// 业务工具的新内核实现（直接构建于 core/loop Tool trait，替代 rig DynamicTool；M1 并行验证期）
 pub mod loop_tools;
+pub mod agent_schedule_tool;
 /// 业务 Hook 的新内核实现（技能门禁/审批门 → core/loop LoopHook，替代 rig AgentHook）
 pub mod loop_hooks;
 /// 动态外部工具（P2-15，配置驱动）：定义加载 + mtime 缓存；执行由 loop_tools 承担
@@ -149,6 +150,7 @@ pub const BASE_TOOLS: &[&str] = &[
     "goal_create", "goal_status", "goal_complete",
     "workflow_run",
     "doc_agent", "parallel_doc_agent", "ask_user_question",
+    "ai_usage",
 ];
 
 /// 软门禁可见工具：始终出现在 `active_tools`（模型可见可调，不会 UnknownToolCall），
@@ -160,7 +162,7 @@ pub const BASE_TOOLS: &[&str] = &[
 /// 与 BASE_TOOLS 分离，保持"基础工具"语义纯净（这些属技能披露体系）。
 /// 注：Canvas 是知识文件格式（非工具），读写走通用 read/write，无需列入本清单。
 pub const SKILL_GATED_VISIBLE_TOOLS: &[&str] = &[
-    "kb_search", "code_lookup", "schedule", "pomodoro", "raw-parse",
+    "kb_search", "code_lookup", "schedule", "pomodoro", "raw-parse", "agent_schedule",
     "open-ui", "search_bookmarks", "get_bookmark",
     "search_github_stars", "get_github_star",
     // 邮件（P0）：账号/列表/检索/详情/关联/发送/存草稿/沉淀
@@ -667,4 +669,3 @@ pub fn build_context_text(selected: &[(SearchHit, f32)], max_chars: usize) -> St
 
     parts.join("\n")
 }
-

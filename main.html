@@ -102,6 +102,7 @@
     <link rel="stylesheet" href="./css_js/main.css" />
     <link rel="stylesheet" href="./css_js/modules/skill.css" />
     <link rel="stylesheet" href="./css_js/modules/agent.css" />
+    <link rel="stylesheet" href="./css_js/modules/agent-schedule.css" />
     <link rel="stylesheet" href="./css_js/modules/ai-summay.css" />
     <link rel="stylesheet" href="./css_js/modules/global-search.css" />
     <link rel="stylesheet" href="./css_js/modules/email.css" />
@@ -136,18 +137,18 @@
                             <path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
                         </svg>
                     </button>
-                    <button id="calendar-btn" class="btn btn-sm btn-primary" onclick="toggleFile('calendar')"
-                        title="日历日程">
-                        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-                            <path
-                                d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H5V10h14v8zM7 12h5v5H7v-5z" />
-                        </svg>
-                    </button>
-                    <button id="random-open-btn" class="btn btn-sm btn-success" onclick="toggleFile('randomOpen')"
+                    <button id="random-open-btn" class="btn btn-sm btn-primary" onclick="toggleFile('randomOpen')"
                         title="随机打开文件">
                         <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
                             <path
                                 d="M19 5v14H5V5h14m0-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 6h-2V7h2v2zm-4 0H8V7h2v2zm8 4h-2v-2h2v2zm-4 0h-2v-2h2v2z" />
+                        </svg>
+                    </button> 
+                    <button id="calendar-btn" class="btn btn-sm btn-orange" onclick="toggleFile('calendar')"
+                        title="日历日程">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                            <path
+                                d="M19 4h-1V2h-2v2H8V2H6v2H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H5V10h14v8zM7 12h5v5H7v-5z" />
                         </svg>
                     </button>
                     <button id="dashboard-btn" class="btn btn-sm btn-warning" onclick="toggleFile('dashboard')"
@@ -157,14 +158,14 @@
                                 d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z" />
                         </svg>
                     </button>
-                    <button id="ai-fab-container" class="btn btn-sm btn-primary" title="agent" onclick="if (typeof docQaFabClick === 'function') { tocClose(); docQaFabClick(); } else if (typeof openDocQA === 'function') { openDocQA(); }">
+                    <button id="ai-fab-container" class="btn btn-sm btn-success" title="agent" onclick="if (typeof docQaFabClick === 'function') { tocClose(); docQaFabClick(); } else if (typeof openDocQA === 'function') { openDocQA(); }">
                         <svg width="19" height="19" viewBox="0 0 32 32" id="icon" xmlns="http://www.w3.org/2000/svg" fill="#fff">
                             <path d="M16,19a6.9908,6.9908,0,0,1-5.833-3.1287l1.666-1.1074a5.0007,5.0007,0,0,0,8.334,0l1.666,1.1074A6.9908,6.9908,0,0,1,16,19Z"/>
                             <path d="M20,8a2,2,0,1,0,2,2A1.9806,1.9806,0,0,0,20,8Z"/><path d="M12,8a2,2,0,1,0,2,2A1.9806,1.9806,0,0,0,12,8Z"/>
                             <path d="M17.7358,30,16,29l4-7h6a1.9966,1.9966,0,0,0,2-2V6a1.9966,1.9966,0,0,0-2-2H6A1.9966,1.9966,0,0,0,4,6V20a1.9966,1.9966,0,0,0,2,2h9v2H6a3.9993,3.9993,0,0,1-4-4V6A3.9988,3.9988,0,0,1,6,2H26a3.9988,3.9988,0,0,1,4,4V20a3.9993,3.9993,0,0,1-4,4H21.1646Z"/>
                             <rect id="_Transparent_Rectangle_" data-name="&lt;Transparent Rectangle&gt;" class="cls-1"/>
                         </svg>   
-                    </button>                 
+                    </button>  
                     <button id="refresh-btn" class="btn btn-sm btn-primary" onclick="refreshTree()" title="刷新">
                         <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
                             <path
@@ -576,47 +577,11 @@
                         <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                 stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
                                 style="vertical-align:-2px;margin-right:4px;">
-                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                                <polyline points="14 2 14 8 20 8" />
-                                <line x1="16" y1="13" x2="8" y2="13" />
-                                <line x1="16" y1="17" x2="8" y2="17" />
-                                <polyline points="10 9 9 9 8 9" />
-                            </svg>文档尾缀统计分布</div>
-                        <div id="extChart" class="chart-container"></div>
-                    </div>
-                </div>
-                <div class="charts-grid">
-                    <div class="chart-card">
-                        <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
-                                style="vertical-align:-2px;margin-right:4px;">
                                 <line x1="18" y1="20" x2="18" y2="10" />
                                 <line x1="12" y1="20" x2="12" y2="4" />
                                 <line x1="6" y1="20" x2="6" y2="14" />
                             </svg>文件类型分布</div>
                         <div id="nestChart" class="chart-container"></div>
-                    </div>
-                    <div class="chart-card">
-                        <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
-                                style="vertical-align:-2px;margin-right:4px;">
-                                <polyline points="21 8 21 21 3 21 3 8" />
-                                <rect x="1" y="3" width="22" height="5" />
-                                <line x1="10" y1="12" x2="14" y2="12" />
-                            </svg>文件大小分布</div>
-                        <div id="fileSizeChart" class="chart-container chart-container--pie"></div>
-                    </div>
-                </div>
-                <div class="charts-grid single-column">
-                    <div class="chart-card">
-                        <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
-                                style="vertical-align:-2px;margin-right:4px;">
-                                <polyline points="4 7 4 4 20 4 20 7" />
-                                <line x1="9" y1="20" x2="15" y2="20" />
-                                <line x1="12" y1="4" x2="12" y2="20" />
-                            </svg>文件后缀 TOP20</div>
-                        <div id="extRankChart" class="chart-container chart-container--bar"></div>
                     </div>
                 </div>
                 <div class="charts-grid single-column">
@@ -672,6 +637,8 @@
                                 style="color: var(--orange);">[github]</a>
                             <span id="dashboard-time" class="dashboard-time"></span>
                         </div>
+                    </div>
+                    <div class="page-header-actions">
                     </div>
                 </div>
                 <div class="stats-grid">
@@ -756,7 +723,10 @@
                         </div>
                     </div>
                 </div>
-                <div class="activity-section-two" id="dashboard-info-panel" style="display: none;">
+                <div class="heatmap-section">
+                    <div id="tools-buttons-container" class="tools-buttons-container"></div>
+                </div>
+                <div class="activity-section-two" id="dashboard-info-panel">
                     <div class="chart-card">
                         <div class="activity-column" id="dashboard-info-left">
                         </div>
@@ -765,9 +735,6 @@
                         <div class="activity-column" id="dashboard-info-right">
                         </div>
                     </div>
-                </div>
-                <div class="heatmap-section">
-                    <div id="tools-buttons-container" class="tools-buttons-container"></div>
                 </div>
                 <div class="heatmap-section-heatmap">
                     <div class="chart-title-heatmap"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
@@ -1918,6 +1885,8 @@
                         <button class="btn btn-sm btn-success" onclick="todoOpenReminderModal()">
                             <span>新建提醒</span>
                         </button>
+                        <button class="btn btn-sm btn-primary" id="calendar-agent-schedule-btn"
+                            onclick="openAgentScheduleTaskModal()">新增定时 Agent 任务</button>
                     </div>
                 </header>
                 <!-- 主体 -->
@@ -1969,6 +1938,12 @@
                             </div>
                             <div id="todo-todayEvents" class="todo-schedule-content"></div>
                             <div id="todo-historyEvents" class="todo-schedule-content" style="display:none;">
+                                <div class="todo-history-source-tabs" id="todo-historySourceTabs">
+                                    <button type="button" class="todo-history-source-tab todo-history-source-tab-active"
+                                        data-history-source="schedule" onclick="todoSwitchHistorySource('schedule')">日程</button>
+                                    <button type="button" class="todo-history-source-tab"
+                                        data-history-source="agent" onclick="todoSwitchHistorySource('agent')">定时 Agent</button>
+                                </div>
                                 <div class="todo-history-filters">
                                     <label class="todo-filter-label">开始 <input type="date" id="todo-historyStart"
                                             onchange="todoRenderHistoryEvents()"></label>
@@ -2157,6 +2132,8 @@
                     </div>
                 </div>
             </div>
+            <!-- 定时 Agent 任务 -->
+            <div id="agent-schedule-container" style="display: none;"></div>
             <!-- Cron 定时任务管理 -->
             <div id="cron-view-container" style="display: none; width: 100%; height: 100%;">
                 <div class="cron-app" id="cron-app"></div>
@@ -2362,6 +2339,9 @@
                                 </div>
                             </div>
                             <div id="chat-header-actions">
+                                <button class="btn btn-sm btn-primary" id="chat-agent-schedule-btn"
+                                    onclick="openAgentScheduleView('aiChat')"
+                                    title="打开定时 Agent 任务">定时Agent任务</button>
                                 <button class="btn btn-orange btn-sm" onclick="clearChatMessages()"
                                     title="清空对话">清空</button>
                                 <button class="btn btn-warning btn-sm" onclick="createNewChatSession()"
@@ -3347,6 +3327,8 @@
         let FILE_BLACKLIST = ['.*', '$*', '*.tmp', '*.log', '!.gitignore'];
         // 不能随机打开功能的目录
         let RANDOM_DIR_BLACKLIST = ['note/moc/', 'note/templates/', 'mdgo_trash/', 'data/', 'code/'];
+        // 文档索引排除：全量/增量索引与 watcher 都跳过这些目录（.gitignore 语法，如 ABC/、!ABC/）
+        let DOC_INDEX_EXCLUDE = ['mdgo_trash/'];
         // 显示渲染而非代码的目录
         let HTML_CODE_SHOW_BLACKLIST = ["note/"];
         // 编译后的黑名单规则（由 compileAllRules 在启动和保存时生成）
@@ -3448,6 +3430,7 @@
 
             { key: '知识库大屏', value: 'toggleFile("knowledge")', display: true, type: 'D' },
             { key: 'Agent', value: 'toggleFile("aiChat")', display: true, type: 'D' },
+            { key: '定时 Agent', value: 'openAgentScheduleView("dashboard")', display: true, type: 'D' },
             { key: 'Skill', value: 'toggleFile("skill")', display: true, type: 'D' },
             { key: 'MCP', value: 'toggleFile("mcp")', display: true, type: 'D' },
             { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'D' },
@@ -4168,6 +4151,7 @@
         const selectColorPicker = document.getElementById('selection-color-picker');
         const regexTestContainer = document.getElementById('regex-test-container');
         const calendarContainer = document.getElementById('calendar-container');
+        const agentScheduleContainer = document.getElementById('agent-schedule-container');
         const graphViewContainer = document.getElementById('graph-view-container');
         const cronViewContainer = document.getElementById('cron-view-container');
         const videoViewContainer = document.getElementById('video-view-container');
@@ -4191,7 +4175,7 @@
             contentMain, contentEdit, contentCommonContainer, dashboardContainer,
             skillContainer, openrestyEditorContainer, graphViewContainer,
             iframeCommonContainer, vpnContainer, mermaidAppContainer, timelineAppContainer,
-            regexTestContainer, calendarContainer,
+            regexTestContainer, calendarContainer, agentScheduleContainer,
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
             mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer,
@@ -4423,6 +4407,11 @@
                 await window.MdToolbox.regex.open(); openHistory.addItem('regexTest');
             } else if (type === 'calendar') {
                 await openCalendar();
+            } else if (type === 'agentSchedule') {
+                if (typeof agentScheduleOpenCurrentPage === 'function') {
+                    await agentScheduleOpenCurrentPage();
+                    openHistory.addItem('agentSchedule', '定时 Agent 任务');
+                }
             } else if (type === 'cron') {
                 await window.MdToolbox.cron.open(); openHistory.addItem('cron');
             } else if (type === 'video') {
@@ -5890,6 +5879,7 @@
                 Promise.resolve(promptCleanup()),
                 Promise.resolve(mcpCleanup()),
                 Promise.resolve(agentCleanup()),
+                Promise.resolve(window.agentScheduleCleanup?.()),
                 Promise.resolve(destroyGitViewData()),
             ]);
         }
@@ -11760,6 +11750,35 @@
                 }
                 return item;
             }
+            // ── 富内容卡片：调用方自行构建 DOM，复用通知通道的定位/队列/销毁 ──
+            function showCard(el, options = {}) {
+                if (!el) return null;
+                const effectiveDuration = options.duration !== undefined ? options.duration : 0;
+                while (_active.length >= MAX_COUNT) {
+                    const victim = _active.find(it => it._autoDismissible);
+                    if (!victim) break;
+                    _dismiss(victim, true);
+                }
+                document.body.appendChild(el);
+                const item = {
+                    el,
+                    type: options.type || 'rich',
+                    isActive: true,
+                    sticky: true,
+                    _timer: null,
+                    _autoDismissible: effectiveDuration > 0,
+                };
+                item.dismiss = () => _dismiss(item);
+                _active.push(item);
+                _reposition();
+                if (effectiveDuration > 0) {
+                    item._timer = setTimeout(() => {
+                        item._timer = null;
+                        _dismiss(item);
+                    }, effectiveDuration + 300);
+                }
+                return item;
+            }
             // ── 清空全部（跳过动画，供页面销毁/重置使用）──
             function clear() {
                 while (_active.length) _dismiss(_active[0], true);
@@ -11771,6 +11790,7 @@
             // ISP：仅暴露最小接口集
             return {
                 show,
+                showCard,
                 notify: show,                    // 语义化别名
                 success: (text) => show(text, 'success'),
                 error: (text) => show(text, 'error'),
@@ -26318,6 +26338,11 @@
         }
 
 
+        /** 索引扫描用目录黑名单 = 基础黑名单 + 文档索引排除（.gitignore 语法） */
+        function getIndexDirBlacklist() {
+            return [...DIR_BLACKLIST, ...(DOC_INDEX_EXCLUDE || [])];
+        }
+
         /** 启动后台文件监听（仅在 Tauri 环境有效，重复调用无副作用） */
         async function startWatcherIfNeeded() {
             if (!isTauriVisit()) return;
@@ -26328,7 +26353,7 @@
             try {
                 await window.__TAURI__.core.invoke('kb_start_watcher', {
                     dirPath: path,
-                    dirBlacklist: DIR_BLACKLIST,
+                    dirBlacklist: getIndexDirBlacklist(),
                     fileBlacklist: FILE_BLACKLIST,
                 });
             } catch (e) {
@@ -29222,7 +29247,7 @@
 
                 const result = await window.__TAURI__.core.invoke('kb_index', {
                     dirPath: path,
-                    dirBlacklist: DIR_BLACKLIST,
+                    dirBlacklist: getIndexDirBlacklist(),
                     fileBlacklist: FILE_BLACKLIST,
                 });
 
@@ -29297,7 +29322,7 @@
 
                 const result = await window.__TAURI__.core.invoke('kb_index_unindexed', {
                     dirPath: path,
-                    dirBlacklist: DIR_BLACKLIST,
+                    dirBlacklist: getIndexDirBlacklist(),
                     fileBlacklist: FILE_BLACKLIST,
                 });
 
@@ -31192,7 +31217,7 @@
                 try {
                     return await window.__TAURI__.core.invoke('kb_index', {
                         dirPath: p,
-                        dirBlacklist: DIR_BLACKLIST,
+                        dirBlacklist: getIndexDirBlacklist(),
                         fileBlacklist: FILE_BLACKLIST,
                     });
                 } finally {
@@ -31256,6 +31281,7 @@
     <script src="./css_js/modules/prompt.js"></script>
     <script src="./css_js/modules/mcp.js"></script>
     <script src="./css_js/modules/agent.js"></script>
+    <script src="./css_js/modules/agent-schedule.js"></script>
     <script src="./css_js/modules/agent_console.js"></script>
     <script src="./css_js/modules/agent_global.js"></script>
     <script src="./css_js/modules/frontend-bridge.js"></script>
@@ -31296,4 +31322,3 @@
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/pptx-preview.mjs"></script>
 </body>
-

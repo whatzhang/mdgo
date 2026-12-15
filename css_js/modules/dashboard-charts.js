@@ -180,7 +180,6 @@
             const monthCreateTrend = {};
             const year = new Date().getFullYear();
             const typeMap = {};
-            const extMap = {};
             const docExtMap = {};
             const filesByDateTop10 = {};
             const heatmapFilesByDate = {};       // 热力图用：全量文件，不过滤 mdgo_trash
@@ -222,7 +221,7 @@
                 if (isDeleteFolder) {
                     deletedCount++;
                     if (i > 0 && i % BATCH === 0) await yieldToMain();
-                    continue; // 跳过 typeMap/extMap/size/trend/dirCount 等非 mdgo_trash 统计
+                    continue; // 跳过 typeMap/size/trend/dirCount 等非 mdgo_trash 统计
                 }
 
                 // 今日编辑/新增：时间戳比较比 toDateString 快 3-5 倍
@@ -240,9 +239,8 @@
                     monthCreateTrend[monthKey] = (monthCreateTrend[monthKey] || 0) + 1;
                 }
 
-                // 文件类型/后缀统计
+                // 文件类型统计
                 if (f.file_type) typeMap[f.file_type] = (typeMap[f.file_type] || 0) + 1;
-                if (f.ext) extMap[f.ext] = (extMap[f.ext] || 0) + 1;
 
                 // 文件大小分布
                 const size = f.size || 0;
@@ -294,7 +292,7 @@
             return {
                 todayEdit, deletedCount,
                 monthData, monthCreateTrend, year,
-                typeMap, extMap, docExtMap,
+                typeMap, docExtMap,
                 filesByDateTop10, fileSizeRangeMap,
                 // 热力图数据
                 heatmapMonthData, heatmapFilesByDate, heatmapCountByDate,
@@ -911,14 +909,10 @@
         }
 
         async function renderDashCharts(stats, data) {
-            const { typeMap, extMap, docExtMap, monthCreateTrend, fileSizeRangeMap } = stats;
+            const { typeMap, monthCreateTrend } = stats;
             const monthKeys = Object.keys(monthCreateTrend).sort();
-            const extRankList = Object.entries(extMap)
-                .map(([n, v]) => ({ name: n, value: v }))
-                .sort((a, b) => b.value - a.value)
-                .slice(0, 20);
 
-            // ===== 轻量图表(前5个): 立即渲染 =====
+            // ===== 轻量图表(2个): 立即渲染 =====
             const getLevelOption = () => [
                 { itemStyle: { borderWidth: 0, gapWidth: 5 } },
                 { itemStyle: { gapWidth: 1 } },
@@ -947,30 +941,6 @@
                     }
                 },
                 {
-                    id: 'extChart', option: {
-                        tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
-                        legend: {
-                            orient: 'vertical',
-                            left: 'left',
-                            top: 'middle',
-                            textStyle: { fontSize: 11 },
-                            type: 'scroll',
-                            pageIconSize: 10
-                        },
-                        series: [{
-                            name: '文件尾缀', type: 'pie', radius: ['0%', '70%'], center: ['60%', '50%'],
-                            avoidLabelOverlap: false, itemStyle: { borderRadius: 4, borderColor: '#fff', borderWidth: 2 },
-                            label: { show: true, position: 'outside', formatter: '{b}\n{c}', fontSize: 10 },
-                            emphasis: { label: { show: true, fontSize: 14, fontWeight: 'bold' } },
-                            labelLine: { show: true, smooth: true },
-                            data: Object.entries(docExtMap)
-                                .sort((a, b) => b[1] - a[1])
-                                .slice(0, 20)
-                                .map(([n, v]) => ({ value: v, name: `${n} (${v})` }))
-                        }]
-                    }
-                },
-                {
                     id: 'monthTrendChart', option: {
                         tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
                         grid: { left: '3%', right: '4%', bottom: '3%', containLabel: true },
@@ -979,29 +949,6 @@
                         series: [{
                             name: '新增文件', type: 'bar', data: monthKeys.map(k => monthCreateTrend[k]),
                             itemStyle: { color: '#5470c6' }, label: { show: true, position: 'top' }
-                        }]
-                    }
-                },
-                {
-                    id: 'fileSizeChart', option: {
-                        tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
-                        legend: { orient: 'vertical', left: 'left', top: 'middle', textStyle: { fontSize: 11 } },
-                        series: [{
-                            name: '大小分布', type: 'pie', radius: ['0%', '70%'], center: ['60%', '50%'],
-                            label: { show: true, position: 'outside', formatter: '{b}\n{c}', fontSize: 10 },
-                            data: Object.entries(fileSizeRangeMap).map(([n, v]) => ({ name: n, value: v }))
-                        }]
-                    }
-                },
-                {
-                    id: 'extRankChart', option: {
-                        tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-                        grid: { left: '4%', right: '4%', bottom: '5%', top: '15%', containLabel: true },
-                        xAxis: { type: 'category', data: extRankList.map(i => i.name), axisLabel: { rotate: 45, fontSize: 10 } },
-                        yAxis: { type: 'value', name: '文件数' },
-                        series: [{
-                            name: '数量', type: 'bar', data: extRankList.map(i => i.value),
-                            label: { show: true, position: 'top', fontSize: 9 }, barWidth: '60%'
                         }]
                     }
                 }  // 轻量图表结束

@@ -196,7 +196,14 @@ impl ApprovalPolicy for ReadOnlyPolicy {
         false
     }
 
-    fn deny(&self, tool: &str, _args: &serde_json::Value) -> Option<String> {
+    fn deny(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
+        if tool == "agent_schedule" {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(action, "list" | "get" | "runs" | "run_detail") {
+                return Some("只读模式禁止创建/修改/删除/执行定时 Agent 任务".into());
+            }
+            return None;
+        }
         if is_read_only_denied(tool) {
             Some(format!("只读模式已禁止写操作/网络外发/子进程调用: {tool}"))
         } else {

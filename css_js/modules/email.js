@@ -277,6 +277,8 @@
         <button class="btn btn-primary btn-sm" id="mail-back" title="返回">返回</button>
         <button class="btn btn-warning btn-sm" id="mail-assistant" title="小助手">小助手</button>
         <select class="mail-account" id="mail-account" title="邮箱账号"></select>
+        <button class="btn btn-sm" id="mail-add-account-inline" title="添加邮箱账号" hidden>添加账号</button>
+        <button class="btn btn-sm mail-account-remove" id="mail-remove-account-inline" title="移除当前账号" aria-label="移除当前账号" hidden>×</button>
         <div class="mail-search">
           <input id="mail-search" placeholder="搜索主题、发件人、正文…" autocomplete="off" />
         </div>
@@ -425,19 +427,13 @@
     $('#mail-account-mask').addEventListener('click', (e) => {
       if (e.target.id === 'mail-account-mask') hideAccountForm();
     });
-    const handleAccountAddOption = () => {
-      const sel = $('#mail-account');
-      if (!sel || sel.value !== '__add__') return;
-      // 没有账号时保持「+ 添加账号」选中，否则下拉会显示空白
-      sel.value = state.accountId || '__add__';
-      showAccountForm();
-    };
+    $('#mail-remove-account-inline').addEventListener('click', removeAccount);
+    $('#mail-add-account-inline').addEventListener('click', showAccountForm);
     $('#mail-account').addEventListener('change', (e) => {
-      if (e.target.value === '__add__') {
-        handleAccountAddOption();
-        return;
-      }
-      state.accountId = e.target.value || null;
+      const nextId = e.target.value || null;
+      if (!nextId || nextId === state.accountId) return;
+      state.accountId = nextId;
+      state.folders = [];
       state.folderId = null;
       state.messages = [];
       state.selectedId = null;
@@ -452,8 +448,6 @@
       loadAccount();
       startPolling();
     });
-    // 兜底：某些 WebView 在"选中的就是当前值"时不会派发 change（例如没有账号、只有 + 添加账号 一项）
-    $('#mail-account').addEventListener('click', () => setTimeout(handleAccountAddOption, 0));
     let searchTimer = null;
     $('#mail-search').addEventListener('input', (e) => {
       state.query = e.target.value;
@@ -523,26 +517,44 @@
       return;
     }
     renderAccountSelect();
-    if (!state.accounts.length) {
-      showAccountForm();
+    const account = state.accounts[0] || null;
+    if (!account) {
       state.accountId = null;
+      state.folders = [];
+      state.folderId = null;
+      state.messages = [];
+      state.selectedId = null;
+      state.detail = null;
+      state.markerFilter = '';
+      state.selected.clear();
+      showAccountForm();
       renderRail();
       renderList();
       renderReader();
       return;
     }
-    if (!state.accountId || !state.accounts.some((a) => a.id === state.accountId)) {
-      state.accountId = state.accounts[0].id;
-    }
+    // 单账号模式：即使数据库里残留多个账号，也只显示并使用第一个，不自动删除旧数据。
+    state.accountId = account.id;
     await loadAccount();
   }
 
   function renderAccountSelect() {
     const select = $('#mail-account');
-    select.innerHTML = state.accounts.map((a) =>
-      `<option value="${esc(a.id)}">${esc(a.email)}</option>`).join('')
-      + '<option value="__add__">+ 添加账号</option>';
-    if (state.accountId) select.value = state.accountId;
+    const removeBtn = $('#mail-remove-account-inline');
+    const addBtn = $('#mail-add-account-inline');
+    const account = state.accounts[0] || null;
+    select.innerHTML = account
+      ? `<option value="${esc(account.id)}">${esc(account.email)}</option>`
+      : '<option value="">未添加邮箱账号</option>';
+    select.value = account ? account.id : '';
+    select.disabled = !account;
+    if (removeBtn) {
+      removeBtn.hidden = !account;
+      removeBtn.disabled = !account;
+    }
+    if (addBtn) {
+      addBtn.hidden = !!account;
+    }
   }
 
   async function loadAccount() {
@@ -640,12 +652,10 @@
 
   function showAccountForm() {
     $('#mail-account-mask').classList.add('show');
-    if (state.accountId) {
-      $('#mail-account-title').textContent = '添加邮箱账号';
-      ['f-name', 'f-email', 'f-pass', 'f-imap-host', 'f-smtp-host'].forEach((id) => { $('#' + id).value = ''; });
-      $('#f-imap-port').value = '993';
-      $('#f-smtp-port').value = '465';
-    }
+    $('#mail-account-title').textContent = '添加邮箱账号';
+    ['f-name', 'f-email', 'f-pass', 'f-imap-host', 'f-smtp-host'].forEach((id) => { $('#' + id).value = ''; });
+    $('#f-imap-port').value = '993';
+    $('#f-smtp-port').value = '465';
   }
 
   function hideAccountForm() {
@@ -764,9 +774,7 @@
           </div>`;
         }).join('')}
       </div>
-      <div class="mail-rail-foot">
-        <button class="btn btn-sm" id="mail-remove-account">移除当前账号</button>
-      </div>`;
+    `;
     rail.querySelectorAll('[data-folder]').forEach((el) => {
       el.addEventListener('click', () => {
         closeKnowledgePanel();
@@ -797,8 +805,6 @@
         renderReader();
       });
     });
-    const remove = $('#mail-remove-account');
-    if (remove) remove.addEventListener('click', removeAccount);
   }
 
   async function removeAccount() {
@@ -807,8 +813,12 @@
     try {
       await invoke('email_account_remove', { accountId: state.accountId });
       state.accountId = null;
+      state.folders = [];
       state.folderId = null;
       state.messages = [];
+      state.selectedId = null;
+      state.selected.clear();
+      state.markerFilter = '';
       state.detail = null;
       await reloadAccounts();
       toast('账号已移除');
@@ -2296,9 +2306,13 @@
         toast('邮件不存在或尚未同步', 'error');
         return;
       }
-      state.accountId = detail.summary.accountId;
-      const picker = $('#mail-account');
-      if (picker) picker.value = state.accountId;
+      const primary = state.accounts[0] || null;
+      if (primary && detail.summary.accountId && detail.summary.accountId !== primary.id) {
+        toast('该邮件所属账号不是当前邮箱账号，无法打开', 'error');
+        return;
+      }
+      state.accountId = primary ? primary.id : detail.summary.accountId;
+      renderAccountSelect();
       state.folders = await invoke('email_folders', { accountId: state.accountId });
       state.folderId = detail.summary.folderId;
       state.messages = await invoke('email_messages', {

@@ -51,6 +51,16 @@
   box-sizing: border-box;
   flex: none;
 }
+.mail-top .mail-account-remove {
+  width: 1.9rem;
+  padding: 0;
+  font-size: 1rem;
+  line-height: 1;
+  color: var(--t3);
+}
+.mail-top .mail-account-remove:hover { color: var(--color-danger); }
+.mail-account-remove[hidden] { display: none; }
+.mail-top #mail-add-account-inline[hidden] { display: none; }
 .mail-search { flex: 1; max-width: 520px; }
 .mail-search input {
   width: 100%;
@@ -147,7 +157,6 @@
   border-radius: 999px;
   padding: 0 6px;
 }
-.mail-rail-foot { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px solid var(--color-border-light); }
 .mail-rail-empty { font-size: 12px; color: var(--t3); padding: 10px; }
 
 /* 列表 */
