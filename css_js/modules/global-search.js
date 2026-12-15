@@ -28,7 +28,17 @@
     'use strict';
 
     const H = () => window.__mdgoHost;
-    const RECENT_KEY = 'mdgo_global_search_recent_v1';
+    const RECENT_KEY_PREFIX = 'mdgo_global_search_recent_v2::';
+
+    /** 按知识库隔离最近搜索（D2）；库路径规范化后再分 key。 */
+    function recentKey() {
+        let root = '';
+        try {
+            root = (H() && typeof H().rootPath === 'function') ? String(H().rootPath() || '') : '';
+        } catch (e) { root = ''; }
+        const normalized = root.replace(/\\/g, '/').replace(/\/+$/, '');
+        return RECENT_KEY_PREFIX + normalized;
+    }
     const DEBOUNCE_HYBRID = 350;
     const DEBOUNCE_CROSS = 700;
     const TOP_K = 120;                // 候选片段集（分面下推后仍是最终上限）
@@ -1499,16 +1509,32 @@ ${body}
         S.buildingIndex = true;
         renderStatus();
         try {
-            await H().kbIndex((percent, message) => {
+            const result = await H().kbIndex((percent, message) => {
                 const bar = document.getElementById('gs-bar');
                 const txt = document.getElementById('gs-bar-text');
                 if (bar) bar.style.width = (percent || 0) + '%';
                 if (txt) txt.textContent = message || '';
             });
             await ensureIndexStatus(true);
+            try {
+                if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                    const files = Number(result && result.file_count) || 0;
+                    const chunks = Number(result && result.chunk_count) || 0;
+                    recordNonFileOperation(OPERATION_TYPES.INDEX, '知识库索引', `全量索引 · ${files} 文件 / ${chunks} 块`);
+                }
+            } catch (e) { /* 操作记录失败不影响索引 */ }
             H().notify('✓ 索引已建立', 'success', 1800);
             if (S.q.trim()) scheduleHybrid(true);
         } catch (e) {
+            try {
+                if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                    recordNonFileOperation(
+                        OPERATION_TYPES.INDEX,
+                        '知识库索引',
+                        '全量索引失败 · ' + String((e && (e.message || e)) || e || '未知错误')
+                    );
+                }
+            } catch (recordError) { /* 操作记录失败不影响索引 */ }
             H().notify('✗ 建立索引失败: ' + ((e && (e.message || e)) + ''), 'error', 4000);
         } finally {
             S.buildingIndex = false;
@@ -1520,10 +1546,10 @@ ${body}
     // ─────────────────────────── 最近搜索 ───────────────────────────
     function loadRecent() {
         try {
-            const raw = localStorage.getItem(RECENT_KEY);
+            const raw = localStorage.getItem(recentKey());
             const arr = raw ? JSON.parse(raw) : [];
             S.recent = Array.isArray(arr)
-                ? arr.map((x) => (typeof x === 'string' ? { q: x, n: 0 } : x))
+                ? arr.map((x) => (typeof x === 'string' ? { q: x, n: 0, t: 0 } : x))
                     .filter((x) => x && typeof x.q === 'string' && x.q.length >= 2)
                     .slice(0, 10)
                 : [];
@@ -1535,9 +1561,14 @@ ${body}
         const query = String(q || '').trim();
         if (query.length < 2) return;
         const n = allGroups().length;
-        const arr = [{ q: query, n }, ...S.recent.filter((x) => x.q !== query)].slice(0, 10);
+        const arr = [{ q: query, n, t: Date.now() }, ...S.recent.filter((x) => x.q !== query)].slice(0, 10);
         S.recent = arr;
-        try { localStorage.setItem(RECENT_KEY, JSON.stringify(arr)); } catch (e) { /* 忽略配额 */ }
+        try { localStorage.setItem(recentKey(), JSON.stringify(arr)); } catch (e) { /* 忽略配额 */ }
+        try {
+            if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                recordNonFileOperation(OPERATION_TYPES.SEARCH, query, '搜索 · ' + n + ' 条结果');
+            }
+        } catch (e) { /* 操作记录失败不影响搜索 */ }
     }
 
     let _recentTimer = null;
@@ -1549,7 +1580,7 @@ ${body}
     }
 
     // ─────────────────────────── 入口 ───────────────────────────
-    async function openGlobalSearch() {
+    async function openGlobalSearch(query) {
         if (!H() || !H().showSearchView) {
             console.warn('[global-search] 宿主桥缺失，无法打开搜索页');
             return;
@@ -1559,7 +1590,15 @@ ${body}
         loadRecent();
         buildFileIndex();
         renderAll();
-        if (S.shell && S.shell.input) {
+        const q = (typeof query === 'string' ? query : '').trim();
+        if (q && S.shell && S.shell.input) {
+            S.shell.input.value = q;
+            S.q = q;
+            if (S.shell.clear) S.shell.clear.style.display = 'block';
+            onQueryChanged();
+            scheduleRemember();
+            S.shell.input.focus();
+        } else if (S.shell && S.shell.input) {
             S.shell.input.focus();
             S.shell.input.select();
         }
@@ -1574,6 +1613,10 @@ ${body}
     window.openGlobalSearch = openGlobalSearch;
     window.mdgoSearch = {
         open: openGlobalSearch,
+        recent: () => {
+            loadRecent();
+            return S.recent.slice();
+        },
         stats: () => ({
             status: S.status,
             groups: allGroups().length,

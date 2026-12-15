@@ -467,7 +467,10 @@
             if (isMermaidFileDisplay && currentFileHandle) {
                 const fileHandle = currentFileHandle;
                 const content = monacoEditorMermaid.getValue();
-                await saveExistFileContent(content, true, fileHandle);
+                const saved = await saveExistFileContent(content, true, fileHandle);
+                if (saved && typeof recordFileSaveOperation === 'function') {
+                    recordFileSaveOperation(fileHandle, '', true);
+                }
                 return;
             }
             if (saveMenuMermaid.classList.contains("mermaid-open")) {

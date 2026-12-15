@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures_util::future::BoxFuture;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::knowledge::githubstars::enrichment::{EnrichmentWorker, GitHubStarSummarizer};
 use crate::core::knowledge::githubstars::sync::{
@@ -244,6 +244,9 @@ pub async fn githubstars_sync(
     dir_path: String,
     mode: Option<String>,
 ) -> Result<SyncOutcome, GithubStarsError> {
+    let activity_key =
+        crate::core::knowledge::githubstars::sync_activity_key(&dir_path)
+            .map_err(GithubStarsError::from)?;
     let store = store(&dir_path)?;
     let settings = {
         let s = store.lock().map_err(|e| e.to_string())?;
@@ -255,11 +258,50 @@ pub async fn githubstars_sync(
         per_page: 100,
         max_pages: 200,
     };
-    let outcome = sync::sync_store(&store, &api, &opts).await?;
-    if settings.enrich_on_sync {
-        ensure_worker(app)?;
+    if !crate::core::knowledge::githubstars::try_begin_sync_activity(&activity_key) {
+        return Err(GithubStarsError::new(
+            "already_syncing",
+            "GitHub Star 正在同步中，请稍候",
+        ));
     }
-    Ok(outcome)
+    let _ = app.emit(
+        "githubstars://sync-state",
+        serde_json::json!({ "dir_path": dir_path.clone(), "syncing": true }),
+    );
+    let result = sync::sync_store(&store, &api, &opts).await;
+    crate::core::knowledge::githubstars::set_sync_activity(&activity_key, false);
+    match result {
+        Ok(outcome) => {
+            if let Ok(s) = store.lock() {
+                s.clear_sync_failure();
+            }
+            crate::services::dashboard::invalidate_github_cache(&dir_path);
+            let _ = app.emit(
+                "githubstars://sync-state",
+                serde_json::json!({ "dir_path": dir_path.clone(), "syncing": false }),
+            );
+            if settings.enrich_on_sync {
+                ensure_worker(app)?;
+            }
+            Ok(outcome)
+        }
+        Err(e) => {
+            let err = GithubStarsError::from(e);
+            if let Ok(s) = store.lock() {
+                s.record_sync_failure(&err.message, GitHubStarStore::now_ms());
+            }
+            crate::services::dashboard::invalidate_github_cache(&dir_path);
+            let _ = app.emit(
+                "githubstars://sync-state",
+                serde_json::json!({
+                    "dir_path": dir_path.clone(),
+                    "syncing": false,
+                    "error": err.message,
+                }),
+            );
+            Err(err)
+        }
+    }
 }
 
 /// 星标列表（category/language/status 过滤 + 排序 + 分页）。

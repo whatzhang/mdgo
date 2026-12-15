@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod chat;
 pub mod clipboard;
 pub mod config;
+pub mod dashboard;
 pub mod doc;
 pub mod email;
 pub mod fs;

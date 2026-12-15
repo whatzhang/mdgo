@@ -1117,7 +1117,10 @@ kanban-plugin: basic
                     onSave: doSaveToFolder
                 });
             } else {
-                await saveExistFileContent(markdown, notify, fileHandle);
+                const saved = await saveExistFileContent(markdown, notify, fileHandle);
+                if (saved && typeof recordFileSaveOperation === 'function') {
+                    recordFileSaveOperation(fileHandle, '', true);
+                }
             }
         }
 

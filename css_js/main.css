@@ -2206,6 +2206,10 @@ iframe {
     transform: translateY(-2px);
 }
 
+.editor-notification.is-clickable {
+    cursor: pointer;
+}
+
 .editor-notification.dismissing {
     animation: none !important;
     opacity: 0 !important;
@@ -2215,7 +2219,7 @@ iframe {
 
 /* 可关闭通知（closable 类型，如 sticky）：右上角叉号手动关闭 */
 .editor-notification.closable {
-    padding-right: 1.6rem;
+    padding-right: 2.25rem;
     /* 为右上角关闭按钮留位 */
 }
 
@@ -2233,23 +2237,38 @@ iframe {
     align-items: center;
     justify-content: center;
     top: 50%;
+    right: 0.5rem;
     transform: translateY(-50%);
-    right: 0.25rem;
-    margin-left: 0.25rem;
+    width: 22px;
+    height: 22px;
+    padding: 0;
     border: none;
-    background: transparent;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.10);
     color: inherit;
-    font-size: 1rem;
-    padding: 0.15rem 0.35rem;
-    border-radius: 0.3125rem;
     cursor: pointer;
-    opacity: 0.65;
-    transition: opacity 0.2s ease, background-color 0.2s ease;
+    opacity: 0.8;
+    transition: opacity 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
 }
 
 .editor-notification-close:hover {
     opacity: 1;
     background: rgba(255, 255, 255, 0.18);
+}
+
+.editor-notification-close:active {
+    transform: translateY(-50%) scale(0.94);
+}
+
+.editor-notification-close:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.72);
+    outline-offset: 1px;
+}
+
+.editor-notification-close svg {
+    display: block;
+    width: 12px;
+    height: 12px;
 }
 
 @keyframes notificationFadeIn {
@@ -4079,6 +4098,24 @@ summary:hover .file-item-more-btn {
 
 .activity-item:hover .activity-file {
     color: var(--color-primary, var(--color-primary-light));
+}
+
+.activity-item.is-static {
+    cursor: default;
+}
+
+.activity-item.is-static:hover .activity-file {
+    color: inherit;
+}
+
+.operationList .dashboard-tag {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 55%;
+    box-sizing: border-box;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .charts-grid {
@@ -6921,7 +6958,7 @@ details[open]>.mermaid-directory-summary:not(.mermaid-directory-summary-leaf)::b
 
 .ai-file-summary {
     display: block;
-    height: 200px;
+    height: 180px;
     width: 100%;
     overflow: hidden;
 }

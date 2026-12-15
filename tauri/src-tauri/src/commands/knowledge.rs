@@ -148,6 +148,7 @@ pub async fn kb_index(
     // `index_all` 需要 `'static` 闭包（内部会把它移到生产线程），而 `state` 仍借用
     // `app`，因此这里先 clone 一个 AppHandle 再 move 进闭包（不能直接 move `app`）。
     let app_handle = app.clone();
+    let progress_dir = dir_path.clone();
     let result = state
         .indexer
         .index_all(&dir_path, move |percent, msg| {
@@ -156,12 +157,18 @@ pub async fn kb_index(
                 KbProgress {
                     percent,
                     message: msg.to_string(),
+                    dir_path: progress_dir.clone(),
                 },
             );
         })
         .await;
 
-    // 无论成功失败都恢复 watcher
+    if let Err(ref e) = result {
+        state.indexer.record_index_failure(&dir_path, e);
+    } else {
+        state.indexer.clear_index_failure(&dir_path);
+    }
+    // 无论成功失败都恢复 watcher（先记录结果，避免 watcher 立即增量覆盖错误态）
     state.watcher.resume();
 
     result
@@ -196,11 +203,17 @@ pub async fn kb_index_unindexed(
                 KbProgress {
                     percent,
                     message: msg.to_string(),
+                    dir_path: dir_path.clone(),
                 },
             );
         })
         .await;
 
+    if let Err(ref e) = result {
+        state.indexer.record_index_failure(&dir_path, e);
+    } else {
+        state.indexer.clear_index_failure(&dir_path);
+    }
     state.watcher.resume();
 
     result
@@ -231,10 +244,16 @@ pub async fn kb_reindex_kinds(
                 KbProgress {
                     percent,
                     message: msg.to_string(),
+                    dir_path: dir_path.clone(),
                 },
             );
         })
         .await;
+    if let Err(ref e) = result {
+        state.indexer.record_index_failure(&dir_path, e);
+    } else {
+        state.indexer.clear_index_failure(&dir_path);
+    }
     state.watcher.resume();
 
     result

@@ -383,6 +383,20 @@
         };
     }
 
+    function recordGithubSyncOperation(action) {
+        try {
+            if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                recordNonFileOperation(OPERATION_TYPES.GITHUB_STAR, 'GitHub Star', action);
+            }
+        } catch (e) { /* 操作记录失败不影响星标同步 */ }
+    }
+
+    function githubSyncOutcomeAction(outcome) {
+        if (!outcome) return '同步成功';
+        if (outcome.notModified) return '同步成功 · 无变化';
+        return `同步成功 · 新增 ${outcome.inserted} / 更新 ${outcome.updated} / 归档 ${outcome.archived}`;
+    }
+
     // ── 本地持久化：上次同步结果（每知识库一份） ──
 
     function syncStoreKey() {
@@ -1197,6 +1211,17 @@
         if (state.tab === 'settings') loadSettings();
     }
 
+    /** 供 Dashboard 快捷面板直达设置 tab（未挂载时由调用方先打开页面）。 */
+    function openSettings() {
+        if (!mounted) return false;
+        if (state.tab !== 'settings') {
+            state.tab = 'settings';
+            render();
+            loadSettings();
+        }
+        return true;
+    }
+
     function setScope(scope) {
         state.scope = ['pending', 'ready', 'failed'].indexOf(scope) >= 0 ? scope : 'all';
         state.page = 1;
@@ -1447,16 +1472,24 @@
         renderSettings();
         const started = Date.now();
         const res = await safe(call('sync', { force: state.settings.syncMode === 'full' }));
-        if (!mounted) return;
-        state.syncing = false;
-        if (!res.ok) {
-            const msg = '同步失败：' + errText(res.err);
-            notify(msg, 'error');
+        const outcome = res.ok ? normalizeSync(res.data) : null;
+        if (res.ok) {
+            recordGithubSyncOperation(githubSyncOutcomeAction(outcome));
+            notify(
+                outcome.notModified
+                    ? 'GitHub Star 同步完成：星标无变化'
+                    : ('GitHub Star 同步完成：新增 ' + outcome.inserted + ' · 更新 ' + outcome.updated + ' · 归档 ' + outcome.archived),
+                'success'
+            );
         } else {
-            const outcome = normalizeSync(res.data);
+            recordGithubSyncOperation('同步失败 · ' + errText(res.err));
+            notify('GitHub Star 同步失败：' + errText(res.err), 'error');
+        }
+        state.syncing = false;
+        if (!mounted) return;
+        if (res.ok) {
             persistSyncResult(outcome, Date.now() - started);
             state.lastSyncedAt = outcome.lastSyncedAt || Date.now();
-            notify(outcome.notModified ? '同步完成：星标无变化' : ('同步完成：新增 ' + outcome.inserted + ' · 更新 ' + outcome.updated + ' · 归档 ' + outcome.archived), 'success');
         }
         renderHero();
         renderSettings();
@@ -1880,6 +1913,7 @@
         unmount: unmount,
         destroy: unmount,
         refresh: refresh,
+        openSettings: openSettings,
         isMounted: function () { return mounted; },
     };
 })();

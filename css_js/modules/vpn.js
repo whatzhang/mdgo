@@ -170,6 +170,14 @@
         console.warn('[vpn]', text);
     }
 
+    function recordVpnOperation(action) {
+        try {
+            if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                recordNonFileOperation(OPERATION_TYPES.VPN, 'VPN', action);
+            }
+        } catch (e) { /* 操作记录失败不影响 VPN */ }
+    }
+
     // ─────────────────────────── Tauri 调用（适配层异步注入） ───────────────────────────
     async function vpnTauri(timeout) {
         const limit = timeout || 10000;
@@ -1177,8 +1185,11 @@
         vpnRenderStatus();
         try {
             await vpnInvoke(closing ? 'vpn_disconnect' : 'vpn_connect', {}, closing ? 60000 : 90000);
+            recordVpnOperation(closing ? '断开成功' : '连接成功');
             vpnToast(closing ? '已关闭代理' : '代理已开启');
         } catch (e) {
+            recordVpnOperation((closing ? '断开失败' : '连接失败') + ' · ' +
+                String((e && (e.message || e)) || e || '未知错误'));
             vpnToast(String(e.message || e), 'error');
         } finally {
             vpnState.busy = false;

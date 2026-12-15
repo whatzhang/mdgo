@@ -57,8 +57,11 @@
                     try {
                         const currentSpec = _getSwaggerSpec();
                         if (currentSpec && currentSpec !== capturedOriginalContent) {
-                            await saveExistFileContent(currentSpec, true, capturedFileHandle);
+                            const saved = await saveExistFileContent(currentSpec, true, capturedFileHandle);
                             capturedOriginalContent = currentSpec;
+                            if (saved && typeof recordFileSaveOperation === 'function') {
+                                recordFileSaveOperation(capturedFileHandle, '', true);
+                            }
                         } else {
                             showNotification('内容无变化', 'warning');
                         }

@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-        async function renderDashboardLight(param = null) {
+        async function renderDashboardLight(param = null, opts = {}) {
             let data = {
                 "stats": {
                     "total_files": 0,
@@ -57,6 +57,15 @@
                 renderDashHeatmap(heatmapData),
                 renderDashAiHeatmap(),
                 renderDashActivity(sortedByMtimeTop10, viewData),
+                Promise.resolve()
+                    .then(() => {
+                        if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.render === 'function') {
+                            window.DashboardQuickPanel.render({
+                                force: !!(opts && opts.quickPanelForce),
+                            });
+                        }
+                    })
+                    .catch(() => { /* 快捷面板失败不影响 Dashboard 其它板块 */ }),
             ]);
             // 延迟帧渲染习惯分析，绑定 resize 事件
             requestAnimationFrame(async () => {
@@ -896,14 +905,25 @@
                     </div>
                 </div>`
             ).join('');
-            document.getElementById('operationList').innerHTML = operationList.map(i =>
-                `<div class="activity-item" ondblclick="openFileFromPathAndType('${i.path}','${i.type}',${i.timestamp})">
-                    <div class="activity-time" style="width: auto;max-width: 2.5rem;" title="${formatTime(i.time)}">${timeAge(i.time)}</div>
+            document.getElementById('operationList').innerHTML = operationList.map(i => {
+                // 文件操作可双击打开；非文件记录（搜索/AI/同步/索引/邮件等）只展示，不响应双击。
+                const canOpen = i.type === 'AI' || !!i.path;
+                const openAttr = canOpen
+                    ? ` ondblclick="openFileFromPathAndType(${escapeHtml(JSON.stringify(i.path || ''))},${escapeHtml(JSON.stringify(i.type || ''))},${Number(i.timestamp) || 0})"`
+                    : '';
+                const tagColor = i.color ? escapeHtml(i.color) : '';
+                const typeLabel = escapeHtml(i.type || '');
+                const actionLabel = i.action ? ' : ' + escapeHtml(i.action) : '';
+                const tagTitle = `${i.type || ''}${i.action ? ' : ' + i.action : ''}`;
+                const tagHtml = i.type
+                    ? `<div class="dashboard-tag" title="${escapeHtml(tagTitle)}" style="${tagColor ? 'color: ' + tagColor + ';' : 'color: var(--todo-event-orange-text);'}">${typeLabel}${actionLabel}</div></div>`
+                    : `</div>`;
+                return `<div class="activity-item${canOpen ? '' : ' is-static'}"${openAttr}>
+                    <div class="activity-time" style="width: auto;max-width: 2.5rem;" title="${escapeHtml(formatTime(i.time))}">${timeAge(i.time)}</div>
                     <div class="activity-content">
-                        <div class="activity-file" title="${i.path}">${i.name}</div>
-                    </div>` +
-                (i.type ? `<div class="dashboard-tag" style="${i.color ? 'color: ' + i.color + ';' : 'color: var(--todo-event-orange-text);'}">${i.type}${i.action ? ` : ${i.action}` : ''}</div></div>` : `</div>`)
-            ).join('');
+                        <div class="activity-file" title="${escapeHtml(i.path || '')}">${escapeHtml(i.name || '')}</div>
+                    </div>` + tagHtml;
+            }).join('');
             renderMarkerDash();
             await yieldToMain();
         }

@@ -111,6 +111,7 @@
     <link rel="stylesheet" href="./css_js/modules/githubstars.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
+    <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
 </head>
 
 <body>
@@ -726,16 +727,6 @@
                 <div class="heatmap-section">
                     <div id="tools-buttons-container" class="tools-buttons-container"></div>
                 </div>
-                <div class="activity-section-two" id="dashboard-info-panel">
-                    <div class="chart-card">
-                        <div class="activity-column" id="dashboard-info-left">
-                        </div>
-                    </div>
-                    <div class="chart-card">
-                        <div class="activity-column" id="dashboard-info-right">
-                        </div>
-                    </div>
-                </div>
                 <div class="heatmap-section-heatmap">
                     <div class="chart-title-heatmap"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
@@ -996,48 +987,57 @@
                         </div>
                     </div>
                 </div>
-                <div class="activity-section">
+                <div class="activity-section-two" id="dashboard-info-panel">
+                    <div class="chart-card qp-panel" id="dashboard-info-left"></div>
                     <div class="chart-card">
-                        <div class="activity-column">
-                            <div id="markerTabBar" class="marker-tab-bar"></div>
-                            <div id="markerList" class="marker-list"></div>
+                        <div class="activity-column" id="dashboard-info-right">
                         </div>
                     </div>
-                    <div class="chart-card">
-                        <div class="activity-column">
-                            <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                    stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
-                                    stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
-                                    <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
-                                </svg>最近修改</div>
-                            <div id="editList" class="editList"></div>
+                </div>
+                <div class="heatmap-section" style="padding: 0;">
+                    <div class="activity-section" style="gap:0">
+                        <div class="chart-card" style="margin-bottom: 0;box-shadow: none;">
+                            <div class="activity-column">
+                                <div id="markerTabBar" class="marker-tab-bar"></div>
+                                <div id="markerList" class="marker-list"></div>
+                            </div>
                         </div>
-                    </div>
-                    <div class="chart-card">
-                        <div class="activity-column">
-                            <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                    stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
-                                    stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
-                                    <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                                    <line x1="9" y1="9" x2="19" y2="9" />
-                                    <line x1="9" y1="13" x2="19" y2="13" />
-                                    <line x1="9" y1="17" x2="19" y2="17" />
-                                    <circle cx="6" cy="9" r="0.5" fill="currentColor" />
-                                    <circle cx="6" cy="13" r="0.5" fill="currentColor" />
-                                    <circle cx="6" cy="17" r="0.5" fill="currentColor" />
-                                </svg>操作记录</div>
-                            <div id="operationList" class="operationList"></div>
+                        <div class="chart-card" style="margin-bottom: 0;box-shadow: none;">
+                            <div class="activity-column">
+                                <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                        stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                        stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                        <path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z" />
+                                    </svg>最近修改</div>
+                                <div id="editList" class="editList"></div>
+                            </div>
                         </div>
-                    </div>
-                    <div class="chart-card">
-                        <div class="activity-column">
-                            <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                    stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
-                                    stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
-                                    <path
-                                        d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
-                                </svg>最近活跃</div>
-                            <div id="viewRankList" class="viewRankList"></div>
+                        <div class="chart-card" style="margin-bottom: 0;box-shadow: none;">
+                            <div class="activity-column">
+                                <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                        stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                        stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                        <line x1="9" y1="9" x2="19" y2="9" />
+                                        <line x1="9" y1="13" x2="19" y2="13" />
+                                        <line x1="9" y1="17" x2="19" y2="17" />
+                                        <circle cx="6" cy="9" r="0.5" fill="currentColor" />
+                                        <circle cx="6" cy="13" r="0.5" fill="currentColor" />
+                                        <circle cx="6" cy="17" r="0.5" fill="currentColor" />
+                                    </svg>操作记录</div>
+                                <div id="operationList" class="operationList"></div>
+                            </div>
+                        </div>
+                        <div class="chart-card" style="margin-bottom: 0;box-shadow: none;">
+                            <div class="activity-column">
+                                <div class="chart-title"><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                        stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                        stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                        <path
+                                            d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
+                                    </svg>最近活跃</div>
+                                <div id="viewRankList" class="viewRankList"></div>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -3391,6 +3391,17 @@
             AI: { key: 'AI', color: '#e330c3ff' },
             ANNOTATION: { key: '文本标注', color: '#6f25d7ff' },
             FORMAT: { key: '格式化', color: '#f22431ff' },
+            AGENT: { key: 'Agent', color: '#8250DF' },
+            CHAT: { key: 'Chat', color: '#2563EB' },
+            DOC_QA: { key: '文档问答', color: '#7C3AED' },
+            AI_SUMMARY: { key: 'AI 总结', color: '#C026D3' },
+            SEARCH: { key: '搜索', color: '#2F6FED' },
+            INDEX: { key: '索引', color: '#0F9D8F' },
+            SYNC: { key: '同步', color: '#0EA5E9' },
+            GITHUB_STAR: { key: 'GitHub Star', color: '#6E40C9' },
+            EMAIL: { key: '邮件', color: '#D6409F' },
+            BOOKMARK: { key: '书签', color: '#D97706' },
+            VPN: { key: 'VPN', color: '#1A7F37' },
         };
         let DASHBOARD_BUTTON = [
             { key: '全局搜索', value: 'toggleFile("globalSearch")', display: true, fileProtocolDisplay: false, tauriDisplay: true },
@@ -3432,7 +3443,7 @@
             
             { key: '邮件', value: 'window.MdEmail.open()', display: true, type: 'C' },
             { key: '书签', value: 'toggleFile("bookmarks")', display: true, type: 'C' },
-            { key: 'Mermaid图表', value: 'toggleFile("mermaid")', display: true, type: 'C' },
+            { key: '图表', value: 'toggleFile("mermaid")', display: true, type: 'C' },
             { key: '白板', value: 'toggleFile("whiteboard")', display: true, type: 'C' },
             { key: '画布', value: 'toggleFile("canvas")', display: true, type: 'C' },
             { key: '思维导图', value: 'toggleFile("mindMap")', display: true, type: 'C' },
@@ -3651,7 +3662,8 @@
         const EXPANDED_STATE_KEY = 'directory_expanded_states'; // 目录展开状态
         const LEVEL_SELECTION_KEY = 'level_selection';         // 级别选择状态
         const VIEW_SUM_KEY = 'index_view_sum';         // 浏览记录键名
-        const VIEW_OPER_RECORDS_KEY = 'index_view_records';         // 浏览记录键名
+        const VIEW_OPER_RECORDS_KEY = 'index_view_records';         // 操作记录键名（全局 localStorage）
+        const OPERATION_RECORDS_LIMIT = 100;                       // 操作记录最多保留条数
         const TOC_VISIBLE_KEY = 'toc_visible_state';     // TOC 目录可见性状态键名
         const GRAPH_PARAMS_KEY = 'graph_params'; // 图谱参数键名
         const VIDEO_HISTORY_KEY = 'video_play_history'; // 视频播放历史键名
@@ -3898,6 +3910,16 @@
                 if (openHistory) {
                     try { openHistory.reloadForRoot(); } catch (e) { /* ignore */ }
                 }
+                // Dashboard 可见时切换知识库：快捷面板立即按新库重载，
+                // 避免 clearOldData() 清理后面板留在空白/旧数据。
+                try {
+                    if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.render === 'function') {
+                        const dash = document.getElementById('dashboard-container');
+                        if (dash && dash.style.display !== 'none') {
+                            window.DashboardQuickPanel.render({ force: true });
+                        }
+                    }
+                } catch (e) { /* ignore */ }
             }
             return currentRootPath;
         }
@@ -4275,6 +4297,7 @@
         });
 
         window.addEventListener('beforeunload', function (e) {
+            flushOperationRecords();
             _stopBrowsingTimer();
             wsDisconnect();
             destroyVideoPlayer();
@@ -4296,6 +4319,7 @@
                 Promise.resolve(initMonacoEditor()),// 初始化编辑器
                 Promise.resolve(initDashboard()), // 初始化时间进度条
                 Promise.resolve(initTauriWindowState()), // Tauri 窗口状态（最大化/还原）
+                Promise.resolve().then(() => initOperationRecordEventListeners()), // 操作记录：监听同步结果
                 Promise.resolve(initSkillLoadErrorNotify()), // 技能加载失败全局提醒
                 Promise.resolve(initOpenHistory()), // 初始化打开历史记录
                 Promise.resolve(loadSystemSelectionActions()), // 从 DB 加载系统选中文本动作 prompt
@@ -5915,6 +5939,9 @@
             _dashCachedStats = null;
             _dashCachedGeneration = -1;
             TimerManager.clear('dashboardTime');
+            if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.destroy === 'function') {
+                window.DashboardQuickPanel.destroy();
+            }
         }
 
         async function destroyContentEdit() {
@@ -7423,7 +7450,7 @@
                 clearDot.addEventListener('click', async (e) => {
                     e.stopPropagation();
                     try {
-                        await clearFileMarker(np, markerDiv);
+                        await clearFileMarker(np, markerDiv, true);
                     } catch (err) {
                         console.error('清除文件标记失败:', err);
                     }
@@ -7591,7 +7618,7 @@
                     clearDot.addEventListener('click', async (e) => {
                         e.stopPropagation();
                         try {
-                            await clearFileMarker(dirPathStr, markerDiv);
+                            await clearFileMarker(dirPathStr, markerDiv, true);
                         } catch (err) {
                             console.error('清除目录标记失败:', err);
                         }
@@ -9095,7 +9122,10 @@
                 if (!fileHandle) return;
                 if (rtn !== originalContent) {
                     const saved = await saveMmOpmlContent(rtn, true, fileHandle, _getCurrentFileFullPath());
-                    if (saved !== false) _markTreeSaved('mindmap');
+                    if (saved !== false) {
+                        _markTreeSaved('mindmap');
+                        recordFileSaveOperation(fileHandle, '', true);
+                    }
                 } else {
                     showNotification('✓ 文件没有变动', 'success');
                     _markTreeSaved('mindmap');
@@ -10338,12 +10368,18 @@
                 if (currentFileName.endsWith('.mm')) {
                     const mmXml = this._toFreeMind();
                     const saved = await saveMmOpmlContent(mmXml, true, currentFileHandle, _getCurrentFileFullPath());
-                    if (saved !== false) _markTreeSaved('outline');
+                    if (saved !== false) {
+                        _markTreeSaved('outline');
+                        recordFileSaveOperation(currentFileHandle, '', true);
+                    }
                     return;
                 }
                 const xml = this._serializeTree();
                 const saved = await saveMmOpmlContent(xml, true, currentFileHandle, _getCurrentFileFullPath());
-                if (saved !== false) _markTreeSaved('outline');
+                if (saved !== false) {
+                    _markTreeSaved('outline');
+                    recordFileSaveOperation(currentFileHandle, '', true);
+                }
             }
             /** 将内部树序列化为 OPML 2.0 XML 字符串 */
             _serializeTree() {
@@ -11327,7 +11363,8 @@
             const fileHandle = currentFileHandle;
             const text = currentEditor.getValue();
             if (text !== originalContent) {
-                await saveCurrentEditContent(text, fileHandle);
+                const saved = await saveCurrentEditContent(text, fileHandle);
+                if (saved) recordFileSaveOperation(fileHandle, '', true);
                 if (fileHandle !== currentFileHandle) return; // 保存期间切换了文件，放弃后续操作
             }
             destroyEditor(true);
@@ -11551,8 +11588,8 @@
                 const fileHandle = currentFileHandle;
                 const fileName = currentFileName;
                 const relativePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
-                await saveCurrentEditContent(currentContent, fileHandle);
-                recordOperation(fileName, relativePath, OPERATION_TYPES.SAVE);
+                const saved = await saveCurrentEditContent(currentContent, fileHandle);
+                if (saved) recordOperation(fileName, relativePath, OPERATION_TYPES.SAVE);
             } else {
                 showNotification('内容无变化', 'warning');
             }
@@ -11561,7 +11598,7 @@
         async function saveCurrentEditContent(newContent, fileHandle = null) {
             const targetHandle = fileHandle || currentFileHandle;
             if (!targetHandle || !newContent) return;
-            await saveExistFileContent(newContent, true, targetHandle);
+            return await saveExistFileContent(newContent, true, targetHandle);
         }
 
         /** 将 .mm / .opml 内容中的 _local_images 绝对路径转为相对路径 */
@@ -11644,6 +11681,7 @@
          * 用法示例：
          *   Notify.success('保存成功') / Notify.error('操作失败') / Notify.warning('警告')
          *   Notify.sticky('AI 任务计划未获批准，任务已中止。\n原因：…')   // 常驻 + 叉号
+         *   Notify.sticky('✓ Agent 后台任务已完成', { onClick: () => openAgent() }) // 整条可点击
          *   const h = Notify.show('正在处理', 'info', 0); h.dismiss();
          *   Notify.registerType('urgent', { duration: 0, closable: true, background: 'rgb(...)' });
          */
@@ -11724,7 +11762,7 @@
                     closeBtn.type = 'button';
                     closeBtn.className = 'editor-notification-close';
                     closeBtn.setAttribute('aria-label', '关闭通知');
-                    closeBtn.innerHTML = '&times;';
+                    closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
                     el.appendChild(textSpan);
                     el.appendChild(closeBtn);
                 } else {
@@ -11733,7 +11771,7 @@
                 return el;
             }
             // ── 统一入口（DIP）：所有通知都经此通道 ──
-            function show(text, type = 'success', duration) {
+            function show(text, type = 'success', duration, options = {}) {
                 const config = _types.get(type) || _types.get('info') || {};
                 // 显式 duration 优先，否则用类型默认；0 = 常驻（不自动关闭）
                 const effectiveDuration = duration !== undefined ? duration : (config.duration || 0);
@@ -11761,8 +11799,27 @@
                 if (config.closable) {
                     const closeBtn = el.querySelector('.editor-notification-close');
                     if (closeBtn) {
-                        closeBtn.addEventListener('click', () => _dismiss(item));
+                        closeBtn.addEventListener('click', (event) => {
+                            event.stopPropagation();
+                            _dismiss(item);
+                        });
                     }
+                }
+                if (options && typeof options.onClick === 'function') {
+                    el.classList.add('is-clickable');
+                    el.addEventListener('click', (event) => {
+                        if (event.target && event.target.closest &&
+                            event.target.closest('.editor-notification-close')) return;
+                        _dismiss(item);
+                        try {
+                            const result = options.onClick();
+                            if (result && typeof result.catch === 'function') {
+                                result.catch((err) => console.warn('[Notify] 通知点击回调失败:', err));
+                            }
+                        } catch (err) {
+                            console.warn('[Notify] 通知点击回调失败:', err);
+                        }
+                    });
                 }
                 // 自动关闭（effectiveDuration > 0 时）
                 if (effectiveDuration > 0) {
@@ -11819,7 +11876,7 @@
                 error: (text) => show(text, 'error'),
                 warning: (text) => show(text, 'warning'),
                 info: (text) => show(text, 'info'),
-                sticky: (text) => show(text, 'sticky'),
+                sticky: (text, options) => show(text, 'sticky', undefined, options),
                 dismiss: _dismiss,
                 clear,
                 getActive,
@@ -14888,24 +14945,21 @@
                         safeLocalStorageSet(VIEW_SUM_KEY, JSON.stringify(viewData));
                     }
                 }
-                // 更新浏览记录
-                const data = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
-                if (data) {
-                    let changed = false;
-                    let viewRecords = JSON.parse(data);
-                    viewRecords.forEach(record => {
-                        if (record.path === oldPath) {
-                            changed = true;
-                            record.path = newPath;
-                            record.oldName = record.name;
-                            record.name = newName;
-                            //保存旧路径和旧文件名
-                            record.oldPath = oldPath;
-                        }
-                    });
-                    if (changed) {
-                        safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(viewRecords));
+                // 更新操作记录（走内存缓存，避免与批量落盘竞争）
+                const viewRecords = getOperationRecords();
+                let operationRecordChanged = false;
+                viewRecords.forEach(record => {
+                    if (record.path === oldPath) {
+                        operationRecordChanged = true;
+                        record.path = newPath;
+                        record.oldName = record.name;
+                        record.name = newName;
+                        //保存旧路径和旧文件名
+                        record.oldPath = oldPath;
                     }
+                });
+                if (operationRecordChanged) {
+                    _scheduleOperationRecordsFlush();
                 }
                 return true;
             } catch (e) {
@@ -14973,7 +15027,7 @@
             }
         }
 
-        async function clearMarker(relativePath, dealWithTreeItemMark = true) {
+        async function clearMarker(relativePath, dealWithTreeItemMark = true, record = false) {
             const np = normalizePath(relativePath);
             if (dealWithTreeItemMark) {
                 let markerDiv = null;
@@ -14986,7 +15040,7 @@
                         markerDiv = fileDom.querySelector('.file-item-marker');
                     }
                 }
-                await clearFileMarker(np, markerDiv);
+                await clearFileMarker(np, markerDiv, record);
             }
             const activityItem = document.getElementById('marker_' + _pathToId(np));
             if (activityItem) {
@@ -14999,13 +15053,14 @@
             }
         }
 
-        async function clearFileMarker(relativePath, markerDiv) {
+        async function clearFileMarker(relativePath, markerDiv, record = false) {
             const np = normalizePath(relativePath);
             const markers = await readMarkers();
             //判断是否存在标记
             if (!markers[np]) {
                 return;
             }
+            const marker = markers[np];
             delete markers[np];
             await writeMarkers(markers);
             if (markerDiv) {
@@ -15013,6 +15068,9 @@
                 markerDiv.style.display = 'none';
             }
             showNotification('✓ 已取消标记', 'success');
+            if (record) {
+                recordOperation(marker.name || basename(np), np, OPERATION_TYPES.MARK, null, '取消标记', true);
+            }
             if (dashboardContainer.style.display === 'block') {
                 renderMarkerDash();
             }
@@ -15123,7 +15181,7 @@
                 const icon = isDir ? _dirIconSvg : _fileIconSvg;
                 const id = 'marker_' + _pathToId(np);
                 // 使用 data-path 属性存储路径，避免 onclick 属性中的转义问题
-                const onClickClear = `event.stopPropagation();clearMarker(this.getAttribute('data-path'))`;
+                const onClickClear = `event.stopPropagation();clearMarker(this.getAttribute('data-path'), true, true)`;
                 const onDblClick = isDir
                     ? `navigateToDir(this.getAttribute('data-path'))`
                     : `openFileFromPath(this.getAttribute('data-path'))`;
@@ -15765,6 +15823,12 @@
             await updateTimeAll();
             const _scanStart = performance.now();
             await switchToView(dashboardContainer);
+            // 扫描 Dashboard 文件信息前先挂载左卡片骨架屏，避免扫描期间空白。
+            try {
+                if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.prepare === 'function') {
+                    window.DashboardQuickPanel.prepare();
+                }
+            } catch (e) { /* 快捷面板失败不影响 Dashboard */ }
             // 确保所有 dashboard ECharts 实例都能响应窗口 resize
             if (!chartsResizeBound) {
                 window.addEventListener('resize', resizeDashboardCharts);
@@ -15785,15 +15849,15 @@
                 }
             }
             if (data) {
-                await renderDashboardLight(data);
+                await renderDashboardLight(data, { quickPanelForce: isFirst });
             } else {
                 if (isFirst) {
-                    await renderDashboardLight(await scanDashboardData(true));
+                    await renderDashboardLight(await scanDashboardData(true), { quickPanelForce: true });
                     showNotification('✓ 数据扫描刷新成功', 'success');
                 } else {
                     try {
                         const data = await scanDashboardData(false);
-                        await renderDashboardLight(data);
+                        await renderDashboardLight(data, { quickPanelForce: isFirst });
                     } catch (e) {
                         showNotification(`✗ 获取数据失败: ${e.message}`, 'error');
                     }
@@ -15913,11 +15977,21 @@
                 const parts = [`新增 ${stats.inserted}`];
                 if (stats.skipped > 0) parts.push(`跳过 ${stats.skipped}`);
                 if (stats.failed > 0) parts.push(`失败 ${stats.failed}`);
+                recordNonFileOperation(
+                    OPERATION_TYPES.BOOKMARK,
+                    file.name || '书签导入',
+                    '导入成功 · ' + parts.join(' / ')
+                );
                 // 导入仅入库（pending），AI 分析需点击「分析扫描」手动触发，不自动消耗 LLM
                 showNotification(`✓ 书签已导入知识资产（${parts.join('，')}），点击「分析扫描」开始 AI 分析`, 'success');
                 // 数据在 DB，导入成功后刷新页面（重新从 DB 拉树）
                 if (!_bookmarkDestroyed) { await toggleDashboardBookmarkView(); }
             } catch (e) {
+                recordNonFileOperation(
+                    OPERATION_TYPES.BOOKMARK,
+                    file.name || '书签导入',
+                    '导入失败 · ' + String((e && (e.message || e)) || e || '未知错误')
+                );
                 showNotification('✗ 书签导入失败：' + ((e && e.message) || e), 'error');
             }
         }
@@ -16245,42 +16319,275 @@
             }
         }
 
-        async function recordOperation(name, path, typeInfo, time = null, action = '') {
+        // ====== 操作记录存储：内存缓存 + 批量落盘 ======
+        // 列表只保留最近 OPERATION_RECORDS_LIMIT 条。高频操作（画布自动保存、AI 对话等）
+        // 不再每次读/解析/写整份 localStorage，而是修改内存数组后按 120ms 合并写入；
+        // 页面隐藏/卸载时强制 flush，避免丢失最后一次操作。
+        let _operationRecordsCache = null;
+        let _operationRecordsDirty = false;
+        let _operationRecordsFlushTimer = null;
+        let _operationRecordFlushHooksInstalled = false;
+
+        function truncateOperationText(text, maxLen = 60) {
+            let value = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+            if (maxLen > 0 && value.length > maxLen) {
+                value = value.slice(0, Math.max(1, maxLen - 1)) + '…';
+            }
+            return value;
+        }
+
+        function _installOperationRecordFlushHooks() {
+            if (_operationRecordFlushHooksInstalled) return;
+            _operationRecordFlushHooksInstalled = true;
+            window.addEventListener('pagehide', flushOperationRecords, { capture: true });
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'hidden') flushOperationRecords();
+            });
+        }
+
+        function getOperationRecords() {
+            if (_operationRecordsCache) return _operationRecordsCache;
+            let list = [];
             try {
-                let viewList = [];
-                const data = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
-                viewList = data ? JSON.parse(data) : [];
-                if (!isEmpty(viewList)) {
-                    var item = viewList[0];
-                    if (item.name === name && item.type === typeInfo.key && action === item.action) {
+                const raw = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {
+                        list = parsed.filter(record => record && typeof record === 'object');
+                    }
+                }
+            } catch (error) {
+                console.warn('读取操作记录失败:', error);
+            }
+            list.sort((a, b) => (Number(b.viewTime) || 0) - (Number(a.viewTime) || 0));
+            if (list.length > OPERATION_RECORDS_LIMIT) list.length = OPERATION_RECORDS_LIMIT;
+            _operationRecordsCache = list;
+            return list;
+        }
+
+        function _scheduleOperationRecordsFlush() {
+            _operationRecordsDirty = true;
+            _installOperationRecordFlushHooks();
+            if (_operationRecordsFlushTimer) return;
+            _operationRecordsFlushTimer = setTimeout(() => {
+                _operationRecordsFlushTimer = null;
+                flushOperationRecords();
+            }, 120);
+        }
+
+        function flushOperationRecords() {
+            if (_operationRecordsFlushTimer) {
+                clearTimeout(_operationRecordsFlushTimer);
+                _operationRecordsFlushTimer = null;
+            }
+            if (!_operationRecordsDirty || !_operationRecordsCache) return;
+            _operationRecordsDirty = false;
+            try {
+                safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(_operationRecordsCache));
+            } catch (error) {
+                // 配额不足时丢弃较旧的一半再重试，确保最近的记录仍然可落盘。
+                try {
+                    _operationRecordsCache.length = Math.max(1, Math.ceil(_operationRecordsCache.length / 2));
+                    safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(_operationRecordsCache));
+                } catch (retryError) {
+                    console.warn('保存操作记录失败:', retryError);
+                }
+            }
+        }
+
+        function resetOperationRecordsStore() {
+            if (_operationRecordsFlushTimer) {
+                clearTimeout(_operationRecordsFlushTimer);
+                _operationRecordsFlushTimer = null;
+            }
+            _operationRecordsCache = null;
+            _operationRecordsDirty = false;
+        }
+
+        function setOperationRecords(records) {
+            let list = Array.isArray(records)
+                ? records.filter(record => record && typeof record === 'object')
+                : [];
+            list.sort((a, b) => (Number(b.viewTime) || 0) - (Number(a.viewTime) || 0));
+            if (list.length > OPERATION_RECORDS_LIMIT) list.length = OPERATION_RECORDS_LIMIT;
+            _operationRecordsCache = list;
+            _scheduleOperationRecordsFlush();
+        }
+
+        function recordOperation(name, path, typeInfo, time = null, action = '', skipUsage = false) {
+            try {
+                if (!typeInfo || !typeInfo.key) return;
+                const list = getOperationRecords();
+                const normalizedAction = action == null ? '' : String(action);
+                if (list.length > 0) {
+                    const newest = list[0];
+                    if (newest.name === name && newest.type === typeInfo.key &&
+                        (newest.action || '') === normalizedAction) {
                         return;
                     }
                 }
-                const timestamp = time || Date.now();
-                viewList.push({
-                    path: path,
-                    name: name,
+                const timestamp = time == null ? Date.now() : (Number(time) || Date.now());
+                const record = {
+                    path: path == null ? '' : String(path),
+                    name: name == null ? '' : String(name),
                     type: typeInfo.key,
                     color: typeInfo.color,
                     viewTime: timestamp,
-                    action: action
-                });
-                // 按时间戳降序排序（最新的在前）
-                viewList.sort((a, b) => {
-                    return b.viewTime - a.viewTime;
-                });
-                // 只保留最近的50条
-                viewList = viewList.slice(0, 30);
-                safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(viewList));
+                    action: normalizedAction
+                };
+                // 数组本身保持 viewTime 倒序，避免每次记录都整表排序。
+                let insertAt = 0;
+                while (insertAt < list.length &&
+                    (Number(list[insertAt].viewTime) || 0) >= timestamp) {
+                    insertAt++;
+                }
+                list.splice(insertAt, 0, record);
+                if (list.length > OPERATION_RECORDS_LIMIT) list.length = OPERATION_RECORDS_LIMIT;
+                _scheduleOperationRecordsFlush();
 
                 // 行为统计：操作类型 → 使用事件（「查看」由 recordView 的 open 事件负责，避免重复计数）
-                const _opKey = typeInfo && typeInfo.key;
-                const _kindMap = { '创建': 'create', '删除': 'delete', '永久删除': 'delete', 'AI': 'ai' };
-                if (_opKey && _opKey !== '查看') {
-                    queueUsage(_kindMap[_opKey] || 'edit', path, 1, timestamp);
+                // 新增的跨模块记录 path 为空，不写 usage，避免污染行为分析。
+                const opKey = typeInfo.key;
+                const kindMap = { '创建': 'create', '删除': 'delete', '永久删除': 'delete', 'AI': 'ai' };
+                if (!skipUsage && path && opKey && opKey !== '查看') {
+                    queueUsage(kindMap[opKey] || 'edit', path, 1, timestamp);
                 }
             } catch (error) {
                 console.warn('记录操作日志失败:', error);
+            }
+        }
+
+        /** 记录不绑定文件的模块操作：双击不打开文件，仅展示。 */
+        function recordNonFileOperation(typeInfoOrKey, name, action = '') {
+            const typeInfo = typeof typeInfoOrKey === 'string' ? OPERATION_TYPES[typeInfoOrKey] : typeInfoOrKey;
+            if (!typeInfo) return;
+            recordOperation(
+                truncateOperationText(name, 48),
+                '',
+                typeInfo,
+                null,
+                truncateOperationText(action, 80)
+            );
+        }
+
+        /** 文件编辑器保存成功后补记 SAVE；fileHandle 通常为 currentFileHandle。 */
+        function recordFileSaveOperation(fileHandle, relativePathOverride = '', skipUsage = false) {
+            if (!fileHandle) return;
+            try {
+                const relativePath = relativePathOverride ||
+                    ((fileHandle === currentFileHandle && currentActiveItem)
+                        ? (currentActiveItem.dataset.filePath || '')
+                        : '');
+                const name = fileHandle.name || currentFileName || basename(relativePath || '');
+                if (!name && !relativePath) return;
+                recordOperation(name, relativePath, OPERATION_TYPES.SAVE, null, '', skipUsage);
+            } catch (error) {
+                console.warn('记录保存操作失败:', error);
+            }
+        }
+
+        // ====== 长任务结果：同步只在结束后记一条 ======
+        let _operationRecordSyncWasRunning = false;
+        let _operationRecordSyncRequested = false;
+        let _operationRecordSyncListenerBound = false;
+
+        /** 用户主动发起同步时先置位，避免后端在 running 事件前就快速失败的场景漏记。 */
+        function markSyncOperationRequestedForRecord() {
+            _operationRecordSyncRequested = true;
+        }
+
+        function clearSyncOperationRequestedForRecord() {
+            _operationRecordSyncRequested = false;
+        }
+
+        function _buildSyncOperationAction(run) {
+            const runStatus = String(run && run.status || '');
+            const uploaded = Number(run && run.uploaded) || 0;
+            const downloaded = Number(run && run.downloaded) || 0;
+            const deleted = Number(run && run.deleted) || 0;
+            const errors = Array.isArray(run && run.errors) ? run.errors.length : 0;
+            if (runStatus === 'failed') {
+                return '失败 · ' + truncateOperationText((run && run.message) || '未知错误', 60);
+            }
+            if (runStatus === 'cancelled') {
+                return `已取消 · 上传 ${uploaded} / 下载 ${downloaded} / 删除 ${deleted}`;
+            }
+            if (runStatus === 'partial') {
+                return `部分成功 · 上传 ${uploaded} / 下载 ${downloaded} / 删除 ${deleted} / 失败 ${errors}`;
+            }
+            return `成功 · 上传 ${uploaded} / 下载 ${downloaded} / 删除 ${deleted}`;
+        }
+
+        function _handleSyncStateForOperation(event) {
+            const snap = event && event.payload;
+            if (!snap) return;
+            const status = String(snap.status || '');
+            if (status === 'running' || status === 'cancelling') {
+                _operationRecordSyncWasRunning = true;
+                return;
+            }
+            if (!_operationRecordSyncWasRunning && !_operationRecordSyncRequested) return;
+            if (status === 'paused') {
+                _operationRecordSyncWasRunning = false;
+                _operationRecordSyncRequested = false;
+                return;
+            }
+            if (!['idle', 'error', 'cancelled'].includes(status)) return;
+            _operationRecordSyncWasRunning = false;
+            _operationRecordSyncRequested = false;
+            const run = Array.isArray(snap.history) && snap.history.length ? snap.history[0] : null;
+            const runStatus = String(run && run.status || '');
+            if (!['success', 'partial', 'failed', 'cancelled'].includes(runStatus)) return;
+            recordNonFileOperation(OPERATION_TYPES.SYNC, '云同步', _buildSyncOperationAction(run));
+            _notifySyncRunResult(run);
+        }
+
+        function _notifySyncRunResult(run) {
+            if (typeof showNotification !== 'function') return;
+            const runStatus = String(run && run.status || '');
+            const uploaded = Number(run && run.uploaded) || 0;
+            const downloaded = Number(run && run.downloaded) || 0;
+            const deleted = Number(run && run.deleted) || 0;
+            const errorCount = Array.isArray(run && run.errors) ? run.errors.length : 0;
+            if (runStatus === 'failed') {
+                showNotification(
+                    '云同步失败：' + truncateOperationText((run && run.message) || '未知错误', 80),
+                    'error',
+                    4000
+                );
+            } else if (runStatus === 'partial') {
+                showNotification(
+                    `云同步部分完成：上传 ${uploaded} · 下载 ${downloaded} · 删除 ${deleted} · 失败 ${errorCount}`,
+                    'warning',
+                    4000
+                );
+            } else if (runStatus === 'cancelled') {
+                showNotification('云同步已取消', 'info', 4000);
+            } else {
+                showNotification(
+                    `云同步完成：上传 ${uploaded} · 下载 ${downloaded} · 删除 ${deleted}`,
+                    'success',
+                    4000
+                );
+            }
+        }
+
+        /** 供 sync.js 在轮询/事件更新快照时复用，保证只记一次完成结果。 */
+        function observeSyncSnapshotForOperation(snap) {
+            _handleSyncStateForOperation({ payload: snap });
+        }
+
+        async function initOperationRecordEventListeners() {
+            if (_operationRecordSyncListenerBound) return;
+            _operationRecordSyncListenerBound = true;
+            try {
+                if (window.__TAURI__ && window.__TAURI__.event &&
+                    typeof window.__TAURI__.event.listen === 'function') {
+                    await window.__TAURI__.event.listen('sync://state', _handleSyncStateForOperation);
+                }
+            } catch (error) {
+                _operationRecordSyncListenerBound = false;
+                console.warn('[操作记录] 同步状态监听失败:', error);
             }
         }
 
@@ -16290,10 +16597,7 @@
             if (viewData) {
                 sum = JSON.parse(viewData);
             }
-            const viewRecords = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
-            if (viewRecords) {
-                list = JSON.parse(viewRecords);
-            }
+            list = getOperationRecords();
 
             return { sumList: (sum ? (sum.viewRecords || []) : []), viewList: list || [] };
         }
@@ -17283,7 +17587,8 @@
                                 const confirmed = await showConfirmModalAsync('确认保存', '是否保存当前编辑内容?');
                                 if (confirmed) {
                                     previewFileText = '';
-                                    await saveCurrentEditContent(currentContent, fileHandle);
+                                    const saved = await saveCurrentEditContent(currentContent, fileHandle);
+                                    if (saved) recordFileSaveOperation(fileHandle, '', true);
                                 } else {
                                     previewFileText = currentContent;
                                     disposeEditor(currentEditor);
@@ -17997,6 +18302,7 @@
             safeLocalStorageRemove(LEVEL_SELECTION_KEY);
             safeLocalStorageRemove(VIEW_SUM_KEY);
             safeLocalStorageRemove(VIEW_OPER_RECORDS_KEY);
+            resetOperationRecordsStore();
             safeLocalStorageRemove(GRAPH_PARAMS_KEY);
             safeLocalStorageRemove(VIDEO_HISTORY_KEY);
             safeLocalStorageRemove(TOC_VISIBLE_KEY);
@@ -19483,18 +19789,14 @@
         }
 
         async function syncOperationToLocalFile() {
-            let wtData = [];
-            const dd = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
-            if (dd) {
-                wtData = JSON.parse(dd);
-            }
+            let wtData = getOperationRecords();
             if (!isEmpty(wtData)) {
                 await writeFileByDirHandle(await getDataDir(), INDEX_OPER_FILE, JSON.stringify(wtData));
             } else {
                 let rtn = await getAssetsData(INDEX_OPER_FILE);
                 const operRecords = rtn.data;
                 if (!isEmpty(operRecords)) {
-                    safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(operRecords));
+                    setOperationRecords(operRecords);
                 }
             }
         }
@@ -25758,6 +26060,11 @@
                 chatSessions.unshift(session);
                 currentSessionId = session.id;
                 renderChatSessionList();
+                recordNonFileOperation(
+                    sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
+                    session.title || '新对话',
+                    '新建会话'
+                );
                 await rememberLastChatSession();
                 return true;
             } catch (e) {
@@ -27005,6 +27312,11 @@
                     title: '分支 ' + srcTitle,
                 });
                 chatSessions.unshift(newSession);
+                recordNonFileOperation(
+                    (newSession.type || chatMode) === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
+                    newSession.title || ('分支 ' + srcTitle),
+                    '新建会话'
+                );
                 renderChatSessionList();
                 await refreshBranchMarks();
                 if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
@@ -28109,6 +28421,11 @@
                     chatSessions.unshift(session);
                     currentSessionId = session.id;
                     renderChatSessionList();
+                    recordNonFileOperation(
+                        sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
+                        session.title || text,
+                        '新建会话'
+                    );
                 } catch (e) {
                     console.error('自动创建会话失败:', e);
                     showNotification('创建会话失败，请重试', 'error');
@@ -28117,6 +28434,11 @@
             }
             input.value = '';
             updateChatSendButton();
+            recordNonFileOperation(
+                chatMode === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
+                text,
+                '提问'
+            );
             const userMessageIndex = chatMessages.length;
             const userDiv = await addChatMessage('user', text, null, chatMode, undefined, Date.now(), '', null,
                 { messageIndex: userMessageIndex });
@@ -28663,6 +28985,11 @@
                 const session = await window.__TAURI__.core.invoke('chat_session_create', { dirPath: currentRootPath, title: '新对话', type: sessionType });
                 chatSessions.unshift(session);
                 currentSessionId = session.id;
+                recordNonFileOperation(
+                    sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
+                    session.title || '新对话',
+                    '新建会话'
+                );
                 chatMessages = [];
                 resetChatRenderState();
                 renderChatSessionList();
@@ -29223,10 +29550,16 @@
                     `✅ 已重建 ${kinds.join('/')}: ${result.file_count} 个文件, ${result.chunk_count} 个文本块`,
                     'success'
                 );
+                recordNonFileOperation(
+                    OPERATION_TYPES.INDEX,
+                    '知识库索引',
+                    `按类型重建 · ${kinds.join('/')} · ${result.file_count} 文件 / ${result.chunk_count} 块`
+                );
                 await refreshKnowledgeStatus();
             } catch (e) {
                 console.error('kb_reindex_kinds 失败:', e);
                 const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e) || '未知错误(请查看控制台)');
+                recordNonFileOperation(OPERATION_TYPES.INDEX, '知识库索引', '按类型重建失败 · ' + errMsg);
                 showNotification('✗ 按类型重建失败: ' + errMsg, 'error');
             } finally {
                 progressWrap.style.display = 'none';
@@ -29296,12 +29629,18 @@
                         msg += `（复用 ${reused} / 重建 ${rebuilt} / 删除 ${removed}）`;
                     }
                     showNotification(msg, 'success');
+                    recordNonFileOperation(
+                        OPERATION_TYPES.INDEX,
+                        '知识库索引',
+                        `全量索引 · ${result.file_count} 文件 / ${result.chunk_count} 块`
+                    );
                 }
 
                 return;
             } catch (e) {
                 console.error('Rust kb_index 失败:', e);
                 const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e) || '未知错误(请查看控制台)');
+                recordNonFileOperation(OPERATION_TYPES.INDEX, '知识库索引', '全量索引失败 · ' + errMsg);
                 showNotification('\u2717 索引失败: ' + errMsg, 'error');
                 return;
             } finally {
@@ -29364,10 +29703,18 @@
                     ? ('\u2705 增量索引完成: ' + result.file_count + ' 个文件')
                     : '\u2705 所有文件均已索引，无需增量';
                 showNotification(msg, 'success');
+                recordNonFileOperation(
+                    OPERATION_TYPES.INDEX,
+                    '知识库索引',
+                    result.file_count > 0
+                        ? `增量索引 · ${result.file_count} 文件`
+                        : '增量索引 · 无新增文件'
+                );
                 return;
             } catch (e) {
                 console.error('Rust kb_index_unindexed 失败:', e);
                 const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e) || '未知错误(请查看控制台)');
+                recordNonFileOperation(OPERATION_TYPES.INDEX, '知识库索引', '增量索引失败 · ' + errMsg);
                 showNotification('\u2717 增量索引失败: ' + errMsg, 'error');
                 return;
             } finally {
@@ -30336,6 +30683,7 @@
                 try {
                     let count = await window.__TAURI__.core.invoke('clear_trash', { path: np });
                     await refreshTree(false);
+                    recordNonFileOperation(OPERATION_TYPES.DELETE_PERMANENT, '清空垃圾箱', '已清空 ' + count + ' 项');
                     showNotification(`✓ 垃圾箱已清空（${count} 项）`, 'success');
                 } catch (err) {
                     console.error('清空垃圾箱失败:', err);
@@ -30618,9 +30966,19 @@
                     console.warn('[aiSummay] 结论卡生成失败（分段结果已保存）:', e);
                 }
                 showNotification('✓ 分析完成并已保存（' + okCount + '/' + totalCount + ' 段）', 'success', 2500);
+                recordNonFileOperation(
+                    OPERATION_TYPES.AI_SUMMARY,
+                    '知识库 AI 总结',
+                    '成功 · ' + aiRangeLabel(days) + ' · ' + okCount + '/' + totalCount + ' 段'
+                );
             } catch (e) {
                 console.warn('[aiSummay] 重新分析失败:', e);
                 showNotification('✗ 分析失败：' + (e && (e.message || e)), 'error', 4000);
+                recordNonFileOperation(
+                    OPERATION_TYPES.AI_SUMMARY,
+                    '知识库 AI 总结',
+                    '失败 · ' + aiRangeLabel(days) + ' · ' + ((e && (e.message || e)) || '未知错误')
+                );
                 // 失败不覆盖旧结果：重新载入，若旧结果仍在界面立即恢复
                 await renderAiSummaryFromStore();
             } finally {
@@ -31339,6 +31697,7 @@
     <script src="./css_js/modules/mermaid-editor.js"></script>
     <script src="./css_js/modules/kanban-view.js"></script>
     <script src="./css_js/modules/image-viewer.js"></script>
+    <script src="./css_js/modules/dashboard-quick-panel.js"></script>
     <script src="./css_js/modules/dashboard-charts.js"></script>
     <!-- 剩余大功能模块（已从 main.html 拆出；保留原全局入口兼容） -->
     <script src="./css_js/modules/video-viewer.js"></script>

@@ -1208,7 +1208,10 @@ async function AgentInit() {
                             // 最终定位停留在最后一个写入的文件
                             for (const [rel, payload] of entries) {
                                 await handleAgentFileWritten(rel, payload);
-                                recordOperation(basename(rel), rel, OPERATION_TYPES.CREATE);
+                                const opType = payload && payload.created
+                                    ? OPERATION_TYPES.CREATE
+                                    : OPERATION_TYPES.SAVE;
+                                recordOperation(basename(rel), rel, opType, null, 'Agent 写入');
                             }
                         } else {
                             // 兜底（主脚本函数未就绪）：全量刷新 + 定位

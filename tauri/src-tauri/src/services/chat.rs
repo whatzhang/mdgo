@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::core::db::pool::DbPool;
@@ -634,6 +634,57 @@ impl ChatStore {
                 .map_err(|e| format!("读取会话列表失败: {}", e))?;
 
             Ok(sessions)
+        })
+    }
+
+    /// 仪表盘快捷面板：取指定类型最近一条有消息的会话，并返回用户消息数（对话轮次口径）。
+    ///
+    /// `message_count > 0` 过滤自动创建但从未发言的空会话；`role='user'` 的计数避免
+    /// 把工具消息算进“轮对话”。
+    pub fn latest_session_with_user_count(
+        &self,
+        session_type: &str,
+    ) -> Result<Option<(ChatSession, u32)>, String> {
+        self.pool.with_read(|conn| {
+            let session = conn
+                .query_row(
+                    "SELECT id, title, created_at, updated_at, favorite, message_count, token_usage, type
+                     FROM chat_sessions
+                     WHERE type = ?1 AND message_count > 0
+                     ORDER BY updated_at DESC, id DESC LIMIT 1",
+                    rusqlite::params![session_type],
+                    |row| {
+                        let created_at: u64 = row.get(2)?;
+                        let updated_at: u64 = row.get(3)?;
+                        let favorite: i32 = row.get(4)?;
+                        let message_count: u32 = row.get(5)?;
+                        let token_usage: u32 = row.get(6)?;
+                        Ok(ChatSession {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            created_at,
+                            updated_at,
+                            favorite: favorite != 0,
+                            message_count,
+                            token_usage,
+                            month_group: unix_timestamp_to_year_month(created_at),
+                            r#type: row.get(7)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("查询最近会话失败: {}", e))?;
+            let Some(session) = session else {
+                return Ok(None);
+            };
+            let user_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chat_messages WHERE session_id=?1 AND role='user'",
+                    rusqlite::params![session.id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("统计用户消息失败: {}", e))?;
+            Ok(Some((session, user_count.max(0) as u32)))
         })
     }
 

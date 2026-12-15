@@ -24,6 +24,8 @@ pub mod sync;
 pub mod vector;
 
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 // ─── 状态（简单三态，沿用书签语义） ───
 pub const STATUS_PENDING: &str = "pending"; // 已入库，等待后台富化
@@ -44,6 +46,10 @@ pub const META_SYNC_ETAG: &str = "sync_etag";
 pub const META_LAST_SYNCED_AT: &str = "last_synced_at";
 /// 设置 JSON meta key（`GitHubStarsSettings` 序列化，含非敏感偏好）。
 pub const META_SETTINGS: &str = "settings";
+/// 最近一次同步失败原因（成功时清空）。
+pub const META_LAST_SYNC_ERROR: &str = "last_sync_error";
+/// 最近一次同步失败时间（毫秒）。
+pub const META_LAST_SYNC_FAILED_AT: &str = "last_sync_failed_at";
 
 // ─── 数据模型 ───
 
@@ -653,6 +659,36 @@ impl GitHubStarStore {
             .flatten()
             .and_then(|v| v.parse::<i64>().ok())
     }
+
+    /// 最近一次同步失败原因（空串返回 None）。
+    pub fn last_sync_error(&self) -> Option<String> {
+        self.meta_get(META_LAST_SYNC_ERROR)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 最近一次同步失败时间（毫秒）。
+    pub fn last_sync_failed_at(&self) -> Option<i64> {
+        self.meta_get(META_LAST_SYNC_FAILED_AT)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+    }
+
+    /// 记录最近一次同步失败（截断错误文案，避免过长的网络输出写入 meta）。
+    pub fn record_sync_failure(&self, error: &str, at_ms: i64) {
+        let msg: String = error.trim().chars().take(500).collect();
+        let _ = self.meta_set(META_LAST_SYNC_ERROR, &msg);
+        let _ = self.meta_set(META_LAST_SYNC_FAILED_AT, &at_ms.to_string());
+    }
+
+    /// 清除最近一次同步失败记录。
+    pub fn clear_sync_failure(&self) {
+        let _ = self.meta_set(META_LAST_SYNC_ERROR, "");
+        let _ = self.meta_set(META_LAST_SYNC_FAILED_AT, "0");
+    }
 }
 
 /// 排序列白名单（PRD 卡片列表排序）：`sort` ∈ {starred, name, stars, pushed}
@@ -687,6 +723,40 @@ pub type SharedStarStores =
 pub fn shared_stores() -> &'static SharedStarStores {
     static STORES: std::sync::OnceLock<SharedStarStores> = std::sync::OnceLock::new();
     STORES.get_or_init(|| std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())))
+}
+
+/// 正在同步的知识库目录集合（运行时状态，不持久化）。
+fn syncing_dirs() -> &'static Mutex<HashSet<String>> {
+    static DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 同步活动状态的键（规范化知识库目录）。
+pub fn sync_activity_key(dir_path: &str) -> Result<String, String> {
+    let canonical = crate::core::db::global::sanitize_kb_dir(dir_path)?;
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+pub fn set_sync_activity(key: &str, syncing: bool) {
+    let mut set = syncing_dirs().lock().unwrap_or_else(|e| e.into_inner());
+    if syncing {
+        set.insert(key.to_string());
+    } else {
+        set.remove(key);
+    }
+}
+
+/// 尝试开始一次同步：若该库已有同步在运行则返回 false（避免并发重复同步）。
+pub fn try_begin_sync_activity(key: &str) -> bool {
+    let mut set = syncing_dirs().lock().unwrap_or_else(|e| e.into_inner());
+    set.insert(key.to_string())
+}
+
+pub fn is_sync_activity(key: &str) -> bool {
+    syncing_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
 }
 
 /// 获取（或惰性创建）某知识库目录的 GitHubStarStore（`{dir}/.mdgo/mdgo.db`）。

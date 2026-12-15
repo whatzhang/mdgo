@@ -885,6 +885,15 @@
     }
 
     // ── 会话与持久化 ──
+    function recordDocQaOperation(name, action) {
+        try {
+            if (typeof recordNonFileOperation !== 'function' || typeof OPERATION_TYPES === 'undefined') return;
+            recordNonFileOperation(OPERATION_TYPES.DOC_QA, name, action);
+        } catch (e) {
+            console.warn('[doc-qa] 记录操作日志失败:', e);
+        }
+    }
+
     async function invoke(cmd, args) {
         return await window.__TAURI__.core.invoke(cmd, args);
     }
@@ -896,6 +905,7 @@
             type: 'doc',
         });
         state.sessionId = session.id;
+        recordDocQaOperation(session.title || (state.file + ' · 小助手'), '新建会话');
         const map = loadMap();
         map[fileKey()] = { id: session.id, title: session.title || state.file, updatedAt: Date.now() };
         saveMap(map);
@@ -1238,6 +1248,7 @@
         state.messages.push({ role: 'user', content: text });
         pushRender('user', text);
         await persistMsg('user', text);
+        recordDocQaOperation(text, state.file ? ('提问 · ' + state.file) : '提问');
         await updateHint();
         // 立即进入加载态：附加资料解析（@提及/#标签/书签检索）有多轮 IPC，
         // 先给出"正在生成"反馈再做预处理 —— 与 Agent 页在请求前 showChatTyping 一致。

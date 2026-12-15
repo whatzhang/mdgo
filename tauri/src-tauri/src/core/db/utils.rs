@@ -360,6 +360,9 @@ impl IgnoreMatcher {
 pub struct KbProgress {
     pub percent: u8,
     pub message: String,
+    /// 发起索引的知识库目录（前端据此忽略其它库的进度事件）
+    #[serde(default)]
+    pub dir_path: String,
 }
 
 /// 本地 BGE 模型输出的向量维度（动态获取，等于模型的 hidden_size）。

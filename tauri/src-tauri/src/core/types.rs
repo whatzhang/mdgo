@@ -183,10 +183,19 @@ pub struct KbStatus {
     /// 后台只是在做"检索更快"的整理；UI 应提示"整理中，可正常使用"而不是"未完成"。
     #[serde(default)]
     pub maintaining: bool,
+    /// 最近一次索引失败原因（为空表示最近一次执行未失败或尚无记录）
+    #[serde(default)]
+    pub last_error: String,
+    /// 最近一次索引失败时间（毫秒）
+    #[serde(default)]
+    pub last_error_at: u64,
+    /// 最近一次索引尝试时间（毫秒）
+    #[serde(default)]
+    pub last_attempt_at: u64,
 }
 
 /// 索引元数据（持久化到 JSON）
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct IndexMeta {
     pub file_count: u32,
     pub chunk_count: u32,
@@ -235,6 +244,15 @@ pub struct IndexMeta {
     /// **部分索引**清单（§5.3）：按 `rel_path` 去重维护，含被跳过页号。
     #[serde(default)]
     pub partial_files: Vec<crate::core::pipeline::PartialFile>,
+    /// 最近一次索引失败原因（空串表示无失败）；由索引命令失败路径写入，成功时清空
+    #[serde(default)]
+    pub last_error: String,
+    /// 最近一次索引失败时间（毫秒）
+    #[serde(default)]
+    pub last_error_at: u64,
+    /// 最近一次索引尝试时间（毫秒）
+    #[serde(default)]
+    pub last_attempt_at: u64,
 }
 
 /// 嵌入模型信息（动态获取，非硬编码）

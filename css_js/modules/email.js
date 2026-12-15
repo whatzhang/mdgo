@@ -10,6 +10,13 @@
 
   const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
 
+  function recordEmailOperation(subject, action) {
+    try {
+      if (typeof recordNonFileOperation !== 'function' || typeof OPERATION_TYPES === 'undefined') return;
+      recordNonFileOperation(OPERATION_TYPES.EMAIL, subject || '邮件', action);
+    } catch (e) { /* 操作记录失败不影响邮件流程 */ }
+  }
+
   const state = {
     accounts: [],
     accountId: null,
@@ -1638,6 +1645,9 @@
     if (!state.accountId) { toast('请先添加邮箱账号', 'error'); return; }
     const to = $('#compose-to').value.trim();
     if (!to) { toast('请填写收件人', 'error'); return; }
+    const subjectInput = $('#compose-subject');
+    const subjectForRecord = String(c.subject || (subjectInput ? subjectInput.value : '') || '').trim() || to;
+    let mailSent = false;
     c.sending = true;
     if (c.timer) { clearTimeout(c.timer); c.timer = null; }
     setComposeStatus('发送中…');
@@ -1655,6 +1665,8 @@
           attachments: c.attachments,
         },
       });
+      mailSent = true;
+      recordEmailOperation(subjectForRecord, '发送成功');
       const draftId = c.draftId;
       state.compose = null;
       state.composeMounted = false;
@@ -1682,6 +1694,9 @@
         }
       }
     } catch (e) {
+      if (!mailSent) {
+        recordEmailOperation(subjectForRecord, '发送失败 · ' + String((e && (e.message || e)) || e || '未知错误'));
+      }
       c.sending = false;
       setComposeStatus('');
       toast('发送失败：' + e, 'error');

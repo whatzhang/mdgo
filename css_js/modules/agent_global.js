@@ -76,6 +76,21 @@
     }
 
     // ── 后台任务完成通知（不在 Agent 页时提示；小助手停靠栏打开期间不弹） ──
+    async function openBackgroundTaskView(channel) {
+        const toggle = window.toggleFile || (typeof toggleFile === 'function' ? toggleFile : null);
+        if (typeof toggle !== 'function') {
+            console.warn('[agent-global] 无法打开 Agent/Chat 页面：入口缺失');
+            return false;
+        }
+        const isChat = String(channel || '').indexOf('llm:') === 0;
+        await toggle('aiChat');
+        if (isChat) {
+            const setMode = window.setChatMode || (typeof setChatMode === 'function' ? setChatMode : null);
+            if (typeof setMode === 'function') await setMode('normal');
+        }
+        return true;
+    }
+
     function notifyIfAway(channel) {
         const chatContainer = document.getElementById('chat-container');
         if (chatContainer && chatContainer.style.display !== 'none') return; // Agent 页可见无需通知
@@ -83,7 +98,11 @@
         if (docQaOverlay && docQaOverlay.classList.contains('doc-qa-open')) return; // 小助手对话中不提示
         if (typeof Notify === 'undefined' || !Notify.sticky) return;
         const failed = channel.indexOf('error') >= 0;
-        Notify.sticky(failed ? '✗ Agent 后台任务失败，请到 Agent 页面查看详情' : '✓ Agent 后台任务已完成，切回 Agent 页面可查看结果');
+        const modeLabel = channel.indexOf('llm:') === 0 ? 'Chat' : 'Agent';
+        const text = failed
+            ? `✗ ${modeLabel} 后台任务失败，请到 ${modeLabel} 页面查看详情`
+            : `✓ ${modeLabel} 后台任务已完成，切回 ${modeLabel} 页面可查看结果`;
+        Notify.sticky(text, { onClick: () => openBackgroundTaskView(channel) });
     }
 
     // ── 初始化：任务观察者（应用级监听 + 全局状态条） ──

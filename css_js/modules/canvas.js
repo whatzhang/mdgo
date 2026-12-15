@@ -204,6 +204,9 @@ class CanvasLess {
                         await _writeToFileHandle(fh, ct);
                         showNotification('✓ 画布保存成功', 'success');
                     });
+                    if (typeof recordFileSaveOperation === 'function') {
+                        recordFileSaveOperation(fh, '', true);
+                    }
                 }, 500);
             }
             this._canvasSaveDebounced(fileHandle, content);
@@ -684,6 +687,9 @@ class CanvasLess {
                     originalContent = newContent;
                 }
             });
+            if (typeof recordFileSaveOperation === 'function') {
+                recordFileSaveOperation(fileHandle, '', true);
+            }
         } catch (err) {
             console.error('保存连线失败:', err);
             showNotification('✗ 保存连线失败: ' + err.message, 'error');
@@ -1710,6 +1716,9 @@ class CanvasLess {
         const fileHandle = await getEmbedNodeFileHandleByPath(filePath);
         if (!fileHandle) throw new Error('文件不存在: ' + filePath);
         await writeFileHandle(fileHandle, content);
+        if (typeof recordFileSaveOperation === 'function') {
+            recordFileSaveOperation(fileHandle, filePath, true);
+        }
         showNotification('✓ 文件保存成功', 'success');
     }
 
@@ -1731,6 +1740,9 @@ class CanvasLess {
                     originalContent = newContent;
                 }
             });
+            if (typeof recordFileSaveOperation === 'function') {
+                recordFileSaveOperation(fileHandle, '', true);
+            }
             showNotification('✓ 节点保存成功', 'success');
         } catch (err) {
             console.error('保存节点文本失败:', err);
@@ -1752,6 +1764,9 @@ class CanvasLess {
                     originalContent = newContent;
                 }
             });
+            if (typeof recordFileSaveOperation === 'function') {
+                recordFileSaveOperation(fileHandle, '', true);
+            }
             showNotification('✓ 节点保存成功', 'success');
         } catch (err) {
             console.error('保存节点失败:', err);

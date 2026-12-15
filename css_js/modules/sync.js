@@ -33,6 +33,14 @@
             desc: '以云端为准：云端新增/修改下载到本地；云端删除的文件会在本地移入应用回收站；不会上传本地文件。',
         },
     };
+
+    function recordSyncOperation(action) {
+        try {
+            if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
+                recordNonFileOperation(OPERATION_TYPES.SYNC, '云同步', action);
+            }
+        } catch (e) { /* 操作记录失败不影响同步 */ }
+    }
     function normalizeMode(mode) {
         return mode === 'remote' ? 'remote' : 'local';
     }
@@ -132,6 +140,10 @@
         if (!snap) return;
         // 忽略其它知识库的同步事件（例如切到 B 库后，A 库的后台同步仍在推送）
         if (snap.dir_path && state.rootPath && !sameRoot(snap.dir_path, state.rootPath)) return;
+        // 轮询也可能先于事件感知到结束；与全局监听共用去重状态，只记录一次。
+        if (typeof observeSyncSnapshotForOperation === 'function') {
+            try { observeSyncSnapshotForOperation(snap); } catch (e) { /* 忽略 */ }
+        }
         state.backend = snap;
         state.backendStatus = snap.status || 'idle';
         state.backendMessage = snap.message || '';
@@ -1000,6 +1012,9 @@
             state.progress = { phase: 'starting', done: 0, total: 0, current: '正在启动同步…' };
             render();
             try {
+                if (typeof markSyncOperationRequestedForRecord === 'function') {
+                    markSyncOperationRequestedForRecord();
+                }
                 await invoke('sync_start');
                 notify('同步已开始', 'success');
                 setTimeout(refreshBackend, 300);
@@ -1013,6 +1028,10 @@
                 }, 1200);
             } catch (e) {
                 console.error('[云同步] 开始同步失败', e);
+                if (typeof clearSyncOperationRequestedForRecord === 'function') {
+                    clearSyncOperationRequestedForRecord();
+                }
+                recordSyncOperation('启动失败 · ' + ((e && (e.message || e)) || e || '未知错误'));
                 await refreshBackend();
                 notify('启动同步失败：' + (e && e.message ? e.message : e), 'error');
             } finally {

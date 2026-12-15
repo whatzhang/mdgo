@@ -2621,7 +2621,52 @@ impl Indexer {
                     .load(std::sync::atomic::Ordering::Relaxed),
             // 收尾后台任务（Lance 整理 + IVF）：索引已可检索，UI 只提示"整理中"
             maintaining: MAINTENANCE_ACTIVE.load(Ordering::Relaxed),
+            last_error: meta.as_ref().map(|m| m.last_error.clone()).unwrap_or_default(),
+            last_error_at: meta.as_ref().map(|m| m.last_error_at).unwrap_or(0),
+            last_attempt_at: meta.as_ref().map(|m| m.last_attempt_at).unwrap_or(0),
         })
+    }
+
+    /// 记录一次索引失败（供命令层在索引返回 Err 时调用）。
+    ///
+    /// 失败后清除 building 标记并持久化最近失败原因/时间，仪表盘可据此显示异常态；
+    /// 下一次成功索引写入元数据时会清空该错误。
+    pub fn record_index_failure(&self, dir_path: &str, error: &str) {
+        let data_dir = utils::get_data_dir(dir_path);
+        let mut meta = load_metadata(&data_dir).unwrap_or_default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let error = error.trim();
+        let mut message: String = error.chars().take(500).collect();
+        if error.chars().count() > 500 {
+            message.push('…');
+        }
+        meta.building = false;
+        meta.last_error = message;
+        meta.last_error_at = now;
+        meta.last_attempt_at = now;
+        save_metadata(&data_dir, &meta);
+    }
+
+    /// 清除索引失败记录（用于只走增量更新、不会重建完整 IndexMeta 的成功命令路径）。
+    pub fn clear_index_failure(&self, dir_path: &str) {
+        let data_dir = utils::get_data_dir(dir_path);
+        let Some(mut meta) = load_metadata(&data_dir) else {
+            return;
+        };
+        if meta.last_error.is_empty() && meta.last_error_at == 0 {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        meta.last_error.clear();
+        meta.last_error_at = 0;
+        meta.last_attempt_at = now;
+        save_metadata(&data_dir, &meta);
     }
 
     /// 混合检索管线的"召回 + 融合"阶段（P1-B 预检索优化器拆分）。
@@ -3830,22 +3875,9 @@ impl Indexer {
         run_partial: &[crate::core::pipeline::PartialFile],
     ) {
         let data_dir = utils::get_data_dir(dir_path);
-        let meta = load_metadata(&data_dir).unwrap_or(IndexMeta {
-            file_count: 0,
-            chunk_count: 0,
-            vector_count: 0,
-            indexed_at: 0,
-            type_distribution: vec![],
-            chunk_params_version: String::new(),
-            model_fingerprint: String::new(),
-            inference_window: 0,
-            generation: String::new(),
-            previous_generation: String::new(),
-            building: false,
-            kind_converters: std::collections::BTreeMap::new(),
-            skipped_files: vec![],
-            partial_files: vec![],
-        });
+        let meta = load_metadata(&data_dir).unwrap_or_default();
+        let last_error = meta.last_error.clone();
+        let last_error_at = meta.last_error_at;
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3899,6 +3931,9 @@ impl Indexer {
             // §5.3：按路径合并后的诊断清单
             skipped_files,
             partial_files,
+            last_error,
+            last_error_at,
+            last_attempt_at: now,
         };
         save_metadata(&data_dir, &new_meta);
     }
@@ -5066,6 +5101,9 @@ fn build_index_meta(
         kind_converters: Indexer::expected_kind_converters(),
         skipped_files,
         partial_files,
+        last_error: String::new(),
+        last_error_at: 0,
+        last_attempt_at: indexed_at,
     }
 }
 
@@ -5093,14 +5131,15 @@ fn write_index_meta_building(
         })
         .collect();
     drop(map);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     let meta = IndexMeta {
         file_count,
         chunk_count,
         vector_count,
-        indexed_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
+        indexed_at: now,
         type_distribution,
         chunk_params_version: config.chunk_params_version(),
         model_fingerprint: crate::core::embedding::get_model_fingerprint_cached(),
@@ -5111,6 +5150,9 @@ fn write_index_meta_building(
         kind_converters: Indexer::expected_kind_converters(),
         skipped_files: skip_details,
         partial_files: partial_details,
+        last_error: String::new(),
+        last_error_at: 0,
+        last_attempt_at: now,
     };
     save_metadata(&utils::get_data_dir(dir_path), &meta);
 }
@@ -5206,6 +5248,9 @@ mod reconcile_tests {
             kind_converters: BTreeMap::new(),
             skipped_files: vec![],
             partial_files: vec![],
+            last_error: String::new(),
+            last_error_at: 0,
+            last_attempt_at: 0,
         }
     }
 
@@ -6273,4 +6318,34 @@ fn generation_backup_rolls_back_on_drop() {
     assert!(root.join(".mdgo").join("bm25").exists(), "回滚应恢复 bm25");
     assert!(lance.join("index_meta.json").exists(), "回滚应恢复 index_meta.json");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+mod index_failure_tests {
+    use super::*;
+
+    #[test]
+    fn failure_meta_can_be_recorded_and_cleared() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdgo-index-failure-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.to_string_lossy().to_string();
+        let indexer = Indexer::new(Arc::new(ConfigStore::new(IndexerConfig::default())));
+
+        indexer.record_index_failure(&path, "embedding failed");
+        let data_dir = utils::get_data_dir(&path);
+        let meta = load_metadata(&data_dir).expect("应写入失败元数据");
+        assert_eq!(meta.last_error, "embedding failed");
+        assert!(meta.last_error_at > 0);
+        assert!(meta.last_attempt_at > 0);
+        assert!(!meta.building, "失败后不应继续标记 building");
+
+        indexer.clear_index_failure(&path);
+        let meta = load_metadata(&data_dir).expect("应读回已清错的元数据");
+        assert!(meta.last_error.is_empty());
+        assert_eq!(meta.last_error_at, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

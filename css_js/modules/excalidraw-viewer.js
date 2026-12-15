@@ -320,7 +320,10 @@
             const appState = excalidrawAPI.getAppState();
             const files = excalidrawAPI.getFiles();
             const sceneJSON = window.ExcalidrawLib.serializeAsJSON(elements, appState, files, "local");
-            await saveExistFileContent(sceneJSON, true, fileHandle);
+            const saved = await saveExistFileContent(sceneJSON, true, fileHandle);
+            if (saved && typeof recordFileSaveOperation === 'function') {
+                recordFileSaveOperation(fileHandle, '', true);
+            }
         }
 
         async function destroyExcalidraw() {
