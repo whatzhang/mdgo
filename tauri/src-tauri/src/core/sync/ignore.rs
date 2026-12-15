@@ -14,7 +14,9 @@ struct Rule {
 impl IgnoreMatcher {
     pub fn new(dir_patterns: &[String], file_patterns: &[String]) -> Self {
         let mut rules = Vec::new();
-        for raw in [".mdgo-trash/"]
+        // `.mdgo/` 是应用内部数据目录（知识库数据库/索引/同步元数据），
+        // 属于硬边界：即使用户清空忽略规则也不能同步到云端或从云端覆盖。
+        for raw in [".mdgo-trash/", ".mdgo/"]
             .iter()
             .map(|s| s.to_string())
             .chain(dir_patterns.iter().cloned())
@@ -135,6 +137,15 @@ mod tests {
         assert!(m.is_ignored(".mdgo/mdgo.db", false));
         assert!(m.is_ignored("notes/.git/config", false));
         assert!(m.is_ignored("notes/a.tmp", false));
+        assert!(!m.is_ignored("notes/a.md", false));
+    }
+
+    #[test]
+    fn mdgo_is_builtin_ignored_even_without_user_rules() {
+        let m = IgnoreMatcher::new(&[], &[]);
+        assert!(m.is_ignored(".mdgo/mdgo.db", false));
+        assert!(m.is_ignored("notes/.mdgo/mdgo.db", false));
+        assert!(m.is_ignored(".mdgo-trash/x.md", false));
         assert!(!m.is_ignored("notes/a.md", false));
     }
 }

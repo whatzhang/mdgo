@@ -1159,8 +1159,9 @@
                         const msgs = msgByDate.get(dateStr) || 0;
                         const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
                         const weekDay = weekDays[new Date(dateStr).getDay()];
+                        const tokensText = Number(tokens).toLocaleString('en-US');
                         return `<div style="font-weight:500;margin-bottom:0.125rem;font-size:0.8125rem;">📅 ${dateStr} (${weekDay})</div>` +
-                            `<div style="font-size:0.8125rem;line-height:1.7;">🤖 AI 调用 <b>${count}</b> 次<br>💬 对话消息 <b>${msgs}</b> 条<br>🪙 Token <b>${tokens}</b></div>`;
+                            `<div style="font-size:0.8125rem;line-height:1.7;">🤖 AI 调用 <b>${count}</b> 次<br>💬 对话消息 <b>${msgs}</b> 条<br>🪙 Token <b>${tokensText}</b></div>`;
                     }
                 },
                 visualMap: {

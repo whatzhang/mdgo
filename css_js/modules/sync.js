@@ -103,7 +103,10 @@
         if (!tauriInvoke) {
             return Promise.reject(new Error('当前为 Web 预览环境，桌面端同步命令不可用'));
         }
-        return tauriInvoke(command, args || {});
+        // 所有同步命令都作用于「当前知识库」：统一携带 dirPath，
+        // 后端据此读写该库自己的 .mdgo/mdgo.db，切换知识库后数据天然隔离。
+        const payload = Object.assign({ dirPath: state.rootPath || '' }, args || {});
+        return tauriInvoke(command, payload);
     }
 
     function normalizeTask(task) {
@@ -127,6 +130,8 @@
 
     function applyBackendSnapshot(snap) {
         if (!snap) return;
+        // 忽略其它知识库的同步事件（例如切到 B 库后，A 库的后台同步仍在推送）
+        if (snap.dir_path && state.rootPath && !sameRoot(snap.dir_path, state.rootPath)) return;
         state.backend = snap;
         state.backendStatus = snap.status || 'idle';
         state.backendMessage = snap.message || '';
@@ -177,7 +182,10 @@
                 render();
             });
             unlistenProgress = await window.__TAURI__.event.listen('sync://progress', (event) => {
-                state.progress = event.payload || state.progress;
+                const payload = event.payload || {};
+                const dir = payload.dir_path || '';
+                if (dir && state.rootPath && !sameRoot(dir, state.rootPath)) return;
+                state.progress = payload.progress || payload;
                 scheduleProgressRender();
             });
         } catch (e) {
@@ -217,7 +225,13 @@
     }
 
     function sameRoot(a, b) {
-        const norm = (v) => String(v || '').replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+        const norm = (v) => {
+            // 后端可能返回 Windows 规范化路径（\\?\ 前缀），比较前去掉
+            let s = String(v || '').replace(/\//g, '\\');
+            if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
+            else if (s.startsWith('\\\\?\\')) s = s.slice(4);
+            return s.replace(/\\+$/, '').toLowerCase();
+        };
         return norm(a) === norm(b);
     }
 
@@ -1149,21 +1163,37 @@
 
     async function mount(container, options) {
         if (!container) return;
-        if (mounted && root === container) return;
+        const opts = options || {};
+        const nextRoot = String(opts.rootPath || '');
+        // 同一页面重复挂载且知识库未变化时直接复用；知识库变化则重建状态
+        if (mounted && root === container && sameRoot(state.rootPath, nextRoot)) return;
         destroy();
         root = container;
         mounted = true;
         root.classList.add('sync-view');
         root.style.display = 'block';
-        const opts = options || {};
-        state.rootPath = String(opts.rootPath || '');
+        if (!sameRoot(state.rootPath, nextRoot)) {
+            // 切换知识库：先清掉上一库的运行时快照，等待后端按新库重新下发
+            state.tab = 'overview';
+            state.task = null;
+            state.backend = null;
+            state.backendStatus = '';
+            state.backendMessage = '';
+            state.backendHistory = [];
+            state.backendFiles = 0;
+            state.backendAuthorized = false;
+            state.progress = null;
+            state.modal = '';
+        }
+        state.rootPath = nextRoot;
         state.defaults.dirs = uniq(Array.isArray(opts.ignoreDirs) && opts.ignoreDirs.length ? opts.ignoreDirs : FALLBACK_IGNORE_DIRS);
         state.defaults.files = uniq(Array.isArray(opts.ignoreFiles) && opts.ignoreFiles.length ? opts.ignoreFiles : FALLBACK_IGNORE_FILES);
         root.addEventListener('click', onClick);
         root.addEventListener('input', onInput);
         if (hasBackend) {
             await setupBackendEvents();
-            await refreshBackend();
+            if (state.rootPath) await refreshBackend();
+            else render();
         } else {
             loadState();
             if (state.task) {

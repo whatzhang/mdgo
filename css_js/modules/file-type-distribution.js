@@ -212,26 +212,39 @@
         if (!kpis) return;
         const top = state.summary.top;
         const topLabel = top ? `${extDisplay(top.key)}` : '—';
+        const icon = (paths) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
         kpis.innerHTML = `
-            <div class="ftd-kpi">
-                <div class="ftd-kpi-label">文件总数</div>
-                <div class="ftd-kpi-value">${fmtInt(state.summary.total)}</div>
-                <div class="ftd-kpi-foot">当前目录全部文件</div>
+            <div class="ftd-kpi ftd-kpi-files">
+                <div class="ftd-kpi-icon">${icon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/>')}</div>
+                <div class="ftd-kpi-body">
+                    <div class="ftd-kpi-label">文件总数</div>
+                    <div class="ftd-kpi-value">${fmtInt(state.summary.total)}</div>
+                    <div class="ftd-kpi-foot">当前目录全部文件</div>
+                </div>
             </div>
-            <div class="ftd-kpi">
-                <div class="ftd-kpi-label">类型数量</div>
-                <div class="ftd-kpi-value">${fmtInt(state.summary.typeCount)}</div>
-                <div class="ftd-kpi-foot">按扩展名去重</div>
+            <div class="ftd-kpi ftd-kpi-types">
+                <div class="ftd-kpi-icon">${icon('<path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/>')}</div>
+                <div class="ftd-kpi-body">
+                    <div class="ftd-kpi-label">类型数量</div>
+                    <div class="ftd-kpi-value">${fmtInt(state.summary.typeCount)}</div>
+                    <div class="ftd-kpi-foot">按扩展名去重</div>
+                </div>
             </div>
-            <div class="ftd-kpi">
-                <div class="ftd-kpi-label">最多类型</div>
-                <div class="ftd-kpi-value" title="${esc(topLabel)}">${esc(topLabel)}</div>
-                <div class="ftd-kpi-foot">${top ? `${fmtInt(top.count)} 个文件 · ${fmtPct(top.count, state.summary.total)}` : '暂无数据'}</div>
+            <div class="ftd-kpi ftd-kpi-top">
+                <div class="ftd-kpi-icon">${icon('<path d="M12 2l2.9 6.1 6.6.9-4.8 4.7 1.2 6.6L12 17.2 6.1 20.3l1.2-6.6L2.5 9l6.6-.9z"/>')}</div>
+                <div class="ftd-kpi-body">
+                    <div class="ftd-kpi-label">最多类型</div>
+                    <div class="ftd-kpi-value" title="${esc(topLabel)}">${esc(topLabel)}</div>
+                    <div class="ftd-kpi-foot">${top ? `${fmtInt(top.count)} 个文件 · ${fmtPct(top.count, state.summary.total)}` : '暂无数据'}</div>
+                </div>
             </div>
-            <div class="ftd-kpi">
-                <div class="ftd-kpi-label">文件总大小</div>
-                <div class="ftd-kpi-value">${fmtSize(state.summary.totalSize)}</div>
-                <div class="ftd-kpi-foot">按扫描数据汇总</div>
+            <div class="ftd-kpi ftd-kpi-size">
+                <div class="ftd-kpi-icon">${icon('<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/>')}</div>
+                <div class="ftd-kpi-body">
+                    <div class="ftd-kpi-label">文件总大小</div>
+                    <div class="ftd-kpi-value">${fmtSize(state.summary.totalSize)}</div>
+                    <div class="ftd-kpi-foot">按扫描数据汇总</div>
+                </div>
             </div>`;
     }
 

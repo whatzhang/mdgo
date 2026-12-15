@@ -230,7 +230,7 @@
           <div class="mail-form">
             <div class="mail-confirm-text" id="mail-confirm-text"></div>
             <div class="mail-form-actions">
-              <button class="btn btn-sm" id="mail-confirm-cancel">取消</button>
+              <button class="btn btn-sm btn-primary" id="mail-confirm-cancel">取消</button>
               <button class="btn btn-sm btn-primary" id="mail-confirm-ok">确定</button>
             </div>
           </div>
@@ -275,16 +275,22 @@
     app.innerHTML = `
       <header class="mail-top">
         <button class="btn btn-primary btn-sm" id="mail-back" title="返回">返回</button>
-        <button class="btn btn-warning btn-sm" id="mail-assistant" title="小助手">小助手</button>
-        <select class="mail-account" id="mail-account" title="邮箱账号"></select>
-        <button class="btn btn-sm" id="mail-add-account-inline" title="添加邮箱账号" hidden>添加账号</button>
-        <button class="btn btn-sm mail-account-remove" id="mail-remove-account-inline" title="移除当前账号" aria-label="移除当前账号" hidden>×</button>
+        <button class="btn btn-success btn-sm" id="mail-assistant" title="小助手">
+          <svg width="19" height="19" viewBox="0 0 32 32" id="icon" xmlns="http://www.w3.org/2000/svg" fill="#fff">
+                <path d="M16,19a6.9908,6.9908,0,0,1-5.833-3.1287l1.666-1.1074a5.0007,5.0007,0,0,0,8.334,0l1.666,1.1074A6.9908,6.9908,0,0,1,16,19Z"/>
+                <path d="M20,8a2,2,0,1,0,2,2A1.9806,1.9806,0,0,0,20,8Z"/><path d="M12,8a2,2,0,1,0,2,2A1.9806,1.9806,0,0,0,12,8Z"/>
+                <path d="M17.7358,30,16,29l4-7h6a1.9966,1.9966,0,0,0,2-2V6a1.9966,1.9966,0,0,0-2-2H6A1.9966,1.9966,0,0,0,4,6V20a1.9966,1.9966,0,0,0,2,2h9v2H6a3.9993,3.9993,0,0,1-4-4V6A3.9988,3.9988,0,0,1,6,2H26a3.9988,3.9988,0,0,1,4,4V20a3.9993,3.9993,0,0,1-4,4H21.1646Z"/>
+                <rect id="_Transparent_Rectangle_" data-name="&lt;Transparent Rectangle&gt;" class="cls-1"/>
+            </svg>   
+        </button>  
+        <button class="btn btn-warning btn-sm" id="mail-add-account-inline" title="添加邮箱账号" hidden>添加账号</button>
+        <button class="btn btn-sm btn-danger mail-account-remove" id="mail-remove-account-inline" title="移除当前账号" aria-label="移除当前账号" hidden>移除当前账号</button>
         <div class="mail-search">
           <input id="mail-search" placeholder="搜索主题、发件人、正文…" autocomplete="off" />
         </div>
         <div class="mail-top-actions">
           <span class="mail-status" id="mail-status"></span>
-          <button class="btn btn-sm" id="mail-sync">同步</button>
+          <button class="btn btn-sm btn-success" id="mail-sync">同步</button>
           <button class="btn btn-primary btn-sm" id="mail-compose">写邮件</button>
         </div>
       </header>
@@ -429,25 +435,6 @@
     });
     $('#mail-remove-account-inline').addEventListener('click', removeAccount);
     $('#mail-add-account-inline').addEventListener('click', showAccountForm);
-    $('#mail-account').addEventListener('change', (e) => {
-      const nextId = e.target.value || null;
-      if (!nextId || nextId === state.accountId) return;
-      state.accountId = nextId;
-      state.folders = [];
-      state.folderId = null;
-      state.messages = [];
-      state.selectedId = null;
-      state.selected.clear();
-      state.markerFilter = '';
-      state.detail = null;
-      if (state.compose) {
-        state.compose = null;
-        state.composeMounted = false;
-        renderReader();
-      }
-      loadAccount();
-      startPolling();
-    });
     let searchTimer = null;
     $('#mail-search').addEventListener('input', (e) => {
       state.query = e.target.value;
@@ -539,15 +526,9 @@
   }
 
   function renderAccountSelect() {
-    const select = $('#mail-account');
     const removeBtn = $('#mail-remove-account-inline');
     const addBtn = $('#mail-add-account-inline');
     const account = state.accounts[0] || null;
-    select.innerHTML = account
-      ? `<option value="${esc(account.id)}">${esc(account.email)}</option>`
-      : '<option value="">未添加邮箱账号</option>';
-    select.value = account ? account.id : '';
-    select.disabled = !account;
     if (removeBtn) {
       removeBtn.hidden = !account;
       removeBtn.disabled = !account;
@@ -898,16 +879,16 @@
     bar.classList.add('show');
     bar.innerHTML = `
       <span class="mail-batch-count">已选 ${n}</span>
-      <button class="btn btn-sm" data-batch="seen">标为已读</button>
-      <button class="btn btn-sm" data-batch="unseen">标为未读</button>
-      <select class="btn btn-sm" id="mail-batch-marker" title="批量标记">
+      <button class="btn btn-sm no-shadow" data-batch="seen">标为已读</button>
+      <button class="btn btn-sm no-shadow" data-batch="unseen">标为未读</button>
+      <select class="btn btn-sm no-shadow" id="mail-batch-marker" title="批量标记">
         <option value="">标记…</option>
         ${MARKER_COLORS.map((c) => `<option value="${c.key}">${c.label}</option>`).join('')}
         <option value="__clear__">清除标记</option>
       </select>
-      <button class="btn btn-sm" data-batch="archive">归档</button>
-      <button class="btn btn-sm" data-batch="trash">删除</button>
-      <select class="btn btn-sm mail-move-select" id="mail-batch-move" title="批量移动到文件夹">
+      <button class="btn btn-sm no-shadow" data-batch="archive">归档</button>
+      <button class="btn btn-sm no-shadow" data-batch="trash">删除</button>
+      <select class="btn btn-sm no-shadow mail-move-select" id="mail-batch-move" title="批量移动到文件夹">
         <option value="">移动到…</option>
         ${state.folders
           .filter((f) => f.id !== state.folderId)
@@ -915,7 +896,7 @@
           .join('')}
       </select>
       <span style="flex:1"></span>
-      <button class="btn btn-sm" id="mail-batch-clear">取消选择</button>`;
+      <button class="btn btn-sm no-shadow" id="mail-batch-clear">取消选择</button>`;
     bar.querySelectorAll('[data-batch]').forEach((btn) => {
       btn.addEventListener('click', () => runBatch(btn.getAttribute('data-batch')));
     });
@@ -1184,8 +1165,8 @@
     const imgBanner = safe.blocked
       ? `<div class="mail-img-banner">
           <span class="mail-img-banner-text">此邮件包含 ${safe.blocked} 张远程图片，为保护隐私已阻止加载。</span>
-          <button class="btn btn-sm" id="mail-load-images">加载本邮件图片</button>
-          <button class="btn btn-sm" id="mail-allow-sender">始终允许此发件人</button>
+          <button class="btn btn-sm no-shadow" id="mail-load-images">加载本邮件图片</button>
+          <button class="btn btn-sm no-shadow" id="mail-allow-sender">始终允许此发件人</button>
         </div>`
       : '';
     const attachments = m.attachments.length
@@ -1198,25 +1179,25 @@
     const folders = state.folders.filter((f) => f.id !== s.folder_id);
     reader.innerHTML = `
       <div class="mail-reader-toolbar">
-        <button class="btn btn-sm" id="mail-reply">回复</button>
-        <button class="btn btn-sm" id="mail-reply-all">回复全部</button>
-        <button class="btn btn-sm" id="mail-forward">转发</button>
+        <button class="btn btn-sm no-shadow" id="mail-reply">回复</button>
+        <button class="btn btn-sm no-shadow" id="mail-reply-all">回复全部</button>
+        <button class="btn btn-sm no-shadow" id="mail-forward">转发</button>
         <span class="mail-toolbar-sep"></span>
-        <button class="btn btn-sm" id="mail-unread">${s.unread ? '标为已读' : '标为未读'}</button>
-        <button class="btn btn-sm" id="mail-archive">归档</button>
-        <button class="btn btn-sm" id="mail-delete">删除</button>
-        <select class="btn btn-sm mail-move-select" id="mail-move-select" title="移动到文件夹">
+        <button class="btn btn-sm no-shadow" id="mail-unread">${s.unread ? '标为已读' : '标为未读'}</button>
+        <button class="btn btn-sm no-shadow" id="mail-archive">归档</button>
+        <button class="btn btn-sm no-shadow" id="mail-delete">删除</button>
+        <select class="btn btn-sm mail-move-select no-shadow" id="mail-move-select" title="移动到文件夹">
           <option value="">移动到…</option>
           ${folders.map((f) => `<option value="${esc(f.id)}">${esc(folderLabel(f))}</option>`).join('')}
         </select>
         <span class="mail-toolbar-sep"></span>
-        <select class="btn btn-sm mail-marker-select" id="mail-marker-select" title="标记">
+        <select class="btn btn-sm mail-marker-select no-shadow" id="mail-marker-select" title="标记">
           <option value="">标记…</option>
           ${MARKER_COLORS.map((c) => `<option value="${c.key}"${s.marker === c.key ? ' selected' : ''}>${c.label}</option>`).join('')}
           <option value="__clear__">清除标记</option>
         </select>
-        <button class="btn btn-sm" id="mail-sediment">沉淀到知识库</button>
-        <button class="btn btn-sm" id="mail-knowledge">知识关联</button>
+        <button class="btn btn-sm no-shadow" id="mail-sediment">沉淀到知识库</button>
+        <button class="btn btn-sm no-shadow" id="mail-knowledge">知识关联</button>
       </div>
       <div class="mail-reader-scroll">
         <div class="mail-reader-inner">
@@ -1603,7 +1584,7 @@
           <label>抄送<input id="compose-cc" value="${esc(c.cc)}" placeholder="可选" /></label>
           <label>主题<input id="compose-subject" value="${esc(c.subject)}" placeholder="邮件主题" /></label>
           <div class="mail-compose-atts-head">
-            <button type="button" class="btn btn-sm" id="compose-add-att">添加附件</button>
+            <button type="button" class="btn btn-sm btn-primary" id="compose-add-att">添加附件</button>
             <span class="mail-compose-att-tip" id="compose-att-tip"></span>
             <input type="file" id="compose-files" multiple hidden />
           </div>
@@ -1615,8 +1596,8 @@
         <div class="mail-compose-foot">
           <span class="mail-compose-tip">支持附件（单封合计 ≤ 25 MB）；编辑内容会自动保存草稿。</span>
           <span style="flex:1"></span>
-          <button class="btn btn-sm" id="compose-draft-2">存草稿</button>
-          <button class="btn btn-sm" id="compose-cancel-2">取消</button>
+          <button class="btn btn-sm btn-primary" id="compose-draft-2">存草稿</button>
+          <button class="btn btn-sm btn-primary" id="compose-cancel-2">取消</button>
           <button class="btn btn-sm btn-primary" id="compose-send-2">发送</button>
         </div>
       </div>`;
@@ -1625,10 +1606,14 @@
   function bindComposeEvents() {
     const send = () => sendMail();
     const cancel = async () => { await closeCompose(); };
-    $('#compose-send').addEventListener('click', send);
-    $('#compose-send-2').addEventListener('click', send);
-    $('#compose-cancel').addEventListener('click', cancel);
-    $('#compose-cancel-2').addEventListener('click', cancel);
+    const send1 = $('#compose-send');
+    if (send1) send1.addEventListener('click', send);
+    const send2 = $('#compose-send-2');
+    if (send2) send2.addEventListener('click', send);
+    const cancel1 = $('#compose-cancel');
+    if (cancel1) cancel1.addEventListener('click', cancel);
+    const cancel2 = $('#compose-cancel-2');
+    if (cancel2) cancel2.addEventListener('click', cancel);
     const draftBtn = $('#compose-draft-2');
     if (draftBtn) draftBtn.addEventListener('click', saveDraft);
     const addBtn = $('#compose-add-att');

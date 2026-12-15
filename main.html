@@ -3398,7 +3398,7 @@
                 key: '工具箱',
                 value: '',
                 display: true,
-                type: 'D',
+                type: 'A',
                 tauriDisplay: true,
                 dropdown: true,
                 items: [
@@ -3410,16 +3410,26 @@
                     { key: '视频播放器', value: 'toggleFile("video")', display: true, type: 'A' },
                 ]
             },
+            {
+                key: '文档库分析',
+                value: '',
+                display: true,
+                type: 'E',
+                tauriDisplay: true,
+                dropdown: true,
+                items: [
+                    { key: '行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'E' },
+                    { key: '类型分布', value: 'toggleFile("fileType")', display: true, type: 'E' },
+                    { key: '空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'E' },
+                ]
+            },
             { key: '番茄钟', value: 'toggleFile("pomodoro")', display: true, type: 'B' },
             { key: '临时编辑器', value: 'toggleFile("tempEditor")', display: true, type: 'B' },
-            { key: '文件词云', value: 'toggleFile("wordCloud")', display: true, type: 'B' },
+            { key: '词云', value: 'toggleFile("wordCloud")', display: true, type: 'B' },
             { key: '文件图谱', value: 'toggleFile("fileGraph")', display: true, type: 'B' },
             { key: '文档关联图谱', value: 'toggleFile("noteGraph")', display: true, type: 'B' },
             { key: '文件时间线', value: 'toggleFile("timeline")', display: true, type: 'B' },
-            { key: '文档库行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'B' },
-            { key: '文件类型分布', value: 'toggleFile("fileType")', display: true, type: 'B' },
-            { key: '目录空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'B' },
-
+            
             { key: '邮件', value: 'window.MdEmail.open()', display: true, type: 'C' },
             { key: '书签', value: 'toggleFile("bookmarks")', display: true, type: 'C' },
             { key: 'Mermaid图表', value: 'toggleFile("mermaid")', display: true, type: 'C' },
@@ -3427,15 +3437,26 @@
             { key: '画布', value: 'toggleFile("canvas")', display: true, type: 'C' },
             { key: '思维导图', value: 'toggleFile("mindMap")', display: true, type: 'C' },
             { key: '大纲笔记', value: 'toggleFile("opmlOutline")', display: true, type: 'C' },
-            { key: '任务看板', value: 'toggleFile("kanban")', display: true, type: 'C' },
+            { key: '看板', value: 'toggleFile("kanban")', display: true, type: 'C' },
             { key: 'git记录', value: 'toggleFile("gitRecords")', display: true, type: 'C' },
 
             { key: '知识库大屏', value: 'toggleFile("knowledge")', display: true, type: 'D' },
             { key: 'Agent', value: 'toggleFile("aiChat")', display: true, type: 'D' },
-            { key: '定时 Agent', value: 'openAgentScheduleView("dashboard")', display: true, type: 'D' },
-            { key: 'Skill', value: 'toggleFile("skill")', display: true, type: 'D' },
-            { key: 'MCP', value: 'toggleFile("mcp")', display: true, type: 'D' },
-            { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'D' },
+            {
+                key: 'Agent工具箱',
+                value: '',
+                display: true,
+                type: 'F',
+                tauriDisplay: true,
+                dropdown: true,
+                items: [
+                    { key: '定时 Agent', value: 'openAgentScheduleView("dashboard")', display: true, type: 'F' },
+                    { key: 'Skill', value: 'toggleFile("skill")', display: true, type: 'F' },
+                    { key: 'MCP', value: 'toggleFile("mcp")', display: true, type: 'F' },
+                    { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'F' },
+                ]
+            },
+            
             { key: 'VPN', value: 'toggleFile("vpn")', display: true, type: 'D' },
             { key: '云同步', value: 'toggleFile("sync")', display: true, type: 'D' },
             { key: 'GitHub Star', value: 'toggleFile("githubStars")', display: true, type: 'D', tauriDisplay: true },
@@ -23082,7 +23103,7 @@
         let gitDiffUpdateDisposable = null;
         let gitDiffChanges = [];
         let gitDiffNavIdx = -1;
-        let gitDiffSideBySide = false; // false=行内，true=左右；跨文件保持用户选择
+        let gitDiffSideBySide = true; // 默认左右视图；false=行内，true=左右；跨文件保持用户选择
         let gitEditorGen = 0; // diff 挂载代号
         let gitDiffToken = 0; // 异步加载 diff 内容代号
 
@@ -28875,6 +28896,12 @@
         }
 
         // ── 上下文使用率 ──
+        /** token 数量千位分隔显示（1234567 → 1,234,567） */
+        function formatTokenCount(value) {
+            const n = Number(value) || 0;
+            return n.toLocaleString('en-US');
+        }
+
         function updateContextUsage(used, total) {
             const el = document.getElementById('chat-context-usage');
             const percentEl = document.getElementById('context-percent');
@@ -28889,7 +28916,7 @@
             el.style.display = 'flex';
             const pct = Math.min(100, Math.round((used / total) * 100));
             percentEl.textContent = pct + '%';
-            tooltipEl.title = '已使用 ' + used + ' / ' + total + ' tokens';
+            tooltipEl.title = '已使用 ' + formatTokenCount(used) + ' / ' + formatTokenCount(total) + ' tokens';
 
             const circumference = 40.84;
             const offset = circumference - (pct / 100) * circumference;
@@ -28978,7 +29005,7 @@
             // 有真实命中率数据 → 确保整条底部工具栏可见（切回/重启后恢复，不被 cleanupChatState 隐藏）
             if (wrap) wrap.style.display = 'flex';
             el.textContent = record.pct + '%';
-            el.title = '缓存命中 ' + record.cached + ' / ' + record.promptTokens + ' tokens（本次写入缓存 ' + record.created + '）';
+            el.title = '缓存命中 ' + formatTokenCount(record.cached) + ' / ' + formatTokenCount(record.promptTokens) + ' tokens（本次写入缓存 ' + formatTokenCount(record.created) + '）';
             el.className = 'chat-cache-rate' + (record.pct >= 50 ? ' hit' : '');
             el.style.display = 'inline';
         }

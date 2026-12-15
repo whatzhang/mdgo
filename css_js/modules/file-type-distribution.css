@@ -1,4 +1,4 @@
-﻿/* ===== 文件类型分布视图（v2：KPI + Treemap + 排行 + 明细） ===== */
+/* ===== 文件类型分布视图（v2：KPI + Treemap + 排行 + 明细） ===== */
 
 /* 宿主 #content-common-container 默认是居中 flex；本视图改为普通块级容器，
    避免 flex 居中留下左右空白，并让页面稳定占满内容区。 */
@@ -39,7 +39,7 @@
     height: 100%;
     min-height: 0;
     margin: 0;
-    padding: 0.875rem;
+    padding: 6px 10px 10px;
     box-sizing: border-box;
     overflow-y: auto;
     scrollbar-width: none;
@@ -70,8 +70,8 @@ body.dark .ftd-page {
 }
 
 .ftd-title {
-    font-size: var(--ftd-fs-title);
-    font-weight: 600;
+    font-size: 18px;
+    font-weight: 700;
     color: var(--color-text, #1f2329);
 }
 
@@ -159,11 +159,56 @@ body.dark .ftd-page {
 
 .ftd-kpi {
     background: var(--color-bg, #fff);
-    /* border: 1px solid var(--ftd-border); */
     border-radius: 0.75rem;
     padding: 0.75rem 0.875rem;
     box-shadow: var(--ftd-shadow);
     min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    transition: box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.ftd-kpi:hover {
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+    transform: translateY(-1px);
+}
+
+.ftd-kpi-icon {
+    flex: none;
+    width: 38px;
+    height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    color: var(--ftd-accent, #2f6bff);
+    background: var(--ftd-accent-soft, rgba(47, 107, 255, 0.1));
+}
+
+.ftd-kpi-body {
+    min-width: 0;
+    flex: 1;
+}
+
+.ftd-kpi-files {
+    --ftd-accent: #2f6bff;
+    --ftd-accent-soft: rgba(47, 107, 255, 0.1);
+}
+
+.ftd-kpi-types {
+    --ftd-accent: #7c5cff;
+    --ftd-accent-soft: rgba(124, 92, 255, 0.1);
+}
+
+.ftd-kpi-top {
+    --ftd-accent: #e8960c;
+    --ftd-accent-soft: rgba(232, 150, 12, 0.12);
+}
+
+.ftd-kpi-size {
+    --ftd-accent: #12a5a5;
+    --ftd-accent-soft: rgba(18, 165, 165, 0.1);
 }
 
 .ftd-kpi-label {
@@ -176,9 +221,9 @@ body.dark .ftd-page {
 }
 
 .ftd-kpi-value {
-    margin-top: 0.375rem;
-    font-size: max(16px, 1rem);
-    font-weight: 600;
+    margin-top: 0.25rem;
+    font-size: 18px;
+    font-weight: 700;
     color: var(--color-text, #1f2329);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
@@ -187,7 +232,7 @@ body.dark .ftd-page {
 }
 
 .ftd-kpi-foot {
-    margin-top: 0.3125rem;
+    margin-top: 0.25rem;
     font-size: var(--ftd-fs-xs);
     color: var(--ftd-soft);
     white-space: nowrap;
@@ -428,7 +473,7 @@ body.dark .ftd-page {
 
 .ftd-table th.num,
 .ftd-table td.num {
-    text-align: right;
+    text-align: center;
     font-variant-numeric: tabular-nums;
 }
 

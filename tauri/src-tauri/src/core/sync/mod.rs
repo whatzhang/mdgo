@@ -13,6 +13,7 @@ use crate::core::sync::types::*;
 pub mod engine;
 pub mod ignore;
 pub mod remote;
+pub mod store;
 pub mod types;
 
 static MANAGER: OnceLock<Arc<SyncManager>> = OnceLock::new();
@@ -23,8 +24,10 @@ pub fn manager(app: &AppHandle) -> Arc<SyncManager> {
         .clone()
 }
 
+/// 单个知识库的同步状态（运行时 + 持久化缓存）。
 struct Inner {
     task: Option<SyncTask>,
+    index: SyncIndex,
     status: String,
     message: String,
     progress: SyncProgress,
@@ -32,55 +35,83 @@ struct Inner {
     last_sync_at: i64,
 }
 
+/// 某个知识库目录对应的同步上下文。
+///
+/// 所有数据读写都限定在该库自己的 `.mdgo/mdgo.db`，切换知识库天然隔离。
+struct KbSync {
+    dir_path: String,
+    /// 本地删除回收站目录：`{知识库}/.mdgo/sync`（引擎在其下建 trash）
+    base_dir: PathBuf,
+    inner: Mutex<Inner>,
+    store: Mutex<store::SyncStore>,
+    cancel: Arc<AtomicBool>,
+    running: AtomicBool,
+}
+
+/// 进程级同步管理器：按知识库目录缓存各自的同步上下文，互不串库。
 pub struct SyncManager {
     app: AppHandle,
-    dir: PathBuf,
-    inner: Mutex<Inner>,
-    index: Mutex<SyncIndex>,
-    cancel: Arc<AtomicBool>,
+    kbs: Mutex<std::collections::HashMap<String, Arc<KbSync>>>,
+    /// 全局只允许一个同步任务同时运行（避免同一时刻大量 IO 与远端冲突）
     running: AtomicBool,
     run_lock: tokio::sync::Mutex<()>,
 }
 
 impl SyncManager {
     pub fn new(app: AppHandle) -> Self {
-        let dir = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("mdgo")
-            .join("sync");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut task = read_json::<SyncTask>(&dir.join("task.json"));
-        // 历史配置迁移：旧版本 mode 为 merge（双向同步）等值 → 统一迁移为 local（单向同步）
-        if let Some(t) = task.as_mut() {
-            let normalized = engine::normalize_mode(Some(t.mode.as_str()));
-            if normalized != t.mode {
-                t.mode = normalized;
-                let _ = write_json(&dir.join("task.json"), t);
-            }
-        }
-        let index = read_json::<SyncIndex>(&dir.join("index.json")).unwrap_or_default();
-        let history = read_json::<Vec<SyncRun>>(&dir.join("history.json")).unwrap_or_default();
+        migrate_legacy_sync_storage();
         Self {
             app,
-            dir,
-            inner: Mutex::new(Inner {
-                task,
-                status: "idle".into(),
-                message: String::new(),
-                progress: SyncProgress::default(),
-                history,
-                last_sync_at: 0,
-            }),
-            index: Mutex::new(index),
-            cancel: Arc::new(AtomicBool::new(false)),
+            kbs: Mutex::new(std::collections::HashMap::new()),
             running: AtomicBool::new(false),
             run_lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    fn snapshot(&self) -> SyncSnapshot {
-        let (task, g_status, g_message, g_progress, g_history, g_last) = {
-            let g = self.inner.lock().unwrap();
+    /// 获取（或惰性加载）某知识库目录的同步上下文。
+    fn kb(&self, dir_path: &str) -> Result<Arc<KbSync>, String> {
+        let canonical = crate::core::db::global::sanitize_kb_dir(dir_path)?;
+        let key = canonical.to_string_lossy().to_string();
+        let mut map = self.kbs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(kb) = map.get(&key) {
+            return Ok(kb.clone());
+        }
+        let store = store::SyncStore::open(&key)?;
+        let mut task = store.load_task()?;
+        // 历史配置迁移：旧版本 mode 为 merge（双向同步）等值 → 统一迁移为 local（单向同步）
+        if let Some(t) = task.as_mut() {
+            let normalized = engine::normalize_mode(Some(t.mode.as_str()));
+            if normalized != t.mode {
+                t.mode = normalized;
+                store.save_task(t)?;
+            }
+        }
+        let index = store.load_index()?;
+        let history = store.load_history(store::HISTORY_LIMIT)?;
+        let last_sync_at = history.first().map(|r| r.finished_at).unwrap_or(0);
+        let kb = Arc::new(KbSync {
+            dir_path: key.clone(),
+            base_dir: canonical.join(".mdgo").join("sync"),
+            inner: Mutex::new(Inner {
+                task,
+                index,
+                status: "idle".into(),
+                message: String::new(),
+                progress: SyncProgress::default(),
+                history,
+                last_sync_at,
+            }),
+            store: Mutex::new(store),
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: AtomicBool::new(false),
+        });
+        map.insert(key, kb.clone());
+        Ok(kb)
+    }
+
+    fn snapshot(&self, kb: &KbSync) -> SyncSnapshot {
+        let (task, g_status, g_message, g_progress, g_history, g_last, files_synced) = {
+            let g = kb.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
                 g.task.clone(),
                 g.status.clone(),
@@ -88,6 +119,7 @@ impl SyncManager {
                 g.progress.clone(),
                 g.history.clone(),
                 g.last_sync_at,
+                g.index.entries.len(),
             )
         };
         let authorized = task
@@ -101,58 +133,69 @@ impl SyncManager {
             })
             .unwrap_or(false);
         SyncSnapshot {
+            dir_path: kb.dir_path.clone(),
             task,
             status: g_status,
             message: g_message,
             progress: g_progress,
             history: g_history,
             last_sync_at: g_last,
-            files_synced: self.index.lock().map(|i| i.entries.len()).unwrap_or(0),
+            files_synced,
             authorized,
         }
     }
 
-    pub fn state(&self) -> SyncSnapshot {
-        self.snapshot()
+    pub fn state(&self, dir_path: &str) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
+        Ok(self.snapshot(&kb))
     }
 
-    fn publish(&self) {
-        let snapshot = self.snapshot();
+    fn publish(&self, kb: &KbSync) {
+        let snapshot = self.snapshot(kb);
         let _ = self.app.emit("sync://state", snapshot);
     }
 
-    fn set_status(&self, status: &str, message: &str) {
-        if let Ok(mut g) = self.inner.lock() {
+    fn set_status(&self, kb: &KbSync, status: &str, message: &str) {
+        if let Ok(mut g) = kb.inner.lock() {
             g.status = status.to_string();
             g.message = message.to_string();
         }
-        self.publish();
+        self.publish(kb);
     }
 
-    fn save_task(&self) -> Result<(), String> {
-        let task = self.inner.lock().map_err(|e| e.to_string())?.task.clone();
+    fn save_task(kb: &KbSync) -> Result<(), String> {
+        let task = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            g.task.clone()
+        };
+        let store = kb.store.lock().map_err(|e| e.to_string())?;
         match task {
-            Some(task) => write_json(&self.dir.join("task.json"), &task),
-            None => {
-                let _ = std::fs::remove_file(self.dir.join("task.json"));
-                Ok(())
-            }
+            Some(task) => store.save_task(&task),
+            None => store.delete_task(),
         }
     }
 
-    fn save_index(&self) -> Result<(), String> {
-        let index = self.index.lock().map_err(|e| e.to_string())?.clone();
-        write_json(&self.dir.join("index.json"), &index)
+    fn save_index(kb: &KbSync) -> Result<(), String> {
+        let index = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            g.index.clone()
+        };
+        let store = kb.store.lock().map_err(|e| e.to_string())?;
+        store.save_index(&index)
     }
 
-    fn save_history(&self) -> Result<(), String> {
-        let history = self.inner.lock().map_err(|e| e.to_string())?.history.clone();
-        write_json(&self.dir.join("history.json"), &history)
+    fn save_run(kb: &KbSync, run: &SyncRun) -> Result<(), String> {
+        let store = kb.store.lock().map_err(|e| e.to_string())?;
+        store.insert_run(run)
     }
 
-    pub async fn create_task(&self, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
-        if self.inner.lock().map_err(|e| e.to_string())?.task.is_some() {
-            return Err("系统只允许一个同步任务；请先解除现有任务".into());
+    pub async fn create_task(&self, dir_path: &str, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
+        {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            if g.task.is_some() {
+                return Err("当前文档库已有一个同步任务；请先解除现有任务".into());
+            }
         }
         let root = input.root_path.trim().to_string();
         if root.is_empty() || !Path::new(&root).is_dir() {
@@ -218,25 +261,26 @@ impl SyncManager {
             set_secret(&id, "google_client_secret", &secret)?;
         }
         {
-            let mut g = self.inner.lock().map_err(|e| e.to_string())?;
+            let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
             g.task = Some(task);
             g.status = "idle".into();
             g.message = "同步任务已创建，等待首次同步".into();
             g.progress = SyncProgress::default();
+            g.index = SyncIndex {
+                root_path: root,
+                entries: Default::default(),
+            };
         }
-        *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
-            root_path: root,
-            entries: Default::default(),
-        };
-        self.save_task()?;
-        self.save_index()?;
-        self.publish();
-        Ok(self.snapshot())
+        Self::save_task(&kb)?;
+        Self::save_index(&kb)?;
+        self.publish(&kb);
+        Ok(self.snapshot(&kb))
     }
 
-    pub async fn reconfigure_task(&self, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
+    pub async fn reconfigure_task(&self, dir_path: &str, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
         let (task_id, old_provider, old_google_client_id) = {
-            let g = self.inner.lock().map_err(|e| e.to_string())?;
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
             let task = g.task.as_ref().ok_or_else(|| "尚未创建同步任务".to_string())?;
             (task.id.clone(), task.provider.clone(), task.google_client_id.clone())
         };
@@ -279,7 +323,7 @@ impl SyncManager {
             }
         }
         {
-            let mut g = self.inner.lock().map_err(|e| e.to_string())?;
+            let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
             let task = g.task.as_mut().ok_or_else(|| "尚未创建同步任务".to_string())?;
             task.root_path = root.clone();
             task.name = input
@@ -299,24 +343,25 @@ impl SyncManager {
             g.status = "idle".into();
             g.message = "同步设置已保存，等待手动同步".into();
             g.progress = SyncProgress::default();
+            g.index = SyncIndex {
+                root_path: root,
+                entries: Default::default(),
+            };
         }
-        *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
-            root_path: root,
-            entries: Default::default(),
-        };
-        self.save_task()?;
-        self.save_index()?;
-        self.publish();
-        Ok(self.snapshot())
+        Self::save_task(&kb)?;
+        Self::save_index(&kb)?;
+        self.publish(&kb);
+        Ok(self.snapshot(&kb))
     }
 
-    pub async fn rebind_task(&self, root_path: &str) -> Result<SyncSnapshot, String> {
+    pub async fn rebind_task(&self, dir_path: &str, root_path: &str) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
         let root = root_path.trim().to_string();
         if root.is_empty() || !Path::new(&root).is_dir() {
             return Err("当前文档库路径无效".into());
         }
         {
-            let mut g = self.inner.lock().map_err(|e| e.to_string())?;
+            let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
             let Some(task) = g.task.as_mut() else {
                 return Err("尚未创建同步任务".into());
             };
@@ -324,21 +369,22 @@ impl SyncManager {
             g.status = "idle".into();
             g.message = "同步任务已重新绑定，等待首次同步".into();
             g.progress = SyncProgress::default();
+            g.index = SyncIndex {
+                root_path: root,
+                entries: Default::default(),
+            };
         }
-        *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
-            root_path: root,
-            entries: Default::default(),
-        };
-        self.save_task()?;
-        self.save_index()?;
-        self.publish();
-        Ok(self.snapshot())
+        Self::save_task(&kb)?;
+        Self::save_index(&kb)?;
+        self.publish(&kb);
+        Ok(self.snapshot(&kb))
     }
 
-    pub async fn update_task(&self, input: UpdateTaskInput) -> Result<SyncSnapshot, String> {
-        let mut mode_changed_root: Option<String> = None;
+    pub async fn update_task(&self, dir_path: &str, input: UpdateTaskInput) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
+        let mut reset_index_root: Option<String> = None;
         {
-            let mut g = self.inner.lock().map_err(|e| e.to_string())?;
+            let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
             let Some(task) = g.task.as_mut() else {
                 return Err("尚未创建同步任务".into());
             };
@@ -355,91 +401,112 @@ impl SyncManager {
                 let normalized = engine::normalize_mode(Some(v.as_str()));
                 if normalized != task.mode {
                     task.mode = normalized;
-                    mode_changed_root = Some(task.root_path.clone());
+                    reset_index_root = Some(task.root_path.clone());
                     g.message = "同步方向已切换：已重置同步索引，下次同步只复制不删除".into();
                     g.progress = SyncProgress::default();
                 }
             }
         }
         // 切换同步方向：重置索引，避免沿用旧方向的历史记录触发误删除
-        if let Some(root) = mode_changed_root {
-            *self.index.lock().map_err(|e| e.to_string())? = SyncIndex {
-                root_path: root,
-                entries: Default::default(),
-            };
-            self.save_index()?;
+        if let Some(root) = reset_index_root {
+            {
+                let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
+                g.index = SyncIndex {
+                    root_path: root,
+                    entries: Default::default(),
+                };
+            }
+            Self::save_index(&kb)?;
         }
-        self.save_task()?;
-        self.publish();
-        Ok(self.snapshot())
+        Self::save_task(&kb)?;
+        self.publish(&kb);
+        Ok(self.snapshot(&kb))
     }
 
-    pub async fn remove_task(&self) -> Result<SyncSnapshot, String> {
-        if self.running.load(Ordering::Relaxed) {
+    pub async fn remove_task(&self, dir_path: &str) -> Result<SyncSnapshot, String> {
+        let kb = self.kb(dir_path)?;
+        if kb.running.load(Ordering::SeqCst) {
             return Err("同步正在运行，请先取消".into());
         }
-        let id = self.inner.lock().map_err(|e| e.to_string())?.task.as_ref().map(|t| t.id.clone());
+        let id = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            g.task.as_ref().map(|t| t.id.clone())
+        };
         if let Some(id) = id {
             delete_secret(&id, "webdav_password");
             delete_secret(&id, "google_client_secret");
             delete_secret(&id, "google_tokens");
         }
-        if let Ok(mut g) = self.inner.lock() {
+        {
+            let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
             g.task = None;
             g.status = "idle".into();
             g.message = String::new();
             g.progress = SyncProgress::default();
             g.history.clear();
+            g.last_sync_at = 0;
+            g.index = SyncIndex {
+                root_path: kb.dir_path.clone(),
+                entries: Default::default(),
+            };
         }
-        let _ = std::fs::remove_file(self.dir.join("task.json"));
-        let _ = std::fs::remove_file(self.dir.join("index.json"));
-        let _ = std::fs::remove_file(self.dir.join("conflicts.json"));
-        let _ = self.save_history();
-        self.publish();
-        Ok(self.snapshot())
+        {
+            let store = kb.store.lock().map_err(|e| e.to_string())?;
+            store.clear_all()?;
+        }
+        self.publish(&kb);
+        Ok(self.snapshot(&kb))
     }
 
-    pub fn cancel(&self) {
-        let running = self.running.load(Ordering::SeqCst);
-        self.cancel.store(true, Ordering::Relaxed);
-        log::info!("[云同步] 收到取消请求，运行中={running}");
+    pub fn cancel(&self, dir_path: &str) {
+        let kb = match self.kb(dir_path) {
+            Ok(kb) => kb,
+            Err(e) => {
+                log::warn!("[云同步] 取消同步失败：{e}");
+                return;
+            }
+        };
+        let running = kb.running.load(Ordering::SeqCst);
+        kb.cancel.store(true, Ordering::Relaxed);
+        log::info!("[云同步] 收到取消请求（{}），运行中={running}", kb.dir_path);
         eprintln!("[云同步] 收到取消请求，运行中={running}");
         if running {
-            self.set_status("cancelling", "正在取消同步…");
+            self.set_status(&kb, "cancelling", "正在取消同步…");
         }
     }
 
-    pub async fn start(self: &Arc<Self>) -> Result<(), String> {
+    pub async fn start(self: &Arc<Self>, dir_path: &str) -> Result<(), String> {
+        let kb = self.kb(dir_path)?;
         if self.running.swap(true, Ordering::SeqCst) {
             log::warn!("[云同步] 启动被拒绝：同步已在运行");
             return Err("同步已在运行".into());
         }
-        self.cancel.store(false, Ordering::Relaxed);
-        log::info!("[云同步] 收到开始同步请求");
+        kb.cancel.store(false, Ordering::Relaxed);
+        kb.running.store(true, Ordering::SeqCst);
+        log::info!("[云同步] 收到开始同步请求（{}）", kb.dir_path);
         eprintln!("[云同步] 收到开始同步请求");
         let this = self.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = this.run_once().await {
+            if let Err(e) = this.run_once(&kb).await {
                 log::error!("[云同步] 同步任务失败：{e}");
-                this.finish_error(&e);
+                this.finish_error(&kb, &e);
             }
+            kb.running.store(false, Ordering::SeqCst);
+            this.running.store(false, Ordering::SeqCst);
         });
         Ok(())
     }
 
-    async fn run_once(&self) -> Result<(), String> {
+    async fn run_once(&self, kb: &Arc<KbSync>) -> Result<(), String> {
         let _guard = self.run_lock.lock().await;
-        let task = self
-            .inner
-            .lock()
-            .map_err(|e| e.to_string())?
-            .task
-            .clone()
-            .ok_or_else(|| "尚未创建同步任务".to_string())?;
+        let (task, mut index) = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            let task = g.task.clone().ok_or_else(|| "尚未创建同步任务".to_string())?;
+            (task, g.index.clone())
+        };
         if task.paused {
             log::info!("[云同步] 已跳过：同步任务处于暂停状态");
-            self.set_status("paused", "同步已暂停");
-            self.running.store(false, Ordering::SeqCst);
+            self.set_status(kb, "paused", "同步已暂停");
             return Ok(());
         }
         log::info!(
@@ -454,19 +521,23 @@ impl SyncManager {
             task.root_path,
             task.remote_root
         );
-        self.set_status("running", "正在连接云端…");
+        self.set_status(kb, "running", "正在连接云端…");
         let started_at = chrono::Utc::now().timestamp();
         let started_instant = std::time::Instant::now();
         let provider = self.build_provider(&task).await?;
-        let mut index = self.index.lock().map_err(|e| e.to_string())?.clone();
-        let base = self.dir.clone();
-        let cancel = self.cancel.clone();
+        let base = kb.base_dir.clone();
+        let cancel = kb.cancel.clone();
         let app = self.app.clone();
+        let kb_for_progress = kb.clone();
+        let dir_for_progress = kb.dir_path.clone();
         let progress = move |p: &SyncProgress| {
-            if let Ok(mut g) = self.inner.lock() {
+            if let Ok(mut g) = kb_for_progress.inner.lock() {
                 g.progress = p.clone();
             }
-            let _ = app.emit("sync://progress", p.clone());
+            let _ = app.emit(
+                "sync://progress",
+                serde_json::json!({ "dir_path": dir_for_progress, "progress": p }),
+            );
         };
         let result = engine::run(&task, &provider, &mut index, &base, cancel, progress).await;
         match result {
@@ -478,9 +549,12 @@ impl SyncManager {
                     result.deleted,
                     result.errors.len()
                 );
-                *self.index.lock().map_err(|e| e.to_string())? = index;
-                self.save_index()?;
-                self.finish_run(&task, result, started_at, started_instant.elapsed().as_millis() as i64);
+                {
+                    let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
+                    g.index = index;
+                }
+                Self::save_index(kb)?;
+                self.finish_run(kb, result, started_at, started_instant.elapsed().as_millis() as i64);
                 Ok(())
             }
             Err(e) => {
@@ -512,7 +586,7 @@ impl SyncManager {
         )))
     }
 
-    fn finish_run(&self, _task: &SyncTask, result: EngineResult, started_at: i64, duration_ms: i64) {
+    fn finish_run(&self, kb: &KbSync, result: EngineResult, started_at: i64, duration_ms: i64) {
         let status = if result.cancelled {
             "cancelled"
         } else if result.errors.is_empty() {
@@ -540,7 +614,8 @@ impl SyncManager {
             result.errors.len()
         );
         let message = run.message.clone();
-        if let Ok(mut g) = self.inner.lock() {
+        let run_for_store = run.clone();
+        if let Ok(mut g) = kb.inner.lock() {
             g.status = if result.cancelled {
                 "cancelled"
             } else if result.errors.is_empty() {
@@ -559,36 +634,38 @@ impl SyncManager {
                 ..Default::default()
             };
             g.history.insert(0, run);
-            g.history.truncate(50);
+            g.history.truncate(store::HISTORY_LIMIT);
         }
-        let _ = self.save_history();
-        self.running.store(false, Ordering::SeqCst);
-        self.publish();
+        if let Err(e) = Self::save_run(kb, &run_for_store) {
+            log::error!("[云同步] 保存同步历史失败：{e}");
+        }
+        self.publish(kb);
     }
 
-    fn finish_error(&self, error: &str) {
-        if let Ok(mut g) = self.inner.lock() {
+    fn finish_error(&self, kb: &KbSync, error: &str) {
+        let mut run = engine::new_run("failed");
+        run.finished_at = chrono::Utc::now().timestamp();
+        run.message = error.to_string();
+        run.errors = vec![error.to_string()];
+        let run_for_store = run.clone();
+        if let Ok(mut g) = kb.inner.lock() {
             g.status = "error".into();
             g.message = error.to_string();
-            let mut run = engine::new_run("failed");
-            run.finished_at = chrono::Utc::now().timestamp();
-            run.message = error.to_string();
-            run.errors = vec![error.to_string()];
             g.history.insert(0, run);
-            g.history.truncate(50);
+            g.history.truncate(store::HISTORY_LIMIT);
         }
-        let _ = self.save_history();
-        self.running.store(false, Ordering::SeqCst);
-        self.publish();
+        if let Err(e) = Self::save_run(kb, &run_for_store) {
+            log::error!("[云同步] 保存同步失败记录失败：{e}");
+        }
+        self.publish(kb);
     }
 
-    pub async fn google_auth(&self, task_id: &str) -> Result<(), String> {        let task = self
-            .inner
-            .lock()
-            .map_err(|e| e.to_string())?
-            .task
-            .clone()
-            .ok_or_else(|| "尚未创建同步任务".to_string())?;
+    pub async fn google_auth(&self, dir_path: &str, task_id: &str) -> Result<(), String> {
+        let kb = self.kb(dir_path)?;
+        let task = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            g.task.clone().ok_or_else(|| "尚未创建同步任务".to_string())?
+        };
         if task.id != task_id {
             return Err("同步任务不存在".into());
         }
@@ -599,17 +676,81 @@ impl SyncManager {
         let tokens = run_google_oauth(&task.google_client_id, &client_secret).await?;
         let raw = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
         set_secret(&task.id, "google_tokens", &raw)?;
-        if let Ok(mut g) = self.inner.lock() {
+        if let Ok(mut g) = kb.inner.lock() {
             if let Some(t) = g.task.as_mut() {
-                if t.account.trim().is_empty() {
+                if t.id == task_id && t.account.trim().is_empty() {
                     t.account = "Google 已授权".into();
                 }
             }
         }
-        let _ = self.save_task();
-        self.set_status("idle", "Google 授权成功，可以开始同步");
+        let _ = Self::save_task(&kb);
+        self.set_status(&kb, "idle", "Google 授权成功，可以开始同步");
         Ok(())
     }
+}
+
+// ─────────────────────────── 旧版数据迁移 ───────────────────────────
+
+/// 旧版本把同步数据存在 `%APPDATA%/mdgo/sync/{task,index,history}.json`（全局一份）。
+/// 新版按知识库存放在 `{知识库}/.mdgo/mdgo.db`；启动时若发现旧数据，
+/// 导入到任务所指知识库后清理旧文件。
+fn migrate_legacy_sync_storage() {
+    let Some(data_dir) = dirs::data_dir() else {
+        return;
+    };
+    let legacy = data_dir.join("mdgo").join("sync");
+    let task_file = legacy.join("task.json");
+    let Some(task) = read_json::<SyncTask>(&task_file) else {
+        return;
+    };
+    if task.root_path.trim().is_empty() {
+        return;
+    }
+    if !Path::new(&task.root_path).is_dir() {
+        log::warn!(
+            "[云同步] 旧版同步数据未迁移：文档库不存在 {}",
+            task.root_path
+        );
+        return;
+    }
+    let canonical = match crate::core::db::global::sanitize_kb_dir(&task.root_path) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("[云同步] 旧版同步数据未迁移：{e}");
+            return;
+        }
+    };
+    let root = canonical.to_string_lossy().to_string();
+    let mut store = match store::SyncStore::open(&root) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("[云同步] 旧版同步数据未迁移：{e}");
+            return;
+        }
+    };
+    match store.load_task() {
+        Ok(Some(_)) => {
+            log::info!("[云同步] 知识库已有同步任务，跳过旧版数据迁移");
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("[云同步] 旧版同步数据未迁移：{e}");
+            return;
+        }
+    }
+    let mut task = task;
+    task.mode = engine::normalize_mode(Some(task.mode.as_str()));
+    let index = read_json::<SyncIndex>(&legacy.join("index.json")).unwrap_or_default();
+    let history = read_json::<Vec<SyncRun>>(&legacy.join("history.json")).unwrap_or_default();
+    if let Err(e) = store.import_all(&task, &index, &history) {
+        log::warn!("[云同步] 旧版同步数据迁移失败：{e}");
+        return;
+    }
+    for name in ["task.json", "index.json", "history.json", "conflicts.json"] {
+        let _ = std::fs::remove_file(legacy.join(name));
+    }
+    log::info!("[云同步] 已将旧版全局同步数据迁移到知识库：{root}");
 }
 
 // ─────────────────────────── OAuth / 存储 ───────────────────────────
@@ -726,26 +867,6 @@ fn delete_secret(task_id: &str, kind: &str) {
 fn read_json<T: for<'de> serde::Deserialize<'de>>(path: &Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
-}
-
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if path.exists() {
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, path).map_err(|e| format!("{first}; {e}"))
-            } else {
-                Err(first.to_string())
-            }
-        }
-    }
 }
 
 fn uniq(values: Vec<String>) -> Vec<String> {

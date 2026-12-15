@@ -64,6 +64,8 @@ pub struct SyncRun {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncSnapshot {
+    /// 快照所属知识库目录（规范化路径）；前端据此忽略其它知识库的事件
+    pub dir_path: String,
     pub task: Option<SyncTask>,
     pub status: String,
     pub message: String,

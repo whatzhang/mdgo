@@ -1605,7 +1605,7 @@ iframe {
 .btn-sm {
     height: 1.65rem;
     padding: 0.25rem 0.625rem;
-    font-size: 0.813rem;
+    font-size: 0.8125rem;
 }
 
 .btn-ss {
@@ -9989,8 +9989,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .timeline-heatmap-day {
-    width: 15px;
-    height: 15px;
+    width: 0.875rem;
+    height: 0.875rem;
     border-radius: 3px;
     cursor: pointer;
     transition: 0.1s;
@@ -13340,9 +13340,9 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     width: 100%;
     max-width: 520px;
     margin: auto;
-    padding-top: 20px;
     text-align: center;
     display: flex;
+    justify-content: center;
     flex-direction: column;
     min-height: 100%;
     box-sizing: border-box;
