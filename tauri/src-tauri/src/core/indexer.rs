@@ -2007,8 +2007,9 @@ impl Indexer {
         {
             let cfg = self.config_store.read();
             let ignore = IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist);
-            let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-            if !ignore.is_kb_file_allowed(file_name, rel_path) {
+            // 与 Agent 文件工具一致：逐级检查祖先目录；避免“目录黑名单 + 文件 ! 放行”
+            // 让增量路径越过被忽略的父目录。
+            if !ignore.allows_path(rel_path, false) {
                 return Ok(());
             }
         }
@@ -2188,8 +2189,7 @@ impl Indexer {
                     continue;
                 }
                 // 黑名单兜底（含「文档索引排除」）：与 scan_directory 同口径
-                let file_name = rel.rsplit('/').next().unwrap_or(rel.as_str());
-                if !ignore.is_kb_file_allowed(file_name, rel) {
+                if !ignore.allows_path(rel, false) {
                     continue;
                 }
                 // 代码文件索引开关：关闭时代码文件不进批量增量
@@ -4729,6 +4729,8 @@ pub(crate) fn scan_directory(
             let file_name = entry.file_name().to_string_lossy().to_string();
             let rel_path = entry.path().strip_prefix(base_dir).unwrap_or(entry.path());
             let rel = rel_path.to_string_lossy().replace('\\', "/");
+            // 祖先目录已由上面的 filter_entry 逐级过滤；这里只需文件级规则（减少每个文件
+            // 重复做祖先路径 regex 匹配的热路径成本）。增量入口另有 allows_path 防御。
             if !ignore.is_kb_file_allowed(&file_name, &rel) {
                 continue;
             }

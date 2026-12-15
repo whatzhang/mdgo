@@ -804,6 +804,73 @@ pub fn render_numbered_lines_with_end(
     (out, last_line)
 }
 
+/// 行索引版 [`render_numbered_lines_with_end`]：只遍历目标行范围，不扫描前面的所有行。
+///
+/// `line_starts` 由 [`crate::core::agent::tools::cache::line_starts`] 生成；
+/// 输出格式必须与旧实现逐字一致（单测有覆盖）。
+pub fn render_numbered_lines_with_end_indexed(
+    content: &str,
+    line_starts: &[usize],
+    start_line: usize,
+    end_line: usize,
+    max_chars: usize,
+) -> (String, usize) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    let mut long_line_cut = false;
+    let mut last_line = start_line.saturating_sub(1);
+    let total = line_starts.len();
+    let first = start_line.max(1);
+    if first <= end_line && first <= total {
+        for lnum in first..=end_line.min(total) {
+            let start = line_starts[lnum - 1];
+            let mut end = if lnum < total {
+                line_starts[lnum]
+            } else {
+                content.len()
+            };
+            // 与 str::lines() 保持一致：末尾 \n 去掉；若前一个字节是 \r（CRLF）也去掉。
+            if end > start && content.as_bytes()[end - 1] == b'\n' {
+                end -= 1;
+                if end > start && content.as_bytes()[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            }
+            let line = &content[start..end];
+            let prefix = format!("{lnum}| ");
+            let mut rendered = format!("{prefix}{line}\n");
+            let over = used + rendered.chars().count() > max_chars;
+            if over && used > 0 {
+                truncated = true;
+                break;
+            }
+            if over {
+                let avail = max_chars.saturating_sub(used);
+                let keep = avail.saturating_sub(prefix.chars().count() + 24).max(1);
+                let total_chars = line.chars().count();
+                if total_chars > keep {
+                    let head: String = line.chars().take(keep).collect();
+                    rendered = format!(
+                        "{prefix}{head}…（该行过长，已省略 {} 字符）\n",
+                        total_chars - keep
+                    );
+                    long_line_cut = true;
+                }
+            }
+            used += rendered.chars().count();
+            last_line = lnum;
+            out.push_str(&rendered);
+        }
+    }
+    if truncated {
+        out.push_str("...（本页已达字符上限，用 start_line/end_line 继续）\n");
+    } else if long_line_cut {
+        out.push_str("...（超长行已行内截断；单行无法按行号拆分，如需全文请用 grep 或其它工具）\n");
+    }
+    (out, last_line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

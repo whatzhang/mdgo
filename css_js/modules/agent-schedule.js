@@ -41,6 +41,23 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  /** 把任务结果 / 摘要按 Markdown 渲染为安全 HTML。
+   * 复用聊天同一渲染管线（renderChatMarkdown = markedMd + parseWiki + DOMPurify），
+   * 保证列表摘要与详情里的 Markdown 和聊天消息表现一致。 */
+  function mdHtml(value) {
+    const text = String(value == null ? '' : value);
+    if (!text.trim()) return '';
+    try {
+      if (typeof renderChatMarkdown === 'function') return renderChatMarkdown(text);
+    } catch (_) { /* fall through */ }
+    try {
+      if (typeof markedMd === 'function' && typeof parseWiki === 'function') {
+        return markedMd(parseWiki(text));
+      }
+    } catch (_) { /* ignore */ }
+    return esc(text).replace(/\n/g, '<br>');
+  }
+
   function toast(text, type) {
     if (typeof showNotification === 'function') {
       showNotification(text, type || 'info');
@@ -126,14 +143,6 @@
   function skillKey(s) { return `${s.scope}:${s.id}`; }
 
   function selectedSkillKey(s) { return `${s.scope}:${s.id}`; }
-
-  function runByTaskId() {
-    const map = new Map();
-    for (const r of state.runs || []) {
-      if (!map.has(r.task_id)) map.set(r.task_id, r);
-    }
-    return map;
-  }
 
   function activeRunForTask(taskId) {
     return (state.runs || []).find((r) => r.task_id === taskId && (r.status === 'queued' || r.status === 'running'));
@@ -236,11 +245,11 @@
                 <div class="as-tabs" id="as-filter-tabs">
                   <button class="as-tab active" type="button" data-as-tab="tasks">任务</button>
                   <button class="as-tab" type="button" data-as-tab="history">历史</button>
-                  <button class="as-tab" type="button" data-as-tab="success">成功</button>
-                  <button class="as-tab" type="button" data-as-tab="running">运行中</button>
-                  <button class="as-tab" type="button" data-as-tab="failed">失败</button>
+                  <button class="as-tab" type="button" data-as-tab="success">成功<span class="as-tab-count" data-as-count="success">0</span></button>
+                  <button class="as-tab" type="button" data-as-tab="running">运行中<span class="as-tab-count" data-as-count="running">0</span></button>
+                  <button class="as-tab" type="button" data-as-tab="failed">失败<span class="as-tab-count" data-as-count="failed">0</span></button>
                 </div>
-                <span id="as-list-count" style="margin-left:auto;font-size:.72rem;color:var(--t3);"></span>
+                <span id="as-list-count" style="margin-left:auto;font-size:12px;color:var(--t3);"></span>
               </div>
               <div class="as-list-content" id="as-list-content"></div>
             </section>
@@ -273,8 +282,18 @@
     const list = document.getElementById('as-list-content');
     const count = document.getElementById('as-list-count');
     if (!list) return;
+    const allRuns = state.runs || [];
     const tabs = document.querySelectorAll('#as-filter-tabs .as-tab');
     tabs.forEach((t) => t.classList.toggle('active', t.dataset.asTab === state.filter));
+    // 成功/运行中/失败 三个分类的数量徽标
+    const runCounts = {
+      success: allRuns.filter((r) => r.status === 'success').length,
+      running: allRuns.filter((r) => r.status === 'queued' || r.status === 'running').length,
+      failed: allRuns.filter((r) => ['failed', 'interrupted', 'cancelled', 'missed'].includes(r.status)).length,
+    };
+    document.querySelectorAll('#as-filter-tabs [data-as-count]').forEach((el) => {
+      el.textContent = String(runCounts[el.dataset.asCount] ?? 0);
+    });
 
     if (state.filter === 'tasks') {
       if (count) count.textContent = `${state.tasks.length} 个任务`;
@@ -282,7 +301,7 @@
       return;
     }
 
-    let runs = state.runs || [];
+    let runs = allRuns;
     if (state.filter === 'success') runs = runs.filter((r) => r.status === 'success');
     else if (state.filter === 'running') runs = runs.filter((r) => r.status === 'queued' || r.status === 'running');
     else if (state.filter === 'failed') {
@@ -298,38 +317,54 @@
       list.innerHTML = '<div class="as-empty">还没有定时 Agent 任务。可在左侧新建，或在 Agent 聊天中让 Agent 创建。</div>';
       return;
     }
-    const latest = runByTaskId();
-    const taskById = new Map(state.tasks.map((t) => [t.id, t]));
+    // 每任务最近一次已结束的运行（state.runs 已按时间倒序）
+    const latestFinished = new Map();
+    for (const r of (state.runs || [])) {
+      if (!r || !r.task_id) continue;
+      if (r.status === 'queued' || r.status === 'running') continue;
+      if (!latestFinished.has(r.task_id)) latestFinished.set(r.task_id, r);
+    }
     list.innerHTML = state.tasks.map((t) => {
-      const run = latest.get(t.id);
+      const lastRun = latestFinished.get(t.id);
       const active = activeRunForTask(t.id);
-      let st = 'idle';
-      if (active) st = active.status;
-      else if (!t.enabled) st = 'paused';
-      else if (run) st = run.status;
-      else st = 'scheduled';
-      const stLabel = active ? statusLabel(active.status) : (!t.enabled ? '已暂停' : (run ? statusLabel(run.status) : '等待首次调度'));
+      const switchLabel = t.enabled ? '已启用' : '已暂停';
+      const nextTitle = t.enabled ? '' : ' title="任务已暂停，恢复后会重新计算下次执行时间"';
       const tags = [
-        `<span class="as-tag">下次 ${esc(t.next_run_at ? fmtMs(t.next_run_at) : '—')}</span>`,
+        `<span class="as-tag"${nextTitle}>下次 ${esc(t.next_run_at ? fmtMs(t.next_run_at) : '—')}</span>`,
         `<span class="as-tag">技能 ${(t.skills || []).length}</span>`,
         `<span class="as-tag">工具 ${(t.tools || []).length}</span>`,
       ];
-      if (run) tags.push(`<span class="as-tag">上次 ${esc(fmtMs(run.finished_at || run.started_at || run.created_at))} · ${esc(statusLabel(run.status))}</span>`);
+      // 状态徽标紧跟在「上次执行时间」后，避免与右上角状态重复
+      if (lastRun) {
+        tags.push(`<span class="as-tag">上次 ${esc(fmtMs(lastRun.finished_at || lastRun.started_at || lastRun.created_at))}</span>`);
+        tags.push(badge(lastRun.status));
+      } else if (!active) {
+        tags.push('<span class="as-tag">尚未运行</span>');
+      }
+      if (active) {
+        tags.push('<span class="as-tag">当前</span>', badge(active.status));
+      }
       return `<article class="as-task-card" data-task-id="${esc(t.id)}">
         <div class="as-card-top">
           <div style="min-width:0">
             <div class="as-card-title">${esc(t.name)}</div>
-            <div class="as-card-sub">${esc(cronHuman(t.cron))} · <code>${esc(t.cron)}</code></div>
+            <div class="as-card-sub">${esc(cronHuman(t.cron))} · <span>${esc(t.cron)}</span></div>
           </div>
-          <span class="as-badge as-badge-${active ? statusClass(active.status) : (t.enabled ? statusClass(run ? run.status : 'scheduled') : 'paused')}">${esc(stLabel)}</span>
+          <div class="as-card-side">
+            <button class="as-switch${t.enabled ? ' as-switch-on' : ''}" type="button" role="switch"
+              aria-checked="${t.enabled}" data-as-action="toggle" data-task-id="${esc(t.id)}"
+              title="${t.enabled ? '点击暂停该任务' : '点击启用该任务'}">
+              <span class="as-switch-track"><span class="as-switch-thumb"></span></span>
+              <span class="as-switch-label">${switchLabel}</span>
+            </button>
+          </div>
         </div>
         <div class="as-prompt-preview">${esc(t.prompt || '')}</div>
         <div class="as-tags">${tags.join('')}</div>
         <div class="as-task-actions">
-          <button class="btn btn-sm" type="button" data-as-action="toggle" data-task-id="${esc(t.id)}">${t.enabled ? '暂停' : '启用'}</button>
-          <button class="btn btn-sm btn-primary" type="button" data-as-action="run" data-task-id="${esc(t.id)}" ${active ? 'disabled' : ''}>${active ? '运行中…' : '立即执行'}</button>
-          <button class="btn btn-sm" type="button" data-as-action="edit" data-task-id="${esc(t.id)}">编辑</button>
-          <button class="btn btn-sm btn-danger" type="button" data-as-action="delete" data-task-id="${esc(t.id)}">删除</button>
+          <button class="git-commit-btn" type="button" data-as-action="run" data-task-id="${esc(t.id)}" ${active ? 'disabled' : ''}>${active ? '运行中…' : '立即执行'}</button>
+          <button class="git-commit-btn success" type="button" data-as-action="edit" data-task-id="${esc(t.id)}">编辑</button>
+          <button class="git-commit-btn danger" type="button" data-as-action="delete" data-task-id="${esc(t.id)}">删除</button>
         </div>
       </article>`;
     }).join('');
@@ -353,7 +388,7 @@
           </div>
           ${badge(r.status)}
         </div>
-        ${summary ? `<div class="as-run-summary${r.error_message ? ' as-run-error' : ''}">${esc(summary)}</div>` : ''}
+        ${summary ? `<div class="as-run-summary as-md as-run-md-clamp${r.error_message ? ' as-run-error' : ''}"><div class="markdown-body">${mdHtml(summary)}</div></div>` : ''}
         <div class="as-run-meta">
           <span>耗时 ${r.duration_ms != null ? esc(r.duration_ms + ' ms') : '—'}</span>
           <span>工具 ${esc(r.tool_calls || 0)} 次</span>
@@ -361,7 +396,8 @@
         </div>
         <div class="as-run-actions">
           ${canRetry ? `<button class="btn btn-sm" type="button" data-as-action="retry-run" data-run-id="${esc(r.id)}">重试</button>` : ''}
-          <button class="btn btn-sm" type="button" data-as-action="open-run" data-run-id="${esc(r.id)}">查看详情</button>
+          <button class="btn btn-sm btn-danger" type="button" data-as-action="delete-run" data-run-id="${esc(r.id)}">删除</button>
+          <button class="btn btn-sm btn-success" type="button" data-as-action="open-run" data-run-id="${esc(r.id)}">查看详情</button>
         </div>
       </article>`;
     }).join('');
@@ -412,10 +448,15 @@
     } else if (action === 'toggle') {
       const t = state.tasks.find((x) => x.id === taskId);
       if (!t) return;
+      if (actionEl.disabled) return;
+      actionEl.disabled = true;
       try {
         await invoke('agent_schedule_set_enabled', { taskId, enabled: !t.enabled });
         await refreshAgentScheduleData();
-      } catch (err) { toast('切换失败: ' + err, 'error'); }
+      } catch (err) {
+        toast('切换失败: ' + err, 'error');
+        actionEl.disabled = false;
+      }
     } else if (action === 'run') {
       try {
         await invoke('agent_schedule_run_now', { taskId });
@@ -444,6 +485,18 @@
     } else if (action === 'retry-run') {
       e.stopPropagation();
       await retryAgentScheduleRun(runId);
+    } else if (action === 'delete-run') {
+      e.stopPropagation();
+      if (!(await confirmDanger('删除运行记录', '确定删除该条运行记录？通知投递记录将一并删除，删除后不可恢复。'))) return;
+      try {
+        actionEl.disabled = true;
+        await invoke('agent_schedule_delete_run', { runId });
+        toast('运行记录已删除', 'success');
+        await refreshAgentScheduleData();
+      } catch (err) {
+        toast('删除失败: ' + err, 'error');
+        actionEl.disabled = false;
+      }
     } else if (action === 'open-run') {
       openAgentScheduleRunDetail(runId);
     }
@@ -468,7 +521,8 @@
 
   function taskFormHtml(task) {
     const isEdit = !!task;
-    const selectedTools = new Set(isEdit ? (task.tools || []) : state.tools.map((t) => t.key));
+    // 新建任务默认不勾选任何工具，由用户按需勾选（保存时显式传 tools 列表）
+    const selectedTools = new Set(isEdit ? (task.tools || []) : []);
     const selectedSkills = new Set(isEdit ? (task.skills || []).map((s) => selectedSkillKey(s)) : []);
     const recipients = isEdit ? (task.email_recipients || []).join(', ') : '';
     const notifyInApp = isEdit ? task.notify_in_app !== false : true;
@@ -477,7 +531,6 @@
     const prompt = task ? task.prompt : '';
     const cron = task ? task.cron : '';
     return `
-      <div class="as-form-note">模型继承系统当前默认 Agent 模型。技能仅用于执行前预激活；工具可用性由下方勾选决定（默认全选，后台执行不弹审批）。</div>
       <div class="todo-form-group">
         <label class="todo-form-label">任务名称</label>
         <input class="todo-form-input" data-as-field="name" placeholder="例如：每日文件与 AI 活跃度汇总" value="${esc(title)}" autocomplete="off">
@@ -488,8 +541,10 @@
       </div>
       <div class="todo-form-group">
         <label class="todo-form-label">Cron 定时任务</label>
-        <input class="todo-form-input" data-as-field="cron" placeholder="例如：0 9 * * 1-5" value="${esc(cron)}" autocomplete="off" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
-        <div class="as-cron-preview" data-as-cron-preview></div>
+        <div class="as-cron-row">
+          <input class="todo-form-input as-cron-input" data-as-field="cron" placeholder="例如：0 9 * * 1-5" value="${esc(cron)}" autocomplete="off" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">
+          <div class="as-cron-preview" data-as-cron-preview></div>
+        </div>
         <div class="todo-cron-presets" style="margin-top:6px;">
           <span class="todo-cron-preset-label">快捷：</span>
           <button type="button" class="todo-cron-btn" data-as-cron="*/30 * * * *">每30分钟</button>
@@ -516,15 +571,15 @@
         </div>
         <div class="as-tool-scroll"><div class="skill-form-tools" data-as-field="tools">${toolCheckboxes(selectedTools)}</div></div>
       </div>
-      <div class="todo-form-group">
-        <label class="todo-form-label">通知方式（可同时勾选）</label>
+      <div class="todo-form-group" style="margin-bottom:0;">
+        <label class="todo-form-label">通知方式</label>
         <div class="as-notify-row">
-          <label class="as-check-inline"><input type="checkbox" data-as-field="notify_in_app" ${notifyInApp ? 'checked' : ''}> 右下角卡片</label>
-          <label class="as-check-inline"><input type="checkbox" data-as-field="notify_email" ${notifyEmail ? 'checked' : ''}> 邮件摘要</label>
+          <label class="as-check-inline"><input type="checkbox" data-as-field="notify_in_app" ${notifyInApp ? 'checked' : ''}> 消息提示</label>
+          <label class="as-check-inline"><input type="checkbox" data-as-field="notify_email" ${notifyEmail ? 'checked' : ''}> 邮件发送</label>
         </div>
         <div class="as-recipients-wrap" data-as-field="email-wrap" style="${notifyEmail ? '' : 'display:none;'}">
           <input class="todo-form-input" data-as-field="email_recipients" placeholder="收件人邮箱，多个用逗号分隔" value="${esc(recipients)}" autocomplete="off">
-          <div class="as-form-note" style="margin:6px 0 0;">${state.emailAccounts.length ? '将使用系统中唯一的邮箱账号发送。' : '当前还没有配置邮箱账号，发送时会失败；请先在邮件页添加账号。'}</div>
+          <div class="as-form-note">${state.emailAccounts.length ? '将使用系统中唯一的邮箱账号发送。' : '当前还没有配置邮箱账号，发送时会失败；请先在邮件页添加账号。'}</div>
         </div>
       </div>
       <div class="as-form-actions">
@@ -544,7 +599,11 @@
     const updateCron = () => {
       const val = (q('[data-as-field="cron"]') || {}).value || '';
       const preview = q('[data-as-cron-preview]');
-      if (preview) preview.textContent = val.trim() ? '📋 ' + cronHuman(val.trim()) : '';
+      const human = val.trim() ? '📋 ' + cronHuman(val.trim()) : '';
+      if (preview) {
+        preview.textContent = human;
+        preview.title = human;
+      }
       qa('[data-as-cron]').forEach((b) => b.classList.toggle('active', b.dataset.asCron === val.trim()));
     };
     const cronInput = q('[data-as-field="cron"]');
@@ -615,7 +674,7 @@
         return;
       }
       if (input.notify_email && !input.email_recipients.length) {
-        toast('勾选邮件摘要时至少需要一个收件人邮箱', 'warning');
+        toast('勾选邮件发送时至少需要一个收件人邮箱', 'warning');
         return;
       }
       setBusy(true);
@@ -713,9 +772,8 @@
           <button class="todo-modal-close" type="button" data-as-close-detail>×</button>
         </div>
         <div class="todo-modal-body" id="as-run-detail-body"></div>
-        <div class="todo-modal-footer">
-          <button class="btn btn-sm" type="button" data-as-close-detail>关闭</button>
-        </div>
+        <!-- 操作按钮统一放在固定底栏，避免与正文内的操作区重复 -->
+        <div class="todo-modal-footer" id="as-run-detail-footer"></div>
       </div>`;
     document.body.appendChild(ov);
     ov.addEventListener('click', (e) => {
@@ -728,6 +786,39 @@
   function closeRunDetail() {
     const ov = document.getElementById('as-run-detail-modal');
     if (ov) ov.classList.remove('todo-active');
+  }
+
+  /** 工具轨迹：复用 Agent 聊天的「过程时间线」样式与折叠交互。
+   * 摘要条点击展开全部条目；单条工具条目点击展开它的输出摘要。 */
+  function toolTraceHtml(trace) {
+    const entries = Array.isArray(trace) ? trace : [];
+    if (!entries.length) return '';
+    const failed = entries.filter((t) => t && t.ok === false).length;
+    const stats = `${entries.length} 条记录 · tool ${entries.length}`
+      + (failed ? ` · ${failed} failed` : '');
+    const items = entries.map((t) => {
+      const ok = !(t && t.ok === false);
+      const status = ok ? 'done' : 'failed';
+      const name = esc(String((t && t.tool) || ''));
+      const args = esc(String((t && t.args_preview) || '').slice(0, 120));
+      const detail = t && t.summary
+        ? `<div class="tool-detail" style="display:none;">${esc(String(t.summary))}</div>`
+        : '';
+      return `<div class="pt-entry pt-tool tool-card ${ok ? 'ok' : 'fail'}">
+          <span class="pt-dot">tool</span>
+          <span class="tool-name">${name}</span>
+          <span class="tool-args">${args}</span>
+          <span class="tool-status">${status}</span>
+          ${detail}
+        </div>`;
+    }).join('');
+    return `<details class="process-timeline">
+        <summary class="process-timeline-summary">
+          <span class="pt-summary-text">工具轨迹</span>
+          <span class="pt-summary-stats">${esc(stats)}</span>
+        </summary>
+        <div class="process-timeline-list">${items}</div>
+      </details>`;
   }
 
   async function openAgentScheduleRunDetail(runId) {
@@ -766,26 +857,37 @@
           ${run.error_message ? `<div class="todo-form-group"><div class="as-run-summary as-run-error">${esc(run.error_message)}</div></div>` : ''}
           <div class="todo-form-group">
             <div class="todo-form-label">执行结果</div>
-            <div class="as-run-summary">${esc(run.result_text || run.result_summary || '（无结果文本）')}</div>
+            <div class="as-run-summary as-md"><div class="markdown-body">${mdHtml(run.result_text || run.result_summary || '（无结果文本）')}</div></div>
           </div>
-          ${trace.length ? `<div class="todo-form-group"><div class="todo-form-label">工具轨迹（${trace.length}）</div><div class="as-run-summary">${trace.map((t) => `${t.ok === false ? '✗' : '✓'} ${esc(t.tool || '')}\n${esc(t.summary || '')}`).join('\n\n')}</div></div>` : ''}
-          ${notifyText ? `<div class="todo-form-group"><div class="todo-form-label">通知投递</div><div class="as-run-summary">${esc(notifyText)}</div></div>` : ''}
-          <div class="todo-form-group" style="display:flex;gap:8px;justify-content:flex-end;">
+          ${trace.length ? `<div class="todo-form-group">${toolTraceHtml(trace)}</div>` : ''}
+          ${notifyText ? `<div class="todo-form-group"><div class="todo-form-label">通知投递</div><div class="as-run-summary">${esc(notifyText)}</div></div>` : ''}`;
+        // 操作按钮只在固定底栏出现一次，随当前运行状态重建
+        const footer = document.getElementById('as-run-detail-footer');
+        if (footer) {
+          footer.innerHTML = `
             ${(run.status === 'failed' || run.status === 'interrupted') && taskExists ? `<button class="btn btn-sm btn-primary" type="button" data-as-action="retry-run" data-run-id="${esc(run.id)}">重试</button>` : ''}
-            ${taskExists ? `<button class="btn btn-sm" type="button" data-as-edit-task="${esc(run.task_id)}">编辑任务</button>` : ''}
-            <button class="btn btn-sm" type="button" data-as-close-detail>关闭</button>
-          </div>`;
-        body.querySelectorAll('[data-as-action="retry-run"]').forEach((btn) => {
+            ${taskExists ? `<button class="btn btn-sm btn-primary" type="button" data-as-edit-task="${esc(run.task_id)}">编辑任务</button>` : ''}
+            <button class="btn btn-sm  btn-primary" type="button" data-as-close-detail>关闭</button>`;
+        }
+        const actionsHost = footer || body;
+        actionsHost.querySelectorAll('[data-as-action="retry-run"]').forEach((btn) => {
           btn.addEventListener('click', async () => {
             btn.disabled = true;
             await retryAgentScheduleRun(run.id);
             btn.disabled = false;
           });
         });
-        body.querySelectorAll('[data-as-edit-task]').forEach((btn) => {
+        actionsHost.querySelectorAll('[data-as-edit-task]').forEach((btn) => {
           btn.addEventListener('click', () => {
             closeRunDetail();
             openAgentScheduleTaskModal(btn.dataset.asEditTask);
+          });
+        });
+        // 与聊天时间线一致：点击单条工具条目展开/收起其输出摘要
+        body.querySelectorAll('.pt-tool').forEach((el) => {
+          el.addEventListener('click', () => {
+            const d = el.querySelector('.tool-detail');
+            if (d) d.style.display = d.style.display === 'none' ? 'block' : 'none';
           });
         });
       }
@@ -843,7 +945,7 @@
       </div>
       <div class="as-toast-actions">
         <button class="as-link-btn" type="button" data-as-notif-view>查看记录</button>
-        ${canRetry ? '<button class="as-link-btn danger" type="button" data-as-notif-retry>重试</button>' : '<span style="margin-left:auto;font-size:.68rem;color:var(--t3);">已推送</span>'}
+        ${canRetry ? '<button class="as-link-btn danger" type="button" data-as-notif-retry>重试</button>' : '<span style="margin-left:auto;font-size:12px;color:var(--t3);">已推送</span>'}
       </div>`;
     let handle = null;
     const closeCard = () => {

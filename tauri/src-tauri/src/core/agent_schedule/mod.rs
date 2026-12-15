@@ -238,7 +238,7 @@ pub fn validate_task_fields(
             }
         }
         if !any {
-            return Err("勾选邮件摘要时至少需要一个收件人邮箱".into());
+            return Err("勾选邮件发送时至少需要一个收件人邮箱".into());
         }
     }
     Ok(())

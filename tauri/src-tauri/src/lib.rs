@@ -992,6 +992,7 @@ pub fn run() {
             commands::agent_schedule::agent_schedule_retry_run,
             commands::agent_schedule::agent_schedule_list_runs,
             commands::agent_schedule::agent_schedule_get_run,
+            commands::agent_schedule::agent_schedule_delete_run,
             commands::agent_schedule::agent_schedule_run_notifications,
             commands::stats::stats_ai_usage,
             commands::web_search::web_search_config_get,

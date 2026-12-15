@@ -71,6 +71,11 @@ pub fn write_tool_set() -> HashSet<String> {
     set.insert("replace_section".to_string());
     set.insert("insert_after_heading".to_string());
     set.insert("apply_patch".to_string());
+    // 知识库文件组织（移动/复制/目录）同样属于写操作，必须走审批门
+    set.insert("move".to_string());
+    set.insert("copy".to_string());
+    set.insert("mkdir".to_string());
+    set.insert("rmdir".to_string());
     set
 }
 
@@ -686,6 +691,10 @@ mod tests {
             s.insert("replace_section".to_string());
             s.insert("insert_after_heading".to_string());
             s.insert("apply_patch".to_string());
+            s.insert("move".to_string());
+            s.insert("copy".to_string());
+            s.insert("mkdir".to_string());
+            s.insert("rmdir".to_string());
             s
         };
         assert_eq!(set, expected);

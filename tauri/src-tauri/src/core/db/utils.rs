@@ -1,4 +1,4 @@
-﻿use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
@@ -22,6 +22,7 @@ pub const TRASH_DIR_NAME: &str = "mdgo_trash";
 
 // ─── Gitignore 风格模式匹配（对齐 JS compileIgnorePatterns / testIgnore）───
 
+#[derive(Debug)]
 /// 编译后的单条规则
 struct IgnoreRule {
     regex: Regex,
@@ -29,6 +30,7 @@ struct IgnoreRule {
     dir_only: bool,
 }
 
+#[derive(Debug)]
 /// Gitignore 风格模式匹配器
 /// 对齐 JS: compileIgnorePatterns() + testIgnore()
 pub struct IgnoreMatcher {
@@ -204,77 +206,94 @@ impl IgnoreMatcher {
         Some(regex_str)
     }
 
-    /// 测试是否应该跳过目录
-    /// - `rel_path`: 相对于根目录的路径（如 `src/node_modules/foo`）
-    pub fn should_skip_dir(&self, rel_path: &str) -> bool {
-        let path = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
-        let mut matched = false;
+    fn normalized_rel(rel_path: &str) -> String {
+        rel_path
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string()
+    }
+
+    /// `.mdgo` 是应用内部数据目录硬边界（见 `is_kb_*` / `should_skip_*`）：
+    /// 任意路径组件命中（大小写不敏感）都不可见/不可访问，**不受 `!` 反向规则影响**。
+    fn has_mdgo_component(rel_path: &str) -> bool {
+        // 热路径（文件枚举/检索结果过滤）不分配字符串：直接按两种分隔符拆分检查。
+        rel_path
+            .split(['/', '\\'])
+            .any(|c| c.eq_ignore_ascii_case(".mdgo"))
+    }
+
+    /// 返回按规则顺序最后命中的判定：`Some(true)` = 忽略，`Some(false)` = 被 `!` 明确放行，
+    /// `None` = 没有任何同类规则命中（供 `is_kb_*` 决定是否回退到内置安全规则）。
+    ///
+    /// 这是反向逻辑的核心：与前端 `testIgnore()` 一致，**后出现的规则覆盖先出现的规则**。
+    fn last_rule_ignored_normalized(&self, path: &str, dir_only: bool) -> Option<bool> {
+        let mut decision = None;
         for rule in &self.rules {
-            if !rule.dir_only {
-                // 目录规则仅匹配 dir_only 模式（JS: rule.dirOnly check）
+            if rule.dir_only != dir_only {
                 continue;
             }
-            if rule.regex.is_match(&path) {
-                matched = !rule.negate;
+            if rule.regex.is_match(path) {
+                decision = Some(!rule.negate);
             }
         }
-        matched
+        decision
+    }
+
+    fn last_rule_ignored(&self, rel_path: &str, dir_only: bool) -> Option<bool> {
+        let path = Self::normalized_rel(rel_path);
+        self.last_rule_ignored_normalized(&path, dir_only)
+    }
+
+    /// 测试是否应该跳过目录
+    /// - `rel_path`: 相对于根目录的路径（如 `src/node_modules/foo`）
+    ///
+    /// 与 Agent/indexer 统一走 [`allows_path`]，同时应用祖先目录规则与无规则命中时的兜底。
+    pub fn should_skip_dir(&self, rel_path: &str) -> bool {
+        !self.allows_path(rel_path, true)
     }
 
     /// 测试是否应该跳过文件
     /// - `rel_path`: 相对于根目录的路径（如 `src/index.js`）
-    pub fn should_skip_file(&self, rel_path: &str) -> bool {
-        let path = rel_path.replace('\\', "/").trim_end_matches('/').to_string();
-        let mut matched = false;
-        for rule in &self.rules {
-            if rule.dir_only {
-                continue;
-            }
-            if rule.regex.is_match(&path) {
-                matched = !rule.negate;
-            }
-        }
-        matched
-    }
-
-    /// 判断相对路径是否命中任一条**目录规则**（gitignore 目录语义）。
     ///
-    /// 依次匹配「完整路径 → 各级父目录路径」，任一级命中即 true（negate 取反覆盖）。
-    /// 供「HTML 渲染目录」等白名单式路径匹配使用：目录模式（如 `docs/`）命中其下所有文件。
-    /// 仅考虑 `dir_only` 规则（文件规则不参与，避免语义混淆）。
-    pub fn matches(&self, rel_path: &str) -> bool {
-        let path = rel_path.replace('\\', "/").trim_start_matches('/').to_string();
-        let mut matched = false;
-        let mut p = path.as_str();
-        loop {
-            for rule in &self.rules {
-                if !rule.dir_only {
-                    continue;
-                }
-                if rule.regex.is_match(p) {
-                    matched = !rule.negate;
-                }
-            }
-            match p.rfind('/') {
-                Some(idx) => p = &p[..idx],
-                None => break,
-            }
-        }
-        matched
+    /// 与 Agent/indexer 统一走 [`allows_path`]，同时应用祖先目录规则与无规则命中时的兜底。
+    pub fn should_skip_file(&self, rel_path: &str) -> bool {
+        !self.allows_path(rel_path, false)
     }
 
-    /// 检查文件是否被跳过（含文件名级别的快速判断：隐藏文件、临时文件）
-    /// 这是 KB 专用的组合检查
+    /// 判断相对路径是否命中**目录规则**（gitignore 目录语义）。
+    ///
+    /// 供「HTML 渲染目录」等白名单式路径匹配使用：目录模式（如 `docs/`）命中其下所有文件。
+    ///
+    /// 与访问守卫共享同一规则顺序语义（后匹配覆盖先匹配，`!` 可放行）；目录模式在
+    /// `new()` 中同时生成「目录本身」与「其下文件」规则，所以这里直接做完整路径的
+    /// 文件级最后匹配，不再使用早期「逐级向上、父级后覆盖子级」的旧算法。
+    pub fn matches(&self, rel_path: &str) -> bool {
+        if Self::has_mdgo_component(rel_path) {
+            return false;
+        }
+        self.last_rule_ignored(rel_path, false).unwrap_or(false)
+    }
+
+    /// 检查文件是否被跳过（KB 专用组合检查）。
+    ///
+    /// 规则优先级：
+    /// 1. `.mdgo` 硬禁止（无视任何 `!` 反向规则）；
+    /// 2. 用户在文件黑名单中的规则（后匹配覆盖先匹配；`!` 可重新放行）——
+    ///    命中后不再被下面的隐藏/临时文件兜底规则否决；
+    /// 3. 没有任何文件规则命中时，保留内置安全兜底（隐藏文件/临时文件/日志等）。
     pub fn is_kb_file_allowed(&self, file_name: &str, rel_path: &str) -> bool {
-        // 先检查黑名单模式
-        if self.should_skip_file(rel_path) {
+        self.is_kb_file_allowed_normalized(file_name, &Self::normalized_rel(rel_path))
+    }
+
+    fn is_kb_file_allowed_normalized(&self, file_name: &str, rel_norm: &str) -> bool {
+        if Self::has_mdgo_component(rel_norm) || file_name.eq_ignore_ascii_case(".mdgo") {
             return false;
         }
-        // 对齐 JS FILE_BLACKLIST + 额外临时文件检查
-        if file_name.starts_with('.') {
-            return false;
+        if let Some(ignored) = self.last_rule_ignored_normalized(rel_norm, false) {
+            return !ignored;
         }
-        if file_name.ends_with('$') {
+        // 无规则命中时的安全兜底（兼容历史默认值缺失/未同步的历史知识库）
+        if file_name.starts_with('.') || file_name.ends_with('$') {
             return false;
         }
         let lower = file_name.to_lowercase();
@@ -287,15 +306,49 @@ impl IgnoreMatcher {
         true
     }
 
-    /// 检查目录是否被跳过（含隐藏目录检查）
+    /// 检查目录是否被跳过（KB 专用组合检查）。
+    ///
+    /// `.mdgo` 永远禁止；其余目录按设置规则最后匹配结果裁决（`!ABC/` 可重新放行），
+    /// 没有任何目录规则命中时才回退到隐藏/临时目录兜底。
     pub fn is_kb_dir_allowed(&self, dir_name: &str, rel_path: &str) -> bool {
-        // 先检查黑名单模式
-        if self.should_skip_dir(rel_path) {
+        self.is_kb_dir_allowed_normalized(dir_name, &Self::normalized_rel(rel_path))
+    }
+
+    fn is_kb_dir_allowed_normalized(&self, dir_name: &str, rel_norm: &str) -> bool {
+        if Self::has_mdgo_component(rel_norm) || dir_name.eq_ignore_ascii_case(".mdgo") {
             return false;
         }
-        // 对齐 JS DIR_BLACKLIST: 隐藏目录 ($*/ 和 .*/)
-        if dir_name.starts_with('.') || dir_name.ends_with('$') {
-            return false;
+        if let Some(ignored) = self.last_rule_ignored_normalized(rel_norm, true) {
+            return !ignored;
+        }
+        !(dir_name.starts_with('.') || dir_name.ends_with('$'))
+    }
+
+    /// 对整个相对路径做黑名单检查：祖先目录按目录规则、最后一级按 `is_dir` 选择目录/文件规则。
+    ///
+    /// 与 Agent 文件工具的访问守卫同一语义（含 `.mdgo` 硬边界与 `!` 反向规则），
+    /// 供检索结果过滤等「只有相对路径、没有逐文件遍历」的调用方复用。
+    pub fn allows_path(&self, rel_path: &str, is_dir: bool) -> bool {
+        let normalized = Self::normalized_rel(rel_path);
+        let parts: Vec<&str> = normalized
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        let mut prefix = String::new();
+        for (i, name) in parts.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(name);
+            let is_dir = is_dir || i + 1 < parts.len();
+            let allowed = if is_dir {
+                self.is_kb_dir_allowed_normalized(name, &prefix)
+            } else {
+                self.is_kb_file_allowed_normalized(name, &prefix)
+            };
+            if !allowed {
+                return false;
+            }
         }
         true
     }
@@ -867,13 +920,95 @@ mod ignore_matcher_tests {
     fn matches_respects_negate() {
         let m = IgnoreMatcher::new(&["docs/".to_string(), "!docs/private/".to_string()], &[]);
         assert!(m.matches("docs/a.html"));
-        assert!(m.matches("docs/private/x.html"), "negate 规则在目录规则上通常不生效（供语义参考）");
+        assert!(
+            !m.matches("docs/private/x.html"),
+            "!docs/private/ 应按最后匹配规则放行，不再被父目录正向规则覆盖"
+        );
+        let reblocked = IgnoreMatcher::new(
+            &[
+                "docs/".to_string(),
+                "!docs/private/".to_string(),
+                "docs/private/".to_string(),
+            ],
+            &[],
+        );
+        assert!(reblocked.matches("docs/private/x.html"));
     }
 
     #[test]
     fn matches_empty_rules_never_hits() {
         let m = IgnoreMatcher::new(&[], &[]);
         assert!(!m.matches("docs/a.html"));
+    }
+
+    #[test]
+    fn negated_rules_restore_visibility_for_dirs_files_and_default_gitignore() {
+        let m = IgnoreMatcher::new(
+            &["ABC/".to_string(), "!ABC/".to_string()],
+            &[
+                "*.log".to_string(),
+                "!keep.log".to_string(),
+                ".*".to_string(),
+                "!.gitignore".to_string(),
+            ],
+        );
+        assert!(m.is_kb_dir_allowed("ABC", "ABC"), "!ABC/ 应重新放行目录");
+        assert!(m.is_kb_file_allowed("x.md", "ABC/x.md"), "放行目录下的文件也应可见");
+        assert!(m.is_kb_file_allowed("keep.log", "keep.log"), "!keep.log 应覆盖 *.log");
+        assert!(!m.is_kb_file_allowed("other.log", "other.log"));
+        assert!(m.is_kb_file_allowed(".gitignore", ".gitignore"), "默认 !.gitignore 应生效");
+        assert!(!m.is_kb_file_allowed(".env", ".env"), ".* 仍应隐藏未反向放行的隐藏文件");
+
+        // 仅 ! 规则（没有前置忽略）同样放行（与前端 testIgnore 一致）
+        let only_negated = IgnoreMatcher::new(&["!ABC/".to_string()], &[]);
+        assert!(only_negated.is_kb_dir_allowed("ABC", "ABC"));
+        assert!(only_negated.is_kb_file_allowed("x.md", "ABC/x.md"));
+
+        // 规则顺序敏感：后出现的正向规则重新忽略
+        let reversed = IgnoreMatcher::new(
+            &["!ABC/".to_string(), "ABC/".to_string()],
+            &[],
+        );
+        assert!(!reversed.is_kb_dir_allowed("ABC", "ABC"));
+        assert!(!reversed.is_kb_file_allowed("x.md", "ABC/x.md"));
+        // 整路径入口与逐级检查一致（供检索/ Git 结果过滤复用）
+        assert!(m.allows_path("ABC/x.md", false));
+        assert!(m.allows_path("keep.log", false));
+        assert!(!m.allows_path("other.log", false));
+        assert!(m.allows_path(".gitignore", false));
+        assert!(!m.allows_path(".mdgo/config.yaml", false));
+    }
+
+    #[test]
+    fn mdgo_is_hard_denied_even_if_a_negated_rule_matches() {
+        let m = IgnoreMatcher::new(
+            &[".*/".to_string(), "!.mdgo/".to_string(), "!.*/".to_string()],
+            &[".*".to_string(), "!.mdgo".to_string(), "!.mdgo/config.yaml".to_string()],
+        );
+        assert!(!m.is_kb_dir_allowed(".mdgo", ".mdgo"));
+        assert!(!m.is_kb_dir_allowed(".mdgo", "nested/.mdgo/skills"));
+        assert!(!m.is_kb_file_allowed("config.yaml", ".mdgo/config.yaml"));
+        assert!(m.should_skip_dir(".mdgo"));
+        assert!(m.should_skip_file(".mdgo/config.yaml"));
+    }
+
+    #[test]
+    fn should_skip_and_allows_path_share_fallback_and_ancestor_semantics() {
+        // 无任何规则时仍保留隐藏/临时文件兜底（UI 文件树与 indexer/Agent 一致）。
+        let empty = IgnoreMatcher::new(&[], &[]);
+        assert!(empty.should_skip_file(".env"));
+        assert!(empty.should_skip_file("app.log"));
+        assert!(!empty.should_skip_file("notes.md"));
+        assert!(empty.should_skip_dir(".hidden"));
+        assert!(empty.should_skip_dir("cache$"));
+
+        // 父目录被忽略、子文件被 ! 放行：should_skip_file 也不得穿过被忽略的父目录。
+        let m = IgnoreMatcher::new(
+            &["ABC/".to_string()],
+            &["!important.md".to_string()],
+        );
+        assert!(!m.allows_path("ABC/important.md", false));
+        assert!(m.should_skip_file("ABC/important.md"));
     }
 }
 

@@ -1149,9 +1149,7 @@ function _todoFilterAgentRuns(startFilter, endFilter, keyword) {
 
 function _todoRenderAgentRunsHistory(runs) {
     const labels = { queued: '排队中', running: '运行中', success: '成功', failed: '失败', cancelled: '已取消', missed: '错过', interrupted: '已中断' };
-    return '<div class="todo-agent-history-section">' +
-        '<div class="todo-agent-history-title">🤖 定时 Agent 历史</div>' +
-        runs.map(function (r) {
+    return runs.map(function (r) {
             const ts = _todoAgentRunTime(r);
             const time = ts ? new Date(ts).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
             const summary = r.result_summary || r.error_message || '';
@@ -1163,8 +1161,7 @@ function _todoRenderAgentRunsHistory(runs) {
                 '<span class="as-badge as-badge-' + escapeHtml(cls) + '">' + escapeHtml(labels[r.status] || r.status || '') + '</span></div>' +
                 (summary ? '<div class="todo-agent-run-summary">' + escapeHtml(summary) + '</div>' : '') +
                 '</div>';
-        }).join('') +
-        '</div>';
+        }).join('');
 }
 // 当前时间线
 function todoRenderCurrentTimeLine() {

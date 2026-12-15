@@ -32,7 +32,9 @@ use crate::core::db::schema;
 /// BASE_TOOLS 工具本就常驻可见，声明仅影响技能详情展示与 SkillGateHook 的 declared 匹配。
 /// ⚠️ 新增/改名注册表工具时须同步本清单（编译期断言见 tests::allowed_tools_cover_registry）。
 pub const ALLOWED_TOOLS: &[&str] = &[
-    "kb_search", "code_lookup", "read", "edit", "multi_edit", "delete", "ls", "glob", "grep", "write", "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search",
+    "kb_search", "code_lookup", "read", "edit", "multi_edit", "delete", "ls", "glob", "grep", "write",
+    "move", "copy", "mkdir", "rmdir",
+    "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search",
     // 大文档结构读写（技能可显式声明，如"按章节改写"类技能）
     "md_outline", "read_section", "replace_section", "insert_after_heading", "read_relevant", "apply_patch",
     "activate_skill", "deactivate_skill", "pomodoro", "raw-parse", "schedule", "open-ui",
@@ -61,6 +63,10 @@ fn tool_label(key: &str) -> String {
         "read_relevant" => "按问题选读".into(),
         "apply_patch" => "应用补丁".into(),
         "delete" => "删除文件(delete)".into(),
+        "move" => "移动/重命名文件(move)".into(),
+        "copy" => "复制文件(copy)".into(),
+        "mkdir" => "创建目录(mkdir)".into(),
+        "rmdir" => "删除空目录(rmdir)".into(),
         "grep" => "全局搜索(grep)".into(),
         "ls" => "列出文件(ls)".into(),
         "git_status" => "获取 Git 状态".into(),

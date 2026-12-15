@@ -9458,7 +9458,7 @@ table.wikitable {
 
 .todo-cron-btn {
     padding: 0.2rem 0.5rem;
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     border: 1px solid var(--color-border);
     background: var(--todo-bg);
     color: var(--color-text-secondary);
@@ -12742,6 +12742,14 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .git-commit-btn.success:hover {
     background: var(--color-success-hover);
+}
+
+.git-commit-btn.danger {
+    background: var(--color-danger);
+}
+
+.git-commit-btn.danger:hover {
+    background: var(--color-danger-hover);
 }
 
 .git-commit-btn.warning {

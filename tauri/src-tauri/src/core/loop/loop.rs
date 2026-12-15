@@ -41,7 +41,7 @@ pub struct LoopConfig {
     pub budget_warning_threshold: usize,
     /// `on_request_error` 返回 Retry 的最大重试次数（默认 1；防无限循环）
     pub max_request_retries: usize,
-    /// 并行工具上限（默认 4）
+    /// 并行工具上限（默认 8；知识库工具以 I/O 为主，与 DSH 默认并行度对齐）
     pub max_parallel_tools: usize,
     /// 流式请求**启动阶段**的瞬时错误重试次数（429/408/5xx/网络；默认 2）
     pub max_stream_retries: usize,
@@ -63,7 +63,7 @@ impl LoopConfig {
             system_prompt: system_prompt.into(),
             budget_warning_threshold: 3,
             max_request_retries: 1,
-            max_parallel_tools: 4,
+            max_parallel_tools: super::tool_calls::DEFAULT_MAX_PARALLEL,
             max_stream_retries: 2,
             stream_retry_base_ms: 800,
             max_tokens: None,
@@ -735,13 +735,13 @@ impl LoopAgent {
             if !pending.is_empty() {
                 let pending_calls: Vec<ToolCall> = pending.iter().map(|(_, c)| c.clone()).collect();
                 let executions = execute_tool_calls(
-                    self.tools.as_ref(),
+                    self.tools.clone(),
                     pending_calls,
                     &self.hooks,
                     &hook_ctx,
                     request_id,
                     cancel.clone(),
-                    self.sink.as_ref(),
+                    self.sink.clone(),
                     self.config.max_parallel_tools,
                 )
                 .await;

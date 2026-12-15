@@ -68,6 +68,46 @@ impl ApprovalPolicy for DestructiveWritePolicy {
                 summary: format!("删除文件 {rel_path}(不可恢复)"),
                 detail: "删除操作不可恢复,已删除内容无法通过本应用找回".to_string(),
             }),
+            "move" => {
+                let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+                let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("?");
+                Some(ApprovalRequest {
+                    tool: tool.to_string(),
+                    args: args.clone(),
+                    summary: format!("移动/重命名文件 {from} -> {to}"),
+                    detail: if args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "目标已存在时将被覆盖，且原路径会消失，请确认".to_string()
+                    } else {
+                        "文件路径将被改变，请确认目标路径".to_string()
+                    },
+                })
+            }
+            "copy" => {
+                let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+                let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("?");
+                Some(ApprovalRequest {
+                    tool: tool.to_string(),
+                    args: args.clone(),
+                    summary: format!("复制文件 {from} -> {to}"),
+                    detail: if args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        "目标已存在时将被覆盖，请确认".to_string()
+                    } else {
+                        "将在知识库内创建一份文件副本".to_string()
+                    },
+                })
+            }
+            "mkdir" => Some(ApprovalRequest {
+                tool: tool.to_string(),
+                args: args.clone(),
+                summary: format!("创建目录 {rel_path}"),
+                detail: "将在知识库内创建目录（父目录不存在时一并创建）".to_string(),
+            }),
+            "rmdir" => Some(ApprovalRequest {
+                tool: tool.to_string(),
+                args: args.clone(),
+                summary: format!("删除空目录 {rel_path}"),
+                detail: "仅允许删除空目录，不可恢复".to_string(),
+            }),
             // 大文档结构写工具（按章节/补丁改写）：与 edit/write 同等风险，必须确认
             "replace_section" | "insert_after_heading" => Some(ApprovalRequest {
                 tool: tool.to_string(),

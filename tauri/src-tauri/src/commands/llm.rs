@@ -738,6 +738,10 @@ fn apply_grounding_validator(content: &mut String, has_sources: bool, tools_call
                 | "edit"
                 | "multi_edit"
                 | "delete"
+                | "move"
+                | "copy"
+                | "mkdir"
+                | "rmdir"
                 | "md_outline"
                 | "read_section"
                 | "read_relevant"
@@ -1708,6 +1712,18 @@ pub async fn agent_query(
             .finalize_hits(&dir_path, &query, reranked, effective_top_k)
             .await
             .unwrap_or_default();
+        // 黑名单兜底：即使索引/设置尚未同步重建，预检索结果也不能带出被隐藏路径。
+        let all_hits = {
+            let cfg = state.config_store.read();
+            let ignore = crate::core::db::utils::IgnoreMatcher::new(
+                &cfg.dir_blacklist,
+                &cfg.file_blacklist,
+            );
+            all_hits
+                .into_iter()
+                .filter(|h| ignore.allows_path(&h.doc_name, false))
+                .collect::<Vec<_>>()
+        };
         log::info!(
             "[agent_query] [2]: 预检索混合检索最终结果 request_id={} 命中 {} 条文档, 耗时={:?}",
             request_id, all_hits.len(), search_start.elapsed()
@@ -1926,10 +1942,17 @@ pub async fn agent_query(
     let search_sink: Arc<tokio::sync::Mutex<Vec<(SearchHit, f32)>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     // 目录/文件黑名单（来自 ConfigStore，与 kb_index 索引一致）：ls/glob/grep 文件枚举工具按此过滤
     let indexer_cfg = state.config_store.read();
+    let dir_blacklist = indexer_cfg.dir_blacklist.clone();
+    let file_blacklist = indexer_cfg.file_blacklist.clone();
+    let ignore_matcher = Arc::new(crate::core::db::utils::IgnoreMatcher::new(
+        &dir_blacklist,
+        &file_blacklist,
+    ));
     let search_config = KbSearchConfig {
         dir_path: dir_path.clone(),
-        dir_blacklist: indexer_cfg.dir_blacklist.clone(),
-        file_blacklist: indexer_cfg.file_blacklist.clone(),
+        dir_blacklist,
+        file_blacklist,
+        ignore_matcher,
         indexer: state.indexer.clone(),
         default_top_k: effective_top_k,
         request_id: request_id.clone(),
@@ -2509,6 +2532,14 @@ pub async fn doc_agent_query(
     if file_path.trim().is_empty() {
         doc_abort!("缺少关联文件 file_path");
     }
+    // 目录/文件黑名单同样适用于小助手文档 Agent（.mdgo 由 read_doc 硬拒绝）。
+    let path_ignore = {
+        let cfg = state.config_store.read();
+        crate::core::db::utils::IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist)
+    };
+    if !path_ignore.allows_path(&file_path, false) {
+        doc_abort!("当前文件命中目录/文件黑名单，不可读取");
+    }
     let mut llm_cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
     if llm_cfg.endpoint.trim().is_empty() || llm_cfg.model.trim().is_empty() {
         doc_abort!("LLM 未配置，请在设置中填写端点地址和模型名称");
@@ -2577,6 +2608,9 @@ pub async fn doc_agent_query(
             }
             let rel = rel.trim().to_string();
             if rel.is_empty() || rel == file_path || !seen.insert(rel.clone()) {
+                continue;
+            }
+            if !path_ignore.allows_path(&rel, false) {
                 continue;
             }
             if let Ok(neighbor) = crate::core::docagent::read_doc(&dir_path, &rel) {
@@ -3690,4 +3724,3 @@ mod anti_hallucination_tests {
         assert_eq!(history.len(), 1); // 仅 user；孤儿 tool 结果被剔除
     }
 }
-

@@ -282,7 +282,16 @@ pub async fn kb_search_hybrid(
             mode: crate::core::search::facade::RetrievalMode::Hybrid,
         })
         .await?;
-    Ok(res.hits)
+    // 设置中的目录/文件黑名单即时兜底：不让尚未重建的旧索引 chunk 重新露出。
+    let ignore = {
+        let cfg = state.config_store.read();
+        crate::core::db::utils::IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist)
+    };
+    Ok(res
+        .hits
+        .into_iter()
+        .filter(|h| ignore.allows_path(&h.doc_name, false))
+        .collect())
 }
 
 /// 获取索引状态
@@ -329,8 +338,16 @@ pub async fn kb_search_v2(
             mode: crate::core::search::facade::RetrievalMode::Hybrid,
         })
         .await?;
+    let ignore = {
+        let cfg = state.config_store.read();
+        crate::core::db::utils::IgnoreMatcher::new(&cfg.dir_blacklist, &cfg.file_blacklist)
+    };
     Ok(HybridSearchResult {
-        hits: res.hits,
+        hits: res
+            .hits
+            .into_iter()
+            .filter(|h| ignore.allows_path(&h.doc_name, false))
+            .collect(),
         applied: res.applied_filters.unwrap_or_default(),
     })
 }
@@ -575,4 +592,3 @@ mod tests {
         }
     }
 }
-

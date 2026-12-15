@@ -532,6 +532,39 @@ impl AgentScheduleStore {
             .map_err(|e| format!("读取运行失败: {e}"))
     }
 
+    /// 物理删除一条运行记录及其通知投递记录。
+    /// 活动中的运行（queued/running）不允许删除，避免误删正在执行的实例。
+    pub fn delete_run(&self, run_id: &str) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
+        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+        let running: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM agent_schedule_runs WHERE id=?1 AND status IN ('queued','running')",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("查询运行状态失败: {e}"))?;
+        if running > 0 {
+            return Err("运行仍在排队或执行中，不能删除".to_string());
+        }
+        tx.execute(
+            "DELETE FROM agent_schedule_notifications WHERE run_id=?1",
+            params![run_id],
+        )
+        .map_err(|e| format!("删除通知失败: {e}"))?;
+        let affected = tx
+            .execute(
+                "DELETE FROM agent_schedule_runs WHERE id=?1",
+                params![run_id],
+            )
+            .map_err(|e| format!("删除运行记录失败: {e}"))?;
+        tx.commit().map_err(|e| format!("提交删除失败: {e}"))?;
+        if affected == 0 {
+            return Err("运行记录不存在".to_string());
+        }
+        Ok(())
+    }
+
     pub fn has_active_run(&self, task_id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         let n: i64 = conn

@@ -55,10 +55,14 @@ pub const AGREEMENT_BONUS_WEIGHT: f32 = 0.05;
 
 /// read 单次读取最大字符数（分页续读单元）
 pub const MAX_FILE_READ_CHARS: usize = 32_768;
+/// read 允许装载的单文件字节上限（防超大文件一次读入导致内存峰值/长时间占用）
+pub const MAX_READ_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// read 一次最多读取的行区间数（`ranges` 数组上限）
 pub const MAX_READ_RANGES: usize = 8;
 /// ls / glob 单次最多返回条目数
 pub const MAX_LIST_ITEMS: usize = 100;
+/// ls 指定 path 时允许的最大递归深度（防止恶意/误用参数拖垮遍历）
+pub const MAX_LIST_DEPTH: usize = 32;
 /// 引用来源片段截断上限
 pub const MAX_SOURCE_SNIPPET_CHARS: usize = 2_000;
 /// grep 单次最多返回命中文件数
@@ -75,6 +79,8 @@ pub const READ_PATHS_MAX: usize = 20;
 pub const GREP_CONTEXT_MAX: usize = 5;
 /// 编辑/写入单文件大小上限（字节）
 pub const MAX_EDIT_FILE_BYTES: u64 = 1024 * 1024;
+/// copy 工具单文件上限（字节）：支持常见 PDF/PPT 附件复制，但避免误复制巨型媒体拖垮进程
+pub const MAX_COPY_FILE_BYTES: u64 = 100 * 1024 * 1024;
 
 // ── 子代理 ──
 

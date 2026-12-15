@@ -27,13 +27,13 @@ use tauri::Manager;
 
 use crate::core::agent::limits::{
     ASK_USER_TIMEOUT_SECS, KB_TOP_K_SCHEMA_MAX, MAX_GREP_FILES, MAX_LIST_ITEMS, MAX_TOP_K,
-    POMODORO_MINUTES_MAX, READ_PATHS_MAX, MAX_READ_RANGES,
+    MAX_LIST_DEPTH, POMODORO_MINUTES_MAX, READ_PATHS_MAX, MAX_READ_RANGES,
 };
 use crate::core::r#loop::{
     HashMapToolRegistry, Tool, ToolError, ToolRunContext, ToolSpec,
 };
 
-use super::tools::{glob_files, grep_files, list_files, read_document};
+use super::tools::{glob_files, grep_files, read_document};
 use super::{code_search, kb_search, KbSearchConfig};
 
 // ─────────────────────────── 纯函数（可单测） ───────────────────────────
@@ -316,7 +316,7 @@ impl Tool for ReadTool {
         SPEC.get_or_init(|| {
             read_only_spec(
                 "read",
-                "读取文件内容（输出带行号，便于精确定位与后续行范围编辑）。默认按行分页，单页约 8192 字符；三种读取方式：1) 不带参数读首屏；2) `start_line`/`end_line` 按行区间读；3) `ranges` 一次读多个行区间。支持三类路径：知识库内相对路径（如 docs/note.md）；当前激活技能的参考文档（如 references/flowchart.md，需先 activate_skill；不要写成 技能ID/references/flowchart.md 这种带前缀的形式）；已激活技能的 SKILL.md 完整正文（如 outline-mindmap/SKILL.md）。\n\n大文件（>2000 行或 >200KB）建议先用 `md_outline` 看标题结构，再用 `read_section`/`start_line`+`end_line` 精确读取，不要从第 1 行顺序翻到末尾；页尾会给出下一次的 start_line。行号前缀 `123| ` 仅用于定位，编辑时不要把它复制进 old_string。一次读多个文件用 `paths`（最多 10 个）。",
+                "读取文件内容（输出带行号，便于精确定位与后续行范围编辑）。默认按行分页，单页约 8192 字符；三种读取方式：1) 不带参数读首屏；2) `start_line`/`end_line` 按行区间读；3) `ranges` 一次读多个行区间。支持三类路径：知识库内相对路径（如 docs/note.md）；当前激活技能的参考文档（如 references/flowchart.md，需先 activate_skill；不要写成 技能ID/references/flowchart.md 这种带前缀的形式）；已激活技能的 SKILL.md 完整正文（如 outline-mindmap/SKILL.md）。\n\n大文件（>2000 行或 >200KB）建议先用 `md_outline` 看标题结构，再用 `read_section`/`start_line`+`end_line` 精确读取，不要从第 1 行顺序翻到末尾；页尾会给出下一次的 start_line。**页尾的 `[文件版本 v1:...]` 是文件内容版本令牌**：后续想防止覆盖并发修改时，把它传给 `write`/`edit` 的 `expected_version`；文件已变化会被拒绝。行号前缀 `123| ` 仅用于定位，编辑时不要把它复制进 old_string。一次读多个文件用 `paths`（最多 10 个）；单文件超过 32MB 会被拒绝，请改用 grep/md_outline/read_section。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -515,7 +515,15 @@ impl Tool for GrepTool {
         let list_only = args.get("list_only").and_then(|b| b.as_bool()).unwrap_or(false);
         ctx.sink.on_call(ctx.call_id, "grep", &pattern, &args);
         match grep_files(
-            &self.cfg, &pattern, max_files, &include, &exclude, context_lines, &match_mode, list_only,
+            &self.cfg,
+            &pattern,
+            max_files,
+            &include,
+            &exclude,
+            context_lines,
+            &match_mode,
+            list_only,
+            Some(ctx.cancel),
         )
         .await
         {
@@ -526,7 +534,11 @@ impl Tool for GrepTool {
             }
             Err(e) => {
                 ctx.sink.on_result(ctx.call_id, "grep", false, &e, Some(&e));
-                Err(ToolError::Failed(e))
+                if ctx.cancel.is_cancelled() {
+                    Err(ToolError::Cancelled)
+                } else {
+                    Err(ToolError::Failed(e))
+                }
             }
         }
     }
@@ -550,13 +562,23 @@ impl Tool for LsTool {
         SPEC.get_or_init(|| {
             read_only_spec(
                 "ls",
-                "列举知识库目录下的文件与子目录（返回相对路径与大小），支持按名称子串过滤，最多返回 60 项。已按用户配置的目录/文件黑名单过滤（如 assets/、node_modules/、dist/ 等配置的目录不会列出；系统内置的 .mdgo 内部数据同样排除）。当需要了解知识库目录结构、或不确定文件路径时调用。",
+                "列举知识库目录下的文件与子目录（返回相对知识库根的路径；文件带大小，目录带目录标记；文件和目录都返回创建、修改时间，时间格式为本地时间 YYYY-MM-DD HH:MM:SS；平台/文件系统不提供创建时间时显示“未知”），支持按名称子串过滤。可选 `path` 只看某个子目录（默认只列该目录的直接子项，深度 1；`depth` 可递归到 2~32 层，避免“看一个目录却扫描全库”）；不传 `path` 时保持整库递归列表（旧语义），也可用 `depth` 限制层数。已按用户配置的目录/文件黑名单过滤（如 assets/、node_modules/、dist/ 等配置的目录不会列出；系统内置的 .mdgo 内部数据同样排除；不跟随符号链接）。当需要了解知识库目录结构、或不确定文件路径时调用。",
                 json!({
                     "type": "object",
                     "properties": {
                         "pattern": {
                             "type": "string",
                             "description": "文件名子串过滤条件（不区分大小写），为空则列出全部"
+                        },
+                        "path": {
+                            "type": "string",
+                            "description": "可选：只看知识库内某个子目录（相对根路径，如 docs 或 docs/notes）。省略时列全库"
+                        },
+                        "depth": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_LIST_DEPTH,
+                            "description": "递归深度（1=仅当前目录/根的直接子项；最大 32）。传 path 时默认 1，不传 path 时默认整库递归"
                         },
                         "max_items": {
                             "type": "integer",
@@ -579,9 +601,20 @@ impl Tool for LsTool {
             .trim()
             .to_string();
         let max_items = args.get("max_items").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(30);
+        let path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let depth = args
+            .get("depth")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .map(|v| v.clamp(1, MAX_LIST_DEPTH));
         let preview = if pattern.is_empty() { "全部".to_string() } else { pattern.clone() };
         ctx.sink.on_call(ctx.call_id, "ls", &preview, &args);
-        match list_files(&self.cfg, &pattern, max_items).await {
+        match super::tools::list_files_scoped(&self.cfg, &pattern, max_items, path.as_deref(), depth).await {
             Ok(text) => {
                 let summary = format!("{} 项", text.lines().count().saturating_sub(1));
                 ctx.sink.on_result(ctx.call_id, "ls", true, &summary, Some(&text));
@@ -745,7 +778,15 @@ impl Tool for GlobTool {
 }
 
 /// mail_save_to_kb：把邮件内容沉淀为知识库 Markdown（写操作，需审批）。
-pub struct MailSaveToKbTool;
+pub struct MailSaveToKbTool {
+    cfg: KbSearchConfig,
+}
+
+impl MailSaveToKbTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
 
 fn safe_mail_rel(value: &str) -> Result<std::path::PathBuf, String> {
     let mut out = std::path::PathBuf::new();
@@ -766,17 +807,17 @@ impl Tool for MailSaveToKbTool {
         SPEC.get_or_init(|| {
             let mut spec = ToolSpec::new(
                 "mail_save_to_kb",
-                "把一封邮件的 Markdown 内容沉淀到知识库，并建立邮件→文档关系。写操作，需用户确认。",
+                "把一封邮件的 Markdown 内容沉淀到当前打开的知识库，并建立邮件→文档关系。写操作，需用户确认。始终使用当前知识库根目录，不使用 dir_path；正文上限 1MB（超出会被拒绝）。",
                 json!({
                     "type": "object",
                     "properties": {
                         "message_id": { "type": "string" },
-                        "dir_path": { "type": "string", "description": "知识库根目录绝对路径" },
+                        "dir_path": { "type": "string", "description": "已废弃并忽略：始终使用当前打开的知识库根目录；保留字段仅兼容旧调用" },
                         "target_dir": { "type": "string", "description": "相对目录，默认 邮件沉淀" },
                         "file_name": { "type": "string" },
-                        "content": { "type": "string", "description": "Markdown 内容" }
+                        "content": { "type": "string", "description": "Markdown 内容（上限 1MB）" }
                     },
-                    "required": ["message_id", "dir_path", "file_name", "content"]
+                    "required": ["message_id", "file_name", "content"]
                 }),
             );
             spec.concurrency_safe = false;
@@ -787,11 +828,6 @@ impl Tool for MailSaveToKbTool {
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
         let message_id = args
             .get("message_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let dir_path = args
-            .get("dir_path")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
@@ -809,12 +845,8 @@ impl Tool for MailSaveToKbTool {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        if message_id.is_empty() || dir_path.is_empty() || file_name.is_empty() || content.trim().is_empty() {
-            return Err(ToolError::InvalidArgs("message_id/dir_path/file_name/content 不能为空".into()));
-        }
-        let root = std::path::Path::new(&dir_path);
-        if !root.is_dir() {
-            return Err(ToolError::Failed("知识库目录不存在".into()));
+        if message_id.is_empty() || file_name.is_empty() || content.trim().is_empty() {
+            return Err(ToolError::InvalidArgs("message_id/file_name/content 不能为空".into()));
         }
         if file_name.contains(['/', '\\']) || file_name.contains("..") {
             return Err(ToolError::InvalidArgs("file_name 不能包含路径分隔符或 ..".into()));
@@ -826,13 +858,12 @@ impl Tool for MailSaveToKbTool {
             format!("{file_name}.md")
         };
         let rel = rel_dir.join(name);
-        let full = root.join(&rel);
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| ToolError::Failed(format!("创建目录失败: {e}")))?;
-        }
-        std::fs::write(&full, content.as_bytes())
-            .map_err(|e| ToolError::Failed(format!("写入文档失败: {e}")))?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
+        // 沉淀目标与普通 write 完全同口径：.mdgo 硬边界 + 目录/文件黑名单（含 ! 反向）
+        // + 路径锁 + 原子写 + 缓存失效。知识库根以当前请求 cfg 为准，不使用模型传入的 dir_path。
+        super::tools::write_file(&self.cfg, &rel_str, &content, None)
+            .await
+            .map_err(ToolError::Failed)?;
         if let Some(store) = crate::core::email::global_store() {
             store
                 .add_relation(&message_id, &rel_str)
@@ -1411,6 +1442,11 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(ReadRelevantTool::new(cfg.clone())));
     reg.register(Arc::new(ApplyPatchTool::new(cfg.clone())));
     reg.register(Arc::new(DeleteTool::new(cfg.clone())));
+    // 知识库文件组织：移动/重命名、复制、目录管理（全部走审批与路径锁）
+    reg.register(Arc::new(MoveTool::new(cfg.clone())));
+    reg.register(Arc::new(CopyTool::new(cfg.clone())));
+    reg.register(Arc::new(MkdirTool::new(cfg.clone())));
+    reg.register(Arc::new(RmdirTool::new(cfg.clone())));
     // Git 只读（status/log/show/diff/refs）：统一 core/git，严格敏感过滤
     git::register_git_read_tools(&mut reg, cfg.clone());
     reg.register(Arc::new(GitCommitTool::new(cfg.clone())));
@@ -1453,7 +1489,7 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(MailRelatedDocsTool));
     reg.register(Arc::new(MailSendTool));
     reg.register(Arc::new(MailSaveDraftTool));
-    reg.register(Arc::new(MailSaveToKbTool));
+    reg.register(Arc::new(MailSaveToKbTool::new(cfg.clone())));
     // 前端桥接工具（pomodoro/raw-parse/open-ui，技能声明门控）+ 外部 HTTP 工具（配置驱动）
     register_bridge_tools(&mut reg, cfg.clone());
     register_external_tools(&mut reg, cfg.clone());
@@ -1588,6 +1624,8 @@ pub(crate) async fn run_doc_agent_direct(
         return Err("LLM 未配置".to_string());
     }
 
+    // doc_agent 的文件路径同样来自模型参数：必须与 read 工具走同一套黑名单/.mdgo 守卫。
+    crate::core::agent::tools::ensure_kb_existing_file_readable(cfg, file_path, "读取")?;
     let doc = crate::core::docagent::read_doc(&cfg.dir_path, file_path)
         .map_err(|e| format!("文档读取失败: {e}"))?;
     let doc_block =
@@ -2799,6 +2837,23 @@ impl Tool for BridgeTool {
             .unwrap_or_else(|| self.default_action.clone());
         let preview = truncate_text(&serde_json::to_string(&args).unwrap_or_default(), 120);
         ctx.sink.on_call(ctx.call_id, &tool, &preview, &args);
+        // 前端桥中会按路径打开/解析文件的两个动作同样受黑名单与 .mdgo 硬边界约束。
+        let guarded_path = match (tool.as_str(), action.as_str()) {
+            ("open-ui", "open_file") => args.get("relativePath").and_then(|v| v.as_str()),
+            ("raw-parse", "parse") => args.get("path").and_then(|v| v.as_str()),
+            _ => None,
+        };
+        if let Some(path) = guarded_path {
+            if let Err(e) = super::tools::ensure_kb_path_allowed(
+                &self.cfg,
+                path,
+                super::tools::KbPathKind::File,
+                "打开/解析",
+            ) {
+                ctx.sink.on_result(ctx.call_id, &tool, false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        }
         let app_handle = self.cfg.app_handle.clone();
         match crate::core::bridge::request(&app_handle, &tool, &action, args).await {
             Ok(text) => {
@@ -3106,7 +3161,7 @@ impl Tool for WriteTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "write",
-                "创建新文件或整体覆盖当前打开知识库目录内的文本文件。content 为文件的完整新内容（覆盖写，非追加）。适合新建文档/笔记/代码文件，或整体重写小文件（≤1MB，按 UTF-8 字节计）。只允许在打开目录内写入，父目录不存在时会自动创建，不允许写入 .mdgo 内部数据。写入为不可撤销操作，覆盖已有文件前请确认用户意图。",
+                "创建新文件或整体覆盖当前打开知识库目录内的文本文件。content 为文件的完整新内容（覆盖写，非追加）。适合新建文档/笔记/代码文件，或整体重写小文件（≤1MB，按 UTF-8 字节计）。只允许在打开目录内写入，父目录不存在时会自动创建，不允许写入 .mdgo 内部数据。写入为不可撤销操作，覆盖已有文件前请确认用户意图。\n\n并发保护：覆盖已有文件时，可传 `expected_version`（read 页尾 `[文件版本 v1:...]`）；文件在读取后被其它工具/编辑器修改会返回版本冲突且不写入。新建文件不要传该参数。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -3118,6 +3173,10 @@ impl Tool for WriteTool {
                         "content": {
                             "type": "string",
                             "description": "文件的完整新内容（UTF-8 文本，最大 1MB）"
+                        },
+                        "expected_version": {
+                            "type": "string",
+                            "description": "可选：覆盖已有文件时的前置版本令牌（read 返回的 v1:<sha256>），不一致则拒绝写入"
                         }
                     },
                     "required": ["rel_path", "content"]
@@ -3129,12 +3188,17 @@ impl Tool for WriteTool {
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
         let rel = args.get("rel_path").and_then(|s| s.as_str()).unwrap_or_default().trim().to_string();
         let content = args.get("content").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if rel.is_empty() {
             return Err(ToolError::InvalidArgs("rel_path 为空".into()));
         }
         let preview = format!("{rel}: {} 字符", content.chars().count());
         ctx.sink.on_call(ctx.call_id, "write", &preview, &args);
-        match super::tools::write_file(&self.cfg, &rel, &content).await {
+        match super::tools::write_file(&self.cfg, &rel, &content, expected_version).await {
             Ok(text) => {
                 ctx.sink.on_result(ctx.call_id, "write", true, &text, Some(&text));
                 Ok(Value::String(text))
@@ -3165,7 +3229,7 @@ impl Tool for EditTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "edit",
-                "编辑当前打开知识库目录内的一个文本文件。三种互斥方式：\n1) 行范围替换（**大文档推荐**）：给 `start_line`/`end_line` + `new_string`，直接替换这些行，无需复制原正文；\n2) 原文替换：给 `old_string` + `new_string`，要求唯一匹配（匹配时忽略 CRLF 与行尾空白差异）；\n3) 批量同串替换：`old_string` + `new_string` + `replace_all=true`。\n\n`old_string` 可含**省略锚点**：独占一行的 `…`，表示中段省略，只写「首锚点 … 尾锚点」，用于替换大段内容（如整章）。写回会保持文件原有换行风格。只允许操作当前打开目录内的文件，不允许修改 .mdgo 内部数据。",
+                "编辑当前打开知识库目录内的一个文本文件。三种互斥方式：\n1) 行范围替换（**大文档推荐**）：给 `start_line`/`end_line` + `new_string`，直接替换这些行，无需复制原正文；\n2) 原文替换：给 `old_string` + `new_string`，要求唯一匹配（匹配时忽略 CRLF 与行尾空白差异）；\n3) 批量同串替换：`old_string` + `new_string` + `replace_all=true`。\n\n`old_string` 可含**省略锚点**：独占一行的 `…`，表示中段省略，只写「首锚点 … 尾锚点」，用于替换大段内容（如整章）。写回会保持文件原有换行风格。只允许操作当前打开目录内的文件，不允许修改 .mdgo 内部数据。\n\n并发保护：可传 `expected_version`（read 页尾 `[文件版本 v1:...]`）；如果文件在读取后已被其它工具/编辑器修改，会拒绝写入并返回版本冲突，本次不会产生部分修改。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -3193,6 +3257,10 @@ impl Tool for EditTool {
                         "end_line": {
                             "type": "integer",
                             "description": "行范围替换的结束行（1 起，含）。省略时等于 start_line"
+                        },
+                        "expected_version": {
+                            "type": "string",
+                            "description": "可选：前置版本令牌（read 返回的 v1:<sha256>）；不一致则拒绝写入"
                         }
                     },
                     "required": ["rel_path", "new_string"],
@@ -3217,6 +3285,11 @@ impl Tool for EditTool {
         let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
         let start_line = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
         let end_line = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let preview = match start_line {
             Some(s) => format!("{rel}: 行 {s}-{} → {} 字符", end_line.unwrap_or(s), new.chars().count()),
             None => format!(
@@ -3234,6 +3307,7 @@ impl Tool for EditTool {
             replace_all,
             start_line,
             end_line,
+            expected_version,
         };
         match super::tools::edit_file_with(&self.cfg, spec).await {
             Ok(text) => {
@@ -3699,6 +3773,258 @@ impl Tool for DeleteTool {
     }
 }
 
+/// move：移动/重命名知识库内的一个文件（写操作，需审批）。
+pub struct MoveTool {
+    cfg: KbSearchConfig,
+}
+
+impl MoveTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for MoveTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            ToolSpec::new(
+                "move",
+                "移动或重命名知识库内的一个文件（不是目录）。目标父目录不存在时会自动创建；源文件路径不接受符号链接。默认不覆盖已存在目标（overwrite=false）；传 expected_version（read 返回的文件版本）可在源文件读取后被修改时拒绝操作。只允许知识库根目录内操作，不允许 .mdgo 内部数据。写操作需用户确认。",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "from": {
+                            "type": "string",
+                            "description": "源文件相对路径（相对知识库根，如 docs/old.md）"
+                        },
+                        "to": {
+                            "type": "string",
+                            "description": "目标文件相对路径（相对知识库根，如 archive/new.md）"
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": "目标已存在时是否覆盖（默认 false，直接拒绝）"
+                        },
+                        "expected_version": {
+                            "type": "string",
+                            "description": "可选：源文件前置版本令牌（v1:<sha256>），不一致则拒绝移动"
+                        }
+                    },
+                    "required": ["from", "to"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if from.is_empty() || to.is_empty() {
+            return Err(ToolError::InvalidArgs("from 与 to 不能为空".into()));
+        }
+        let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let preview = format!("{from} -> {to}");
+        ctx.sink.on_call(ctx.call_id, "move", &preview, &args);
+        match super::tools::move_file(&self.cfg, &from, &to, overwrite, expected_version).await {
+            Ok(text) => {
+                ctx.sink.on_result(ctx.call_id, "move", true, &text, Some(&text));
+                Ok(Value::String(text))
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "move", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
+/// copy：复制知识库内的一个文件（写操作，需审批）。
+pub struct CopyTool {
+    cfg: KbSearchConfig,
+}
+
+impl CopyTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for CopyTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            ToolSpec::new(
+                "copy",
+                "复制知识库内的一个文件（支持 Markdown、代码、PDF/Office 等任意普通文件，单文件上限 100MB）。目标父目录不存在时会自动创建；目标已存在默认拒绝（overwrite=false）。可用 expected_version 防止复制到已被并发修改的源内容。只允许知识库根目录内操作，不允许 .mdgo 与符号链接路径。写操作需用户确认。",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "from": {
+                            "type": "string",
+                            "description": "源文件相对路径（相对知识库根）"
+                        },
+                        "to": {
+                            "type": "string",
+                            "description": "目标文件相对路径（相对知识库根）"
+                        },
+                        "overwrite": {
+                            "type": "boolean",
+                            "description": "目标已存在时是否覆盖（默认 false）"
+                        },
+                        "expected_version": {
+                            "type": "string",
+                            "description": "可选：源文件前置版本令牌（v1:<sha256>），不一致则拒绝复制"
+                        }
+                    },
+                    "required": ["from", "to"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if from.is_empty() || to.is_empty() {
+            return Err(ToolError::InvalidArgs("from 与 to 不能为空".into()));
+        }
+        let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+        let expected_version = args
+            .get("expected_version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let preview = format!("{from} -> {to}");
+        ctx.sink.on_call(ctx.call_id, "copy", &preview, &args);
+        match super::tools::copy_file(&self.cfg, &from, &to, overwrite, expected_version).await {
+            Ok(text) => {
+                ctx.sink.on_result(ctx.call_id, "copy", true, &text, Some(&text));
+                Ok(Value::String(text))
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "copy", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
+/// mkdir：创建知识库目录（含缺失父目录；写操作，需审批）。
+pub struct MkdirTool {
+    cfg: KbSearchConfig,
+}
+
+impl MkdirTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for MkdirTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            ToolSpec::new(
+                "mkdir",
+                "在知识库内创建目录（父目录不存在时一并创建；已存在且是目录时返回“已存在”）。只允许知识库根目录内，拒绝 .mdgo 与符号链接路径。单纯新建文件时 write 会自动创建父目录，通常无需先调用本工具；需要空目录或整理目录结构时使用。写操作需用户确认。",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "知识库内目录相对路径，如 docs/archive"
+                        }
+                    },
+                    "required": ["path"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            return Err(ToolError::InvalidArgs("path 不能为空".into()));
+        }
+        ctx.sink.on_call(ctx.call_id, "mkdir", &path, &args);
+        match super::tools::create_dir(&self.cfg, &path).await {
+            Ok(text) => {
+                ctx.sink.on_result(ctx.call_id, "mkdir", true, &text, Some(&text));
+                Ok(Value::String(text))
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "mkdir", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
+/// rmdir：删除知识库内的空目录（不递归；写操作，需审批）。
+pub struct RmdirTool {
+    cfg: KbSearchConfig,
+}
+
+impl RmdirTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[async_trait]
+impl Tool for RmdirTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            ToolSpec::new(
+                "rmdir",
+                "删除知识库内的一个**空目录**（不递归；非空目录会拒绝，需先清理其中文件）。不允许删除知识库根目录、.mdgo 内部数据或符号链接路径。写操作需用户确认。",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "要删除的空目录相对路径，如 docs/archive"
+                        }
+                    },
+                    "required": ["path"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if path.is_empty() {
+            return Err(ToolError::InvalidArgs("path 不能为空".into()));
+        }
+        ctx.sink.on_call(ctx.call_id, "rmdir", &path, &args);
+        match super::tools::remove_empty_dir(&self.cfg, &path).await {
+            Ok(text) => {
+                ctx.sink.on_result(ctx.call_id, "rmdir", true, &text, Some(&text));
+                Ok(Value::String(text))
+            }
+            Err(e) => {
+                ctx.sink.on_result(ctx.call_id, "rmdir", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
 /// git_commit：提交暂存区改动（写操作；业务助手 `git_commit`）。
 pub struct GitCommitTool {
     cfg: KbSearchConfig,
@@ -3717,7 +4043,7 @@ impl Tool for GitCommitTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "git_commit",
-                "将当前打开知识库目录的 Git 暂存区改动提交为一次 commit。写操作需用户确认；暂存区含 .mdgo 内部数据时拒绝提交。",
+                "将当前打开知识库目录的 Git 暂存区改动提交为一次 commit。写操作需用户确认；暂存区含 .mdgo 内部数据或被设置黑名单隐藏的路径时拒绝提交。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3738,7 +4064,7 @@ impl Tool for GitCommitTool {
             return Err(ToolError::InvalidArgs("commit message 不能为空".into()));
         }
         ctx.sink.on_call(ctx.call_id, "git_commit", &message, &args);
-        match super::tools::git_commit(&self.cfg.dir_path, &message).await {
+        match super::tools::git_commit(&self.cfg, &message).await {
             Ok(text) => {
                 ctx.sink.on_result(ctx.call_id, "git_commit", true, &text, Some(&text));
                 Ok(Value::String(text))
@@ -3769,7 +4095,7 @@ impl Tool for GitCheckoutTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "git_checkout",
-                "将当前打开知识库目录中的文件恢复到 Git HEAD 状态（丢弃未提交的修改，不可恢复）。写操作需用户确认；不允许操作 .mdgo 内部数据。",
+                "将当前打开知识库目录中的文件恢复到 Git HEAD 状态（丢弃未提交的修改，不可恢复）。写操作需用户确认；.mdgo 永远禁止，命中设置中的目录/文件黑名单（且未被 ! 规则放行）的路径也不允许恢复。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -3796,7 +4122,7 @@ impl Tool for GitCheckoutTool {
         }
         let preview = format!("{} 个文件", paths.len());
         ctx.sink.on_call(ctx.call_id, "git_checkout", &preview, &args);
-        match super::tools::git_checkout(&self.cfg.dir_path, &paths).await {
+        match super::tools::git_checkout(&self.cfg, &paths).await {
             Ok(text) => {
                 ctx.sink.on_result(ctx.call_id, "git_checkout", true, &text, Some(&text));
                 Ok(Value::String(text))
@@ -4429,11 +4755,103 @@ impl crate::core::r#loop::ToolEventSink for BusToolEventSink {
                 return; // 同一调用的结果已上报，不再重复计数/转发
             }
         }
-        super::tools::record_tool_result(&self.cfg, tool, ok, summary, result);
+        super::tools::record_tool_result_for_call(&self.cfg, call_id, tool, ok, summary, result);
     }
 }
 
 // ---- schedule + bookmarks tools (v3 migration, Phase 6) ----
+
+/// 把 `update` 参数按“只更新显式传了的字段”应用到已有日程上（纯函数，可单测）。
+///
+/// 修复两处既有缺陷：
+/// 1. 未传字段被 `ScheduleEventInput` 的默认值覆盖（notify→true、desc→空、related/ai→空）；
+/// 2. `reminder_update` 可能被显式 event_type/cron 改掉提醒语义。
+fn apply_schedule_update(
+    existing: &crate::core::schedule::ScheduleEvent,
+    args: &Value,
+    is_reminder_op: bool,
+    updated_at: String,
+) -> Result<crate::core::schedule::ScheduleEvent, String> {
+    let mut updated = existing.clone();
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(v) = text("title") {
+        updated.title = v;
+    }
+    if is_reminder_op {
+        if let Some(v) = text("time") {
+            updated.start = v.clone();
+            updated.end = v;
+        }
+        updated.event_type = "reminder".into();
+        updated.notify = true;
+    } else {
+        if let Some(v) = text("start") {
+            updated.start = v;
+        }
+        if let Some(v) = text("end") {
+            updated.end = v;
+        }
+        if let Some(v) = text("cron") {
+            updated.cron = v;
+        }
+        if let Some(v) = text("event_type") {
+            updated.event_type = v;
+        }
+        if let Some(v) = text("priority") {
+            updated.priority = v;
+        }
+        if let Some(v) = args.get("notify").and_then(|v| v.as_bool()) {
+            updated.notify = v;
+        }
+    }
+    if let Some(v) = text("color") {
+        updated.color = v;
+    }
+    if let Some(v) = args.get("desc").and_then(|v| v.as_str()) {
+        updated.desc = v.to_string();
+    }
+    if let Some(v) = args.get("notify_before").and_then(|v| v.as_i64()) {
+        updated.notify_before = v;
+    }
+    let strings = |k: &str| -> Option<Vec<String>> {
+        args.get(k).map(|v| {
+            v.as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    };
+    if let Some(v) = strings("related_docs") {
+        updated.related.docs = v;
+    }
+    if let Some(v) = strings("related_tasks") {
+        updated.related.tasks = v;
+    }
+    if let Some(v) = strings("related_git") {
+        updated.related.git = v;
+    }
+    if let Some(v) = args.get("ai_category").and_then(|v| v.as_str()) {
+        updated.ai.category = v.to_string();
+    }
+    if let Some(v) = args.get("ai_energy").and_then(|v| v.as_str()) {
+        updated.ai.energy = v.to_string();
+    }
+    if let Some(v) = args.get("ai_estimated_hours").and_then(|v| v.as_f64()) {
+        updated.ai.estimated_hours = v;
+    }
+    updated.updated_at = updated_at;
+    updated.validate()?;
+    Ok(updated)
+}
+
 /// schedule：日程管理（直接调用 Rust 引擎 core::schedule，不经 FrontendBridge）。动作与参数与 rig 版逐字一致（对齐 resources/skills/schedule/SKILL.md）：list/add/update/remove/conflicts/remind/lunar/next_available/plan/optimize/review/focus/today_plan + reminder_* 提醒操作；强制规则：任何涉及日程/提醒的回答必须先调用本工具查询最新数据，禁止依据上下文推断/编造。等待期间独占执行（concurrency_safe=false）。
 pub struct ScheduleTool {
     cfg: KbSearchConfig,
@@ -4754,21 +5172,22 @@ let cfg = self.cfg.clone();
                     let mut store = store_guard();
                     let id = get("id");
                     let target_title = get("target_title");
-                    let mut events: Vec<ScheduleEvent> = store
+                    // 只用于定位：稍后提醒事件对 Agent 不可见，但写回必须用 upsert 单条更新，
+                    // **绝不能** replace_all(过滤后的 events)——旧实现会把所有稍后提醒永久删掉，
+                    // 并且每次更新都重写整张日程表。
+                    let visible_events: Vec<ScheduleEvent> = store
                         .list()
                         .map_err(|e| ToolError::Failed(e))?
                         .into_iter()
                         .filter(|e| !is_snooze_reminder(e))
                         .collect();
                     // 定位：id 优先；未提供 id 时按 target_title 唯一匹配（list 不展示内部 id）
-                    let matched_idx: Option<usize> = if !id.is_empty() {
-                        events.iter().position(|e| e.id == id)
+                    let matched: Option<&ScheduleEvent> = if !id.is_empty() {
+                        visible_events.iter().find(|e| e.id == id)
                     } else if !target_title.is_empty() {
-                        let matches: Vec<usize> = events
+                        let matches: Vec<&ScheduleEvent> = visible_events
                             .iter()
-                            .enumerate()
-                            .filter(|(_, e)| e.title == target_title)
-                            .map(|(i, _)| i)
+                            .filter(|e| e.title == target_title)
                             .collect();
                         match matches.len() {
                             1 => Some(matches[0]),
@@ -4782,51 +5201,14 @@ let cfg = self.cfg.clone();
                     } else {
                         return Err(ToolError::Failed("update 需要 id 或 target_title 定位".into()));
                     };
-                    let Some(existing) = matched_idx.map(|i| &mut events[i]) else {
+                    let Some(existing) = matched else {
                         return Err(ToolError::Failed("日程不存在".into()));
                     };
-                    // 部分更新：title/start/end(或 time)/color/cron/event_type/priority 未传时保留原值；
-                    // desc/notify/notify_before/related/ai 显式传值即覆盖（与 SKILL.md 契约一致）。
-                    // 注意：字符串字段"空串视为未传"意味着无法用 update 清空这些字段（清空可传显式空串的
-                    // desc 除外——desc 保留覆盖语义），权衡以安全为先。
-                    if !get("title").is_empty() {
-                        existing.title = input.title;
-                    }
-                    if is_reminder_op {
-                        // 提醒更新未传 time 时保留原提醒时间（只改标题/备注/颜色）
-                        if !get("time").is_empty() {
-                            existing.start = input.start;
-                            existing.end = input.end;
-                        }
-                    } else {
-                        if !get("start").is_empty() {
-                            existing.start = input.start;
-                        }
-                        if !get("end").is_empty() {
-                            existing.end = input.end;
-                        }
-                    }
-                    if !get("color").is_empty() {
-                        existing.color = input.color;
-                    }
-                    if !get("cron").is_empty() {
-                        existing.cron = input.cron;
-                    }
-                    if !get("event_type").is_empty() {
-                        existing.event_type = input.event_type;
-                    }
-                    if !get("priority").is_empty() {
-                        existing.priority = input.priority;
-                    }
-                    existing.desc = input.desc;
-                    existing.notify = input.notify;
-                    existing.notify_before = input.notify_before;
-                    existing.related = input.related;
-                    existing.ai = input.ai;
-                    existing.updated_at = fmt(now);
-                    existing.validate().map_err(|e| ToolError::Failed(e))?;
-                    let updated = existing.clone();
-                    store.replace_all(events).map_err(|e| ToolError::Failed(e))?;
+                    // 真正部分更新 + 单条 upsert：保留未传字段、稍后提醒与其它日程记录。
+                    let updated = apply_schedule_update(existing, &args, is_reminder_op, fmt(now))
+                        .map_err(ToolError::Failed)?;
+                    // 单条 upsert：保留稍后提醒、避免全表重写与并发丢失更新。
+                    store.upsert(updated.clone()).map_err(|e| ToolError::Failed(e))?;
                     let _ = app.emit("schedule:changed", ()); // 通知前端刷新
                     Ok(Value::String(if is_reminder_op {
                         format!("已更新提醒：{}（{}）", updated.title, disp(&updated.start))
@@ -5929,5 +6311,98 @@ mod tests {
             assert_eq!(schema["type"], "object");
             assert!(schema["properties"].is_object());
         }
+    }
+
+    fn schedule_event_for_update() -> crate::core::schedule::ScheduleEvent {
+        crate::core::schedule::ScheduleEvent {
+            id: "e1".into(),
+            title: "旧标题".into(),
+            start: "2026-08-13T10:00".into(),
+            end: "2026-08-13T11:00".into(),
+            color: "green".into(),
+            desc: "保留的描述".into(),
+            cron: "".into(),
+            notify: false,
+            notify_before: 15,
+            event_type: "meeting".into(),
+            priority: "high".into(),
+            related: crate::core::schedule::RelatedLinks {
+                docs: vec!["docs/a.md".into()],
+                tasks: vec!["t1".into()],
+                git: vec!["abc".into()],
+            },
+            ai: crate::core::schedule::AiMeta {
+                category: "work".into(),
+                energy: "deep_work".into(),
+                estimated_hours: 2.0,
+            },
+            created_at: "2026-08-12T09:00".into(),
+            updated_at: "2026-08-12T09:00".into(),
+        }
+    }
+
+    #[test]
+    fn schedule_update_only_changes_explicit_fields() {
+        let existing = schedule_event_for_update();
+        let updated = apply_schedule_update(
+            &existing,
+            &json!({"title": "新标题"}),
+            false,
+            "2026-08-14T09:00".into(),
+        )
+        .expect("仅更新标题应通过校验");
+        assert_eq!(updated.title, "新标题");
+        assert_eq!(updated.desc, existing.desc, "未传 desc 必须保留");
+        assert_eq!(updated.notify, existing.notify, "未传 notify 必须保留 false");
+        assert_eq!(updated.notify_before, existing.notify_before);
+        assert_eq!(updated.event_type, existing.event_type);
+        assert_eq!(updated.priority, existing.priority);
+        assert_eq!(updated.related, existing.related);
+        assert_eq!(updated.ai, existing.ai);
+        assert_eq!(updated.color, existing.color);
+        // 旧实现会被默认值覆盖成 true / 空对象，这里钉住修复。
+        let cleared = apply_schedule_update(
+            &existing,
+            &json!({"desc": "", "notify": true, "related_docs": []}),
+            false,
+            "2026-08-14T09:00".into(),
+        )
+        .unwrap();
+        assert_eq!(cleared.desc, "", "显式传空串才清空描述");
+        assert!(cleared.notify);
+        assert!(cleared.related.docs.is_empty());
+        assert_eq!(cleared.related.tasks, existing.related.tasks, "未传的关联必须保留");
+    }
+
+    #[test]
+    fn reminder_update_preserves_reminder_semantics_and_time() {
+        let mut existing = schedule_event_for_update();
+        existing.title = "提醒".into();
+        existing.start = "2026-08-13T10:00".into();
+        existing.end = "2026-08-13T10:00".into();
+        existing.event_type = "reminder".into();
+        // 即使模型误传 event_type/cron，也不能把提醒改回普通事件/周期事件。
+        let updated = apply_schedule_update(
+            &existing,
+            &json!({"title": "提醒2", "event_type": "work", "cron": "0 9 * * *"}),
+            true,
+            "2026-08-14T09:00".into(),
+        )
+        .expect("提醒更新应成功");
+        assert_eq!(updated.event_type, "reminder");
+        assert_eq!(updated.start, existing.start, "未传 time 保留原提醒时间");
+        assert_eq!(updated.end, existing.end);
+        assert!(updated.cron.is_empty());
+        assert!(updated.notify);
+        // 传 time 才更新时间点
+        let moved = apply_schedule_update(
+            &existing,
+            &json!({"time": "2026-08-13T12:30"}),
+            true,
+            "2026-08-14T09:00".into(),
+        )
+        .unwrap();
+        assert_eq!(moved.start, "2026-08-13T12:30");
+        assert_eq!(moved.end, "2026-08-13T12:30");
     }
 }

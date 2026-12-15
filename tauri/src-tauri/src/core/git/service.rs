@@ -11,7 +11,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::core::db::utils::IgnoreMatcher;
 
 use super::error::GitError;
 use super::filter::{self, HiddenKind};
@@ -146,6 +149,8 @@ impl Default for RefsQuery {
 pub struct GitReadService {
     runner: GitRunner,
     limits: GitLimits,
+    /// Agent 严格模式额外使用的知识库目录/文件黑名单（UI 调用保持 None）。
+    agent_ignore: Option<Arc<IgnoreMatcher>>,
 }
 
 impl GitReadService {
@@ -157,7 +162,64 @@ impl GitReadService {
         Self {
             runner: GitRunner::new(),
             limits,
+            agent_ignore: None,
         }
+    }
+
+    /// 给严格模式附加当前知识库的目录/文件黑名单（与 Agent 文件工具同一套 `!` 反向语义）。
+    pub fn with_blacklists(mut self, dir_blacklist: &[String], file_blacklist: &[String]) -> Self {
+        self.agent_ignore = Some(Arc::new(IgnoreMatcher::new(dir_blacklist, file_blacklist)));
+        self
+    }
+
+    /// 仓库相对路径是否被知识库黑名单隐藏（作用域内路径 → 知识库相对路径后判断）。
+    fn is_ignored_repo_path(&self, scope: &RepoScope, repo_path: &str) -> bool {
+        let Some(ignore) = &self.agent_ignore else {
+            return false;
+        };
+        let rel = scope.display_path(repo_path);
+        if rel.is_empty() || rel == "." {
+            return false;
+        }
+        !ignore.allows_path(&rel, false)
+    }
+
+    /// 显式 path 参数（可能是文件或目录）是否被黑名单隐藏：两种最终类型都检查。
+    fn is_ignored_path_arg(&self, scope: &RepoScope, repo_path: &str) -> bool {
+        let Some(ignore) = &self.agent_ignore else {
+            return false;
+        };
+        let rel = scope.display_path(repo_path);
+        if rel.is_empty() || rel == "." {
+            return false;
+        }
+        // 优先按工作区中的实际类型判断；历史里已删除的路径按文件处理。
+        let is_dir = std::fs::metadata(scope.base.join(&rel))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        !ignore.allows_path(&rel, is_dir)
+    }
+
+    fn ensure_path_arg_allowed(
+        &self,
+        scope: &RepoScope,
+        q_path: Option<&str>,
+        path_filter: Option<&str>,
+        strict: bool,
+    ) -> Result<(), GitError> {
+        if !strict || q_path.is_none() {
+            return Ok(());
+        }
+        let Some(p) = path_filter else {
+            return Ok(());
+        };
+        if self.is_ignored_path_arg(scope, p) {
+            return Err(GitError::SensitivePath(format!(
+                "路径 `{}` 命中目录/文件黑名单，严格模式下不可访问。",
+                q_path.unwrap_or(p)
+            )));
+        }
+        Ok(())
     }
 
     // ─────────────────────────── status ───────────────────────────
@@ -194,6 +256,12 @@ impl GitReadService {
             Some(p) => Some(scope.to_repo_path(p, q.strict)?),
             None => None,
         };
+        self.ensure_path_arg_allowed(
+            &scope,
+            q.path.as_deref(),
+            path_filter.as_deref(),
+            q.strict,
+        )?;
 
         let mut hidden_mdgo = 0usize;
         let mut hidden_sensitive = 0usize;
@@ -217,6 +285,13 @@ impl GitReadService {
                         continue;
                     }
                     None => {}
+                }
+                if self.is_ignored_repo_path(&scope, &e.path)
+                    || e.from
+                        .as_deref()
+                        .is_some_and(|f| self.is_ignored_repo_path(&scope, f))
+                {
+                    continue;
                 }
             }
             if let Some(filter_path) = &path_filter {
@@ -310,6 +385,11 @@ impl GitReadService {
         ];
         if let Some(path) = q.path.as_deref() {
             let repo_path = scope.to_repo_path(path, q.strict)?;
+            if q.strict && self.is_ignored_path_arg(&scope, &repo_path) {
+                return Err(GitError::SensitivePath(format!(
+                    "路径 `{path}` 命中目录/文件黑名单，严格模式下不可访问。"
+                )));
+            }
             args.push("--".into());
             args.push(repo_path);
         }
@@ -402,6 +482,12 @@ impl GitReadService {
                 }
             }
         };
+        self.ensure_path_arg_allowed(
+            &scope,
+            q.path.as_deref(),
+            path_filter.as_deref(),
+            q.strict,
+        )?;
 
         let name_out = self.diff_tree(
             &scope,
@@ -450,6 +536,12 @@ impl GitReadService {
                     }
                     None => {}
                 }
+                if hidden_candidates
+                    .iter()
+                    .any(|p| self.is_ignored_repo_path(&scope, p))
+                {
+                    continue;
+                }
             }
             let (additions, deletions, binary) =
                 stats.get(&path).copied().unwrap_or((None, None, false));
@@ -483,10 +575,12 @@ impl GitReadService {
                 path_filter.as_deref(),
                 cancel,
             )?;
+            let hide_ignored = |path: &str| self.is_ignored_repo_path(&scope, path);
             let (text, mdgo, sensitive, other, truncated) = filter_patch(
                 &patch_raw.stdout_text(),
                 q.strict,
                 self.limits.patch_max_chars,
+                if q.strict { Some(&hide_ignored) } else { None },
             );
             hidden_mdgo += mdgo;
             hidden_sensitive += sensitive;
@@ -561,6 +655,12 @@ impl GitReadService {
                 }
             }
         };
+        self.ensure_path_arg_allowed(
+            &scope,
+            q.path.as_deref(),
+            path_filter.as_deref(),
+            q.strict,
+        )?;
 
         let mode = if q.staged {
             "已暂存（index vs HEAD）".to_string()
@@ -638,6 +738,12 @@ impl GitReadService {
                     }
                     None => {}
                 }
+                if hidden_candidates
+                    .iter()
+                    .any(|p| self.is_ignored_repo_path(&scope, p))
+                {
+                    continue;
+                }
             }
             files.push(FileChange {
                 path: if q.strict {
@@ -681,8 +787,13 @@ impl GitReadService {
                 patch_args.push(path.clone());
             }
             let out = self.run_ok_owned(&scope.root, patch_args, 20, cancel)?;
-            let (text, mdgo, sensitive, other, mut cut) =
-                filter_patch(&out.stdout_text(), q.strict, self.limits.patch_max_chars);
+            let hide_ignored = |path: &str| self.is_ignored_repo_path(&scope, path);
+            let (text, mdgo, sensitive, other, mut cut) = filter_patch(
+                &out.stdout_text(),
+                q.strict,
+                self.limits.patch_max_chars,
+                if q.strict { Some(&hide_ignored) } else { None },
+            );
             hidden_mdgo += mdgo;
             hidden_sensitive += sensitive;
             hidden_files += other;
@@ -1107,7 +1218,12 @@ fn path_matches(repo_path: &str, filter_path: &str) -> bool {
 
 /// 按 `diff --git` 分块过滤补丁：隐藏 `.mdgo`/敏感文件，严格模式跳过生成物/二进制；
 /// 并按字符预算裁剪。
-fn filter_patch(patch: &str, strict: bool, limit: usize) -> (String, usize, usize, usize, bool) {
+fn filter_patch(
+    patch: &str,
+    strict: bool,
+    limit: usize,
+    extra_hidden: Option<&dyn Fn(&str) -> bool>,
+) -> (String, usize, usize, usize, bool) {
     if patch.trim().is_empty() {
         return (String::new(), 0, 0, 0, false);
     }
@@ -1145,6 +1261,13 @@ fn filter_patch(patch: &str, strict: bool, limit: usize) -> (String, usize, usiz
                         continue;
                     }
                     None => {}
+                }
+                if paths
+                    .iter()
+                    .any(|p| extra_hidden.is_some_and(|f| f(p)))
+                {
+                    hidden_other += 1;
+                    continue;
                 }
                 if paths.iter().any(|p| filter::is_generated_path(p))
                     || block.contains("Binary files ")
@@ -1208,7 +1331,7 @@ mod tests {
         let patch = "diff --git a/.env b/.env\n+SECRET=1\n\
 diff --git a/src/a.rs b/src/a.rs\n+ok\n\
 diff --git a/.mdgo/config.yaml b/.mdgo/config.yaml\n+x\n";
-        let (out, mdgo, sensitive, other, cut) = filter_patch(patch, true, 10_000);
+        let (out, mdgo, sensitive, other, cut) = filter_patch(patch, true, 10_000, None);
         assert_eq!(mdgo, 1);
         assert_eq!(sensitive, 1);
         assert_eq!(other, 0);
@@ -1221,9 +1344,20 @@ diff --git a/.mdgo/config.yaml b/.mdgo/config.yaml\n+x\n";
     #[test]
     fn filter_patch_truncates_on_budget() {
         let patch = "diff --git a/a.rs b/a.rs\n+1234567890\n";
-        let (out, _, _, _, cut) = filter_patch(patch, true, 20);
+        let (out, _, _, _, cut) = filter_patch(patch, true, 20, None);
         assert!(cut);
         assert!(out.contains("补丁已截断"));
+    }
+
+    #[test]
+    fn filter_patch_extra_blacklist_hides_blocks_without_touching_allowed() {
+        let patch = "diff --git a/secret/a.md b/secret/a.md\n+secret\n\
+diff --git a/allowed.md b/allowed.md\n+ok\n";
+        let hide = |p: &str| p.starts_with("secret/");
+        let (out, _, _, other, _) = filter_patch(patch, true, 10_000, Some(&hide));
+        assert!(!out.contains("secret/a.md"), "{out}");
+        assert!(out.contains("allowed.md"), "{out}");
+        assert_eq!(other, 1);
     }
 
     #[test]

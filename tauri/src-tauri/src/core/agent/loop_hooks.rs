@@ -197,6 +197,10 @@ fn skip_message(tool: &str, denial: &ApprovalDenial) -> String {
         match tool {
             "delete" => "删除文件".to_string(),
             "edit" => "编辑文件".to_string(),
+            "move" => "移动/重命名文件".to_string(),
+            "copy" => "复制文件".to_string(),
+            "mkdir" => "创建目录".to_string(),
+            "rmdir" => "删除空目录".to_string(),
             "open-ui" => "打开文件".to_string(),
             _ => tool.to_string(),
         }

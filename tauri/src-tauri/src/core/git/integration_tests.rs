@@ -110,6 +110,37 @@ fn status_strict_hides_sensitive_and_mdgo() {
 }
 
 #[test]
+fn status_strict_respects_configured_blacklist_and_negation() {
+    let td = repo();
+    let p = td.path();
+    std::fs::create_dir_all(p.join("secret")).unwrap();
+    std::fs::write(p.join("secret/a.md"), "secret\n").unwrap();
+    std::fs::write(p.join("allowed.md"), "ok\n").unwrap();
+    let q = StatusQuery {
+        strict: true,
+        ..Default::default()
+    };
+    let hidden = service()
+        .with_blacklists(&["secret/".to_string()], &[])
+        .status(&dir_str(&td), &q, &CancelFlag::new())
+        .unwrap();
+    let hidden_text = super::render::render_status(&hidden);
+    assert!(!hidden_text.contains("secret/a.md"), "{hidden_text}");
+    assert!(hidden_text.contains("allowed.md"), "{hidden_text}");
+
+    // !secret/ 反向放行后应可见
+    let allowed = service()
+        .with_blacklists(
+            &["secret/".to_string(), "!secret/".to_string()],
+            &[],
+        )
+        .status(&dir_str(&td), &q, &CancelFlag::new())
+        .unwrap();
+    let allowed_text = super::render::render_status(&allowed);
+    assert!(allowed_text.contains("secret/a.md"), "{allowed_text}");
+}
+
+#[test]
 fn log_show_and_diff_work() {
     let td = repo();
     let p = td.path();

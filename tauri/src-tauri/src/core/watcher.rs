@@ -1,4 +1,4 @@
-﻿use std::collections::HashMap;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -240,13 +240,9 @@ impl WatcherService {
                     None => continue,
                 };
 
-                // 黑白名单：目录事件按目录规则（dirOnly），文件事件按文件规则
-                let name = event_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if is_dir {
-                    if !ignore.is_kb_dir_allowed(name, &rel) {
-                        continue;
-                    }
-                } else if !ignore.is_kb_file_allowed(name, &rel) {
+                // 黑白名单：走与 Agent/索引相同的整路径判定（祖先目录逐级检查），
+                // 防止“父目录被忽略但文件被 ! 放行”的事件穿透 watcher。
+                if !ignore.allows_path(&rel, is_dir) {
                     continue;
                 }
 
@@ -720,6 +716,12 @@ async fn run_debounce_loop(
                     } else {
                         modifies.push((path.clone(), abs_path));
                     }
+                }
+
+                // 外部编辑可能绕过 Agent 写路径：watcher 看到变更后同步失效只读/文档解析缓存，
+                // 避免“磁盘已变、read/read_section 仍返回旧内容”（文件列表缓存在本轮末尾统一失效）。
+                for (path, _, _) in &to_process {
+                    crate::core::agent::tools::invalidate_read_caches_for_path(&dir_path, path);
                 }
 
                 // 全量索引进行中：本轮增量事件**重新排队**（不是丢弃）。

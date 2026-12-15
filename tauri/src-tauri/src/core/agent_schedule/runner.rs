@@ -109,10 +109,17 @@ pub async fn execute_run(
     let allowed = effective_scheduled_tools(&task.tools);
     let whitelist: HashSet<String> = allowed.iter().cloned().collect();
     let indexer_cfg = state.config_store.read();
+    let dir_blacklist = indexer_cfg.dir_blacklist.clone();
+    let file_blacklist = indexer_cfg.file_blacklist.clone();
+    let ignore_matcher = Arc::new(crate::core::db::utils::IgnoreMatcher::new(
+        &dir_blacklist,
+        &file_blacklist,
+    ));
     let search_config = KbSearchConfig {
         dir_path: task.dir_path.clone(),
-        dir_blacklist: indexer_cfg.dir_blacklist.clone(),
-        file_blacklist: indexer_cfg.file_blacklist.clone(),
+        dir_blacklist,
+        file_blacklist,
+        ignore_matcher,
         indexer: state.indexer.clone(),
         default_top_k: indexer_cfg.top_k,
         request_id: run.id.clone(),

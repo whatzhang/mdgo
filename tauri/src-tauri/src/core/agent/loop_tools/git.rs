@@ -88,7 +88,7 @@ impl Tool for GitStatusTool {
         SPEC.get_or_init(|| {
             spec_with_timeout(ToolSpec::new(
                 "git_status",
-                "查看当前知识库 Git 工作区状态：分支、上游、领先/落后、已暂存/未暂存/未跟踪/冲突文件。只读；.mdgo 内部数据与敏感文件不返回。用户问“有什么改动/未提交/仓库状态”时先调用本工具。",
+                "查看当前知识库 Git 工作区状态：分支、上游、领先/落后、已暂存/未暂存/未跟踪/冲突文件。只读；.mdgo 内部数据、敏感文件及设置中的目录/文件黑名单（含 ! 反向规则）不返回。用户问“有什么改动/未提交/仓库状态”时先调用本工具。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -114,7 +114,8 @@ impl Tool for GitStatusTool {
         let path = arg_str(&args, "path");
         let max_entries = arg_u32(&args, "max_entries", 200).clamp(1, 500) as usize;
         let cfg = self.cfg.clone();
-        let service = GitReadService::new();
+        let service = GitReadService::new()
+            .with_blacklists(&self.cfg.dir_blacklist, &self.cfg.file_blacklist);
         let status = run_git_task(ctx, move |flag| {
             service.status(
                 &cfg.dir_path,
@@ -153,7 +154,7 @@ impl Tool for GitLogTool {
         SPEC.get_or_init(|| {
             spec_with_timeout(ToolSpec::new(
                 "git_log",
-                "查看当前知识库的 Git 提交历史。path 可查某个文件/目录的历史；grep 搜提交信息；pickaxe 搜“哪次提交新增/删除了该字符串”；author/since/until 可过滤；limit/skip 翻页。只读；不返回 .mdgo 与敏感文件内容。",
+                "查看当前知识库的 Git 提交历史。path 可查某个文件/目录的历史；grep 搜提交信息；pickaxe 搜“哪次提交新增/删除了该字符串”；author/since/until 可过滤；limit/skip 翻页。只读；不返回 .mdgo、敏感文件或设置黑名单路径的内容。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -190,7 +191,8 @@ impl Tool for GitLogTool {
             strict: true,
         };
         let cfg = self.cfg.clone();
-        let service = GitReadService::new();
+        let service = GitReadService::new()
+            .with_blacklists(&self.cfg.dir_blacklist, &self.cfg.file_blacklist);
         let result = run_git_task(ctx, move |flag| service.log(&cfg.dir_path, &q, &flag)).await?;
         Ok(Value::String(wrap_suspicious(&render::render_log(&result))))
     }
@@ -216,7 +218,7 @@ impl Tool for GitShowTool {
         SPEC.get_or_init(|| {
             spec_with_timeout(ToolSpec::new(
                 "git_show",
-                "查看某次提交的详情：完整消息、作者/时间、变更文件清单与增删统计、补丁。path 只看单个文件；stat_only=true 只看统计。补丁超预算会裁剪，可按 path 精读。只读；.mdgo 与敏感文件不返回。",
+                "查看某次提交的详情：完整消息、作者/时间、变更文件清单与增删统计、补丁。path 只看单个文件；stat_only=true 只看统计。补丁超预算会裁剪，可按 path 精读。只读；.mdgo、敏感文件与设置黑名单路径不返回。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -241,7 +243,8 @@ impl Tool for GitShowTool {
             strict: true,
         };
         let cfg = self.cfg.clone();
-        let service = GitReadService::new();
+        let service = GitReadService::new()
+            .with_blacklists(&self.cfg.dir_blacklist, &self.cfg.file_blacklist);
         let detail = run_git_task(ctx, move |flag| service.show(&cfg.dir_path, &q, &flag)).await?;
         Ok(Value::String(wrap_suspicious(&render::render_show(
             &detail,
@@ -269,7 +272,7 @@ impl Tool for GitDiffTool {
         SPEC.get_or_init(|| {
             spec_with_timeout(ToolSpec::new(
                 "git_diff",
-                "查看当前知识库的 Git 差异。默认：工作区 vs 暂存区；staged=true：已暂存 vs HEAD；from/to：两个提交之间；只给 from：工作区 vs from。path 限定文件/目录，stat_only=true 只看统计，context 控制上下文行数。只读；.mdgo 与敏感文件不返回。",
+                "查看当前知识库的 Git 差异。默认：工作区 vs 暂存区；staged=true：已暂存 vs HEAD；from/to：两个提交之间；只给 from：工作区 vs from。path 限定文件/目录，stat_only=true 只看统计，context 控制上下文行数。只读；.mdgo、敏感文件与设置黑名单路径不返回。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -300,7 +303,8 @@ impl Tool for GitDiffTool {
             strict: true,
         };
         let cfg = self.cfg.clone();
-        let service = GitReadService::new();
+        let service = GitReadService::new()
+            .with_blacklists(&self.cfg.dir_blacklist, &self.cfg.file_blacklist);
         let diff = run_git_task(ctx, move |flag| service.diff(&cfg.dir_path, &q, &flag)).await?;
         Ok(Value::String(wrap_suspicious(&render::render_diff(&diff))))
     }
@@ -361,7 +365,8 @@ impl Tool for GitRefsTool {
             max: arg_u32(&args, "max", 50).clamp(1, 100) as usize,
         };
         let cfg = self.cfg.clone();
-        let service = GitReadService::new();
+        let service = GitReadService::new()
+            .with_blacklists(&self.cfg.dir_blacklist, &self.cfg.file_blacklist);
         let refs = run_git_task(ctx, move |flag| service.refs(&cfg.dir_path, &q, &flag)).await?;
         Ok(Value::String(wrap_suspicious(&render::render_refs(&refs))))
     }

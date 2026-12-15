@@ -175,12 +175,12 @@ impl Tool for AgentScheduleTool {
                             "items": { "type": "string" },
                             "description": "可用工具 key；省略则使用默认（全部可用工具），传 [] 表示不允许工具"
                         },
-                        "notify_in_app": { "type": "boolean", "description": "完成后是否显示右下角卡片" },
-                        "notify_email": { "type": "boolean", "description": "完成后是否发送邮件摘要" },
+                        "notify_in_app": { "type": "boolean", "description": "完成后是否显示消息提示" },
+                        "notify_email": { "type": "boolean", "description": "完成后是否发送邮件" },
                         "email_recipients": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "邮件摘要收件人邮箱；notify_email=true 时必填"
+                            "description": "邮件发送收件人邮箱；notify_email=true 时必填"
                         },
                         "enabled": { "type": "boolean", "description": "set_enabled 的目标状态" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "runs 返回条数上限" }

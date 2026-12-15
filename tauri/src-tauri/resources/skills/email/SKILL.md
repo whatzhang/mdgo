@@ -75,8 +75,8 @@ updated_at: 1796860000000
 ### 能力 6：邮件 → 知识
 
 - `mail_related_docs(message_id)`：这封邮件已沉淀 / 关联了哪些文档；
-- `mail_save_to_kb(message_id, dir_path, file_name, content, target_dir?)`：把邮件沉淀为知识库 Markdown
-  （写操作，需审批）。`dir_path` 必须是知识库根目录绝对路径。
+- `mail_save_to_kb(message_id, file_name, content, target_dir?)`：把邮件沉淀为当前打开知识库的 Markdown
+  （写操作，需审批）。始终使用当前知识库根目录；`dir_path` 已废弃（旧调用可继续传但会被忽略）；正文上限 1MB。
 
 ## 工具参数示例
 

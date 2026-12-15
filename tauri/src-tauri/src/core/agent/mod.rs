@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::skill::activation::ActiveSkillState;
 use crate::core::skill::SkillRegistry;
+use crate::core::db::utils::IgnoreMatcher;
 
 pub mod planner;
 /// AI Agent 指标参数集中配置（单一来源）
@@ -141,6 +142,7 @@ pub mod search_providers;
 /// 下一轮激活后重试，而非整个流式请求失败。
 pub const BASE_TOOLS: &[&str] = &[
     "activate_skill", "deactivate_skill", "read", "read_document", "ls", "glob", "grep", "write", "edit", "multi_edit", "delete",
+    "move", "copy", "mkdir", "rmdir",
     "read_tool_output",
     // 大文档结构工具：先看结构、按章节/行区间读写（模型必须可见，否则等于没加）
     "md_outline", "read_section", "replace_section", "insert_after_heading", "read_relevant", "apply_patch",
@@ -222,7 +224,39 @@ pub const ACTION_CLAIMS: &[ActionClaim] = &[
             "replace_section",
             "insert_after_heading",
             "apply_patch",
+            "move",
+            "copy",
+            "mkdir",
+            "rmdir",
         ],
+        observe_tools: &[],
+    },
+    ActionClaim {
+        id: "file_move",
+        verbs: &["已移动", "移动了", "已重命名", "重命名了", "移动成功", "重命名成功"],
+        objects: &["文件", "文档", "笔记"],
+        required_tools: &["move"],
+        observe_tools: &[],
+    },
+    ActionClaim {
+        id: "file_copy",
+        verbs: &["已复制", "复制了", "复制成功"],
+        objects: &["文件", "文档", "笔记"],
+        required_tools: &["copy"],
+        observe_tools: &[],
+    },
+    ActionClaim {
+        id: "dir_mkdir",
+        verbs: &["已创建", "创建了", "已新建", "新建了", "创建成功"],
+        objects: &["目录", "文件夹"],
+        required_tools: &["mkdir"],
+        observe_tools: &[],
+    },
+    ActionClaim {
+        id: "dir_rmdir",
+        verbs: &["已删除", "删除了", "删除成功", "移除了", "已移除"],
+        objects: &["目录", "文件夹"],
+        required_tools: &["rmdir"],
         observe_tools: &[],
     },
     ActionClaim {
@@ -336,6 +370,9 @@ pub struct KbSearchConfig {
     /// 文件黑名单（gitignore 风格，如 `*.log`）：
     /// `ls`/`glob`/`grep` 文件枚举工具按此过滤文件
     pub file_blacklist: Vec<String>,
+    /// 由 `dir_blacklist`/`file_blacklist` 预编译的匹配器（请求级缓存）。
+    /// 文件工具/检索过滤共用同一份，避免每次 access guard 重新编译正则。
+    pub ignore_matcher: Arc<IgnoreMatcher>,
     /// 索引器（混合检索）
     pub indexer: Arc<Indexer>,
     /// 默认返回的片段数量（模型未指定 top_k 时使用）
@@ -410,6 +447,12 @@ pub async fn kb_search(
         })
         .await?
         .hits;
+    // 黑名单过滤兜底：即使索引尚未因设置变更重建，检索结果也不能带出被隐藏目录/文件。
+    let ignore = &cfg.ignore_matcher;
+    let hits: Vec<crate::core::SearchHit> = hits
+        .into_iter()
+        .filter(|h| ignore.allows_path(&h.doc_name, false))
+        .collect();
     if hits.is_empty() {
         return Ok(("知识库中未找到相关内容。".to_string(), None));
     }
@@ -461,6 +504,11 @@ pub async fn code_search(
     top_k: u32,
 ) -> Result<(String, Option<serde_json::Value>), String> {
     let hits = cfg.indexer.search_symbols(&cfg.dir_path, symbol, top_k).await?;
+    let ignore = &cfg.ignore_matcher;
+    let hits: Vec<crate::core::SearchHit> = hits
+        .into_iter()
+        .filter(|h| ignore.allows_path(&h.doc_name, false))
+        .collect();
     if hits.is_empty() {
         return Ok((format!("知识库中未找到与符号 '{}' 相关的代码。", symbol), None));
     }

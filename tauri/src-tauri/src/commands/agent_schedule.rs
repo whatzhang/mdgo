@@ -128,6 +128,22 @@ pub async fn agent_schedule_get_run(
 }
 
 #[tauri::command]
+pub async fn agent_schedule_delete_run(
+    app: AppHandle,
+    store: State<'_, AgentScheduleStore>,
+    run_id: String,
+) -> Result<(), String> {
+    // 先查出 task_id，便于变更事件把列表刷新到对应任务
+    let task_id = store
+        .get_run(&run_id)?
+        .ok_or_else(|| "运行记录不存在".to_string())?
+        .task_id;
+    store.delete_run(&run_id)?;
+    emit_changed(&app, Some(&task_id), Some(&run_id));
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn agent_schedule_run_notifications(
     store: State<'_, AgentScheduleStore>,
     run_id: String,

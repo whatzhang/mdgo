@@ -346,10 +346,17 @@ fn build_console_config(
     session_id: String,
 ) -> crate::core::agent::KbSearchConfig {
     let indexer_cfg = state.config_store.read();
+    let dir_blacklist = indexer_cfg.dir_blacklist.clone();
+    let file_blacklist = indexer_cfg.file_blacklist.clone();
+    let ignore_matcher = std::sync::Arc::new(crate::core::db::utils::IgnoreMatcher::new(
+        &dir_blacklist,
+        &file_blacklist,
+    ));
     crate::core::agent::KbSearchConfig {
         dir_path,
-        dir_blacklist: indexer_cfg.dir_blacklist.clone(),
-        file_blacklist: indexer_cfg.file_blacklist.clone(),
+        dir_blacklist,
+        file_blacklist,
+        ignore_matcher,
         indexer: state.indexer.clone(),
         default_top_k: 10,
         request_id: format!("sub-follow-{}", uuid::Uuid::new_v4()),

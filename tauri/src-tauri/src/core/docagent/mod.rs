@@ -29,6 +29,53 @@ fn doc_cache() -> &'static Mutex<HashMap<String, (u64, u64, Arc<DocFile>)>> {
     DOC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 失效某知识库（可选单个相对路径）的解析缓存。
+///
+/// 写工具在原子替换/移动/删除后立即调用，避免依赖 mtime 粒度导致结构工具读到旧章节行号。
+pub fn invalidate_doc_cache(root: &str, rel: Option<&str>) {
+    let canonical_root = std::fs::canonicalize(root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| root.to_string());
+    let root_path = std::path::Path::new(&canonical_root);
+    if let Ok(mut map) = doc_cache().lock() {
+        if let Some(rel) = rel {
+            remove_doc_cache_candidate(&mut map, root_path, rel);
+        } else {
+            map.retain(|key, _| !std::path::Path::new(key).starts_with(root_path));
+        }
+    }
+}
+
+fn remove_doc_cache_candidate(
+    map: &mut HashMap<String, (u64, u64, Arc<DocFile>)>,
+    root_path: &std::path::Path,
+    rel: &str,
+) {
+    // 删除后文件已不存在，不能依赖 canonicalize：同时清理按原始相对路径拼接的键
+    //（存在时）与规范化绝对路径键（正常热读写路径）。
+    let joined = root_path.join(rel);
+    let mut candidates = vec![joined.to_string_lossy().to_string()];
+    if let Ok(canonical) = std::fs::canonicalize(&joined) {
+        candidates.push(canonical.to_string_lossy().to_string());
+    }
+    for candidate in candidates {
+        map.remove(&candidate);
+    }
+}
+
+/// 批量失效多个相对路径（单次加锁；供批量写工具使用）。
+pub fn invalidate_doc_cache_many(root: &str, rels: &[String]) {
+    let canonical_root = std::fs::canonicalize(root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| root.to_string());
+    let root_path = std::path::Path::new(&canonical_root);
+    if let Ok(mut map) = doc_cache().lock() {
+        for rel in rels {
+            remove_doc_cache_candidate(&mut map, root_path, rel);
+        }
+    }
+}
+
 /// 单个 Markdown 章节（含行号锚点）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DocSection {
@@ -171,6 +218,18 @@ fn resolve_in_root(root: &str, rel: &str) -> Result<PathBuf, String> {
     if !full.starts_with(&root_c) {
         return Err(format!("路径越权（符号链接）: {rel}"));
     }
+    // `.mdgo` 是应用内部数据目录，任何调用方（含文档 Agent）都不能读取；
+    // 在 canonical 之后按组件判断，覆盖大小写、`..` 与符号链接别名。
+    if full
+        .strip_prefix(&root_c)
+        .ok()
+        .is_some_and(|p| {
+            p.components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".mdgo"))
+        })
+    {
+        return Err(".mdgo 为应用内部数据目录（配置/技能/索引），不允许读取".to_string());
+    }
     if !full.is_file() {
         return Err(format!("不是文件: {rel}"));
     }
@@ -198,10 +257,6 @@ fn read_text_at(full: &Path, rel: &str) -> Result<(String, u64), String> {
     Ok((text, mtime))
 }
 
-fn cache_key(root: &str, rel: &str) -> String {
-    format!("{root}\u{0}{rel}")
-}
-
 /// 读取并解析单文件（带 (mtime, size) 缓存）。
 ///
 /// 缓存键为什么带 size：只比 mtime 时，"同一毫秒内两次写入"或低时间戳分辨率的文件系统
@@ -209,9 +264,23 @@ fn cache_key(root: &str, rel: &str) -> String {
 /// 命中旧结果就可能按过期行号写错范围（经典的 ABA：状态看起来没变，其实变了）。
 pub fn read_doc(root: &str, rel: &str) -> Result<Arc<DocFile>, String> {
     let full = resolve_in_root(root, rel)?;
+    read_doc_at(root, rel, &full)
+}
+
+/// 读取已由调用方解析并完成安全校验的 canonical 文件路径。
+///
+/// 供“先取路径锁、再解析文档”的写工具使用，避免锁内再次按相对路径跟踪符号链接，
+/// 导致锁住的 canonical 目标与实际解析的文件不一致。
+pub(crate) fn read_doc_at(
+    root: &str,
+    rel: &str,
+    full: &Path,
+) -> Result<Arc<DocFile>, String> {
     let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
     let mtime = mtime_ms_of(&full);
-    let key = cache_key(root, rel);
+    // 用规范化绝对路径做键：同一文件经不同根写法/符号链接别名访问时共享同一缓存，
+    // 失效时也能按绝对路径精确清理。
+    let key = full.to_string_lossy().to_string();
     if let Ok(map) = doc_cache().lock() {
         if let Some((t, s, doc)) = map.get(&key) {
             if *t == mtime && *s == size {
@@ -220,7 +289,6 @@ pub fn read_doc(root: &str, rel: &str) -> Result<Arc<DocFile>, String> {
         }
     }
     let (text, mtime) = read_text_at(&full, rel)?;
-    let size = text.len() as u64;
     let doc = parse_doc(root, rel, text, mtime);
     if let Ok(mut map) = doc_cache().lock() {
         if !map.contains_key(&key) && map.len() >= CACHE_MAX_ENTRIES {
@@ -659,6 +727,21 @@ mod tests {
         let (text, _) = read_text_at(&log, "app.log").expect("未登记格式应保持 lossy 宽容");
         assert!(text.contains('A') && text.contains('B'), "lossy 文本应保留可解码部分");
         assert!(text.contains('\u{FFFD}'), "lossy 兜底应产生替换字符（保持旧行为）");
+    }
+
+    #[test]
+    fn mdgo_internal_files_are_never_readable_by_docagent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".mdgo")).unwrap();
+        std::fs::write(dir.path().join(".mdgo/config.yaml"), "token: secret\n").unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let err = read_doc(&root, ".mdgo/config.yaml").expect_err(".mdgo 不可读取");
+        assert!(err.contains(".mdgo"), "{err}");
+        // 大小写变体与嵌套组件同样拒绝
+        std::fs::create_dir_all(dir.path().join("docs/.MDGO")).unwrap();
+        std::fs::write(dir.path().join("docs/.MDGO/x.md"), "secret\n").unwrap();
+        let err = read_doc(&root, "docs/.MDGO/x.md").expect_err(".mdgo 任意层级不可读取");
+        assert!(err.contains(".mdgo") || err.contains(".MDGO"), "{err}");
     }
 
     #[test]

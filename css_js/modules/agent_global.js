@@ -137,6 +137,10 @@
                     replace_section: '整节替换章节',
                     insert_after_heading: '章节插入内容',
                     apply_patch: '应用代码补丁',
+                    move: '移动/重命名文件',
+                    copy: '复制文件',
+                    mkdir: '创建目录',
+                    rmdir: '删除空目录',
                 };
                 const opName = TOOL_LABELS[tool] || '执行操作';
                 const message = `${summary || ''}${detail ? '\n\n' + detail : ''}`;

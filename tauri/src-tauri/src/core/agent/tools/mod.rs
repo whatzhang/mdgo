@@ -9,11 +9,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::Manager;
+use tokio_util::sync::CancellationToken;
 
 use futures_util::StreamExt;
 
@@ -28,6 +29,7 @@ use scraper::{ElementRef, Html, Selector};
 
 mod cache;
 pub mod canvas;
+mod fs_support;
 pub mod text_ops;
 
 /// 单条工具调用事件（`kind = "call"` 或 `kind = "result"`）
@@ -124,6 +126,7 @@ impl ToolCallBus {
     fn record_result_structured(
         &self,
         request_id: &str,
+        call_id: &str,
         tool: &str,
         ok: bool,
         summary: &str,
@@ -143,28 +146,46 @@ impl ToolCallBus {
                 }
             }
             let events = map.entry(request_id.to_string()).or_default();
-            // 配对到该工具第一个"尚无对应 result"的 call（并行同名调用时也能正确配对）
-            let mut referenced: std::collections::HashSet<u64> = events
-                .iter()
-                .filter(|e| e.kind == "result")
-                .map(|e| e.call_seq)
-                .collect();
-            let call_seq = events
-                .iter()
-                .find(|e| e.kind == "call" && e.tool == tool && referenced.insert(e.seq))
-                .map(|e| e.seq)
-                .unwrap_or(seq);
-            // 从配对的 call 事件继承 skill_id 与 call_id
-            let (skill_id, call_id) = events
+            // 首选按真实 call_id 精确配对：并行同名工具完成顺序可能乱序，旧实现按“该工具
+            // 第一个尚无 result 的 call”配对，会把两个 read 的结果互换（前端卡片参数/结果错位）。
+            // 空 call_id 或找不到对应 call 时，才回退到同名首个未配对 call。
+            let exact = if call_id.trim().is_empty() {
+                None
+            } else {
+                events
+                    .iter()
+                    .find(|e| e.kind == "call" && e.call_id == call_id)
+            };
+            let call_seq = if let Some(call_event) = exact {
+                call_event.seq
+            } else {
+                let mut referenced: std::collections::HashSet<u64> = events
+                    .iter()
+                    .filter(|e| e.kind == "result")
+                    .map(|e| e.call_seq)
+                    .collect();
+                events
+                    .iter()
+                    .find(|e| e.kind == "call" && e.tool == tool && referenced.insert(e.seq))
+                    .map(|e| e.seq)
+                    .unwrap_or(seq)
+            };
+            // 从配对的 call 事件继承 skill_id 与 call_id（优先保留调用方真实 call_id）。
+            let (skill_id, paired_call_id) = events
                 .iter()
                 .find(|e| e.seq == call_seq && e.kind == "call")
                 .map(|e| (e.skill_id.clone(), e.call_id.clone()))
-                .unwrap_or((None, String::new()));
+                .unwrap_or((None, call_id.to_string()));
+            let result_call_id = if call_id.trim().is_empty() {
+                paired_call_id
+            } else {
+                call_id.to_string()
+            };
             events.push(ToolCallEvent {
                 seq,
                 kind: "result".into(),
                 tool: tool.into(),
-                call_id,
+                call_id: result_call_id,
                 args_preview: String::new(),
                 arguments: String::new(),
                 ok,
@@ -250,8 +271,21 @@ pub fn record_tool_call(
 ///
 /// `result` 为完整结果文本（成功为工具输出，失败为错误信息），
 /// 截断到上限后存入事件，供会话历史回放为 tool 结果消息。
+#[allow(dead_code)] // 兼容旧调用入口；新路径统一走 record_tool_result_for_call(call_id)
 pub fn record_tool_result(cfg: &KbSearchConfig, tool: &str, ok: bool, summary: &str, result: Option<&str>) {
-    record_tool_result_structured(cfg, tool, ok, summary, result, None);
+    record_tool_result_structured(cfg, "", tool, ok, summary, result, None);
+}
+
+/// 按 call_id 精确记录工具结果（调度器/工具自报共用真实调用 ID 时使用）。
+pub fn record_tool_result_for_call(
+    cfg: &KbSearchConfig,
+    call_id: &str,
+    tool: &str,
+    ok: bool,
+    summary: &str,
+    result: Option<&str>,
+) {
+    record_tool_result_structured(cfg, call_id, tool, ok, summary, result, None);
 }
 
 /// 带结构化结果的记录版本（OCP 扩展：现有调用不受影响）。
@@ -260,6 +294,7 @@ pub fn record_tool_result(cfg: &KbSearchConfig, tool: &str, ok: bool, summary: &
 /// 前端据此渲染增强卡片；`result` 文本仍保留（LLM 上下文与历史回放不受影响）。
 pub fn record_tool_result_structured(
     cfg: &KbSearchConfig,
+    call_id: &str,
     tool: &str,
     ok: bool,
     summary: &str,
@@ -273,7 +308,15 @@ pub fn record_tool_result_structured(
     }
     const MAX_RESULT_CHARS: usize = 12_000;
     let result = result.map(|r| truncate(r, MAX_RESULT_CHARS)).unwrap_or_default();
-    tool_call_bus().record_result_structured(&cfg.request_id, tool, ok, summary, &result, structured);
+    tool_call_bus().record_result_structured(
+        &cfg.request_id,
+        call_id,
+        tool,
+        ok,
+        summary,
+        &result,
+        structured,
+    );
     // P2-9：质量计数（工具执行成功/失败）
     let q = super::agent_quality();
     if ok {
@@ -373,39 +416,112 @@ pub fn guard_duplicate_call(run_id: &str, tool: &str, args: &str) -> Option<Stri
 
 // ─────────────────────────── 文件列表缓存 ───────────────────────────
 
-/// 缓存的文件列表快照
+/// 缓存的文件列表快照（entries 用 Arc 共享，命中/失效不会复制整棵目录树）。
 struct FileListSnapshot {
     /// (relative_path, file_size)，已按路径排序，已通过 ignore 过滤
-    entries: Vec<(String, u64)>,
+    entries: Arc<Vec<(String, u64)>>,
     /// 构建快照时的黑白名单指纹：黑名单变更后立即失效，避免复用旧过滤结果
     blacklist_fp: u64,
     updated_at: Instant,
 }
 
-/// 全局文件列表缓存，按目录路径索引
+/// 全局文件列表缓存，按规范化目录路径索引
 static FILE_LIST_CACHE: OnceLock<RwLock<HashMap<String, FileListSnapshot>>> = OnceLock::new();
+
+/// 每个知识库根的刷新闸门 + 失效代际。
+///
+/// 遍历期间仍用互斥锁做单飞；但失效只递增代际并删除快照，不等待在途遍历，
+/// 因而不会把大知识库的目录遍历延迟传导到写工具任务上。
+struct RootRefreshGate {
+    lock: Mutex<()>,
+    generation: AtomicU64,
+}
+
+fn file_list_refresh_gates() -> &'static Mutex<HashMap<String, Arc<RootRefreshGate>>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<RootRefreshGate>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_list_refresh_gate(key: &str) -> Arc<RootRefreshGate> {
+    let mut gates = file_list_refresh_gates()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if gates.len() > 64 {
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    }
+    gates
+        .entry(key.to_string())
+        .or_insert_with(|| {
+            Arc::new(RootRefreshGate {
+                lock: Mutex::new(()),
+                generation: AtomicU64::new(0),
+            })
+        })
+        .clone()
+}
 
 /// 缓存 TTL：30 分钟后自动刷新（watcher 会在文件变更时主动失效，TTL 仅为兜底）
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-/// 目录遍历深度上限（防止深层嵌套导致栈溢出）
-const WALK_MAX_DEPTH: usize = 10;
+
+/// 大文件全文装载的并发闸门：避免多路并发读 32MB 文件时把阻塞线程与内存一起打满。
+const MAX_CONCURRENT_LARGE_TEXT_LOADS: usize = 2;
+const LARGE_TEXT_LOAD_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+struct LargeReadGate {
+    active: Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+static LARGE_READ_GATE: OnceLock<LargeReadGate> = OnceLock::new();
+
+struct LargeReadPermit(&'static LargeReadGate);
+
+impl Drop for LargeReadPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .0
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+fn acquire_large_read_permit(size: u64) -> Option<LargeReadPermit> {
+    if size <= LARGE_TEXT_LOAD_THRESHOLD_BYTES {
+        return None;
+    }
+    let gate = LARGE_READ_GATE.get_or_init(|| LargeReadGate {
+        active: Mutex::new(0),
+        cv: std::sync::Condvar::new(),
+    });
+    let mut active = gate.active.lock().unwrap_or_else(|e| e.into_inner());
+    while *active >= MAX_CONCURRENT_LARGE_TEXT_LOADS {
+        active = gate.cv.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    *active += 1;
+    Some(LargeReadPermit(gate))
+}
 
 /// 获取缓存管理器
 fn file_list_cache() -> &'static RwLock<HashMap<String, FileListSnapshot>> {
     FILE_LIST_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-/// 失效指定目录的缓存（供文件监视器在文件变更时调用）
+/// 失效指定目录的缓存（供文件监视器 / 写工具在文件变更时调用）。
 ///
-/// 内部会 canonicalize 路径，与缓存 key 保持一致。
+/// 失效不等待在途遍历：递增该目录的失效代际并立即删除快照；遍历结束写回前会校验代际，
+/// 代际变化则放弃写回，避免“遍历结束又写回旧快照”。调用线程不会卡在大目录遍历上。
 pub fn invalidate_file_list_cache(dir_path: &str) {
     let canonical = std::fs::canonicalize(dir_path)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| dir_path.to_string());
-    if let Some(cache) = FILE_LIST_CACHE.get() {
-        if let Ok(mut map) = cache.write() {
-            map.remove(&canonical);
-        }
+    let Some(cache) = FILE_LIST_CACHE.get() else { return; };
+    let gate = file_list_refresh_gate(&canonical);
+    gate.generation.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut map) = cache.write() {
+        map.remove(&canonical);
     }
 }
 
@@ -424,7 +540,7 @@ fn blacklist_fingerprint(dir_blacklist: &[String], file_blacklist: &[String]) ->
     h.finish()
 }
 
-/// 获取或刷新文件列表缓存（读锁检查 → 写锁 double-check → 刷新）
+/// 获取或刷新文件列表缓存（读锁检查 → 每根单飞刷新 → 写入共享快照）。
 ///
 /// 缓存 key 使用 canonicalized 路径，确保符号链接、大小写变体共享同一份缓存；
 /// 快照携带黑白名单指纹，黑名单变更时自动重建，避免复用旧过滤结果。
@@ -432,7 +548,7 @@ fn get_or_refresh_cache(
     dir_path: &str,
     dir_blacklist: &[String],
     file_blacklist: &[String],
-) -> Result<Vec<(String, u64)>, String> {
+) -> Result<Arc<Vec<(String, u64)>>, String> {
     let base = std::fs::canonicalize(dir_path)
         .map_err(|e| format!("无法访问知识库目录: {}", e))?;
     let cache_key = base.to_string_lossy().to_string();
@@ -440,7 +556,7 @@ fn get_or_refresh_cache(
 
     let cache = file_list_cache();
 
-    // 快速路径：读锁检查缓存是否有效（TTL 内且黑名单指纹一致）
+    // 快速路径：读锁检查缓存是否有效（TTL 内且黑名单指纹一致），共享 Arc 不复制条目。
     {
         let map = cache.read().unwrap_or_else(|e| e.into_inner());
         if let Some(snapshot) = map.get(&cache_key) {
@@ -450,70 +566,244 @@ fn get_or_refresh_cache(
         }
     }
 
-    // 慢路径：获取写锁后 double-check（避免多线程重复刷新）
-    let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(snapshot) = map.get(&cache_key) {
-        if snapshot.updated_at.elapsed() < CACHE_TTL && snapshot.blacklist_fp == fp {
-            return Ok(snapshot.entries.clone());
+    // 慢路径：同目录单飞。等待者拿到闸门后先重查缓存；首个遍历者不持有全局缓存锁。
+    let gate = file_list_refresh_gate(&cache_key);
+    let _refresh_guard = gate.lock.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let map = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = map.get(&cache_key) {
+            if snapshot.updated_at.elapsed() < CACHE_TTL && snapshot.blacklist_fp == fp {
+                return Ok(snapshot.entries.clone());
+            }
         }
     }
 
+    let started_generation = gate.generation.load(Ordering::Acquire);
     let ignore = IgnoreMatcher::new(dir_blacklist, file_blacklist);
-
     let mut entries: Vec<(String, u64)> = Vec::new();
-    walk_dir_all(&base, &base, &ignore, 0, &mut entries);
+    walk_dir_all(&base, &ignore, &mut entries);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = Arc::new(entries);
 
-    map.insert(cache_key, FileListSnapshot {
-        entries: entries.clone(),
-        blacklist_fp: fp,
-        updated_at: Instant::now(),
-    });
+    if let Ok(mut map) = cache.write() {
+        if gate.generation.load(Ordering::Acquire) == started_generation {
+            map.insert(cache_key, FileListSnapshot {
+                entries: entries.clone(),
+                blacklist_fp: fp,
+                updated_at: Instant::now(),
+            });
+        }
+    }
 
     Ok(entries)
 }
 
-/// 遍历目录收集所有文件（无数量限制，已通过 ignore 过滤，深度上限 WALK_MAX_DEPTH）
-fn walk_dir_all(
-    base: &PathBuf,
-    dir: &PathBuf,
-    ignore: &IgnoreMatcher,
-    depth: usize,
-    out: &mut Vec<(String, u64)>,
-) {
-    if depth > WALK_MAX_DEPTH {
-        return;
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = path
-            .strip_prefix(base)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if path.is_dir() {
-            if !ignore.is_kb_dir_allowed(&name, &rel) {
+/// 遍历目录收集所有文件（迭代实现，不递归、不跟随符号链接、不静默截断深度）。
+///
+/// 旧实现用 `path.is_dir()`（跟随符号链接）并截断在 10 层：既可能越过知识库根目录枚举
+/// 外部目录，也会让深层文档在 ls/glob 中凭空消失。这里用 `file_type()` 直接拒绝链接，
+/// 用显式栈避免深目录导致递归栈溢出。
+fn walk_dir_all(base: &Path, ignore: &IgnoreMatcher, out: &mut Vec<(String, u64)>) {
+    let mut stack: Vec<PathBuf> = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue; };
+            if file_type.is_symlink() {
+                // 不跟随符号链接：目录链接既不遍历；文件链接也不进知识库文件列表。
                 continue;
             }
-            out.push((format!("{rel}/"), 0));
-            walk_dir_all(base, &path, ignore, depth + 1, out);
-        } else {
-            if !ignore.is_kb_file_allowed(&name, &rel) {
-                continue;
-            }
-            if let Ok(meta) = path.metadata() {
-                out.push((rel, meta.len()));
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if file_type.is_dir() {
+                if !ignore.is_kb_dir_allowed(&name, &rel) {
+                    continue;
+                }
+                out.push((format!("{rel}/"), 0));
+                stack.push(path);
+            } else if file_type.is_file() {
+                if !ignore.is_kb_file_allowed(&name, &rel) {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    out.push((rel, meta.len()));
+                }
             }
         }
     }
 }
 
 // ─────────────────────────── 文件列表工具 ───────────────────────────
+
+/// 纯词法路径守卫：绝对路径 / `..` 越界 / `.mdgo` 内部数据在进入文件系统前直接拒绝。
+///
+/// 读类工具旧实现只在写入侧校验 `.mdgo`，`read` 可顺着相对路径读到应用索引/配置；
+/// 这里抽成统一入口，读 / 写 / 复制 / 移动 / 目录管理共享。
+fn lexical_path_guard(rel: &str, operation: &str) -> Result<(), String> {
+    let rel_path = Path::new(rel);
+    if rel.trim().is_empty() {
+        return Err("路径为空".into());
+    }
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("路径越界：仅允许访问限定目录内的文件".into());
+    }
+    if rel_path
+        .components()
+        .any(|c| {
+            matches!(c, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".mdgo"))
+        })
+    {
+        return Err(format!(
+            ".mdgo 为应用内部数据目录（配置/技能/索引），不允许{operation}"
+        ));
+    }
+    Ok(())
+}
+
+/// Agent 文件工具访问的目标类型（用于选择目录黑名单 / 文件黑名单规则）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KbPathKind {
+    File,
+    Dir,
+}
+
+/// 设置黑名单统一守卫：从根到目标逐级检查目录规则，最后一级按 `kind` 检查文件或目录规则。
+///
+/// 语义与文件枚举（ls/glob/grep）共用同一个 `IgnoreMatcher`：
+/// - 规则按设置顺序生效，后出现的规则覆盖先出现的规则；
+/// - `!ABC/` 可以重新放行此前被 `ABC/` 忽略的目录及其下文件；
+/// - `.mdgo` 是硬边界：无论规则怎么写、是否使用 `!`，词法与后续 canonical 检查都拒绝；
+/// - 父目录被忽略时，即使子路径自身被 `!` 规则命中，也不能穿过被忽略的父目录（与遍历语义一致）。
+///
+/// 只做路径规则判断，不访问磁盘；调用方在解析真实路径后还应调用
+/// [`ensure_kb_resolved_path_allowed`] 防符号链接别名指向被忽略目标。
+#[allow(dead_code)] // 保留给不发 KbSearchConfig 的单元测试/独立调用方；生产路径走 cfg.ignore_matcher
+pub(crate) fn ensure_kb_rel_path_allowed(
+    dir_blacklist: &[String],
+    file_blacklist: &[String],
+    rel_path: &str,
+    kind: KbPathKind,
+    operation: &str,
+) -> Result<(), String> {
+    let ignore = IgnoreMatcher::new(dir_blacklist, file_blacklist);
+    ensure_kb_rel_path_allowed_with(&ignore, rel_path, kind, operation)
+}
+
+fn ensure_kb_rel_path_allowed_with(
+    ignore: &IgnoreMatcher,
+    rel_path: &str,
+    kind: KbPathKind,
+    operation: &str,
+) -> Result<(), String> {
+    lexical_path_guard(rel_path, operation)?;
+    let normalized = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let mut prefix = String::new();
+    for (i, name) in parts.iter().enumerate() {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(name);
+        let is_dir = kind == KbPathKind::Dir || i + 1 < parts.len();
+        let allowed = if is_dir {
+            ignore.is_kb_dir_allowed(name, &prefix)
+        } else {
+            ignore.is_kb_file_allowed(name, &prefix)
+        };
+        if !allowed {
+            return Err(format!(
+                "{rel_path} 命中{}黑名单/忽略规则，不允许{operation}。\
+                 （来自设置中的目录/文件黑名单；如确需放行，请用 ! 反向规则，例如 !ABC/）",
+                if is_dir { "目录" } else { "文件" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 基于当前请求的 `KbSearchConfig` 检查相对路径（词法 + 黑名单）。
+pub(crate) fn ensure_kb_path_allowed(
+    cfg: &KbSearchConfig,
+    rel_path: &str,
+    kind: KbPathKind,
+    operation: &str,
+) -> Result<(), String> {
+    ensure_kb_rel_path_allowed_with(&cfg.ignore_matcher, rel_path, kind, operation)
+}
+
+/// canonical 后的二次黑名单检查：防止 `allowed/link -> blacklisted` 这类符号链接别名绕过。
+pub(crate) fn ensure_kb_resolved_path_allowed(
+    cfg: &KbSearchConfig,
+    full: &Path,
+    base: &Path,
+    kind: KbPathKind,
+    operation: &str,
+) -> Result<(), String> {
+    let rel = full
+        .strip_prefix(base)
+        .map_err(|_| "路径越界：仅允许访问限定目录内的文件".to_string())?;
+    if rel.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    ensure_kb_rel_path_allowed_with(&cfg.ignore_matcher, &rel, kind, operation)
+}
+
+/// 读取类工具的统一入口校验：词法黑名单 + 真实路径 canonical（防符号链接别名）+ `.mdgo` 硬边界。
+pub(crate) fn ensure_kb_existing_file_readable(
+    cfg: &KbSearchConfig,
+    rel_path: &str,
+    operation: &str,
+) -> Result<PathBuf, String> {
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, operation)?;
+    let full = safe_resolve(&cfg.dir_path, rel_path)?;
+    let base = std::fs::canonicalize(&cfg.dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    ensure_not_mdgo(&full, &base, operation)?;
+    ensure_kb_resolved_path_allowed(cfg, &full, &base, KbPathKind::File, operation)?;
+    Ok(full)
+}
+
+/// `safe_resolve` 返回的错误是否属于安全边界拒绝（不应再回退到技能参考目录重试）。
+fn is_security_resolve_error(err: &str) -> bool {
+    err.contains("路径越界") || err.contains("无法访问目录")
+}
+
+/// 解析一个必须在知识库根内的目录（不跟随路径组件中的符号链接）。
+fn resolve_kb_dir_no_symlink(dir_path: &str, rel: &str) -> Result<(PathBuf, PathBuf), String> {
+    lexical_path_guard(rel, "访问")?;
+    let base = std::fs::canonicalize(dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    let mut current = base.clone();
+    for comp in Path::new(rel).components() {
+        let std::path::Component::Normal(name) = comp else { continue; };
+        let next = current.join(name);
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("路径越界：路径组件 {name:?} 是符号链接，不允许访问"));
+            }
+            Ok(meta) if meta.is_dir() => current = next,
+            Ok(_) => return Err(format!("{rel} 不是目录")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("目录不存在: {rel}"));
+            }
+            Err(e) => return Err(format!("访问目录失败: {e}")),
+        }
+    }
+    Ok((base, current))
+}
 
 /// 将相对路径安全解析到指定根目录内（防路径穿越）。
 fn safe_resolve_in(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -575,45 +865,62 @@ pub struct ReadSpec {
 
 /// 读取文件开头若干字符，专用于「引用来源片段」。
 ///
-/// 与 [`read_text`] 的区别：不做行号渲染、不走工具结果缓存，只取原始正文开头，
+/// 直接复用已经载入的内容（不再额外 open/read 一次文件），且只取原始正文开头，
 /// 因此 UI 里的来源片段仍是文件原文（而不是 `12| 原文` 或大文件横幅）。
-fn raw_head_snippet(full: &Path, max_chars: usize) -> String {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(full) else {
-        return String::new();
-    };
-    let cap = max_chars.saturating_mul(4).clamp(256, 64 * 1024);
-    let mut buf = vec![0u8; cap];
-    let Ok(n) = f.read(&mut buf) else {
-        return String::new();
-    };
-    buf.truncate(n);
-    let text = String::from_utf8_lossy(&buf);
+fn head_snippet_from_text(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+/// 获取或装载共享文本内容：按 canonical 路径 + 指纹缓存，分页读取共享同一份文本与版本。
+fn load_cached_text(
+    full: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<Arc<cache::CachedText>, String> {
+    let fingerprint = cache::FileFingerprint::from_metadata(meta);
+    let key = full.to_string_lossy().to_string();
+    if let Some(hit) = cache::tool_text_cache().get(&key, fingerprint) {
+        return Ok(hit);
+    }
+    // 大文件全文装载并发限制：避免多路大文件同时进入内存。
+    let _permit = acquire_large_read_permit(meta.len());
+    let data = std::fs::read(full).map_err(|e| format!("读取文件失败: {}", e))?;
+    let version = cache::content_version(&data);
+    // 合法 UTF-8 直接接管 String，避免 from_utf8_lossy().into_owned() 的二次全量拷贝。
+    let text = match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(err) => {
+            let bytes = err.into_bytes();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    };
+    let (line_starts, total_lines, indexed) =
+        cache::line_index_bounded(&text, cache::MAX_LINE_INDEX_LINES);
+    let total_chars = text.chars().count();
+    let cached = Arc::new(cache::CachedText {
+        text: Arc::from(text),
+        version: Arc::from(version),
+        line_starts: Arc::new(line_starts),
+        total_lines,
+        total_chars,
+        indexed,
+    });
+    cache::tool_text_cache().put(&key, fingerprint, cached.clone());
+    Ok(cached)
 }
 
 /// 读取已解析路径的文本内容（目录拒绝、按行分页、带行号）。
 ///
 /// 为什么按行渲染：模型需要用**行号**来定位与后续的行范围编辑；字符 offset 与
 /// 行号无法互推，是旧实现里大文件"盲翻页"的根因（见 text_ops 模块文档）。
-fn read_text(full: &Path, display: &str, spec: &ReadSpec) -> Result<String, String> {
+fn read_text_inner(
+    full: &Path,
+    display: &str,
+    spec: &ReadSpec,
+    want_head: bool,
+) -> Result<(String, String), String> {
     let meta = std::fs::metadata(full).map_err(|e| format!("读取文件信息失败: {}", e))?;
     if meta.is_dir() {
         return Err(format!("{} 是目录，请改用 ls 查看目录内容", display));
-    }
-    // P1-12：工具结果缓存（mtime 一致命中，文件编辑后自动失效）
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let cache_key = format!(
-        "read-v2|{display}|{}|{:?}|{:?}|{:?}",
-        spec.offset, spec.start_line, spec.end_line, spec.ranges
-    );
-    if let Some(hit) = cache::tool_result_cache().get(&cache_key, mtime) {
-        return Ok(hit);
     }
     // **二进制文档守卫**（Plan B v2 / D8 最后一处未修点）：
     // PDF / Office / ODF / RTF / EPUB 是压缩包或 OLE 容器，按 UTF-8 直读只会得到
@@ -625,17 +932,104 @@ fn read_text(full: &Path, display: &str, spec: &ReadSpec) -> Result<String, Stri
              请改用 read_document 工具读取其文本内容（它会转换成 Markdown）。"
         ));
     }
-    let data = std::fs::read(full).map_err(|e| format!("读取文件失败: {}", e))?;
-    let text = String::from_utf8_lossy(&data).into_owned();
-    let result = render_read(&text, display, spec);
-    cache::tool_result_cache().put(&cache_key, mtime, &result);
-    Ok(result)
+    if meta.len() > MAX_READ_FILE_BYTES {
+        return Err(format!(
+            "{display} 超过 read 单文件上限（{}MB，实际 {}MB）。请改用 grep 定位、\
+             md_outline/read_section 分节读取，或拆分为多个文件",
+            MAX_READ_FILE_BYTES / (1024 * 1024),
+            meta.len() / (1024 * 1024)
+        ));
+    }
+    let cached = load_cached_text(full, &meta)?;
+    let total_lines = cached.total_lines().max(1);
+    let rendered = render_read_impl(
+        &cached.text,
+        &cached.line_starts,
+        total_lines,
+        cached.total_chars,
+        cached.indexed,
+        display,
+        spec,
+    );
+    let result = with_version_footer(rendered, &cached.version);
+    let head = if want_head {
+        head_snippet_from_text(&cached.text, MAX_SOURCE_SNIPPET_CHARS)
+    } else {
+        String::new()
+    };
+    Ok((result, head))
+}
+
+#[cfg(test)]
+fn read_text(full: &Path, display: &str, spec: &ReadSpec) -> Result<String, String> {
+    read_text_inner(full, display, spec, false).map(|(page, _)| page)
+}
+
+/// 异步读取入口：把整文件装载/哈希/文本渲染移到阻塞线程，避免占用 Tokio worker。
+async fn read_text_owned(
+    full: PathBuf,
+    display: String,
+    spec: ReadSpec,
+    want_head: bool,
+) -> Result<(String, String), String> {
+    tokio::task::spawn_blocking(move || read_text_inner(&full, &display, &spec, want_head))
+        .await
+        .map_err(|e| format!("读取文本任务异常中止: {e}"))?
+}
+
+/// 把纯阻塞的文件系统/哈希/解析工作移出 Tokio worker。
+async fn run_blocking_io<T, F>(label: &str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("{label}任务异常中止: {e}"))?
+}
+
+async fn check_file_version_async(
+    path: PathBuf,
+    expected: String,
+    display: String,
+) -> Result<(), String> {
+    run_blocking_io("版本校验", move || {
+        let current = cache::file_version(&path)?;
+        cache::check_expected_version(&current, Some(&expected), &display)
+    })
+    .await
+}
+
+/// 给 model 可见的 read 输出追加上下文版本令牌（用于后续条件写入）。
+///
+/// 令牌固定为 `v1:<sha256>`，与 `write`/`edit` 的 `expected_version` 共用同一格式；
+/// 文件被外部编辑器修改后令牌变化，条件写入会 fail-closed 而不是静默覆盖。
+fn with_version_footer(mut content: String, version: &str) -> String {
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&format!("\n[文件版本 {version}]\n"));
+    content
 }
 
 /// 把文件内容按 [`ReadSpec`] 渲染成带行号的模型可读文本。
 fn render_read(text: &str, display: &str, spec: &ReadSpec) -> String {
-    let total_lines = text.lines().count().max(1);
+    let line_starts = cache::line_starts(text);
+    let total_lines = line_starts.len().max(1);
     let total_chars = text.chars().count();
+    render_read_impl(text, &line_starts, total_lines, total_chars, true, display, spec)
+}
+
+/// 读取路径已预计算行索引/统计时的渲染实现（避免每次翻页重新扫描整个文件）。
+fn render_read_impl(
+    text: &str,
+    line_starts: &[usize],
+    total_lines: usize,
+    total_chars: usize,
+    indexed: bool,
+    display: &str,
+    spec: &ReadSpec,
+) -> String {
     let mut out = String::new();
     // 大文件护栏：先告诉模型"这是个大文件、该怎么读"，避免它从第 1 页盲翻到最后一页
     if total_lines > 2000 || total_chars > 200_000 {
@@ -646,7 +1040,14 @@ fn render_read(text: &str, display: &str, spec: &ReadSpec) -> String {
         ));
     }
     let append_page = |out: &mut String, start: usize, end: usize, budget: usize| -> usize {
-        let (page, last) = text_ops::render_numbered_lines_with_end(text, start, end, budget);
+        let (page, last) = if indexed {
+            text_ops::render_numbered_lines_with_end_indexed(
+                text, line_starts, start, end, budget,
+            )
+        } else {
+            // 极端多行文件（拒绝生成超大行索引）回退到逐行扫描，仍正常返回分页内容。
+            text_ops::render_numbered_lines_with_end(text, start, end, budget)
+        };
         out.push_str(&page);
         last
     };
@@ -774,15 +1175,26 @@ async fn load_document_cached(
     crate::core::document::loader::DocumentSource,
     crate::core::document::loader::SkipReason,
 > {
-    use crate::core::document::loader as loader;
-    let cache_dir = crate::core::db::utils::get_cache_dir(dir_path);
-    match crate::core::db::conversion_cache::ConversionCache::open_shared(&cache_dir) {
-        Ok(cache) => cache.load_or_convert(full, rel_path),
-        Err(e) => {
-            log::debug!("[tools] 转换缓存不可用（回退直接装载）: {e}");
-            loader::load_document(full, rel_path)
+    let dir_path = dir_path.to_string();
+    let full = full.to_path_buf();
+    let rel_path = rel_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        use crate::core::document::loader as loader;
+        let cache_dir = crate::core::db::utils::get_cache_dir(&dir_path);
+        match crate::core::db::conversion_cache::ConversionCache::open_shared(&cache_dir) {
+            Ok(cache) => cache.load_or_convert(&full, &rel_path),
+            Err(e) => {
+                log::debug!("[tools] 转换缓存不可用（回退直接装载）: {e}");
+                loader::load_document(&full, &rel_path)
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| {
+        crate::core::document::loader::SkipReason::Io {
+            detail: format!("文档转换任务异常中止: {e}"),
+        }
+    })?
 }
 
 /// 读取「文档」文件（PDF / Word / PowerPoint / Excel / ODF / RTF / EPUB…）的文本内容。
@@ -803,7 +1215,12 @@ pub async fn read_document(
     rel_path: &str,
     offset: usize,
 ) -> Result<String, String> {
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, "读取")?;
     let full = safe_resolve(&cfg.dir_path, rel_path)?;
+    let base = std::fs::canonicalize(&cfg.dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    ensure_not_mdgo(&full, &base, "读取")?;
+    ensure_kb_resolved_path_allowed(cfg, &full, &base, KbPathKind::File, "读取")?;
     let meta = std::fs::metadata(&full).map_err(|e| format!("读取文件信息失败: {}", e))?;
     if meta.is_dir() {
         return Err(format!("{} 是目录，请改用 ls 查看目录内容", rel_path));
@@ -826,15 +1243,11 @@ pub async fn read_document(
         Some(_) => {}
     }
 
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let cache_key = format!("doc|{rel_path}|{offset}");
-    if let Some(hit) = cache::tool_result_cache().get(&cache_key, mtime) {
-        return Ok(hit);
+    let fingerprint = cache::FileFingerprint::from_metadata(&meta);
+    let extra = format!("{rel_path}\u{0}{offset}");
+    let cache_key = cache::cache_key("doc", &full.to_string_lossy(), &extra);
+    if let Some(hit) = cache::tool_result_cache().get(&cache_key, fingerprint) {
+        return Ok(hit.content.to_string());
     }
 
     let src = match load_document_cached(&cfg.dir_path, &full, rel_path).await {
@@ -855,7 +1268,7 @@ pub async fn read_document(
     push_kb_source(cfg, rel_path, &src.text).await;
     // 提示注入防护：与 read 同口径（不可信知识库内容包裹可疑指令）
     let result = crate::core::security::wrap_suspicious(&result);
-    cache::tool_result_cache().put(&cache_key, mtime, &result);
+    cache::tool_result_cache().put(&cache_key, fingerprint, &result, None);
     Ok(result)
 }
 
@@ -985,20 +1398,31 @@ pub async fn read_with(
     rel_path: &str,
     spec: ReadSpec,
 ) -> Result<String, String> {
+    // 安全边界前移：绝对路径/`..`/`.mdgo` 在进入文件系统或技能回退之前直接拒绝。
+    lexical_path_guard(rel_path, "读取")?;
     match safe_resolve(&cfg.dir_path, rel_path) {
         Ok(full) => {
-            let result = read_text(&full, rel_path, &spec)?;
+            let base = std::fs::canonicalize(&cfg.dir_path)
+                .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+            ensure_not_mdgo(&full, &base, "读取")?;
+            // canonical 后的黑名单检查：防 `allowed-link -> 黑名单文件` 的符号链接别名绕过。
+            ensure_kb_resolved_path_allowed(cfg, &full, &base, KbPathKind::File, "读取")?;
+            let (result, snippet) =
+                read_text_owned(full, rel_path.to_string(), spec.clone(), true).await?;
             // 读取的是知识库（当前打开目录）内文件 → 记录为引用来源，
             // 使「直接读文件」的回答同样展示引用（与预检索/检索工具来源一致）。
             // 注意 snippet 用**原始文本**：渲染结果带 `123| ` 行号前缀与大文件横幅，
             // 直接当引用片段会把 UI 的来源面板污染成 "1| # 标题"。
-            let snippet = raw_head_snippet(&full, MAX_SOURCE_SNIPPET_CHARS);
             push_kb_source(cfg, rel_path, &snippet).await;
             // 提示注入防护：不可信知识库文件内容原样进模型前包裹可疑指令
             // （与子代理摘要/预检索上下文处理保持一致；无命中时原样返回）
             return Ok(crate::core::security::wrap_suspicious(&result));
         }
         Err(e) => {
+            // 路径越界/知识库根不可访问等安全错误不能被技能回退吞掉（否则可能改读技能目录）。
+            if is_security_resolve_error(&e) {
+                return Err(e);
+            }
             // 知识库内未找到：已激活技能 SKILL.md 完整正文走内存注册表直读
             // （技能已随启动加载进系统，系统内置技能为编译期嵌入、不落盘；
             // 命中未激活的已知技能时返回「先 activate_skill」的明确引导）
@@ -1023,7 +1447,8 @@ pub async fn read_with(
                         }
                         let dir = Path::new(base).join(&skill.skill_id);
                         if let Ok(full) = safe_resolve_in(&dir, rest) {
-                            let result = read_text(&full, rest, &spec)?;
+                            let (result, _) =
+                                read_text_owned(full, rest.to_string(), spec.clone(), false).await?;
                             return Ok(crate::core::security::wrap_suspicious(&result));
                         }
                     }
@@ -1042,7 +1467,8 @@ pub async fn read_with(
                             skill_ref,
                             rest
                         );
-                        let result = read_text(&full, rest, &spec)?;
+                        let (result, _) =
+                            read_text_owned(full, rest.to_string(), spec.clone(), false).await?;
                         return Ok(crate::core::security::wrap_suspicious(&result));
                     }
                     return Err(format!(
@@ -1062,7 +1488,13 @@ pub async fn read_with(
                         skill_ref,
                         rel_path
                     );
-                    let result = read_text(&full, rel_path, &spec)?;
+                    let (result, _) = read_text_owned(
+                        full,
+                        rel_path.to_string(),
+                        spec.clone(),
+                        false,
+                    )
+                    .await?;
                     return Ok(crate::core::security::wrap_suspicious(&result));
                 }
                 // 若目标是技能参考路径，明确指出需先激活技能，
@@ -1080,7 +1512,13 @@ pub async fn read_with(
             let dir = Path::new(base).join(&skill.skill_id);
             match safe_resolve_in(&dir, rel_path) {
                 Ok(full) => {
-                    let result = read_text(&full, rel_path, &spec)?;
+                    let (result, _) = read_text_owned(
+                        full,
+                        rel_path.to_string(),
+                        spec.clone(),
+                        false,
+                    )
+                    .await?;
                     return Ok(crate::core::security::wrap_suspicious(&result));
                 }
                 Err(e) => last_err = e,
@@ -1094,7 +1532,13 @@ pub async fn read_with(
             skill_ref,
             rel_path
         );
-        let result = read_text(&full, rel_path, &spec)?;
+        let (result, _) = read_text_owned(
+            full,
+            rel_path.to_string(),
+            spec.clone(),
+            false,
+        )
+        .await?;
         return Ok(crate::core::security::wrap_suspicious(&result));
     }
     Err(skill_ref_hint(rel_path, last_err))
@@ -1248,12 +1692,89 @@ fn skill_ref_hint(rel_path: &str, base_err: String) -> String {
     }
 }
 
+#[allow(dead_code)] // 兼容旧调用入口；工具层已改用 list_files_scoped
 pub async fn list_files(cfg: &KbSearchConfig, pattern: &str, max_items: u32) -> Result<String, String> {
-    // 目录/文件黑名单（gitignore 风格，如 assets/、node_modules/、*.log）按用户配置过滤，
-    // 与索引/文件树一致；`.mdgo` 等系统内置隐藏目录仍由 IgnoreMatcher 的隐藏/临时文件内置规则排除。
-    let entries = get_or_refresh_cache(&cfg.dir_path, &cfg.dir_blacklist, &cfg.file_blacklist)?;
+    list_files_scoped(cfg, pattern, max_items, None, None).await
+}
+
+/// `ls` 完整语义：可选的子树路径与深度。
+///
+/// - 不传 `path`：保持旧行为（整库递归列表，兼容依赖此语义的模型调用）；传 `depth` 时按
+///   相对知识库根的层数过滤。
+/// - 传 `path`：**只遍历该子树**（默认深度 1，避免“看一个目录却全库扫描”）；返回的路径仍是
+///   相对知识库根路径，可直接喂给 `read` / `grep`。
+/// - 两种模式都复用 `IgnoreMatcher` 的黑名单与隐藏文件规则，遍历不跟随符号链接。
+pub async fn list_files_scoped(
+    cfg: &KbSearchConfig,
+    pattern: &str,
+    max_items: u32,
+    path: Option<&str>,
+    depth: Option<usize>,
+) -> Result<String, String> {
+    let cfg = cfg.clone();
+    let pattern = pattern.to_string();
+    let path = path.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        list_files_scoped_sync(&cfg, &pattern, max_items, path.as_deref(), depth)
+    })
+    .await
+    .map_err(|e| format!("列目录任务异常中止: {e}"))?
+}
+
+fn list_files_scoped_sync(
+    cfg: &KbSearchConfig,
+    pattern: &str,
+    max_items: u32,
+    path: Option<&str>,
+    depth: Option<usize>,
+) -> Result<String, String> {
     let pattern = pattern.trim().to_lowercase();
     let max = (max_items as usize).clamp(1, MAX_LIST_ITEMS);
+    let explicit_path = path.map(str::trim).filter(|p| !p.is_empty());
+    let root = std::fs::canonicalize(&cfg.dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+
+    let (entries, scope_label): (Arc<Vec<(String, u64)>>, Option<String>) =
+        if let Some(p) = explicit_path {
+            let (_base, start) = resolve_kb_dir_no_symlink(&cfg.dir_path, p)?;
+            let max_depth = depth.unwrap_or(1).clamp(1, MAX_LIST_DEPTH);
+            let ignore = cfg.ignore_matcher.as_ref();
+            let start_rel = normalize_rel_prefix(p);
+            // 指定 path 同样必须遵守黑名单/隐藏目录规则，否则 `ls path="assets"` 或
+            // `ls path=".git"` 会绕过整库列出的过滤（旧 flat 列表不会展示这些目录）。
+            let mut prefix = String::new();
+            for comp in Path::new(&start_rel).components() {
+                let std::path::Component::Normal(name) = comp else { continue; };
+                let name = name.to_string_lossy();
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&name);
+                if !ignore.is_kb_dir_allowed(&name, &prefix) {
+                    return Err(format!(
+                        "目录被黑名单或隐藏规则排除，无法列出：{start_rel}"
+                    ));
+                }
+            }
+            let mut found = Vec::new();
+            walk_dir_scoped(&start, &start_rel, &ignore, max_depth, &mut found);
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            let display = if start_rel.is_empty() { "." } else { start_rel.as_str() };
+            (Arc::new(found), Some(format!("目录 {display}（深度 {max_depth}）")))
+        } else {
+            let cached = get_or_refresh_cache(&cfg.dir_path, &cfg.dir_blacklist, &cfg.file_blacklist)?;
+            if let Some(d) = depth {
+                let d = d.clamp(1, MAX_LIST_DEPTH);
+                let filtered: Vec<(String, u64)> = cached
+                    .iter()
+                    .filter(|(rel, _)| rel_depth(rel) <= d)
+                    .cloned()
+                    .collect();
+                (Arc::new(filtered), Some(format!("最大深度 {d}")))
+            } else {
+                (cached, None)
+            }
+        };
 
     // 先统计全部匹配数再取展示上限，超限时明确告知剩余数量（避免模型误判目录规模）
     let all_matched: Vec<&(String, u64)> = if pattern.is_empty() {
@@ -1266,20 +1787,157 @@ pub async fn list_files(cfg: &KbSearchConfig, pattern: &str, max_items: u32) -> 
     };
     let total = all_matched.len();
     if total == 0 {
+        let prefix = scope_label
+            .as_deref()
+            .map(|s| format!("{s} "))
+            .unwrap_or_default();
         return Ok(format!(
-            "目录中未找到匹配的文件（模式：{}）",
+            "{prefix}未找到匹配的文件（模式：{}）",
             if pattern.is_empty() { "全部" } else { &pattern }
         ));
     }
-    let shown = all_matched.iter().take(max);
-    let lines: Vec<String> = shown
-        .map(|(rel, size)| format!("{rel}  ({} 字节)", size))
+    let lines: Vec<String> = all_matched
+        .iter()
+        .take(max)
+        .map(|(rel, size)| format_ls_entry(&root, rel, *size))
         .collect();
-    let mut out = format!("共 {} 项：\n{}", total, lines.join("\n"));
+    let mut out = match scope_label {
+        Some(label) => format!(
+            "{label}，共 {total} 项（时间为本地时间）：\n{}",
+            lines.join("\n")
+        ),
+        None => format!(
+            "共 {total} 项（时间为本地时间）：\n{}",
+            lines.join("\n")
+        ),
+    };
     if total > max {
-        out.push_str(&format!("\n（另有 {} 项未展示，可加过滤条件或提高 max_items）", total - max));
+        out.push_str(&format!(
+            "\n（另有 {} 项未展示，可加过滤条件或提高 max_items）",
+            total - max
+        ));
     }
     Ok(out)
+}
+
+fn normalize_rel_prefix(rel: &str) -> String {
+    let normalized = rel
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if normalized == "." { String::new() } else { normalized }
+}
+
+/// 读取文件/目录的创建时间（macOS 用 st_birthtime，其余平台优先 std::fs::Metadata::created）。
+///
+/// `Metadata::created()` 在部分文件系统上不可用（Linux 某些挂载、网络盘等），
+/// 此时返回 None，上层展示为“未知”，不使整个 ls 失败。
+fn metadata_created_time(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(created) = meta.created() {
+            return Some(created);
+        }
+        use std::os::macos::fs::MetadataExt;
+        let secs = meta.st_birthtime();
+        let nsec = meta.st_birthtime_nsec();
+        if secs > 0 && (0..1_000_000_000).contains(&nsec) {
+            if let Some(t) = std::time::UNIX_EPOCH
+                .checked_add(std::time::Duration::new(secs as u64, nsec as u32))
+            {
+                return Some(t);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        meta.created().ok()
+    }
+}
+
+fn format_ls_local_time(t: Option<std::time::SystemTime>) -> String {
+    use chrono::TimeZone;
+    let Some(t) = t else {
+        return "未知".to_string();
+    };
+    let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) else {
+        return "未知".to_string();
+    };
+    match chrono::Local
+        .timestamp_opt(d.as_secs() as i64, d.subsec_nanos())
+        .single()
+    {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => "未知".to_string(),
+    }
+}
+
+/// 单条 ls 输出：文件显示大小，目录显示目录标记，两者都带本地创建/修改时间。
+///
+/// 只为最终展示的上限条数（≤60）做 metadata 读取，不改变文件列表缓存结构。
+fn format_ls_entry(root: &Path, rel: &str, size: u64) -> String {
+    let entry_path = root.join(rel.trim_end_matches('/'));
+    let meta = std::fs::symlink_metadata(&entry_path).ok();
+    let created = meta.as_ref().and_then(metadata_created_time);
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let created = format_ls_local_time(created);
+    let modified = format_ls_local_time(modified);
+    if rel.ends_with('/') {
+        format!("{rel}  (目录, 创建={created}, 修改={modified})")
+    } else {
+        format!("{rel}  ({size} 字节, 创建={created}, 修改={modified})")
+    }
+}
+
+/// 相对路径的层级数（`a/b.md` → 2，`a/` → 1）。
+fn rel_depth(rel: &str) -> usize {
+    rel.trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .count()
+}
+
+/// 遍历指定子树（相对 `base` 的 start_rel 由调用方规范化），不跟随符号链接。
+fn walk_dir_scoped(
+    start: &Path,
+    start_rel: &str,
+    ignore: &IgnoreMatcher,
+    max_depth: usize,
+    out: &mut Vec<(String, u64)>,
+) {
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(start.to_path_buf(), start_rel.to_string(), 1)];
+    while let Some((dir, dir_rel, level)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else { continue; };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if dir_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                if !ignore.is_kb_dir_allowed(&name, &rel) {
+                    continue;
+                }
+                out.push((format!("{rel}/"), 0));
+                if level < max_depth {
+                    stack.push((path, rel, level + 1));
+                }
+            } else if file_type.is_file() {
+                if !ignore.is_kb_file_allowed(&name, &rel) {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push((rel, size));
+            }
+        }
+    }
 }
 
 // ─────────────────────────── 内容搜索工具（grep） ───────────────────────────
@@ -1469,28 +2127,31 @@ fn scan_content(
 ) -> (bool, Vec<String>) {
     let lines: Vec<&str> = text.lines().collect();
     let n = lines.len();
-    let lower_lines: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
-
-    // 行级命中 = 包含任一关键词（精确短语时即短语本身）
+    // 单次遍历同时完成：小写化、每行是否命中、每个关键词的行命中次数、文件级存在性。
+    // 旧实现先 lower 再逐词扫描 lower_lines（AND 模式额外扫两遍），大文件下是数倍 CPU。
+    let mut lower_lines: Vec<String> = Vec::with_capacity(n);
     let mut line_hit = vec![false; n];
+    let mut term_line_counts = vec![0usize; parsed.terms.len()];
     let mut any_hit = false;
-    for (i, lower) in lower_lines.iter().enumerate() {
-        let hit = parsed.terms.iter().any(|t| lower.contains(t.as_str()));
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_lowercase();
+        let mut hit = false;
+        for (ti, term) in parsed.terms.iter().enumerate() {
+            if lower.contains(term.as_str()) {
+                term_line_counts[ti] += 1;
+                hit = true;
+            }
+        }
         line_hit[i] = hit;
         any_hit |= hit;
+        lower_lines.push(lower);
     }
     if !any_hit {
         return (false, Vec::new());
     }
     // 文件级 AND：全部关键词都出现在文件中（可在不同行）
-    if !parsed.exact && mode_and {
-        let all_present = parsed
-            .terms
-            .iter()
-            .all(|t| lower_lines.iter().any(|l| l.contains(t.as_str())));
-        if !all_present {
-            return (false, Vec::new());
-        }
+    if !parsed.exact && mode_and && term_line_counts.iter().any(|c| *c == 0) {
+        return (false, Vec::new());
     }
     if list_only {
         return (true, Vec::new());
@@ -1502,13 +2163,13 @@ fn scan_content(
     // AND 多关键词模式优先展示包含"最稀有词"的行，避免稀有词所在行被前面大量
     // 命中行挤掉，导致模型误判文件未含该词（文件级命中本身是正确的）。
     let match_idxs: Vec<usize> = if !parsed.exact && mode_and && parsed.terms.len() > 1 {
-        let counts: Vec<usize> = parsed
-            .terms
-            .iter()
-            .map(|t| lower_lines.iter().filter(|l| l.contains(t.as_str())).count())
-            .collect();
         let rare_term = &parsed.terms
-            [counts.iter().enumerate().min_by_key(|(_, c)| **c).map(|(i, _)| i).unwrap_or(0)];
+            [term_line_counts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| **c)
+                .map(|(i, _)| i)
+                .unwrap_or(0)];
         let mut picked: Vec<usize> = Vec::new();
         let mut picked_set = vec![false; n];
         // 第一优先：包含稀有词的行（保持行序）
@@ -1609,6 +2270,85 @@ fn scan_content(
 /// - `pattern` 用双引号包裹（如 `"fn main()"`）→ 精确连续短语匹配
 /// - `include`/`exclude` 用 glob 限定/排除文件（仅本次搜索生效，不污染全局缓存）
 /// - `context_lines` 展示命中行前后上下文；`list_only=true` 仅返回文件名
+#[derive(Debug)]
+struct GrepCandidateResult {
+    rel: String,
+    matched: bool,
+    lines: Vec<String>,
+    skipped: bool,
+    doc_binary_skipped: bool,
+    cancelled: bool,
+}
+
+/// 单文件扫描（在阻塞/rayon 线程执行；每文件进入时检查取消令牌）。
+fn scan_grep_candidate(
+    dir_path: &str,
+    rel: &str,
+    parsed: &ParsedPattern,
+    mode_and: bool,
+    context: usize,
+    list_only: bool,
+    cancel: Option<&CancellationToken>,
+) -> GrepCandidateResult {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return GrepCandidateResult {
+            rel: rel.to_string(),
+            matched: false,
+            lines: Vec::new(),
+            skipped: false,
+            doc_binary_skipped: false,
+            cancelled: true,
+        };
+    }
+    let full = match safe_resolve(dir_path, rel) {
+        Ok(p) => p,
+        Err(_) => {
+            return GrepCandidateResult {
+                rel: rel.to_string(),
+                matched: false,
+                lines: Vec::new(),
+                skipped: true,
+                doc_binary_skipped: false,
+                cancelled: false,
+            }
+        }
+    };
+    let data = match std::fs::read(&full) {
+        Ok(d) => d,
+        Err(_) => {
+            return GrepCandidateResult {
+                rel: rel.to_string(),
+                matched: false,
+                lines: Vec::new(),
+                skipped: true,
+                doc_binary_skipped: false,
+                cancelled: false,
+            }
+        }
+    };
+    // 含 NUL 视为二进制；注册表认可的文档（PDF/Office…）单独计数并给出 read_document 指引。
+    if data.contains(&0) {
+        return GrepCandidateResult {
+            rel: rel.to_string(),
+            matched: false,
+            lines: Vec::new(),
+            skipped: false,
+            doc_binary_skipped: document_converter_label(rel).is_some(),
+            cancelled: false,
+        };
+    }
+    let text = String::from_utf8_lossy(&data);
+    let (matched, lines) = scan_content(&text, parsed, mode_and, context, list_only);
+    GrepCandidateResult {
+        rel: rel.to_string(),
+        matched,
+        lines,
+        skipped: false,
+        doc_binary_skipped: false,
+        cancelled: false,
+    }
+}
+
 pub async fn grep_files(
     cfg: &KbSearchConfig,
     pattern: &str,
@@ -1618,6 +2358,7 @@ pub async fn grep_files(
     context_lines: usize,
     match_mode: &str,
     list_only: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<String, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -1647,6 +2388,7 @@ pub async fn grep_files(
     let include_owned = include.to_vec();
     let exclude_owned = exclude.to_vec();
     let parsed_for_search = parsed.clone();
+    let cancel_token = cancel.cloned();
     let (hits, truncated, skipped, hit_total, doc_binary_skipped) = tokio::task::spawn_blocking(move || {
         let entries = get_or_refresh_cache(&dir_path, &dir_blacklist, &file_blacklist)?;
         let include_matcher = GlobMatcher::new(&include_owned);
@@ -1661,49 +2403,58 @@ pub async fn grep_files(
             .cloned()
             .collect();
 
-        let mut hits: Vec<(String, Vec<String>)> = Vec::new();
-        let mut hit_total = 0u32;
-        let mut scanned: u64 = 0;
+        // 确定性扫描预算：先按路径序取前缀（累计大小 ≤ 上限），剩余文件完全不读；
+        // 这样并行扫描的“扫了哪些文件”不受线程调度影响，截断语义可复现。
+        let mut planned: u64 = 0;
+        let mut selected: Vec<(String, u64)> = Vec::with_capacity(candidates.len());
         let mut truncated = false;
-        let mut skipped = 0u32;
-        // 二进制**文档**被跳过的数量（与 `skipped` 分开：原因不同，提示也不同）
-        let mut doc_binary_skipped = 0u32;
-        for (rel, _) in candidates {
-            if scanned >= MAX_GREP_SCAN_BYTES {
+        for candidate in candidates {
+            if planned.saturating_add(candidate.1) > MAX_GREP_SCAN_BYTES {
                 truncated = true;
                 break;
             }
-            // 解析/读取失败静默跳过并计数，输出时提示，避免模型把"文件不可读"误判为"未找到"
-            let full = match safe_resolve(&dir_path, &rel) {
-                Ok(p) => p,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-            let Ok(data) = std::fs::read(&full) else {
+            planned = planned.saturating_add(candidate.1);
+            selected.push(candidate);
+        }
+
+        // 文件级并行（rayon）：每文件独立读取/扫描，结果由 par_iter 的 collect 保持输入顺序，
+        // 后续按模型可读的确定性顺序裁取前 N 个命中文件。
+        use rayon::prelude::*;
+        let results: Vec<GrepCandidateResult> = selected
+            .par_iter()
+            .map(|(rel, _)| {
+                scan_grep_candidate(
+                    &dir_path,
+                    rel,
+                    &parsed_for_search,
+                    mode_and,
+                    context,
+                    list_only,
+                    cancel_token.as_ref(),
+                )
+            })
+            .collect();
+        if results.iter().any(|r| r.cancelled)
+            || cancel_token.as_ref().is_some_and(|c| c.is_cancelled())
+        {
+            return Err("搜索已取消".to_string());
+        }
+
+        let mut hits: Vec<(String, Vec<String>)> = Vec::new();
+        let mut hit_total = 0u32;
+        let mut skipped = 0u32;
+        // 二进制**文档**被跳过的数量（与 `skipped` 分开：原因不同，提示也不同）
+        let mut doc_binary_skipped = 0u32;
+        for r in results {
+            if r.doc_binary_skipped {
+                doc_binary_skipped += 1;
+                continue;
+            }
+            if r.skipped {
                 skipped += 1;
                 continue;
-            };
-            scanned = scanned.saturating_add(data.len() as u64);
-            if scanned >= MAX_GREP_SCAN_BYTES {
-                // 已到达累计扫描上限：本文件已读入，继续匹配，但后续文件不再扫描
-                truncated = true;
             }
-            // 含 NUL 字节视为二进制文件，跳过。
-            //
-            // 若它是注册表认可的「需转换文档」（pdf/docx/pptx…），单独计数并在输出里
-            // 提示改用 `read_document`——否则模型会把"grep 没找到"误判成"文件里没有
-            // 这个内容"，而实际上只是没法按文本搜。
-            if data.contains(&0) {
-                if document_converter_label(&rel).is_some() {
-                    doc_binary_skipped += 1;
-                }
-                continue;
-            }
-            let text = String::from_utf8_lossy(&data);
-            let (matched, lines) = scan_content(&text, &parsed_for_search, mode_and, context, list_only);
-            if !matched {
+            if !r.matched {
                 continue;
             }
             hit_total += 1;
@@ -1712,9 +2463,9 @@ pub async fn grep_files(
                 continue;
             }
             if list_only {
-                hits.push((rel, Vec::new()));
-            } else if !lines.is_empty() {
-                hits.push((rel, lines));
+                hits.push((r.rel, Vec::new()));
+            } else if !r.lines.is_empty() {
+                hits.push((r.rel, r.lines));
             }
         }
         Ok::<_, String>((hits, truncated, skipped, hit_total, doc_binary_skipped))
@@ -1912,22 +2663,35 @@ pub async fn git_diff(
 }
 
 /// 提交暂存区改动（写操作，需用户确认）：`git commit -m <message>`（使用仓库/全局 user 配置）。
-pub async fn git_commit(dir: &str, message: &str) -> Result<String, String> {
+pub async fn git_commit(cfg: &KbSearchConfig, message: &str) -> Result<String, String> {
+    let dir = cfg.dir_path.as_str();
     let msg = message.trim();
     if msg.is_empty() {
         return Err("commit message 不能为空".into());
     }
     // P0-9：与 edit/write/delete 对齐的 .mdgo 防护——暂存区含 .mdgo 内部数据时拒绝提交，
     // 防止模型经 git_commit 把应用内部状态（配置/技能/索引）写进仓库历史。
-    let staged = run_git_tool(dir, &["diff", "--cached", "--name-only"], 10).await?;
+    let staged = run_git_tool(
+        dir,
+        &["diff", "--cached", "--no-renames", "--name-only"],
+        10,
+    )
+    .await?;
     for line in staged.lines() {
         let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
         if is_mdgo_internal(p) {
             return Err(format!(
                 "暂存区包含 .mdgo 内部数据（{}），不允许提交（.mdgo 为应用内部数据目录，配置/技能/索引不应进入 Git 历史）。请先移除 .mdgo 相关暂存再重试。",
                 p
             ));
         }
+        // 配置的文件/目录黑名单同样不能通过暂存区进入提交（含重命名的两段路径）。
+        ensure_kb_path_allowed(cfg, p, KbPathKind::File, "提交").map_err(|e| {
+            format!("暂存区包含被目录/文件黑名单隐藏的路径（{p}）：{e}。请先取消相关暂存再重试。")
+        })?;
     }
     let text = run_git_tool(dir, &["commit", "-m", msg], 15).await?;
     // Mutation Verification（P0-1）：提交后确认 HEAD 存在且最近提交 subject 与本次一致。
@@ -1955,7 +2719,8 @@ pub async fn git_commit(dir: &str, message: &str) -> Result<String, String> {
 }
 
 /// 恢复工作区文件到 HEAD（写操作，需用户确认）：`git checkout -- <paths>`。
-pub async fn git_checkout(dir: &str, paths: &[String]) -> Result<String, String> {
+pub async fn git_checkout(cfg: &KbSearchConfig, paths: &[String]) -> Result<String, String> {
+    let dir = cfg.dir_path.as_str();
     if paths.is_empty() {
         return Err("paths 不能为空，请指定要恢复的文件".into());
     }
@@ -1971,6 +2736,14 @@ pub async fn git_checkout(dir: &str, paths: &[String]) -> Result<String, String>
                 p
             ));
         }
+        let is_dir = p.ends_with(['/', '\\'])
+            || std::fs::metadata(std::path::Path::new(dir).join(p))
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+        let kind = if is_dir { KbPathKind::Dir } else { KbPathKind::File };
+        ensure_kb_path_allowed(cfg, p, kind, "恢复").map_err(|e| {
+            format!("{p} 命中目录/文件黑名单或被禁止访问：{e}。不允许恢复该路径。")
+        })?;
     }
     let mut args: Vec<&str> = vec!["checkout", "--"];
     for p in paths {
@@ -2010,33 +2783,46 @@ fn ensure_not_mdgo(full: &Path, base: &Path, op: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 原子写文件：先写同目录临时文件再 rename 替换，避免写中途崩溃留下半写文件。
+/// 原子写文件（委托 [`fs_support::atomic_write_file`]）。
 ///
-/// Unix 上 rename 为原子替换；Windows 上目标存在时 rename 失败，退化为
-/// 「删除目标 + 重命名」（窗口期极短）。任何失败路径都会清理临时文件。
+/// 旧实现使用固定后缀 `.mdgo-tmp`，并发写同一文件会互相覆盖临时文件；Windows 失败时
+/// 删除目标再 rename 还会留下“文件暂时不存在”的窗口。新实现使用唯一临时文件名 +
+/// fsync + 原子 rename（详见 fs_support 模块文档）。
 fn atomic_write_file(full: &Path, content: &[u8]) -> Result<(), String> {
-    let mut tmp_name = full
-        .file_name()
-        .unwrap_or_default()
-        .to_os_string();
-    tmp_name.push(".mdgo-tmp");
-    let tmp = full.with_file_name(tmp_name);
-    std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {}", e))?;
-    match std::fs::rename(&tmp, full) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Windows：目标已存在导致 rename 失败，退化为删除+重命名
-            if std::fs::remove_file(full).is_ok() {
-                std::fs::rename(&tmp, full).map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    format!("写入文件失败: {}", e)
-                })
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-                Err("写入文件失败：无法替换目标文件".into())
-            }
-        }
-    }
+    fs_support::atomic_write_file(full, content)
+}
+
+/// 文件发生写/删/移动后，主动失效该路径的所有派生缓存。
+///
+/// - read/read_document 结果缓存：按规范化绝对路径精确删除，避免“同 mtime 同大小”ABA；
+/// - 目录文件列表快照：当场失效，不等 watcher 延迟去抖；
+/// - md 结构工具解析缓存：按根 + 相对路径失效。
+fn invalidate_caches_after_mutation(cfg: &KbSearchConfig, full: &Path, rel_path: &str) {
+    cache::invalidate_key_for_file(&full.to_string_lossy());
+    invalidate_file_list_cache(&cfg.dir_path);
+    crate::core::docagent::invalidate_doc_cache(&cfg.dir_path, Some(rel_path));
+}
+
+/// 批量写（multi_edit/apply_patch）的事务收尾：文件列表缓存只失效一次，
+/// 读取/文本/文档缓存按文件集合批量清一次，避免每文件重复拿闸门和全表扫描。
+fn invalidate_caches_after_batch_mutation(cfg: &KbSearchConfig, entries: &[(PathBuf, String)]) {
+    let canonical_paths: Vec<String> = entries
+        .iter()
+        .map(|(full, _)| full.to_string_lossy().to_string())
+        .collect();
+    cache::invalidate_keys_for_files(&canonical_paths);
+    invalidate_file_list_cache(&cfg.dir_path);
+    let rels: Vec<String> = entries.iter().map(|(_, rel)| rel.clone()).collect();
+    crate::core::docagent::invalidate_doc_cache_many(&cfg.dir_path, &rels);
+}
+
+/// 外部文件变更（watcher 发现）时失效只读/解析缓存。文件列表缓存由调用方统一失效。
+pub fn invalidate_read_caches_for_path(dir_path: &str, rel_path: &str) {
+    let root = std::fs::canonicalize(dir_path).unwrap_or_else(|_| PathBuf::from(dir_path));
+    let joined = root.join(rel_path);
+    let full = std::fs::canonicalize(&joined).unwrap_or(joined);
+    cache::invalidate_key_for_file(&full.to_string_lossy());
+    crate::core::docagent::invalidate_doc_cache(dir_path, Some(rel_path));
 }
 
 /// Mutation Verification（P0-1）：确认写操作真的落盘。
@@ -2153,24 +2939,18 @@ fn notify_file_written(cfg: &KbSearchConfig, rel_path: &str, created: bool) {
     );
 }
 
-/// 读取一个可编辑文本文件（路径安全 / 大小 / 二进制 / UTF-8 校验统一入口）。
-///
-/// 所有写类工具（edit / multi_edit / replace_section / apply_patch）都走这里，
-/// 避免各工具各写一套校验而漏掉某条安全边界。
-fn read_editable(
+/// 解析可编辑文本文件的真实路径并完成静态校验（不读正文，供调用方先取文件锁）。
+fn resolve_editable_path(
     cfg: &KbSearchConfig,
     rel_path: &str,
     action: &str,
-) -> Result<(PathBuf, String), String> {
-    if is_mdgo_internal(rel_path) {
-        return Err(format!(
-            ".mdgo 为应用内部数据目录（配置/技能/索引），不允许{action}"
-        ));
-    }
+) -> Result<PathBuf, String> {
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, action)?;
     let full = safe_resolve(&cfg.dir_path, rel_path)?;
     // canonical 后二次校验 `.mdgo`（防 `..` / 符号链接穿越绕过字符串前缀检查）
     let base = std::fs::canonicalize(&cfg.dir_path).map_err(|e| format!("无法访问目录: {}", e))?;
     ensure_not_mdgo(&full, &base, action)?;
+    ensure_kb_resolved_path_allowed(cfg, &full, &base, KbPathKind::File, action)?;
     let meta = std::fs::metadata(&full).map_err(|e| format!("读取文件信息失败: {}", e))?;
     if meta.is_dir() {
         return Err(format!("{} 是目录，仅支持编辑文本文件", rel_path));
@@ -2182,27 +2962,142 @@ fn read_editable(
             meta.len()
         ));
     }
+    Ok(full)
+}
+
+/// 在已经按 canonical 路径加锁后读取可编辑文本。
+///
+/// 固定使用加锁时的 canonical 路径，不再按原始相对路径重新解析符号链接；并在读取前
+/// 复核最终组件未被替换为符号链接、canonical 结果未漂移，避免锁到的目标与实际读到的目标不一致。
+/// 返回 `(content, v1:sha256)`。
+fn read_editable_at(full: &Path, rel_path: &str) -> Result<(String, String), String> {
+    let link_meta = std::fs::symlink_metadata(full)
+        .map_err(|e| format!("读取文件信息失败: {}", e))?;
+    if link_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} 在加锁后变成符号链接，路径已变化；请重新调用 read 后再编辑",
+            rel_path
+        ));
+    }
+    if link_meta.is_dir() {
+        return Err(format!("{} 是目录，仅支持编辑文本文件", rel_path));
+    }
+    if link_meta.len() > MAX_EDIT_FILE_BYTES {
+        return Err(format!(
+            "{} 超过 1MB（{} 字节），请改用其他方式编辑",
+            rel_path,
+            link_meta.len()
+        ));
+    }
+    match std::fs::canonicalize(full) {
+        Ok(canonical) if canonical == full => {}
+        _ => {
+            return Err(format!(
+                "{} 在加锁后解析目标发生变化；请重新调用 read 后再编辑",
+                rel_path
+            ));
+        }
+    }
     let data = std::fs::read(&full).map_err(|e| format!("读取文件失败: {}", e))?;
     if data.contains(&0) {
         return Err(format!("{} 是二进制文件，仅支持编辑文本文件", rel_path));
     }
+    let version = cache::content_version(&data);
     let content = String::from_utf8(data)
         .map_err(|_| format!("{} 不是有效的 UTF-8 文本文件，拒绝编辑以避免损坏", rel_path))?;
-    Ok((full, content))
+    Ok((content, version))
 }
 
-/// 写文件 + 校验 + 前端通知（所有写类工具的统一收尾）。
-fn commit_write(
+async fn read_editable_at_owned(
+    full: PathBuf,
+    rel_path: String,
+) -> Result<(String, String), String> {
+    run_blocking_io("读取文件", move || {
+        read_editable_at(&full, &rel_path)
+    })
+    .await
+}
+
+/// 单文件写入的回执（校验结果 + 新内容版本）。
+struct WriteCommit {
+    verified: String,
+    version: String,
+}
+
+/// 写文件 + 校验 + 缓存失效 + 前端通知（所有单文件写类工具的统一收尾）。
+fn commit_write_sync(
     cfg: &KbSearchConfig,
     full: &Path,
     rel_path: &str,
     content: &str,
-) -> Result<String, String> {
+) -> Result<WriteCommit, String> {
     atomic_write_file(full, content.as_bytes())?;
     let verified = verify_write_fast(full, content)?;
+    let version = cache::content_version(content.as_bytes());
+    invalidate_caches_after_mutation(cfg, full, rel_path);
     // 通知前端：覆盖/编辑已有文件 → created=false，前端零成本（仅定位高亮）
     notify_file_written(cfg, rel_path, false);
-    Ok(verified)
+    Ok(WriteCommit { verified, version })
+}
+
+async fn commit_write(
+    cfg: &KbSearchConfig,
+    full: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<WriteCommit, String> {
+    let cfg = cfg.clone();
+    let full = full.to_path_buf();
+    let rel_path = rel_path.to_string();
+    let content = content.to_string();
+    run_blocking_io("写入文件", move || {
+        commit_write_sync(&cfg, &full, &rel_path, &content)
+    })
+    .await
+}
+
+/// 同步执行批量事务：stage → commit → 全量回读校验（失败回滚）→ 批量失效/通知。
+///
+/// 收尾阶段的验证失败必须回滚已替换的文件；否则模型会看到“写入失败”但磁盘已经多文件变更。
+fn commit_write_batch_verified(
+    cfg: &KbSearchConfig,
+    writes: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)>,
+    changed: &[(PathBuf, String, String)],
+) -> Result<(), String> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let staged = fs_support::stage_write_batch(&writes)?;
+    fs_support::commit_write_batch(staged)?;
+    for (full, content, _) in changed {
+        if let Err(e) = verify_write_fast(full, content) {
+            let rollback: Vec<(PathBuf, Option<Vec<u8>>)> = writes
+                .iter()
+                .map(|(target, _, original)| (target.clone(), original.clone()))
+                .collect();
+            let rollback_errors = fs_support::rollback_targets(&rollback);
+            let note = if rollback_errors.is_empty() {
+                "已回滚本次已提交的文件".to_string()
+            } else {
+                format!(
+                    "回滚已提交文件时出现错误：{}",
+                    rollback_errors.join("；")
+                )
+            };
+            return Err(format!(
+                "{e}；{note}；操作已失败，请重新读取当前文件状态后再决定是否重试"
+            ));
+        }
+    }
+    let entries: Vec<(PathBuf, String)> = changed
+        .iter()
+        .map(|(full, _, rel)| (full.clone(), rel.clone()))
+        .collect();
+    invalidate_caches_after_batch_mutation(cfg, &entries);
+    for (_, _, rel) in changed {
+        notify_file_written(cfg, rel, false);
+    }
+    Ok(())
 }
 
 /// `edit` 的编辑方式（三选一，互斥）：
@@ -2216,6 +3111,8 @@ pub struct EditSpec<'a> {
     pub replace_all: bool,
     pub start_line: Option<usize>,
     pub end_line: Option<usize>,
+    /// 可选条件写入令牌（`read` 输出的 `v1:<sha256>`）；不一致时拒绝写入。
+    pub expected_version: Option<&'a str>,
 }
 
 impl<'a> EditSpec<'a> {
@@ -2228,6 +3125,7 @@ impl<'a> EditSpec<'a> {
             replace_all: false,
             start_line: None,
             end_line: None,
+            expected_version: None,
         }
     }
 }
@@ -2251,7 +3149,12 @@ pub async fn edit_file(
 /// 写回保持文件原有换行风格，避免 CRLF 文档被逐次改成混合行尾。
 pub async fn edit_file_with(cfg: &KbSearchConfig, spec: EditSpec<'_>) -> Result<String, String> {
     let rel_path = spec.rel_path;
-    let (full, content) = read_editable(cfg, rel_path, "编辑")?;
+    // 先拿规范化路径的写锁，再读正文；同一文件的所有写工具共用这把锁。
+    let resolved = resolve_editable_path(cfg, rel_path, "编辑")?;
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&resolved)).await;
+    let (content, current_version) =
+        read_editable_at_owned(resolved.clone(), rel_path.to_string()).await?;
+    cache::check_expected_version(&current_version, spec.expected_version, rel_path)?;
 
     let (new_content, _changed, mode) = if let Some(start) = spec.start_line {
         if !spec.old_string.is_empty() {
@@ -2285,11 +3188,13 @@ pub async fn edit_file_with(cfg: &KbSearchConfig, spec: EditSpec<'_>) -> Result<
     if new_content == content {
         return Ok(format!("{rel_path}: 内容未变化（{mode}），未写入"));
     }
-    let verified = commit_write(cfg, &full, rel_path, &new_content)?;
+    let receipt = commit_write(cfg, &resolved, rel_path, &new_content).await?;
     Ok(format!(
-        "已更新 {rel_path}：{mode}（原 {} 字符 → 新 {} 字符）；{verified}",
+        "已更新 {rel_path}：{mode}（原 {} 字符 → 新 {} 字符）；{}；新版本 {}",
         content.chars().count(),
-        new_content.chars().count()
+        new_content.chars().count(),
+        receipt.verified,
+        receipt.version
     ))
 }
 
@@ -2338,29 +3243,39 @@ pub async fn multi_edit_batch(
     if items.len() > MAX_MULTI_EDITS {
         return Err(format!("edits 最多 {} 个", MAX_MULTI_EDITS));
     }
-    // 按文件分组（保持首次出现顺序）
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Vec<(usize, &MultiEditItem)>> = HashMap::new();
+    // 按**规范化绝对路径**分组（保持首次出现顺序）：同一文件的 `a.md` / `./a.md` 等别名
+    // 必须合并，否则会以不同组各写一次，前序编辑的结果被覆盖。
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut groups: HashMap<PathBuf, Vec<(usize, &MultiEditItem)>> = HashMap::new();
+    let mut display: HashMap<PathBuf, String> = HashMap::new();
     for (i, item) in items.iter().enumerate() {
         if item.rel_path.trim().is_empty() {
             return Err(format!("第 {} 条 rel_path 为空", i + 1));
         }
-        let key = item.rel_path.trim().to_string();
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
+        let rel = item.rel_path.trim();
+        let full = resolve_editable_path(cfg, rel, "编辑")?;
+        if !groups.contains_key(&full) {
+            order.push(full.clone());
+            display.insert(full.clone(), rel.to_string());
         }
-        groups.entry(key).or_default().push((i, item));
+        groups.entry(full).or_default().push((i, item));
     }
+
+    // 一次取齐全部目标文件的锁（内部按路径排序），批量写入期间其它写工具无法插队。
+    let _guards = fs_support::lock_paths(&order).await;
 
     // ── 阶段 1：逐文件读取 + 顺序应用（不写盘）──
     // 同时保留"读盘时的原始内容"，阶段 2 用它判断该文件是否真的变了：
     // 未变化的文件不该被重写（会白触发索引/前端通知），也不该计入"已更新"。
     let mut outputs: Vec<(PathBuf, String, String, usize, String)> = Vec::with_capacity(order.len());
-    for rel in &order {
-        let (full, mut content) = read_editable(cfg, rel, "编辑")?;
+    for full_key in &order {
+        let rel = &display[full_key];
+        let (mut content, _version) =
+            read_editable_at_owned(full_key.clone(), rel.clone()).await?;
+        let full = full_key.clone();
         let original = content.clone();
         let mut applied = 0usize;
-        for (idx, item) in groups.get(rel).into_iter().flatten() {
+        for (idx, item) in groups.get(full_key).into_iter().flatten() {
             if item.old_string.is_empty() {
                 return Err(format!("第 {} 条（{}）old_string 不能为空", idx + 1, rel));
             }
@@ -2377,18 +3292,32 @@ pub async fn multi_edit_batch(
         outputs.push((full, content, rel.clone(), applied, original));
     }
 
-    // ── 阶段 2：逐文件原子写 + 校验 + 通知（只写真正变化的文件）──
+    // ── 阶段 2：批量事务（先全部落临时文件，再替换；失败回滚）──
     let mut changed_files = 0usize;
     let mut total_applied = 0usize;
     let mut unchanged: Vec<String> = Vec::new();
+    let mut changed: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut writes: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     for (full, content, rel, applied, original) in &outputs {
         if content == original {
             unchanged.push(rel.clone());
             continue;
         }
-        commit_write(cfg, full, rel, content)?;
+        writes.push((
+            full.clone(),
+            content.as_bytes().to_vec(),
+            Some(original.as_bytes().to_vec()),
+        ));
+        changed.push((full.clone(), content.clone(), rel.clone()));
         changed_files += 1;
-        total_applied += applied;
+        total_applied += *applied;
+    }
+    if !writes.is_empty() {
+        let cfg_owned = cfg.clone();
+        run_blocking_io("批量写入", move || {
+            commit_write_batch_verified(&cfg_owned, writes, &changed)
+        })
+        .await?;
     }
     let mut out = format!(
         "已批量更新 {changed_files} 个文件 / {total_applied} 处替换（同文件多编辑按顺序应用）[verified]"
@@ -2407,10 +3336,45 @@ fn doc_of(
     cfg: &KbSearchConfig,
     rel_path: &str,
 ) -> Result<std::sync::Arc<crate::core::docagent::DocFile>, String> {
-    if is_mdgo_internal(rel_path) {
-        return Err(".mdgo 为应用内部数据目录（配置/技能/索引），不允许读取".into());
-    }
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, "读取")?;
+    let full = safe_resolve(&cfg.dir_path, rel_path)?;
+    let base = std::fs::canonicalize(&cfg.dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    ensure_not_mdgo(&full, &base, "读取")?;
+    ensure_kb_resolved_path_allowed(cfg, &full, &base, KbPathKind::File, "读取")?;
     crate::core::docagent::read_doc(&cfg.dir_path, rel_path)
+}
+
+/// 已在锁内固定 canonical 路径的文档解析：不再按原始相对路径跟踪符号链接。
+fn doc_of_resolved(
+    cfg: &KbSearchConfig,
+    full: &Path,
+    rel_path: &str,
+) -> Result<std::sync::Arc<crate::core::docagent::DocFile>, String> {
+    crate::core::docagent::read_doc_at(&cfg.dir_path, rel_path, full)
+}
+
+async fn doc_of_async(
+    cfg: &KbSearchConfig,
+    rel_path: &str,
+) -> Result<std::sync::Arc<crate::core::docagent::DocFile>, String> {
+    let cfg = cfg.clone();
+    let rel_path = rel_path.to_string();
+    run_blocking_io("解析文档", move || doc_of(&cfg, &rel_path)).await
+}
+
+async fn doc_of_resolved_async(
+    cfg: &KbSearchConfig,
+    full: &Path,
+    rel_path: &str,
+) -> Result<std::sync::Arc<crate::core::docagent::DocFile>, String> {
+    let cfg = cfg.clone();
+    let full = full.to_path_buf();
+    let rel_path = rel_path.to_string();
+    run_blocking_io("解析文档", move || {
+        doc_of_resolved(&cfg, &full, &rel_path)
+    })
+    .await
 }
 
 /// 取某行的标题层级（`## x` → 2）；非标题返回 0。
@@ -2559,7 +3523,7 @@ fn section_range_in(content: &str, start: usize, total_lines: usize) -> (usize, 
 /// 用途：大文档的"全文地图"。模型先用它定位章节，再用 `read_section` /
 /// `replace_section` 精确读写，避免按 8k 字符一页页盲翻。
 pub async fn md_outline(cfg: &KbSearchConfig, rel_path: &str) -> Result<String, String> {
-    let doc = doc_of(cfg, rel_path)?;
+    let doc = doc_of_async(cfg, rel_path).await?;
     let mut out = format!(
         "{}：共 {} 行 / {} 字符，{} 个章节\n",
         doc.rel_path,
@@ -2609,7 +3573,7 @@ pub async fn read_section(
     heading: &str,
     max_chars: usize,
 ) -> Result<String, String> {
-    let doc = doc_of(cfg, rel_path)?;
+    let doc = doc_of_async(cfg, rel_path).await?;
     let sec = find_doc_section(&doc, heading)?;
     let budget = max_chars.min(MAX_FILE_READ_CHARS).max(512);
     let mut out = format!(
@@ -2637,11 +3601,14 @@ pub async fn replace_section(
     content: &str,
 ) -> Result<String, String> {
     ensure_markdown_like(rel_path)?;
-    let doc = doc_of(cfg, rel_path)?;
+    let resolved = resolve_editable_path(cfg, rel_path, "编辑")?;
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&resolved)).await;
+    let doc = doc_of_resolved_async(cfg, &resolved, rel_path).await?;
     let sec = find_doc_section(&doc, heading)?;
     let start_line = sec.line_start;
     let heading_text = sec.heading.clone();
-    let (full, current) = read_editable(cfg, rel_path, "编辑")?;
+    let (current, _version) =
+        read_editable_at_owned(resolved.clone(), rel_path.to_string()).await?;
     // 防并发漂移：定位用的行号来自（带缓存的）解析结果，落盘前确认该行仍是目标标题
     ensure_heading_at(&current, start_line, &heading_text)?;
     // 以**磁盘当前内容**为基准重算章节末尾（DOC 缓存可能落后于一次并发写入，
@@ -2653,14 +3620,16 @@ pub async fn replace_section(
     if next == current {
         return Ok(format!("{rel_path}: 章节「{heading}」内容未变化，未写入"));
     }
-    let verified = commit_write(cfg, &full, rel_path, &next)?;
+    let receipt = commit_write(cfg, &resolved, rel_path, &next).await?;
     Ok(format!(
-        "已替换章节「{}」（行 {}-{}）：{} 字符 → {} 字符；{verified}",
+        "已替换章节「{}」（行 {}-{}）：{} 字符 → {} 字符；{}；新版本 {}",
         heading_text,
         start,
         end,
         current.chars().count(),
-        next.chars().count()
+        next.chars().count(),
+        receipt.verified,
+        receipt.version
     ))
 }
 
@@ -2672,16 +3641,19 @@ pub async fn insert_after_heading(
     content: &str,
 ) -> Result<String, String> {
     ensure_markdown_like(rel_path)?;
-    let doc = doc_of(cfg, rel_path)?;
+    let resolved = resolve_editable_path(cfg, rel_path, "编辑")?;
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&resolved)).await;
+    let doc = doc_of_resolved_async(cfg, &resolved, rel_path).await?;
     let sec = find_doc_section(&doc, heading)?;
-    let (full, current) = read_editable(cfg, rel_path, "编辑")?;
+    let (current, _version) =
+        read_editable_at_owned(resolved.clone(), rel_path.to_string()).await?;
     ensure_heading_at(&current, sec.line_start, &sec.heading)?;
     let (next, n) = text_ops::insert_after_line(&current, sec.line_start, content)
         .map_err(|e| format!("{rel_path}: {e}"))?;
-    let verified = commit_write(cfg, &full, rel_path, &next)?;
+    let receipt = commit_write(cfg, &resolved, rel_path, &next).await?;
     Ok(format!(
-        "已在「{}」（行 {}）之后插入 {n} 段内容；{verified}",
-        sec.heading, sec.line_start
+        "已在「{}」（行 {}）之后插入 {n} 段内容；{}；新版本 {}",
+        sec.heading, sec.line_start, receipt.verified, receipt.version
     ))
 }
 
@@ -2692,7 +3664,7 @@ pub async fn read_relevant(
     query: &str,
     budget_tokens: usize,
 ) -> Result<String, String> {
-    let doc = doc_of(cfg, rel_path)?;
+    let doc = doc_of_async(cfg, rel_path).await?;
     let budget = budget_tokens.clamp(512, 32_000);
     let ctx = crate::core::docagent::build_context(&doc, query, budget);
     let mut out = format!(
@@ -2720,32 +3692,259 @@ pub async fn apply_patch(cfg: &KbSearchConfig, patch: &str) -> Result<String, St
         return Err("补丁超过 200KB，请拆分为多次 apply_patch".into());
     }
     let files = text_ops::parse_unified_patch(patch)?;
-    // 阶段 1：全部在内存中应用（任一失败即整体拒绝，不写任何文件）
-    let mut pending: Vec<(PathBuf, String, String, usize)> = Vec::new();
+    // 先解析全部目标路径并一次取齐锁（补丁可能同时改多个文件，必须防止交叉并发写）。
+    let mut resolved: Vec<PathBuf> = Vec::with_capacity(files.len());
     for fp in &files {
-        let (full, content) = read_editable(cfg, &fp.path, "编辑")?;
-        let next = text_ops::apply_hunks(&content, &fp.hunks)
-            .map_err(|e| format!("{}: {e}", fp.path))?;
-        pending.push((full, next, fp.path.clone(), fp.hunks.len()));
+        resolved.push(resolve_editable_path(cfg, &fp.path, "编辑")?);
     }
-    // 阶段 2：逐文件写入
+    let _guards = fs_support::lock_paths(&resolved).await;
+
+    // 阶段 1：全部在内存中应用（同一文件重复出现时按顺序叠加；任一失败即整体拒绝）
+    // value = (canonical_full, original, current, display_rel, hunk_count)
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut states: HashMap<PathBuf, (PathBuf, String, String, String, usize)> = HashMap::new();
+    for (fp, key) in files.iter().zip(resolved.iter()) {
+        if !states.contains_key(key) {
+            let (original, _version) =
+                read_editable_at_owned(key.clone(), fp.path.clone()).await?;
+            order.push(key.clone());
+            states.insert(
+                key.clone(),
+                (key.clone(), original.clone(), original, fp.path.clone(), 0),
+            );
+        }
+        let state = states.get_mut(key).expect("刚刚插入");
+        let next = text_ops::apply_hunks(&state.2, &fp.hunks)
+            .map_err(|e| format!("{}: {e}", fp.path))?;
+        state.2 = next;
+        state.4 += fp.hunks.len();
+    }
+
+    // 阶段 2：批量事务写（先全部落临时文件，再替换；失败回滚）
     let mut changed = 0usize;
     let mut hunks = 0usize;
-    for (full, content, rel, n) in &pending {
-        commit_write(cfg, full, rel, content)?;
+    let mut writes: Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut metadata: Vec<(PathBuf, String, String)> = Vec::new();
+    for key in &order {
+        let (full, original, current, rel, n) = states.get(key).expect("order 与 states 同步");
+        if current == original {
+            continue;
+        }
+        writes.push((
+            full.clone(),
+            current.as_bytes().to_vec(),
+            Some(original.as_bytes().to_vec()),
+        ));
+        metadata.push((full.clone(), current.clone(), rel.clone()));
         changed += 1;
         hunks += n;
+    }
+    if !writes.is_empty() {
+        let cfg_owned = cfg.clone();
+        run_blocking_io("应用补丁", move || {
+            commit_write_batch_verified(&cfg_owned, writes, &metadata)
+        })
+        .await?;
     }
     Ok(format!(
         "已应用补丁：{changed} 个文件 / {hunks} 个 hunk [verified]"
     ))
 }
 
+/// 解析“即将创建/覆盖”的目标文件路径，并安全创建缺失的父目录。
+///
+/// 旧 `write` 先 `create_dir_all(base.join(parent))` 再 canonicalize 校验：如果父路径中
+/// 有指向知识库外的符号链接，目录可能已在根外创建（校验随后报错，但副作用已发生）。
+/// 这里逐组件检查（拒绝符号链接/非目录），只创建真实目录；目标本身是目录/符号链接也拒绝。
+fn resolve_dest_for_create(
+    dir_path: &str,
+    rel_path: &str,
+    action: &str,
+) -> Result<PathBuf, String> {
+    lexical_path_guard(rel_path, action)?;
+    let base = std::fs::canonicalize(dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    let rel = Path::new(rel_path);
+    let file_name = rel
+        .file_name()
+        .ok_or_else(|| "非法文件路径（缺少文件名）".to_string())?;
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let mut current = base.clone();
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                let next = current.join(part);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "路径越界：路径组件 {part:?} 是符号链接，不允许访问"
+                        ));
+                    }
+                    Ok(meta) if meta.is_dir() => current = next,
+                    Ok(_) => {
+                        return Err(format!(
+                            "路径组件 {part:?} 不是目录，无法创建 {}",
+                            rel_path
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&next) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                // 并发创建：确认它确实是目录，避免与文件/链接竞争。
+                                let meta = std::fs::symlink_metadata(&next)
+                                    .map_err(|e| format!("创建目录失败: {e}"))?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    return Err(format!(
+                                        "路径组件 {part:?} 不是目录，无法创建 {}",
+                                        rel_path
+                                    ));
+                                }
+                            }
+                            Err(err) => return Err(format!("创建目录失败: {err}")),
+                        }
+                        current = next;
+                    }
+                    Err(e) => return Err(format!("访问路径失败: {e}")),
+                }
+            }
+            _ => return Err("路径越界：仅允许访问限定目录内的文件".into()),
+        }
+    }
+    let full = current.join(file_name);
+    ensure_not_mdgo(&full, &base, action)?;
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("{rel_path} 是符号链接，拒绝按文件{}", action));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("{rel_path} 是目录，不能按文件{}", action));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{rel_path} 不是普通文件，拒绝{}", action));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取目标信息失败: {e}")),
+    }
+    Ok(full)
+}
+
+/// 解析并创建目录（逐组件拒绝符号链接/文件，父目录不存在则创建）。
+fn resolve_dir_for_create(
+    dir_path: &str,
+    rel_path: &str,
+    action: &str,
+) -> Result<(PathBuf, PathBuf, bool), String> {
+    lexical_path_guard(rel_path, action)?;
+    let base = std::fs::canonicalize(dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    let mut current = base.clone();
+    let mut created = false;
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                let next = current.join(part);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "路径越界：路径组件 {part:?} 是符号链接，不允许访问"
+                        ));
+                    }
+                    Ok(meta) if meta.is_dir() => current = next,
+                    Ok(_) => return Err(format!("{rel_path} 不是目录（组件 {part:?} 是文件）")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&next) {
+                            Ok(()) => {
+                                created = true;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let meta = std::fs::symlink_metadata(&next)
+                                    .map_err(|e| format!("访问目录失败: {e}"))?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    return Err(format!("{rel_path} 不是目录"));
+                                }
+                            }
+                            Err(err) => return Err(format!("创建目录失败: {err}")),
+                        }
+                        current = next;
+                    }
+                    Err(e) => return Err(format!("访问目录失败: {e}")),
+                }
+            }
+            _ => return Err("路径越界：仅允许访问知识库目录内的目录".into()),
+        }
+    }
+    ensure_not_mdgo(&current, &base, action)?;
+    Ok((base, current, created))
+}
+
+/// 解析已存在的普通文件（逐组件拒绝符号链接，避免移动/删除时误操作链接目标）。
+fn resolve_existing_file_no_symlink(
+    dir_path: &str,
+    rel_path: &str,
+    action: &str,
+) -> Result<(PathBuf, std::fs::Metadata), String> {
+    lexical_path_guard(rel_path, action)?;
+    let base = std::fs::canonicalize(dir_path)
+        .map_err(|e| format!("无法访问知识库目录: {e}"))?;
+    let rel = Path::new(rel_path);
+    let components: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let Some((last, parents)) = components.split_last() else {
+        return Err("文件路径为空".into());
+    };
+    let mut current = base.clone();
+    for part in parents {
+        let next = current.join(part);
+        let meta = std::fs::symlink_metadata(&next).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("文件不存在: {rel_path}")
+            } else {
+                format!("访问路径失败: {e}")
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("路径越界：路径组件 {part:?} 是符号链接，不允许{action}"));
+        }
+        if !meta.is_dir() {
+            return Err(format!("{rel_path} 的路径组件 {part:?} 不是目录"));
+        }
+        current = next;
+    }
+    let full = current.join(last);
+    let meta = std::fs::symlink_metadata(&full).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("文件不存在: {rel_path}")
+        } else {
+            format!("读取文件信息失败: {e}")
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{rel_path} 是符号链接，不支持{action}"));
+    }
+    if meta.is_dir() {
+        return Err(format!("{rel_path} 是目录，不支持按文件{action}"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{rel_path} 不是普通文件，不支持{action}"));
+    }
+    ensure_not_mdgo(&full, &base, action)?;
+    Ok((full, meta))
+}
+
 /// 创建新文件或整体覆盖知识库（当前打开目录）内文本文件（对齐主流 Agent 的 write 能力）。
 ///
-/// 安全边界：路径经 [`safe_resolve_new`] 限制在打开目录内（允许新建），父目录不存在时
-/// 自动创建（先防穿越校验 + `base.join` 创建，再 canonicalize 二次校验），
-/// 且拒绝 `.mdgo` 内部数据；写入为原子写（临时文件 + rename）。
+/// 安全边界：逐组件拒绝符号链接/越界路径，缺失父目录安全创建，拒绝 `.mdgo` 内部数据；
+/// 写入为原子写（唯一临时文件 + fsync + rename）。可选的 `expected_version` 与 `read`
+/// 返回的版本令牌对比，不一致直接拒绝（并发覆盖保护）。
 ///
 /// 格式自动处理：目标扩展名为 `.canvas` 时，内容先经 [`super::canvas::validate_canvas_json`]
 /// 校验管线（parse → schema/ID/edge/file 校验 → sanitize → 坐标/尺寸合法性校验 → 原样序列化），
@@ -2754,10 +3953,10 @@ pub async fn write_file(
     cfg: &KbSearchConfig,
     rel_path: &str,
     content: &str,
+    expected_version: Option<&str>,
 ) -> Result<String, String> {
-    if is_mdgo_internal(rel_path) {
-        return Err(".mdgo 为应用内部数据目录（配置/技能/索引），不允许写入".into());
-    }
+    // 黑名单/隐藏规则与 .mdgo 硬边界优先于任何文件系统副作用。
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, "写入")?;
     // P0-10：1MB 上限按**字节**计（UTF-8 中文 1 字 ≈ 3 字节；按字符数会低估实际体积，
     // 允许写入远超磁盘/内存预期的内容）
     if content.len() > MAX_EDIT_FILE_BYTES as usize {
@@ -2773,51 +3972,67 @@ pub async fn write_file(
     } else {
         content.to_string()
     };
-    // P0-10：路径校验全部前置（先于任何文件系统副作用），失败不得残留目录。
-    // 1) 词法拒绝：绝对路径与 `..` 穿越（与 safe_resolve_new 一致的口径）
-    let rel = std::path::Path::new(rel_path);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("路径越界：仅允许访问限定目录内的文件".into());
-    }
-    // 2) 词法校验父目录组件不得含 `.mdgo`（is_mdgo_internal 的字符串前缀检查之外的
-    //    路径形态，如大小写/多段组合，也能在建目录前被拦截）
-    let parent = rel.parent().unwrap_or_else(|| std::path::Path::new(""));
-    for comp in parent.components() {
-        if comp.as_os_str().eq_ignore_ascii_case(".mdgo") {
-            return Err(".mdgo 为应用内部数据目录（配置/技能/索引），不允许写入".into());
+    // 条件写入的早检发生在任何目录创建之前：目标不存在/令牌格式错时不留下空目录副作用。
+    if let Some(expected) = expected_version {
+        let _ = cache::normalize_version_token(expected)?;
+        match resolve_existing_file_no_symlink(&cfg.dir_path, rel_path, "写入") {
+            Ok(_) => {}
+            Err(e) if e.starts_with("文件不存在") => {
+                return Err(format!(
+                    "版本冲突：{rel_path} 不存在，无法满足 expected_version。\
+                     如需新建文件请不要传 expected_version"
+                ));
+            }
+            Err(e) => return Err(e),
         }
     }
-    let base = std::fs::canonicalize(&cfg.dir_path).map_err(|e| format!("无法访问目录: {}", e))?;
-    let full_parent = base.join(parent);
-    // 3) 词法防逃逸：拼接结果必须仍在根目录内（canonicalize 前的第一道闸）
-    if !full_parent.starts_with(&base) {
-        return Err("路径越界：仅允许访问限定目录内的文件".into());
+    // 先完成路径与父目录校验（失败不产生内容副作用），再取该目标的写锁。
+    let locked_full = resolve_dest_for_create(&cfg.dir_path, rel_path, "写入")?;
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&locked_full)).await;
+    // 锁内二次解析，覆盖“取锁前父目录被替换为符号链接”的极端竞争；若解析结果漂移，
+    // 说明锁住的不是最终目标，拒绝继续并释放锁，避免锁保护错对象。
+    let full = resolve_dest_for_create(&cfg.dir_path, rel_path, "写入")?;
+    if full != locked_full {
+        return Err(
+            "目标路径在加锁时发生变化（父目录可能被替换为符号链接），本次未写入；请重试".into(),
+        );
     }
-    // 4) 全部静态校验通过后才允许创建目录（失败路径不再产生副作用）
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(&full_parent)
-            .map_err(|e| format!("创建目录失败: {}", e))?;
-    }
-    let full = safe_resolve_new(&cfg.dir_path, rel_path)?;
-    // canonical 后二次校验 `.mdgo`（防符号链接逃逸；父目录已 canonicalize）
-    ensure_not_mdgo(&full, &base, "写入")?;
-    // 写入前判断目标是否存在（写入后判断恒为真，无法区分新建/覆盖）
-    let existed = full.exists();
-    atomic_write_file(&full, effective.as_bytes())?;
-    // Mutation Verification（P0-1）：回读确认写入实际生效
-    let verified = verify_write_fast(&full, &effective)?;
-    // 通知前端：新建文件 → 增量插入树节点 + 补 _scanData；覆盖已有 → 零成本
-    notify_file_written(cfg, rel_path, !existed);
+    let cfg_owned = cfg.clone();
+    let rel_owned = rel_path.to_string();
+    let full_owned = full.clone();
+    let expected_owned = expected_version.map(str::to_string);
+    let effective_owned = effective;
+    let (existed, verified, version, chars) = run_blocking_io("写入文件", move || {
+        let existed = std::fs::symlink_metadata(&full_owned).is_ok();
+        if let Some(expected) = expected_owned.as_deref() {
+            // 先校验令牌格式，再与当前磁盘内容比对；不存在/不匹配都 fail-closed。
+            let _ = cache::normalize_version_token(expected)?;
+            if !existed {
+                return Err(format!(
+                    "版本冲突：{rel_owned} 不存在，无法满足 expected_version。\
+                     如需新建文件请不要传 expected_version"
+                ));
+            }
+            let current = cache::file_version(&full_owned)?;
+            cache::check_expected_version(&current, Some(expected), &rel_owned)?;
+        }
+        atomic_write_file(&full_owned, effective_owned.as_bytes())?;
+        // Mutation Verification（P0-1）：回读确认写入实际生效
+        let verified = verify_write_fast(&full_owned, &effective_owned)?;
+        let version = cache::content_version(effective_owned.as_bytes());
+        invalidate_caches_after_mutation(&cfg_owned, &full_owned, &rel_owned);
+        // 通知前端：新建文件 → 增量插入树节点 + 补 _scanData；覆盖已有 → 零成本
+        notify_file_written(&cfg_owned, &rel_owned, !existed);
+        Ok((existed, verified, version, effective_owned.chars().count()))
+    })
+    .await?;
     Ok(format!(
-        "已{} {}（{} 字符）；{}",
+        "已{} {}（{} 字符）；{}；新版本 {}",
         if existed { "覆盖写入" } else { "创建" },
         rel_path,
-        effective.chars().count(),
-        verified
+        chars,
+        verified,
+        version
     ))
 }
 
@@ -2825,28 +4040,386 @@ pub async fn write_file(
 
 /// 删除知识库（当前打开目录）内的一个文件（不可恢复）。
 ///
-/// 安全边界：路径经 `safe_resolve` 限制在打开目录内，且拒绝 `.mdgo` 内部数据。
+/// 安全边界：路径逐组件拒绝符号链接（删除链接会误删链指向的真实文件），拒绝 `.mdgo`；
+/// 与其它写工具共用路径锁，删除后立即失效文件列表/读取缓存。
 pub async fn delete_file(cfg: &KbSearchConfig, rel_path: &str) -> Result<String, String> {
-    if is_mdgo_internal(rel_path) {
-        return Err(".mdgo 为应用内部数据目录（配置/技能/索引），不允许删除".into());
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::File, "删除")?;
+    let (locked_full, _meta) = resolve_existing_file_no_symlink(&cfg.dir_path, rel_path, "删除")?;
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&locked_full)).await;
+    let (full, _meta) = resolve_existing_file_no_symlink(&cfg.dir_path, rel_path, "删除")?;
+    if full != locked_full {
+        return Err(
+            "目标路径在加锁时发生变化（可能被符号链接替换），本次未删除；请重试".into(),
+        );
     }
-    let full = safe_resolve(&cfg.dir_path, rel_path)?;
-    // canonical 后二次校验 `.mdgo`（防 `..` 穿越绕过字符串前缀检查）
-    let base = std::fs::canonicalize(&cfg.dir_path).map_err(|e| format!("无法访问目录: {}", e))?;
-    ensure_not_mdgo(&full, &base, "删除")?;
-    let meta = std::fs::metadata(&full).map_err(|e| format!("读取文件信息失败: {}", e))?;
-    if meta.is_dir() {
-        return Err(format!("{} 是目录，delete 仅支持删除文件，不支持目录", rel_path));
+    let cfg_owned = cfg.clone();
+    let rel_owned = rel_path.to_string();
+    run_blocking_io("删除文件", move || {
+        std::fs::remove_file(&full).map_err(|e| format!("删除文件失败: {}", e))?;
+        // Mutation Verification（P0-1）：回读确认目标已不存在
+        if full.exists() {
+            return Err(format!(
+                "删除验证失败：{} 仍然存在，操作可能未生效，请勿声称已删除",
+                rel_owned
+            ));
+        }
+        invalidate_caches_after_mutation(&cfg_owned, &full, &rel_owned);
+        Ok(())
+    })
+    .await?;
+    Ok(format!("已删除文件 {} [verified] 回读确认不存在", rel_path))
+}
+
+/// 文件移动/复制核心的结果（含通知所需的真实路径与是否新建目标）。
+#[derive(Debug)]
+struct FileTransferOutcome {
+    message: String,
+    source: PathBuf,
+    dest: PathBuf,
+    dest_existed: bool,
+    changed: bool,
+}
+
+/// 移动/重命名知识库内的一个文件。
+///
+/// - 源、目标都必须在知识库根内且不接受符号链接路径；目标父目录不存在时安全创建。
+/// - `overwrite=false`（默认）遇到已存在目标直接拒绝；`overwrite=true` 时原子替换。
+/// - `expected_version` 传入 `read` 返回的版本令牌时，源文件在移动前被外部修改会拒绝。
+/// - 同卷内 `rename` 原子完成；跨卷（macOS 外置卷/Windows 挂载点）退化为
+///   “流式复制到临时文件 + rename + 删除源”，失败时会明确报错，不会静默成功。
+async fn move_file_core_with_ignore(
+    dir_path: &str,
+    ignore: &IgnoreMatcher,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<FileTransferOutcome, String> {
+    ensure_kb_rel_path_allowed_with(ignore, from, KbPathKind::File, "移动")?;
+    ensure_kb_rel_path_allowed_with(ignore, to, KbPathKind::File, "移动")?;
+    let (source, _) = resolve_existing_file_no_symlink(dir_path, from, "移动")?;
+    // 早检（避免在版本冲突时先创建目标父目录）：锁内还会再校验一次防止竞态。
+    if let Some(expected) = expected_version {
+        check_file_version_async(source.clone(), expected.to_string(), from.to_string()).await?;
     }
-    std::fs::remove_file(&full).map_err(|e| format!("删除文件失败: {}", e))?;
-    // Mutation Verification（P0-1）：回读确认目标已不存在
-    if full.exists() {
+    let dest = resolve_dest_for_create(dir_path, to, "移动")?;
+    let _guards = fs_support::lock_paths(&[source.clone(), dest.clone()]).await;
+    let locked_source = source;
+    let locked_dest = dest;
+    let dir_owned = dir_path.to_string();
+    let from_owned = from.to_string();
+    let to_owned = to.to_string();
+    let expected_owned = expected_version.map(str::to_string);
+    run_blocking_io("移动文件", move || {
+        // 锁内复核源/目标状态；解析结果必须与加锁路径一致，否则锁保护了错误对象。
+        let (source, _) =
+            resolve_existing_file_no_symlink(&dir_owned, &from_owned, "移动")?;
+        let dest = resolve_dest_for_create(&dir_owned, &to_owned, "移动")?;
+        if source != locked_source || dest != locked_dest {
+            return Err(
+                "移动路径在加锁时发生变化（可能被符号链接替换），本次未移动；请重试".into(),
+            );
+        }
+        if fs_support::lock_key(&source) == fs_support::lock_key(&dest) {
+            return Ok(FileTransferOutcome {
+                message: format!("源与目标是同一文件，未移动：{from_owned}"),
+                source,
+                dest,
+                dest_existed: true,
+                changed: false,
+            });
+        }
+        if let Some(expected) = expected_owned.as_deref() {
+            let current = cache::file_version(&source)?;
+            cache::check_expected_version(&current, Some(expected), &from_owned)?;
+        }
+        let dest_existed = std::fs::symlink_metadata(&dest).is_ok();
+        if dest_existed && !overwrite {
+            return Err(format!(
+                "目标已存在：{to_owned}。如需替换请显式设置 overwrite=true（会覆盖目标文件，不可撤销）"
+            ));
+        }
+        match std::fs::rename(&source, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                // 跨卷回退：先校验复制到目标目录临时文件，再原子替换，最后删除源。
+                let source_len = std::fs::metadata(&source)
+                    .map_err(|err| format!("读取源文件信息失败: {err}"))?
+                    .len();
+                fs_support::atomic_copy_file_checked(&source, &dest, source_len)?;
+                if let Err(remove_err) = std::fs::remove_file(&source) {
+                    return Err(format!(
+                        "已复制到 {to_owned}，但删除源文件 {from_owned} 失败（两份文件同时存在）: {remove_err}"
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "移动文件失败（{from_owned} -> {to_owned}）: {e}。未修改源文件与目标文件"
+                ));
+            }
+        }
+        let message = format!(
+            "已移动/重命名：{from_owned} -> {to_owned}（{} 字节{}）",
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            if dest_existed { "，已覆盖目标" } else { "" }
+        );
+        Ok(FileTransferOutcome {
+            message,
+            source,
+            dest,
+            dest_existed,
+            changed: true,
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+async fn move_file_core(
+    dir_path: &str,
+    dir_blacklist: &[String],
+    file_blacklist: &[String],
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<FileTransferOutcome, String> {
+    let ignore = IgnoreMatcher::new(dir_blacklist, file_blacklist);
+    move_file_core_with_ignore(dir_path, &ignore, from, to, overwrite, expected_version).await
+}
+
+/// 移动/重命名入口：核心移动成功后失效源/目标缓存并通知前端。
+pub async fn move_file(
+    cfg: &KbSearchConfig,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<String, String> {
+    let outcome = move_file_core_with_ignore(
+        &cfg.dir_path,
+        cfg.ignore_matcher.as_ref(),
+        from,
+        to,
+        overwrite,
+        expected_version,
+    )
+    .await?;
+    if outcome.changed {
+        let cfg_owned = cfg.clone();
+        let source = outcome.source.clone();
+        let dest = outcome.dest.clone();
+        let from_owned = from.to_string();
+        let to_owned = to.to_string();
+        let dest_existed = outcome.dest_existed;
+        run_blocking_io("移动后续", move || {
+            invalidate_caches_after_batch_mutation(
+                &cfg_owned,
+                &[(source, from_owned), (dest, to_owned.clone())],
+            );
+            notify_file_written(&cfg_owned, &to_owned, !dest_existed);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(outcome.message)
+}
+
+/// 复制知识库内的一个文件（支持任意格式，最大 [`MAX_COPY_FILE_BYTES`]，不读入整文件内存）。
+///
+/// 源/目标路径安全规则与 [`move_file`] 一致；复制期间持有源文件写锁，目标通过唯一临时
+/// 文件 + fsync + rename 原子落地。`expected_version` 可防止复制到已被并发修改的内容。
+async fn copy_file_core_with_ignore(
+    dir_path: &str,
+    ignore: &IgnoreMatcher,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<FileTransferOutcome, String> {
+    ensure_kb_rel_path_allowed_with(ignore, from, KbPathKind::File, "复制")?;
+    ensure_kb_rel_path_allowed_with(ignore, to, KbPathKind::File, "复制")?;
+    let (source, meta) = resolve_existing_file_no_symlink(dir_path, from, "复制")?;
+    if meta.len() > MAX_COPY_FILE_BYTES {
         return Err(format!(
-            "删除验证失败：{} 仍然存在，操作可能未生效，请勿声称已删除",
-            rel_path
+            "{} 超过 copy 单文件上限（{}MB），请拆分或改用系统文件管理器",
+            from,
+            MAX_COPY_FILE_BYTES / (1024 * 1024)
         ));
     }
-    Ok(format!("已删除文件 {} [verified] 回读确认不存在", rel_path))
+    // 早检（避免在版本冲突时先创建目标父目录）：锁内还会再校验一次防止竞态。
+    if let Some(expected) = expected_version {
+        check_file_version_async(source.clone(), expected.to_string(), from.to_string()).await?;
+    }
+    let dest = resolve_dest_for_create(dir_path, to, "复制")?;
+    let _guards = fs_support::lock_paths(&[source.clone(), dest.clone()]).await;
+    let locked_source = source;
+    let locked_dest = dest;
+    let dir_owned = dir_path.to_string();
+    let from_owned = from.to_string();
+    let to_owned = to.to_string();
+    let expected_owned = expected_version.map(str::to_string);
+    run_blocking_io("复制文件", move || {
+        let (source, meta) =
+            resolve_existing_file_no_symlink(&dir_owned, &from_owned, "复制")?;
+        let dest = resolve_dest_for_create(&dir_owned, &to_owned, "复制")?;
+        if source != locked_source || dest != locked_dest {
+            return Err(
+                "复制路径在加锁时发生变化（可能被符号链接替换），本次未复制；请重试".into(),
+            );
+        }
+        if fs_support::lock_key(&source) == fs_support::lock_key(&dest) {
+            return Ok(FileTransferOutcome {
+                message: format!("源与目标是同一文件，未复制：{from_owned}"),
+                source,
+                dest,
+                dest_existed: true,
+                changed: false,
+            });
+        }
+        if meta.len() > MAX_COPY_FILE_BYTES {
+            return Err(format!(
+                "{} 超过 copy 单文件上限（{}MB）",
+                from_owned,
+                MAX_COPY_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        if let Some(expected) = expected_owned.as_deref() {
+            let current = cache::file_version(&source)?;
+            cache::check_expected_version(&current, Some(expected), &from_owned)?;
+        }
+        let dest_existed = std::fs::symlink_metadata(&dest).is_ok();
+        if dest_existed && !overwrite {
+            return Err(format!(
+                "目标已存在：{to_owned}。如需替换请显式设置 overwrite=true（会覆盖目标文件，不可撤销）"
+            ));
+        }
+        // 临时文件完整复制并校验长度后才 replace；校验失败时旧目标/不存在目标都不会被改动。
+        let copied_len = fs_support::atomic_copy_file_checked(&source, &dest, meta.len())?;
+        let message = format!(
+            "已复制：{from_owned} -> {to_owned}（{copied_len} 字节{}）",
+            if dest_existed { "，已覆盖目标" } else { "" }
+        );
+        Ok(FileTransferOutcome {
+            message,
+            source,
+            dest,
+            dest_existed,
+            changed: true,
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+async fn copy_file_core(
+    dir_path: &str,
+    dir_blacklist: &[String],
+    file_blacklist: &[String],
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<FileTransferOutcome, String> {
+    let ignore = IgnoreMatcher::new(dir_blacklist, file_blacklist);
+    copy_file_core_with_ignore(dir_path, &ignore, from, to, overwrite, expected_version).await
+}
+
+/// 复制入口：核心复制成功后失效目标缓存并通知前端。
+pub async fn copy_file(
+    cfg: &KbSearchConfig,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    expected_version: Option<&str>,
+) -> Result<String, String> {
+    let outcome = copy_file_core_with_ignore(
+        &cfg.dir_path,
+        cfg.ignore_matcher.as_ref(),
+        from,
+        to,
+        overwrite,
+        expected_version,
+    )
+    .await?;
+    if outcome.changed {
+        let cfg_owned = cfg.clone();
+        let dest = outcome.dest.clone();
+        let to_owned = to.to_string();
+        let dest_existed = outcome.dest_existed;
+        run_blocking_io("复制后续", move || {
+            invalidate_caches_after_batch_mutation(&cfg_owned, &[(dest, to_owned.clone())]);
+            notify_file_written(&cfg_owned, &to_owned, !dest_existed);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(outcome.message)
+}
+
+/// 在知识库内创建目录（含缺失的父目录；目标已存在且为目录时返回“已存在”）。
+pub async fn create_dir(cfg: &KbSearchConfig, rel_path: &str) -> Result<String, String> {
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::Dir, "创建目录")?;
+    let cfg_owned = cfg.clone();
+    let rel_owned = rel_path.to_string();
+    run_blocking_io("创建目录", move || {
+        let (base, target, created) =
+            resolve_dir_for_create(&cfg_owned.dir_path, &rel_owned, "创建目录")?;
+        invalidate_file_list_cache(&cfg_owned.dir_path);
+        if created {
+            let shown = target
+                .strip_prefix(&base)
+                .unwrap_or(&target)
+                .to_string_lossy()
+                .replace('\\', "/");
+            Ok(format!("已创建目录：{shown}"))
+        } else if target == base {
+            Ok("知识库根目录已存在".to_string())
+        } else {
+            Ok(format!("目录已存在：{rel_owned}"))
+        }
+    })
+    .await
+}
+
+/// 删除知识库内的一个**空目录**（拒绝根目录、`.mdgo`、符号链接与非空目录）。
+pub async fn remove_empty_dir(cfg: &KbSearchConfig, rel_path: &str) -> Result<String, String> {
+    if normalize_rel_prefix(rel_path).is_empty() {
+        return Err("不能删除知识库根目录".into());
+    }
+    ensure_kb_path_allowed(cfg, rel_path, KbPathKind::Dir, "删除目录")?;
+    let (base, locked_dir) = resolve_kb_dir_no_symlink(&cfg.dir_path, rel_path)?;
+    if locked_dir == base {
+        return Err("不能删除知识库根目录".into());
+    }
+    let _guard = fs_support::lock_paths(std::slice::from_ref(&locked_dir)).await;
+    let cfg_owned = cfg.clone();
+    let rel_owned = rel_path.to_string();
+    run_blocking_io("删除目录", move || {
+        let (_base, dir) = resolve_kb_dir_no_symlink(&cfg_owned.dir_path, &rel_owned)?;
+        if dir != locked_dir {
+            return Err(
+                "目标路径在加锁时发生变化（可能被符号链接替换），本次未删除；请重试".into(),
+            );
+        }
+        let mut entries = std::fs::read_dir(&dir).map_err(|e| format!("读取目录失败: {e}"))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "目录非空：{rel_owned}。请先删除或移动其中内容（本工具不支持递归删除）"
+            ));
+        }
+        std::fs::remove_dir(&dir).map_err(|e| format!("删除目录失败: {e}"))?;
+        if dir.exists() {
+            return Err(format!(
+                "删除验证失败：{rel_owned} 仍然存在，操作可能未生效"
+            ));
+        }
+        invalidate_file_list_cache(&cfg_owned.dir_path);
+        Ok(())
+    })
+    .await?;
+    Ok(format!("已删除空目录：{rel_path} [verified] 回读确认不存在"))
 }
 
 // ─────────────────────────── 工具构建 ───────────────────────────
@@ -2872,6 +4445,18 @@ pub async fn glob_files(
     pattern: &str,
     max_items: u32,
 ) -> Result<String, String> {
+    let cfg = cfg.clone();
+    let pattern = pattern.to_string();
+    tokio::task::spawn_blocking(move || glob_files_sync(&cfg, &pattern, max_items))
+        .await
+        .map_err(|e| format!("glob 任务异常中止: {e}"))?
+}
+
+fn glob_files_sync(
+    cfg: &KbSearchConfig,
+    pattern: &str,
+    max_items: u32,
+) -> Result<String, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err("glob 模式不能为空，如 **/*.rs、docs/*.md".to_string());
@@ -2882,7 +4467,8 @@ pub async fn glob_files(
     let max = (max_items as usize).clamp(1, MAX_LIST_ITEMS);
     let matched: Vec<&(String, u64)> = entries
         .iter()
-        .filter(|(rel, _)| matcher.is_match(rel))
+        // glob 只返回文件；目录条目（以 `/` 结尾）由 glob 目录模式展开为其下文件。
+        .filter(|(rel, _)| !rel.ends_with('/') && matcher.is_match(rel))
         .collect();
     let total = matched.len();
     if total == 0 {
@@ -3075,6 +4661,25 @@ mod grep_tests {
         assert!(lines.iter().any(|l| l.contains("alpha line")));
         // 11 个命中行 > 展示上限 10 → 输出超限提示
         assert!(lines.iter().any(|l| l.contains("另有 1 个匹配行未展示")));
+    }
+
+    #[test]
+    fn grep_candidate_stops_immediately_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "needle").unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let result = scan_grep_candidate(
+            &dir.path().to_string_lossy(),
+            "a.md",
+            &parsed(&["needle"]),
+            true,
+            0,
+            false,
+            Some(&token),
+        );
+        assert!(result.cancelled);
+        assert!(!result.matched);
     }
 }
 // ─────────────────────────── 网页抓取工具（webfetch，对齐主流 WebFetch） ───────────────────────────
@@ -3821,6 +5426,35 @@ mod big_doc_edit_tests {
     use super::*;
 
     #[test]
+    fn indexed_renderer_output_matches_legacy_renderer() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "a\r\nb\r\n",
+            "l1\nl2\nl3\nl4\nl5",
+            "\n\n",
+            "line\r",
+            "长行内容\n第二行\n",
+        ] {
+            let starts = cache::line_starts(text);
+            for (s, e) in [(1usize, 1usize), (1, 100), (2, 4)] {
+                for budget in [1usize, 20, 1000] {
+                    let legacy =
+                        text_ops::render_numbered_lines_with_end(text, s, e, budget);
+                    let indexed = text_ops::render_numbered_lines_with_end_indexed(
+                        text, &starts, s, e, budget,
+                    );
+                    assert_eq!(
+                        legacy, indexed,
+                        "text={text:?} range={s}-{e} budget={budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn render_read_adds_line_numbers_and_eof_hint() {
         let out = render_read("a\nb\nc\n", "x.md", &ReadSpec::default());
         assert!(out.contains("1| a"), "{out}");
@@ -3953,5 +5587,383 @@ mod big_doc_edit_tests {
         // 无前缀的相对路径仍给「先激活技能」引导
         let hint = skill_ref_hint("references/timeline.md", "文件不存在".into());
         assert!(hint.contains("activate_skill"), "{hint}");
+    }
+}
+
+#[cfg(test)]
+mod file_tool_tests {
+    use super::*;
+
+    #[test]
+    fn version_footer_is_appended_for_condition_writes() {
+        let out = with_version_footer("内容".to_string(), "v1:abc");
+        assert!(out.ends_with("[文件版本 v1:abc]\n"), "{out}");
+        // 已以换行结束时不额外插入空行间隙错误
+        assert!(with_version_footer("内容\n".into(), "v1:abc").contains("[文件版本 v1:abc]"));
+    }
+
+    #[test]
+    fn dest_resolution_creates_parents_and_rejects_escape_or_mdgo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let full = resolve_dest_for_create(&root, "nested/deep/new.md", "写入").unwrap();
+        assert!(full.ends_with("new.md"), "{}", full.display());
+        let parent = full.parent().unwrap();
+        assert!(parent.is_dir(), "父目录应被安全创建");
+        assert_eq!(
+            parent.file_name().unwrap().to_string_lossy(),
+            "deep",
+            "新文件应落在请求的相对路径下"
+        );
+        assert!(resolve_dest_for_create(&root, "../escape.md", "写入")
+            .unwrap_err()
+            .contains("路径越界"));
+        assert!(resolve_dest_for_create(&root, ".mdgo/config.yaml", "写入")
+            .unwrap_err()
+            .contains(".mdgo"));
+        // 目标已存在为目录时必须拒绝按文件写入
+        std::fs::create_dir(root_dir(&root).join("existing-dir")).unwrap();
+        let err = resolve_dest_for_create(&root, "existing-dir", "写入").unwrap_err();
+        assert!(err.contains("目录"), "{err}");
+    }
+
+    fn root_dir(root: &str) -> PathBuf {
+        std::fs::canonicalize(root).unwrap()
+    }
+
+    #[test]
+    fn directory_creation_is_idempotent_and_empty_dir_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let (_base, target, created) = resolve_dir_for_create(&root, "docs/sub", "创建目录").unwrap();
+        assert!(created, "首次创建应报告新建");
+        assert!(target.is_dir());
+        let (_base, target2, created2) =
+            resolve_dir_for_create(&root, "docs/sub", "创建目录").unwrap();
+        assert!(!created2, "已存在目录不应报告新建");
+        assert_eq!(target, target2);
+        assert!(resolve_dir_for_create(&root, ".mdgo/x", "创建目录")
+            .unwrap_err()
+            .contains(".mdgo"));
+    }
+
+    #[test]
+    fn existing_file_resolution_rejects_dirs_and_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let base = root_dir(&root);
+        std::fs::write(base.join("a.md"), "hello").unwrap();
+        std::fs::create_dir(base.join("sub")).unwrap();
+        let (full, meta) =
+            resolve_existing_file_no_symlink(&root, "a.md", "删除").unwrap();
+        assert_eq!(full, base.join("a.md"));
+        assert_eq!(meta.len(), 5);
+        assert!(resolve_existing_file_no_symlink(&root, "sub", "删除").is_err());
+        assert!(resolve_existing_file_no_symlink(&root, "../a.md", "删除")
+            .unwrap_err()
+            .contains("路径越界"));
+        assert!(resolve_existing_file_no_symlink(&root, "missing.md", "删除")
+            .unwrap_err()
+            .contains("不存在"));
+    }
+
+    #[test]
+    fn scoped_walk_returns_root_relative_paths_and_honors_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(base.join("a.md"), "a").unwrap();
+        std::fs::create_dir_all(base.join("sub/deep")).unwrap();
+        std::fs::write(base.join("sub/b.md"), "b").unwrap();
+        std::fs::write(base.join("sub/deep/c.md"), "c").unwrap();
+        let ignore = IgnoreMatcher::new(&[], &[]);
+
+        let mut depth1 = Vec::new();
+        walk_dir_scoped(base, "", &ignore, 1, &mut depth1);
+        let names1: Vec<&str> = depth1.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(names1.contains(&"a.md"));
+        assert!(names1.contains(&"sub/"), "目录本身应列出");
+        assert!(!names1.contains(&"sub/b.md"), "深度 1 不应进入子目录");
+
+        let mut depth2 = Vec::new();
+        walk_dir_scoped(base, "", &ignore, 2, &mut depth2);
+        let names2: Vec<&str> = depth2.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(names2.contains(&"sub/b.md"));
+        assert!(!names2.contains(&"sub/deep/c.md"), "深度 2 不应进入孙目录");
+    }
+
+    #[test]
+    fn ls_entry_includes_local_created_and_modified_times_for_file_and_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(base.join("a.md"), "a").unwrap();
+        std::fs::create_dir(base.join("sub")).unwrap();
+
+        let file_line = format_ls_entry(base, "a.md", 1);
+        assert!(file_line.contains("a.md  (1 字节"), "{file_line}");
+        assert!(file_line.contains("创建="), "{file_line}");
+        assert!(file_line.contains("修改="), "{file_line}");
+        assert!(!file_line.contains("修改=未知"), "修改时间应可读取：{file_line}");
+
+        let dir_line = format_ls_entry(base, "sub/", 0);
+        assert!(dir_line.contains("sub/  (目录"), "{dir_line}");
+        assert!(dir_line.contains("创建="), "{dir_line}");
+        assert!(dir_line.contains("修改="), "{dir_line}");
+        assert!(!dir_line.contains("修改=未知"), "目录修改时间应可读取：{dir_line}");
+    }
+
+    #[test]
+    fn ls_entry_missing_metadata_degrades_to_unknown_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format_ls_entry(dir.path(), "gone.md", 0);
+        assert!(line.contains("创建=未知"), "{line}");
+        assert!(line.contains("修改=未知"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn move_file_moves_contents_and_refuses_silent_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("a.md"), "hello").unwrap();
+        let moved = move_file_core(&root, &[], &[], "a.md", "docs/b.md", false, None)
+            .await
+            .expect("移动应成功");
+        assert!(moved.changed);
+        assert!(!dir.path().join("a.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("docs/b.md")).unwrap(),
+            "hello"
+        );
+        // 目标已存在且未允许覆盖：拒绝，且新目标内容不变
+        std::fs::write(dir.path().join("c.md"), "other").unwrap();
+        let err = move_file_core(&root, &[], &[], "c.md", "docs/b.md", false, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("目标已存在"), "{err}");
+        assert!(dir.path().join("c.md").exists(), "拒绝时源文件必须保留");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("docs/b.md")).unwrap(),
+            "hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_file_expected_version_is_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("v.md"), "v1").unwrap();
+        let old = cache::content_version(b"v1");
+        std::fs::write(dir.path().join("v.md"), "v2").unwrap();
+        let err = move_file_core(&root, &[], &[], "v.md", "moved.md", false, Some(&old))
+            .await
+            .unwrap_err();
+        assert!(err.contains("版本冲突"), "{err}");
+        assert!(dir.path().join("v.md").exists(), "版本冲突时不得移动");
+        assert!(!dir.path().join("moved.md").exists());
+        // 新版本可成功
+        let current = cache::content_version(b"v2");
+        assert!(move_file_core(&root, &[], &[], "v.md", "moved.md", false, Some(&current))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn copy_file_copies_binary_content_and_protects_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        let bytes = [0u8, 1, 2, 255, 10, 13];
+        std::fs::write(dir.path().join("doc.bin"), bytes).unwrap();
+        let copied = copy_file_core(&root, &[], &[], "doc.bin", "archive/doc-copy.bin", false, None)
+            .await
+            .expect("复制二进制文件应成功");
+        assert!(copied.changed);
+        assert_eq!(
+            std::fs::read(dir.path().join("archive/doc-copy.bin")).unwrap(),
+            bytes
+        );
+        // 源文件保持不变
+        assert_eq!(std::fs::read(dir.path().join("doc.bin")).unwrap(), bytes);
+        // 默认不覆盖
+        let err = copy_file_core(&root, &[], &[], "doc.bin", "archive/doc-copy.bin", false, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("目标已存在"), "{err}");
+        // overwrite 可按条件覆盖
+        let v = cache::content_version(&bytes);
+        assert!(copy_file_core(&root, &[], &[], "doc.bin", "archive/doc-copy.bin", true, Some(&v))
+            .await
+            .is_ok());
+        // 同路径复制是无操作
+        let same = copy_file_core(&root, &[], &[], "doc.bin", "doc.bin", false, None)
+            .await
+            .unwrap();
+        assert!(!same.changed);
+    }
+
+    #[test]
+    fn blacklist_guard_blocks_crud_paths_and_honors_negation() {
+        let ignored_dirs = vec!["ABC/".to_string()];
+        let files = vec!["*.log".to_string(), "!keep.log".to_string()];
+        for (path, kind) in [("ABC/x.md", KbPathKind::File), ("ABC", KbPathKind::Dir)] {
+            let err = ensure_kb_rel_path_allowed(
+                &ignored_dirs,
+                &files,
+                path,
+                kind,
+                "读取",
+            )
+            .expect_err("黑名单目录应被拒绝");
+            assert!(err.contains("黑名单"), "{err}");
+        }
+        assert!(ensure_kb_rel_path_allowed(
+            &ignored_dirs,
+            &files,
+            "ABC/x.md",
+            KbPathKind::File,
+            "读取"
+        )
+        .is_err());
+        // 文件黑名单：普通 .log 拒绝，被 !keep.log 反向放行的允许
+        assert!(ensure_kb_rel_path_allowed(&[], &files, "other.log", KbPathKind::File, "读取").is_err());
+        assert!(ensure_kb_rel_path_allowed(&[], &files, "keep.log", KbPathKind::File, "读取").is_ok());
+        // 目录黑名单后接 !ABC/：目录及其中文件重新放行
+        let allowed_dirs = vec!["ABC/".to_string(), "!ABC/".to_string()];
+        assert!(ensure_kb_rel_path_allowed(
+            &allowed_dirs,
+            &files,
+            "ABC/x.md",
+            KbPathKind::File,
+            "写入"
+        )
+        .is_ok());
+        // 父目录仍被忽略时，不能凭子路径的 ! 规则穿过父目录
+        let partially = vec!["ABC/".to_string(), "!ABC/sub/".to_string()];
+        assert!(ensure_kb_rel_path_allowed(
+            &partially,
+            &[],
+            "ABC/sub/x.md",
+            KbPathKind::File,
+            "读取"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mdgo_is_hard_blocked_for_every_path_kind_even_with_negation() {
+        let negated_dirs = vec![".*/".to_string(), "!.mdgo/".to_string(), "!.*/".to_string()];
+        let negated_files = vec![".*".to_string(), "!.mdgo".to_string()];
+        for (path, kind) in [
+            (".mdgo", KbPathKind::Dir),
+            (".mdgo/config.yaml", KbPathKind::File),
+            ("nested/.MDGO/skills/x.md", KbPathKind::File),
+        ] {
+            let err = ensure_kb_rel_path_allowed(
+                &negated_dirs,
+                &negated_files,
+                path,
+                kind,
+                "读取",
+            )
+            .expect_err(".mdgo 必须硬拒绝");
+            assert!(err.contains(".mdgo") || err.contains(".MDGO"), "{err}");
+        }
+        // 默认隐藏规则 + !.gitignore 反向放行（非 .mdgo）仍可用
+        let files = vec![".*".to_string(), "!.gitignore".to_string()];
+        assert!(ensure_kb_rel_path_allowed(&[], &files, ".gitignore", KbPathKind::File, "读取").is_ok());
+        // 普通隐藏文件仍被默认规则隐藏
+        assert!(ensure_kb_rel_path_allowed(&[], &files, ".env", KbPathKind::File, "读取").is_err());
+    }
+
+    #[tokio::test]
+    async fn move_and_copy_apply_blacklist_and_negation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        std::fs::create_dir_all(dir.path().join("ABC")).unwrap();
+        std::fs::write(dir.path().join("ABC/x.md"), "x").unwrap();
+        std::fs::write(dir.path().join("root.md"), "r").unwrap();
+        let blocked_dirs = vec!["ABC/".to_string()];
+        let err = copy_file_core(&root, &blocked_dirs, &[], "ABC/x.md", "copy.md", false, None)
+            .await
+            .expect_err("黑名单源文件不可复制");
+        assert!(err.contains("黑名单"), "{err}");
+        assert!(!dir.path().join("copy.md").exists());
+        let err = copy_file_core(&root, &blocked_dirs, &[], "root.md", "ABC/copy.md", false, None)
+            .await
+            .expect_err("黑名单目标目录不可写入");
+        assert!(err.contains("黑名单"), "{err}");
+        assert!(!dir.path().join("ABC/copy.md").exists());
+        let err = move_file_core(&root, &blocked_dirs, &[], "ABC/x.md", "allowed-move.md", false, None)
+            .await
+            .expect_err("黑名单源目录仍应拒绝移动");
+        assert!(err.contains("黑名单"), "{err}");
+        // 反向规则 !ABC/ 放行后可以复制
+        let allowed_dirs = vec!["ABC/".to_string(), "!ABC/".to_string()];
+        let ok = copy_file_core(&root, &allowed_dirs, &[], "ABC/x.md", "allowed.md", false, None)
+            .await
+            .expect("!ABC/ 应放行复制");
+        assert!(ok.changed);
+        assert_eq!(std::fs::read_to_string(dir.path().join("allowed.md")).unwrap(), "x");
+    }
+
+    #[test]
+    fn file_list_cache_is_shared_and_refreshes_after_write_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        std::fs::write(dir.path().join("a.md"), "a").unwrap();
+        let first = get_or_refresh_cache(&root, &[], &[]).expect("首次遍历");
+        assert!(first.iter().any(|(p, _)| p == "a.md"));
+        // 未失效时共享同一快照，不重复遍历/复制
+        let second = get_or_refresh_cache(&root, &[], &[]).expect("缓存命中");
+        assert!(Arc::ptr_eq(&first, &second));
+        std::fs::write(dir.path().join("b.md"), "b").unwrap();
+        invalidate_file_list_cache(&root);
+        let refreshed = get_or_refresh_cache(&root, &[], &[]).expect("失效后重扫");
+        assert!(refreshed.iter().any(|(p, _)| p == "b.md"), "写后失效必须看到新文件");
+        invalidate_file_list_cache(&root);
+    }
+
+    #[test]
+    fn read_text_embeds_version_and_can_be_invalidated_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("v.md");
+        std::fs::write(&file, "one").unwrap();
+        let out = read_text(&file, "v.md", &ReadSpec::default()).expect("读取应成功");
+        let version = cache::content_version(b"one");
+        assert!(out.contains(&format!("[文件版本 {version}]")), "{out}");
+        // 同长度内容替换（模拟低时间分辨率/ABA）：显式失效路径后必须读到新内容。
+        std::fs::write(&file, "two").unwrap();
+        cache::invalidate_key_for_file(&file.to_string_lossy());
+        let out2 = read_text(&file, "v.md", &ReadSpec::default()).expect("再读应成功");
+        assert!(out2.contains("two") && !out2.contains("| one"), "{out2}");
+        assert!(out2.contains(&cache::content_version(b"two")));
+    }
+}
+
+#[cfg(test)]
+mod tool_call_bus_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_same_tool_results_pair_by_call_id_not_arrival_order() {
+        let bus = ToolCallBus::new();
+        bus.record_call("req", "read", "c1", "a.md", "{}", None);
+        bus.record_call("req", "read", "c2", "b.md", "{}", None);
+        // 同名工具乱序完成：c2 先回结果，不能配到 c1 的调用卡片上。
+        bus.record_result_structured("req", "c2", "read", true, "ok", "result-2", None);
+        bus.record_result_structured("req", "c1", "read", true, "ok", "result-1", None);
+        let events = bus.drain("req");
+        let c1 = events.iter().find(|e| e.kind == "call" && e.call_id == "c1").unwrap();
+        let c2 = events.iter().find(|e| e.kind == "call" && e.call_id == "c2").unwrap();
+        let r1 = events
+            .iter()
+            .find(|e| e.kind == "result" && e.result == "result-1")
+            .unwrap();
+        let r2 = events
+            .iter()
+            .find(|e| e.kind == "result" && e.result == "result-2")
+            .unwrap();
+        assert_eq!(r1.call_id, "c1");
+        assert_eq!(r1.call_seq, c1.seq, "c1 的结果必须配到 c1 的 call 事件");
+        assert_eq!(r2.call_id, "c2");
+        assert_eq!(r2.call_seq, c2.seq, "c2 的结果必须配到 c2 的 call 事件");
     }
 }
