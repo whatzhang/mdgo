@@ -147,7 +147,7 @@ pub const BASE_TOOLS: &[&str] = &[
     // 大文档结构工具：先看结构、按章节/行区间读写（模型必须可见，否则等于没加）
     "md_outline", "read_section", "replace_section", "insert_after_heading", "read_relevant", "apply_patch",
     "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search", "deep_research", "read_subagent_result",
-    "remember", "forget", "search_memory", "todo_write", "spawn_subagent", "parallel_research", "self_review",
+    "remember", "forget", "search_memory", "update_memory", "todo_write", "spawn_subagent", "parallel_research", "self_review",
     "subagent_followup", "subagent_list", "subagent_interrupt",
     "goal_create", "goal_status", "goal_complete",
     "workflow_run",
@@ -412,6 +412,9 @@ pub struct KbSearchConfig {
     /// 当前请求的取消令牌：deep_research 等长耗时工具据此在父链取消时快速中止
     /// （无外部取消源的场景为 None）。
     pub cancel: Option<CancellationToken>,
+    /// 本次请求是否允许自动注入长期记忆（会话级开关；全局总开关仍在注入辅助函数内检查）。
+    /// 子代理继承父链设置，避免会话关闭记忆后子代理仍自动注入。
+    pub memory_enabled: bool,
 }
 
 /// 执行一次完整检索：嵌入 → 混合检索 → 文档级聚合 → 生成模型可读文本。

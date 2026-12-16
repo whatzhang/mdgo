@@ -139,6 +139,7 @@ pub async fn execute_run(
         search_sink: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         app_handle: app.clone(),
         cancel: Some(cancel.clone()),
+        memory_enabled: true,
     };
 
     let mut full_registry = loop_tools::build_loop_tool_registry(search_config.clone());
@@ -166,6 +167,21 @@ pub async fn execute_run(
     if !skill_instructions.trim().is_empty() {
         turn_context.push_str("\n\n[本任务预激活技能]\n");
         turn_context.push_str(&skill_instructions);
+    }
+    // 定时任务同样自动继承当前可见记忆（全局开关、预算与审计由注入辅助函数统一处理）。
+    let memory_block = crate::commands::llm::memory_injection_block(
+        &app,
+        state.inner(),
+        &task.prompt,
+        &task.dir_path,
+        "scheduled",
+        &run.id,
+        &run.id,
+    )
+    .await;
+    if !memory_block.is_empty() {
+        turn_context.push_str("\n\n");
+        turn_context.push_str(&memory_block);
     }
 
     let mut config = LoopConfig::new(crate::core::agent::DEFAULT_MAX_TURNS, system);

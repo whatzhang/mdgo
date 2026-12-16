@@ -156,6 +156,15 @@ function renderProcessTimeline(div) {
     if (!list.dataset.bound) {
         list.dataset.bound = '1';
         list.addEventListener('click', (ev) => {
+            const memoryView = ev.target.closest('[data-memory-view]');
+            if (memoryView) {
+                ev.stopPropagation();
+                const memoryId = memoryView.getAttribute('data-memory-view');
+                if (memoryId && typeof window.openMemoryCenterForMemory === 'function') {
+                    window.openMemoryCenterForMemory(memoryId);
+                }
+                return;
+            }
             const thinkingEl = ev.target.closest('.pt-thinking');
             if (thinkingEl) {
                 // 展开状态持久到条目（entry._open），rAF 重建时保持
@@ -219,11 +228,15 @@ function renderTimelineEntry(entry, multiStep) {
                 ? `<span class="tool-skill-badge" title="技能触发: ${escapeHtml(entry.skill_id)}">${escapeHtml(entry.skill_id.split(':').pop() || entry.skill_id)}</span>`
                 : '';
             const dur = entry.duration_ms ? `<span class="pt-time">${(entry.duration_ms / 1000).toFixed(1)}s</span>` : '';
+            const memoryId = memoryIdFromToolEntry(entry);
+            const memoryBtn = memoryId
+                ? `<button class="btn btn-sm no-shadow" data-memory-view="${escapeHtml(memoryId)}" title="在记忆中心查看这条记忆">查看记忆</button>`
+                : '';
             return `<div class="pt-entry pt-tool tool-card ${cls}" data-backend-seq="${entry.backendSeq || ''}">
                 <span class="pt-dot">tool</span>
                 <span class="tool-name">${escapeHtml(entry.tool || '')}</span>${skillBadge}
                 <span class="tool-args">${escapeHtml(String(entry.args_preview || '').slice(0, 80))}</span>
-                <span class="tool-status">${statusText}</span>${dur}
+                <span class="tool-status">${statusText}</span>${dur}${memoryBtn}
                 ${entry.summary ? `<div class="tool-detail" style="display:none;">${escapeHtml(String(entry.summary))}</div>` : ''}
             </div>`;
         }
@@ -449,10 +462,35 @@ function renderToolTraceFromRecords(div, records) {
         const skillBadge = skillId
             ? `<span class="tool-skill-badge" title="技能触发: ${escapeHtml(skillId)}">${escapeHtml(skillId.split(':').pop() || skillId)}</span>`
             : '';
-        return `<div class="tool-card ${cls}"><span class="tool-name">${escapeHtml(String(tc.tool || ''))}</span>${skillBadge}<span class="tool-args">${escapeHtml(String(tc.args_preview || '').slice(0, 80))}</span><span class="tool-status" title="${escapeHtml(String(tc.summary || ''))}">${statusText}</span></div>`;
+        const memoryId = memoryIdFromToolEntry(tc);
+        const memoryBtn = memoryId
+            ? `<button class="btn btn-sm no-shadow" data-memory-view="${escapeHtml(memoryId)}" title="在记忆中心查看这条记忆">查看记忆</button>`
+            : '';
+        return `<div class="tool-card ${cls}"><span class="tool-name">${escapeHtml(String(tc.tool || ''))}</span>${skillBadge}<span class="tool-args">${escapeHtml(String(tc.args_preview || '').slice(0, 80))}</span><span class="tool-status" title="${escapeHtml(String(tc.summary || ''))}">${statusText}</span>${memoryBtn}</div>`;
     }).join('');
     div.insertBefore(trace, div._body);
 }
+
+/** 记忆写工具成功结果中提取记忆 id（summary 形如 id=xxx revision=1） */
+function memoryIdFromToolEntry(entry) {
+    if (!entry) return '';
+    const tool = String(entry.tool || '');
+    if (tool !== 'remember' && tool !== 'update_memory') return '';
+    const m = /(?:^|\s)id=([^\s,;]+)/.exec(String(entry.summary || ''));
+    return m ? m[1] : '';
+}
+
+// 历史工具轨迹里的“查看记忆”按钮（实时时间线在列表自身监听器中处理）
+document.addEventListener('click', (ev) => {
+    const el = ev.target && ev.target.closest ? ev.target.closest('[data-memory-view]') : null;
+    if (!el) return;
+    const memoryId = el.getAttribute('data-memory-view');
+    if (!memoryId) return;
+    ev.preventDefault();
+    if (typeof window.openMemoryCenterForMemory === 'function') {
+        window.openMemoryCenterForMemory(memoryId);
+    }
+});
 // 统一处理 agent:tool_call / agent:tool_result（聊天与 RAG 两个事件块共用）
 function handleAgentToolEvent(e, rid) {
     const p = e.payload;
@@ -1115,6 +1153,9 @@ async function sendRagQuery(text) {
             requestId,
             topK: ragSettings?.topK ?? AGENT_LIMITS.ragDefaults.topK,
             sessionId: ragSessionId,
+            includeMemory: typeof window.isChatMemoryEnabledForSession === 'function'
+                ? window.isChatMemoryEnabledForSession(ragSessionId)
+                : true,
         });
     } catch (err) {
         console.error('[rag] invoke failed requestId=' + requestId + ' err=' + (err.message || err));

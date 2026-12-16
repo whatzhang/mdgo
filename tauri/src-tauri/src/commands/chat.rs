@@ -299,6 +299,13 @@ pub async fn chat_session_delete(
     // 2. 清理会话级内存状态（goal / todo），再清理对话索引
     crate::core::agent::goal::clear(&id_for_index);
     crate::core::agent::tools::clear_session_todo(&id_for_index);
+    // 3. 清理该会话的后端「勿记」标记，避免会话 ID 残留
+    let memory_store = state.memory_store.clone();
+    let session_id_for_memory = id_for_index.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        memory_store.clear_session_no_record(&session_id_for_memory)
+    })
+    .await;
     if let Err(e) = indexer.remove_chat_session(&dir_path, &id_for_index).await {
         log::warn!("[chat] 删除对话索引失败: {}", e);
     }

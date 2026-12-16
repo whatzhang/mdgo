@@ -109,6 +109,7 @@
     <link rel="stylesheet" href="./css_js/modules/vpn.css" />
     <link rel="stylesheet" href="./css_js/modules/sync.css" />
     <link rel="stylesheet" href="./css_js/modules/githubstars.css" />
+    <link rel="stylesheet" href="./css_js/modules/memory-center.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
     <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
@@ -1054,6 +1055,8 @@
             <div id="sync-container" class="sync-view" style="display: none; width: 100%; height: 100%;"></div>
             <!-- GitHub 星标：原生视图容器，由 css_js/modules/githubstars.js 挂载（内层 #githubstars-page 为模块根） -->
             <div id="githubstars-container" style="display: none; width: 100%; height: 100%;"></div>
+            <!-- Agent 记忆中心：原生视图容器，由 css_js/modules/memory-center.js 挂载 -->
+            <div id="memory-center-container" class="sync-view" style="display: none; width: 100%; height: 100%;"></div>
             <!-- Mermaid 图表编辑器 -->
             <div id="mermaid-app-container" class="mermaid-app-container" style="display: none;">
                 <div class="mermaid-app">
@@ -2341,6 +2344,18 @@
                                 </div>
                             </div>
                             <div id="chat-header-actions">
+                                <button class="chat-switch-btn on" id="chat-memory-session-btn" role="switch"
+                                    aria-checked="true" onclick="toggleChatMemoryForSession()"
+                                    title="本会话自动参考已开启；点击临时关闭">
+                                    <span class="chat-switch-label">本会话</span>
+                                    <span class="chat-switch-track"><span class="chat-switch-thumb"></span></span>
+                                </button>
+                                <button class="chat-switch-btn chat-switch-warn" id="chat-memory-norecord-btn" style="margin-left: 6px;"
+                                    role="switch" aria-checked="false" onclick="toggleChatMemoryNoRecord()"
+                                    title="当前会话不写入新记忆（自动抽取跳过，Agent 记忆写工具被拒绝）；点击开启">
+                                    <span class="chat-switch-label">勿记</span>
+                                    <span class="chat-switch-track"><span class="chat-switch-thumb"></span></span>
+                                </button>
                                 <button class="btn btn-sm btn-primary" id="chat-agent-schedule-btn"
                                     onclick="openAgentScheduleView('aiChat')"
                                     title="打开定时 Agent 任务">定时Agent任务</button>
@@ -2426,6 +2441,20 @@
                                         </button>
                                         <div class="chat-toolbar-popup" id="chat-websearch-popup"
                                             style="display:none;"></div>
+                                    </div>
+                                    <div class="chat-toolbar-icon" id="chat-memory-indicator">
+                                        <span class="chat-toolbar-status memory-on" id="chat-memory-btn"
+                                            title="记忆自动参考：开">
+                                            <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" width="16"
+                                                height="16">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M12 3 3 7.5 12 12l9-4.5L12 3Z"></path>
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="m3 12 9 4.5 9-4.5"></path>
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="m3 16.5 9 4.5 9-4.5"></path>
+                                            </svg>
+                                        </span>
                                     </div>
                                     <div class="chat-toolbar-popup" id="chat-skill-popup" style="display:none;"></div>
                                     <div class="chat-toolbar-popup long" id="chat-prompt-popup" style="display:none;">
@@ -3462,6 +3491,7 @@
                 dropdown: true,
                 items: [
                     { key: '定时 Agent', value: 'openAgentScheduleView("dashboard")', display: true, type: 'F' },
+                    { key: '记忆中心', value: 'toggleFile("memoryCenter")', display: true, type: 'F', tauriDisplay: true },
                     { key: 'Skill', value: 'toggleFile("skill")', display: true, type: 'F' },
                     { key: 'MCP', value: 'toggleFile("mcp")', display: true, type: 'F' },
                     { key: 'Prompt', value: 'toggleFile("prompt")', display: true, type: 'F' },
@@ -4189,6 +4219,8 @@
         const syncContainer = document.getElementById('sync-container');
         // GitHub 星标视图容器（原生模块，css_js/modules/githubstars.js 通过 window.githubStarsApp.mount 挂载）
         const githubstarsContainer = document.getElementById('githubstars-container');
+        // Agent 记忆中心视图容器（原生模块，css_js/modules/memory-center.js 挂载）
+        const memoryCenterContainer = document.getElementById('memory-center-container');
         const mermaidAppContainer = document.getElementById('mermaid-app-container');
         const timelineAppContainer = document.getElementById('timeline-app-container');
         const selectionToolbar = document.getElementById('markdown-selection-toolbar');
@@ -4224,7 +4256,7 @@
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
             mcpContainer, promptContainer, behaviorAnalysisContainer, globalSearchContainer,
-            syncContainer, githubstarsContainer
+            syncContainer, githubstarsContainer, memoryCenterContainer
         ];
 
         const AUX_CONTROLS = [
@@ -4425,6 +4457,19 @@
                 await openSyncPage(); openHistory.addItem('sync');
             } else if (type === 'githubStars') {
                 await openGithubStarsPage(); openHistory.addItem('githubStars');
+            } else if (type === 'memoryCenter') {
+                const mcContainer = document.getElementById('memory-center-container');
+                if (mcContainer) {
+                    await switchToView(mcContainer, 'block');
+                }
+                if (window.MdgoMemoryCenter && typeof window.MdgoMemoryCenter.open === 'function') {
+                    let rootName = '';
+                    try { rootName = (typeof getRootHandle === 'function' && getRootHandle()) ? getRootHandle().name : ''; } catch (e) { rootName = ''; }
+                    await window.MdgoMemoryCenter.open(currentRootPath, { dirName: rootName || currentRootPath || '' });
+                    openHistory.addItem('memoryCenter', '记忆中心');
+                } else {
+                    showNotification('✗ 记忆中心模块未加载', 'error', 3000);
+                }
             } else if (type === 'fileGraph') {
                 await openFileGraph(); openHistory.addItem('fileGraph');
             } else if (type === 'noteGraph') {
@@ -5908,6 +5953,7 @@
                 skipVpn ? Promise.resolve() : Promise.resolve(destroyVpnPage()),
                 skipSync ? Promise.resolve() : Promise.resolve(destroySyncPage()),
                 Promise.resolve(destroyGithubStarsPage()),
+                Promise.resolve(window.MdgoMemoryCenter?.cleanup?.()),
                 Promise.resolve(window.MdToolbox?.regex?.destroy?.()),
                 Promise.resolve(destroyJSONPage()),
                 Promise.resolve(closeSystemMonitor()),
@@ -6972,6 +7018,7 @@
         async function refreshVisibleNativeModules() {
             const targets = [
                 { boxId: 'githubstars-container', app: () => window.githubStarsApp, label: 'GitHub Star' },
+                { boxId: 'memory-center-container', app: () => window.MdgoMemoryCenter, label: '记忆中心' },
             ];
             for (let i = 0; i < targets.length; i++) {
                 const box = document.getElementById(targets[i].boxId);
@@ -25516,6 +25563,198 @@
         let currentSessionId = null;
         let chatHistorySearchTimer = null;
 
+        // ====== 对话侧记忆状态（全局开关 + 当前会话临时关闭） ======
+        // “当前会话临时关闭”只保存在本页内存中，不修改全局设置；重启应用后恢复默认开启。
+        let chatMemoryGlobalEnabled = true;
+        let chatMemoryDisabledForNewSession = false;
+        const chatMemoryDisabledSessions = new Set();
+        // P2 “勿记”：只阻止新记忆写入（自动抽取 + Agent 记忆写工具），不影响读取/自动注入。
+        // 后端 memory.db 的 memory_session_flags 是权威状态；本页 Set 仅作 UI 缓存。
+        let chatNoRecordForNewSession = false;
+        const chatNoRecordSessions = new Set();
+        let chatNoRecordBusy = false;
+
+        function isChatMemoryEnabledForSession(sessionId) {
+            if (!chatMemoryGlobalEnabled) return false;
+            if (sessionId) return !chatMemoryDisabledSessions.has(sessionId);
+            return !chatMemoryDisabledForNewSession;
+        }
+        window.isChatMemoryEnabledForSession = isChatMemoryEnabledForSession;
+
+        function renderChatMemoryState() {
+            const btn = document.getElementById('chat-memory-btn');
+            if (btn) {
+                btn.title = chatMemoryGlobalEnabled ? '记忆自动参考：开' : '记忆自动参考：关';
+                btn.classList.toggle('memory-on', chatMemoryGlobalEnabled);
+            }
+            const sessionBtn = document.getElementById('chat-memory-session-btn');
+            if (sessionBtn) {
+                const sessionDisabled = currentSessionId
+                    ? chatMemoryDisabledSessions.has(currentSessionId)
+                    : chatMemoryDisabledForNewSession;
+                const sessionOn = chatMemoryGlobalEnabled && !sessionDisabled;
+                sessionBtn.classList.toggle('on', sessionOn);
+                sessionBtn.setAttribute('aria-checked', String(sessionOn));
+                sessionBtn.disabled = !chatMemoryGlobalEnabled;
+                sessionBtn.title = chatMemoryGlobalEnabled
+                    ? (sessionDisabled
+                        ? '本会话已临时关闭自动参考；点击恢复'
+                        : '本会话自动参考已开启；点击临时关闭')
+                    : '全局自动参考已关闭，请先在记忆中心开启';
+            }
+            const noRecordBtn = document.getElementById('chat-memory-norecord-btn');
+            if (noRecordBtn) {
+                const noRecord = currentSessionId
+                    ? chatNoRecordSessions.has(currentSessionId)
+                    : chatNoRecordForNewSession;
+                noRecordBtn.classList.toggle('on', noRecord);
+                noRecordBtn.setAttribute('aria-checked', String(noRecord));
+                noRecordBtn.title = noRecord
+                    ? '当前会话已开启勿记：不写入新记忆；点击关闭'
+                    : '当前会话不写入新记忆（自动抽取跳过，Agent 记忆写工具被拒绝）；点击开启';
+                noRecordBtn.disabled = chatNoRecordBusy;
+            }
+        }
+
+        async function refreshChatMemoryState() {
+            try {
+                if (window.__TAURI__?.core?.invoke) {
+                    const s = await window.__TAURI__.core.invoke('memory_settings_get');
+                    if (s && typeof s.reference_enabled === 'boolean') {
+                        chatMemoryGlobalEnabled = s.reference_enabled;
+                    }
+                }
+            } catch (e) {
+                console.warn('[memory] 读取全局自动参考设置失败:', e);
+            }
+            renderChatMemoryState();
+        }
+
+        async function refreshChatNoRecordState(sessionId) {
+            if (!sessionId || !window.__TAURI__?.core?.invoke) {
+                renderChatMemoryState();
+                return;
+            }
+            try {
+                const noRecord = await window.__TAURI__.core.invoke('memory_session_no_record_get', { sessionId });
+                if (noRecord) chatNoRecordSessions.add(sessionId);
+                else chatNoRecordSessions.delete(sessionId);
+            } catch (e) {
+                console.warn('[memory] 读取会话勿记状态失败:', e);
+            }
+            renderChatMemoryState();
+        }
+
+        async function adoptPendingChatMemoryFlag(sessionId) {
+            if (!sessionId) return;
+            if (chatMemoryDisabledForNewSession) chatMemoryDisabledSessions.add(sessionId);
+            chatMemoryDisabledForNewSession = false;
+            const pendingNoRecord = chatNoRecordForNewSession;
+            chatNoRecordForNewSession = false;
+            if (pendingNoRecord) {
+                chatNoRecordSessions.add(sessionId);
+                try {
+                    if (window.__TAURI__?.core?.invoke) {
+                        await window.__TAURI__.core.invoke('memory_session_no_record_set', { sessionId, noRecord: true });
+                    }
+                } catch (e) {
+                    chatNoRecordSessions.delete(sessionId);
+                    console.warn('[memory] 保存会话勿记状态失败:', e);
+                    if (typeof showNotification === 'function') {
+                        showNotification('保存「勿记」状态失败，请重试', 'error', 2200);
+                    }
+                }
+            }
+            renderChatMemoryState();
+        }
+
+        function toggleChatMemoryForSession() {
+            if (!chatMemoryGlobalEnabled) {
+                if (typeof showNotification === 'function') {
+                    showNotification('全局自动参考已关闭，请先在记忆中心开启', 'warning', 1800);
+                }
+                return;
+            }
+            let disabledNow = false;
+            if (currentSessionId) {
+                if (chatMemoryDisabledSessions.has(currentSessionId)) {
+                    chatMemoryDisabledSessions.delete(currentSessionId);
+                } else {
+                    chatMemoryDisabledSessions.add(currentSessionId);
+                    disabledNow = true;
+                }
+            } else {
+                chatMemoryDisabledForNewSession = !chatMemoryDisabledForNewSession;
+                disabledNow = chatMemoryDisabledForNewSession;
+            }
+            renderChatMemoryState();
+            if (typeof showNotification === 'function') {
+                showNotification(disabledNow ? '本会话已临时关闭自动参考' : '本会话已开启自动参考', 'info', 1500);
+            }
+        }
+
+        async function toggleChatMemoryNoRecord() {
+            if (chatNoRecordBusy) return;
+            if (currentSessionId) {
+                const sessionId = currentSessionId;
+                const noRecordNow = !chatNoRecordSessions.has(sessionId);
+                chatNoRecordBusy = true;
+                renderChatMemoryState();
+                try {
+                    if (window.__TAURI__?.core?.invoke) {
+                        await window.__TAURI__.core.invoke('memory_session_no_record_set', {
+                            sessionId,
+                            noRecord: noRecordNow,
+                        });
+                    }
+                    if (noRecordNow) chatNoRecordSessions.add(sessionId);
+                    else chatNoRecordSessions.delete(sessionId);
+                    if (typeof showNotification === 'function') {
+                        showNotification(noRecordNow ? '本会话已开启勿记（不再写入新记忆）' : '本会话已关闭勿记', 'info', 1500);
+                    }
+                } catch (e) {
+                    console.warn('[memory] 保存会话勿记状态失败:', e);
+                    if (typeof showNotification === 'function') {
+                        showNotification('保存「勿记」状态失败，请重试', 'error', 2200);
+                    }
+                } finally {
+                    chatNoRecordBusy = false;
+                    renderChatMemoryState();
+                }
+                return;
+            }
+            chatNoRecordForNewSession = !chatNoRecordForNewSession;
+            renderChatMemoryState();
+            if (typeof showNotification === 'function') {
+                showNotification(chatNoRecordForNewSession ? '本会话已开启勿记（不再写入新记忆）' : '本会话已关闭勿记', 'info', 1500);
+            }
+        }
+
+        // Agent 记忆工具卡跳转：打开记忆中心并定位到对应记忆 id。
+        window.openMemoryCenterForMemory = async function (memoryId) {
+            if (!memoryId) return;
+            try {
+                if (window.__TAURI__?.core?.invoke) {
+                    const memory = await window.__TAURI__.core.invoke('memory_get', {
+                        dirPath: currentRootPath || '',
+                        id: memoryId,
+                    });
+                    if (!memory) {
+                        if (typeof showNotification === 'function') {
+                            showNotification('这条记忆已删除，或不在当前知识库可见域', 'warning', 2200);
+                        }
+                        return;
+                    }
+                }
+                if (typeof toggleFile === 'function') await toggleFile('memoryCenter');
+                if (window.MdgoMemoryCenter && typeof window.MdgoMemoryCenter.selectMemory === 'function') {
+                    window.MdgoMemoryCenter.selectMemory(memoryId);
+                }
+            } catch (e) {
+                console.warn('[memory] 打开记忆中心失败:', e);
+            }
+        };
+
         // ====== 技能挂载状态 ======
         let chatAttachedSkills = []; // 当前会话挂载的技能列表 [{scope, id, name}]
         let skillChipsSubscribed = false; // skill:changed 事件只订阅一次
@@ -26059,6 +26298,7 @@
                 });
                 chatSessions.unshift(session);
                 currentSessionId = session.id;
+                await adoptPendingChatMemoryFlag(session.id);
                 renderChatSessionList();
                 recordNonFileOperation(
                     sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
@@ -26480,6 +26720,9 @@
                 updateChatSendButton();
                 chatSessions = [];
                 currentSessionId = null;
+                chatMemoryDisabledForNewSession = false;
+                chatNoRecordForNewSession = false;
+                renderChatMemoryState();
                 chatAbortController = null;
                 _chatStreamingDiv = null;
                 _chatStreamingSources = null;
@@ -26501,6 +26744,7 @@
 
         async function openAiChat() {
             await switchToView(chatContainer, 'flex');
+            await refreshChatMemoryState();
             await loadChatSessions();
             // 进入 Agent / Chat 页面：自动检测网络搜索配置（已配置真实 provider+key → 绿色，否则灰色）
             if (typeof updateWebSearchStatusDot === 'function') {
@@ -26552,6 +26796,7 @@
                 const runTask = activeTasks.find(t => t.status === 'running');
                 if (runTask && runTask.session_id && !currentSessionId) {
                     currentSessionId = runTask.session_id;
+                    await refreshChatNoRecordState(runTask.session_id);
                 }
                 syncModeButtonUI('rag');
                 renderChatSessionList();
@@ -26662,6 +26907,7 @@
             } catch (e) {
                 console.warn('[agent] 恢复后台任务视图失败:', e);
             }
+            renderChatMemoryState();
             setTimeout(() => document.getElementById('chat-input')?.focus(), 100);
             // 初始化发送按钮状态
             updateChatSendButton();
@@ -26751,6 +26997,7 @@
                 // 清空当前消息区，等用户输入第一条消息时自动创建
                 chatMessages = [];
                 currentSessionId = null;
+                renderChatMemoryState();
                 resetChatRenderState();
                 updateTurnCounter();
                 // 重置上下文使用率，避免残留上个模式（如 Agent/RAG）的用量显示
@@ -28420,6 +28667,7 @@
                     const session = await window.__TAURI__.core.invoke('chat_session_create', { dirPath: currentRootPath, title: text, type: sessionType });
                     chatSessions.unshift(session);
                     currentSessionId = session.id;
+                    await adoptPendingChatMemoryFlag(session.id);
                     renderChatSessionList();
                     recordNonFileOperation(
                         sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
@@ -28760,6 +29008,7 @@
                     requestId,
                     dirPath: currentRootPath,
                     sessionId: currentSessionId,
+                    includeMemory: isChatMemoryEnabledForSession(currentSessionId),
                 });
             } catch (err) {
                 if (err.name !== 'AbortError' && !llmDone) {
@@ -28985,6 +29234,7 @@
                 const session = await window.__TAURI__.core.invoke('chat_session_create', { dirPath: currentRootPath, title: '新对话', type: sessionType });
                 chatSessions.unshift(session);
                 currentSessionId = session.id;
+                await adoptPendingChatMemoryFlag(session.id);
                 recordNonFileOperation(
                     sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
                     session.title || '新对话',
@@ -29020,6 +29270,7 @@
             chatMessages = [];
             resetChatRenderState();
             currentSessionId = sessionId;
+            await refreshChatNoRecordState(sessionId);
             const loadEpoch = chatRenderEpoch;
             const loadToken = ++chatSessionLoadSeq;
             chatSessionLoading = true;
@@ -29113,6 +29364,8 @@
             try {
                 await window.__TAURI__.core.invoke('chat_session_delete', { dirPath: currentRootPath, id: sessionId });
                 chatSessions = chatSessions.filter(s => s.id !== sessionId);
+                chatMemoryDisabledSessions.delete(sessionId);
+                chatNoRecordSessions.delete(sessionId);
                 if (currentSessionId === sessionId) {
                     currentSessionId = null;
                     chatMessages = [];
@@ -29123,6 +29376,7 @@
                     } else {
                         updateTurnCounter();
                     }
+                    renderChatMemoryState();
                 }
                 renderChatSessionList();
                 await refreshBranchMarks();
@@ -31698,6 +31952,7 @@
     <script src="./css_js/modules/kanban-view.js"></script>
     <script src="./css_js/modules/image-viewer.js"></script>
     <script src="./css_js/modules/dashboard-quick-panel.js"></script>
+    <script src="./css_js/modules/memory-center.js"></script>
     <script src="./css_js/modules/dashboard-charts.js"></script>
     <!-- 剩余大功能模块（已从 main.html 拆出；保留原全局入口兼容） -->
     <script src="./css_js/modules/video-viewer.js"></script>

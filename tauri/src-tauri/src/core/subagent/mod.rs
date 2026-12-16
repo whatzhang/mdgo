@@ -311,7 +311,7 @@ impl SubagentRunner {
     async fn run_inner(
         adapter: Arc<dyn crate::core::r#loop::LlmAdapter>,
         search_config: KbSearchConfig,
-        base_rules: String,
+        mut base_rules: String,
         spec: &SubagentSpec,
         prior_events: Option<Vec<crate::core::r#loop::PersistedEvent>>,
     ) -> SubagentOutcome {
@@ -368,6 +368,25 @@ impl SubagentRunner {
         let full_registry = crate::core::agent::loop_tools::build_loop_tool_registry(sub_cfg.clone());
         let registry =
             crate::core::agent::loop_tools::filter_registry(&full_registry, &effective_whitelist);
+        // 自动继承当前可见长期记忆（top-3/预算；全局开关与 pinned 规则由注入辅助函数统一处理）。
+        // memory_enabled 继承父链会话开关，避免会话关闭记忆后子代理仍自动注入。
+        if sub_cfg.memory_enabled {
+            let memory_state = sub_cfg.app_handle.state::<crate::AppState>();
+            let memory_block = crate::commands::llm::memory_injection_block(
+                &sub_cfg.app_handle,
+                memory_state.inner(),
+                &spec.task,
+                &sub_cfg.dir_path,
+                "subagent",
+                &spec.request_id,
+                &sub_cfg.session_id,
+            )
+            .await;
+            if !memory_block.is_empty() {
+                base_rules.push_str("\n\n");
+                base_rules.push_str(&memory_block);
+            }
+        }
         let config = crate::core::r#loop::LoopConfig::new(spec.max_turns, base_rules);
         let mut agent = crate::core::r#loop::LoopAgent::new(adapter, config, &spec.request_id);
         if let Some(prior) = prior_events {
@@ -679,6 +698,7 @@ mod tests {
         assert!(!set.contains("read_subagent_result"), "防无限递归");
         assert!(!set.contains("remember"), "记忆写仅主链负责");
         assert!(!set.contains("forget"), "记忆写仅主链负责");
+        assert!(!set.contains("update_memory"), "记忆写仅主链负责");
         // 写型 = 只读 ∪ {edit, delete, write, multi_edit, git_commit, git_checkout, 结构写}
         let expected: HashSet<String> = {
             let mut s = read_only_tool_set();

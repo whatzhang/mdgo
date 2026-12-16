@@ -375,6 +375,7 @@ fn build_console_config(
         search_sink: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
         app_handle: app.clone(),
         cancel: None,
+        memory_enabled: true,
     }
 }
 

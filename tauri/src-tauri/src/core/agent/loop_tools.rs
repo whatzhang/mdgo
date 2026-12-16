@@ -1455,6 +1455,7 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(RememberTool::new(cfg.clone())));
     reg.register(Arc::new(ForgetTool::new(cfg.clone())));
     reg.register(Arc::new(SearchMemoryTool::new(cfg.clone())));
+    reg.register(Arc::new(UpdateMemoryTool::new(cfg.clone())));
     reg.register(Arc::new(TodoWriteTool::new(cfg.clone())));
     reg.register(Arc::new(GoalTool::new(cfg.clone(), GoalAction::Create)));
     reg.register(Arc::new(GoalTool::new(cfg.clone(), GoalAction::Status)));
@@ -4137,6 +4138,19 @@ impl Tool for GitCheckoutTool {
 
 // ─────────────────────────── 长期记忆 + 任务清单工具 ───────────────────────────
 
+/// 在工具执行时实时读取会话「勿记」状态（不信任请求参数），数据库异常时按拒绝处理。
+async fn memory_session_no_record(cfg: &KbSearchConfig) -> Result<bool, String> {
+    let store = cfg
+        .app_handle
+        .state::<crate::AppState>()
+        .memory_store
+        .clone();
+    let session_id = cfg.session_id.clone();
+    tokio::task::spawn_blocking(move || store.is_session_no_record(&session_id))
+        .await
+        .map_err(|e| format!("检查会话勿记状态失败: {e}"))?
+}
+
 /// remember：写入跨会话长期记忆（两级作用域 project/global；业务逻辑 MemoryStore::create）。
 pub struct RememberTool {
     cfg: KbSearchConfig,
@@ -4155,7 +4169,7 @@ impl Tool for RememberTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "remember",
-                "把一条长期记忆写入跨会话存储（用户偏好、项目约定、已验证结论等），后续对话可检索引用。title 一句话概括，body 写完整事实；keywords 用空格分隔便于检索；expires_in_days 可设置过期天数（过期后不再召回）。",
+                "把一条长期记忆写入跨会话存储（用户偏好、项目事实、可变经历/约定等），后续对话可检索引用。title 一句话概括，body 写完整事实；keywords 用空格分隔便于检索；expires_in_days 可设置过期天数（过期后不再召回）。稳定的行为规则/操作规范请优先写进技能或项目规则文件，不要用记忆替代规则。",
                 json!({
                     "type": "object",
                     "properties": {
@@ -4164,6 +4178,8 @@ impl Tool for RememberTool {
                         "keywords": { "type": "string", "description": "检索关键词，空格分隔（可选）" },
                         "scope": { "type": "string", "enum": ["project", "global"], "description": "作用域：project=当前知识库，global=全部（默认 project）" },
                         "kind": { "type": "string", "enum": ["fact", "preference", "reference"], "description": "记忆类型（默认 fact）" },
+                        "pinned": { "type": "boolean", "description": "是否钉住为常驻记忆（不依赖查询命中固定注入，默认 false）" },
+                        "confirm_sensitive": { "type": "boolean", "description": "内容包含敏感信息时，经用户确认后设为 true 才能写入" },
                         "expires_in_days": { "type": "integer", "minimum": 1, "description": "过期天数（可选；过期后不再召回与注入）" }
                     },
                     "required": ["title", "body"]
@@ -4179,10 +4195,46 @@ impl Tool for RememberTool {
         }
         let preview: String = title.chars().take(40).collect();
         ctx.sink.on_call(ctx.call_id, "remember", &preview, &args);
+        match memory_session_no_record(&self.cfg).await {
+            Ok(true) => {
+                let e = "当前会话已开启「勿记」，不能写入新记忆。如需写入，请先在对话页关闭「勿记」。".to_string();
+                ctx.sink.on_result(ctx.call_id, "remember", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let e = format!("读取会话「勿记」状态失败，已拒绝写入：{e}");
+                ctx.sink.on_result(ctx.call_id, "remember", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        }
 
         let expires_in_days = args.get("expires_in_days").and_then(|v| v.as_u64());
+        let confirm_sensitive = args.get("confirm_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut input: crate::core::memory::MemoryInput =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        if !confirm_sensitive {
+            let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
+                &input.title,
+                &input.body,
+                &input.keywords,
+            );
+            if !sensitive.is_empty() {
+                let msg = format!(
+                    "写入内容包含敏感信息（{}）。请先向用户确认；确认后在参数中设置 confirm_sensitive=true 再调用。未写入。",
+                    sensitive.join("、")
+                );
+                ctx.sink.on_result(ctx.call_id, "remember", false, &msg, Some(&msg));
+                return Err(ToolError::Failed(msg));
+            }
+        }
+        // 记忆来源：记录本次 Agent 会话与请求，便于记忆中心追溯；后续 UI 编辑保留原来源。
+        let source_session = if self.cfg.session_id.trim().is_empty() {
+            self.cfg.request_id.as_str()
+        } else {
+            self.cfg.session_id.as_str()
+        };
+        input.source_ref = Some(format!("agent:{source_session}#{}", ctx.request_id));
         // 两级记忆：scope='global' 由存储归一为 ''；project（默认）绑定当前知识库目录
         if input.scope.trim() != "global" {
             input.dir_path = self.cfg.dir_path.clone();
@@ -4197,9 +4249,40 @@ impl Tool for RememberTool {
             }
         }
         let store = self.cfg.app_handle.state::<crate::AppState>().memory_store.clone();
-        match tokio::task::spawn_blocking(move || store.create(&input)).await {
-            Ok(Ok(item)) => {
-                let msg = format!("已保存记忆（id={}，revision={}）：{}\n{}", item.id, item.revision, item.title, item.body);
+        let dedup_dir = self.cfg.dir_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            let item = match store.create_unique(&input, &dedup_dir)? {
+                crate::core::memory::CreateMemoryResult::Created(item) => item,
+                crate::core::memory::CreateMemoryResult::Duplicate(dup) => {
+                    return Err(format!(
+                        "已存在完全相同的记忆（id={}，revision={}）：{}。未重复写入；如需修改请使用 update_memory。",
+                        dup.id, dup.revision, dup.title
+                    ));
+                }
+            };
+            // 疑似相似仅提示，不阻止创建（精确重复已在上面拦截）。
+            let similar = store
+                .search(&format!("{} {}", item.title, item.keywords), 3, &dedup_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.id != item.id)
+                .take(2)
+                .collect::<Vec<_>>();
+            Ok((item, similar))
+        })
+        .await
+        {
+            Ok(Ok((item, similar))) => {
+                let mut msg = format!("已保存记忆（id={}，revision={}）：{}\n{}", item.id, item.revision, item.title, item.body);
+                if !similar.is_empty() {
+                    msg.push_str("\n\n可能的相似记忆（未自动合并）：");
+                    for candidate in similar {
+                        msg.push_str(&format!(
+                            "\n- {}（id={}，revision={}）",
+                            candidate.title, candidate.id, candidate.revision
+                        ));
+                    }
+                }
                 let summary = format!("id={} revision={}", item.id, item.revision);
                 ctx.sink.on_result(ctx.call_id, "remember", true, &summary, Some(&msg));
                 Ok(Value::String(msg))
@@ -4250,6 +4333,19 @@ impl Tool for ForgetTool {
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
         let id = args.get("id").and_then(|s| s.as_str()).unwrap_or_default().trim().to_string();
         ctx.sink.on_call(ctx.call_id, "forget", &format!("id={id}"), &args);
+        match memory_session_no_record(&self.cfg).await {
+            Ok(true) => {
+                let e = "当前会话已开启「勿记」，不能删除记忆。如需操作，请先在对话页关闭「勿记」。".to_string();
+                ctx.sink.on_result(ctx.call_id, "forget", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let e = format!("读取会话「勿记」状态失败，已拒绝删除：{e}");
+                ctx.sink.on_result(ctx.call_id, "forget", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        }
         if id.is_empty() {
             let e = "记忆 id 不能为空".to_string();
             ctx.sink.on_result(ctx.call_id, "forget", false, &e, Some(&e));
@@ -4339,12 +4435,15 @@ impl Tool for SearchMemoryTool {
                 }
                 let mut out = String::from("相关长期记忆：\n");
                 for (i, item) in items.iter().enumerate() {
+                    let pinned = if item.pinned { " [常驻]" } else { "" };
                     out.push_str(&format!(
-                        "{}. [{}] {}（id={}）\n   {}\n",
+                        "{}. [{}]{} {}（id={}，revision={}）\n   {}\n",
                         i + 1,
                         item.kind,
+                        pinned,
                         item.title,
                         item.id,
+                        item.revision,
                         item.body
                     ));
                 }
@@ -4355,6 +4454,222 @@ impl Tool for SearchMemoryTool {
             Err(e) => {
                 ctx.sink.on_result(ctx.call_id, "search_memory", false, &e, Some(&e));
                 Err(ToolError::Failed(e))
+            }
+        }
+    }
+}
+
+/// update_memory：更新已有长期记忆（保留 revision 乐观锁）。
+pub struct UpdateMemoryTool {
+    cfg: KbSearchConfig,
+}
+
+impl UpdateMemoryTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateMemoryArgs {
+    id: String,
+    expected_revision: u32,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    keywords: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    confirm_sensitive: Option<bool>,
+    #[serde(default)]
+    expires_in_days: Option<u64>,
+}
+
+#[async_trait]
+impl Tool for UpdateMemoryTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            ToolSpec::new(
+                "update_memory",
+                "更新已有长期记忆（需要 id 与 expected_revision；可先用 search_memory 获取）。只修改传入的字段，revision 会递增；不会覆盖原 source_ref。",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "记忆 id" },
+                        "expected_revision": { "type": "integer", "minimum": 1, "description": "读取到的 revision；用于并发冲突检测" },
+                        "title": { "type": "string", "description": "新标题（不传则保留）" },
+                        "body": { "type": "string", "description": "新正文（不传则保留）" },
+                        "keywords": { "type": "string", "description": "新关键词（不传则保留）" },
+                        "scope": { "type": "string", "enum": ["project", "global"], "description": "新作用域（不传则保留）" },
+                        "kind": { "type": "string", "enum": ["fact", "preference", "reference"], "description": "新类型（不传则保留）" },
+                        "pinned": { "type": "boolean", "description": "是否钉住为常驻记忆（不传则保留）" },
+                        "confirm_sensitive": { "type": "boolean", "description": "内容包含敏感信息时，经用户确认后设为 true 才能更新" },
+                        "expires_in_days": { "type": "integer", "minimum": 0, "description": "新过期天数；0 表示清除过期时间，不传则保留" }
+                    },
+                    "required": ["id", "expected_revision"]
+                }),
+            )
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        let parsed: UpdateMemoryArgs = serde_json::from_value(args.clone())
+            .map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
+        let id = parsed.id.trim().to_string();
+        if id.is_empty() {
+            return Err(ToolError::InvalidArgs("id 不能为空".into()));
+        }
+        if parsed.title.is_none()
+            && parsed.body.is_none()
+            && parsed.keywords.is_none()
+            && parsed.scope.is_none()
+            && parsed.kind.is_none()
+            && parsed.pinned.is_none()
+            && parsed.expires_in_days.is_none()
+        {
+            return Err(ToolError::InvalidArgs("至少提供一个要修改的字段".into()));
+        }
+        let preview = format!("id={} rev={}", id, parsed.expected_revision);
+        ctx.sink.on_call(ctx.call_id, "update_memory", &preview, &args);
+        match memory_session_no_record(&self.cfg).await {
+            Ok(true) => {
+                let e = "当前会话已开启「勿记」，不能更新记忆。如需操作，请先在对话页关闭「勿记」".to_string();
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let e = format!("读取会话「勿记」状态失败，已拒绝更新：{e}");
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+        }
+
+        let store = self.cfg.app_handle.state::<crate::AppState>().memory_store.clone();
+        let dir_path = self.cfg.dir_path.clone();
+        let title_opt = parsed.title;
+        let body_opt = parsed.body;
+        let keywords_opt = parsed.keywords;
+        let scope_opt = parsed.scope;
+        let kind_opt = parsed.kind;
+        let pinned_opt = parsed.pinned;
+        let confirm_sensitive = parsed.confirm_sensitive.unwrap_or(false);
+        let expires_in_days = parsed.expires_in_days;
+        let expected_revision = parsed.expected_revision;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        match tokio::task::spawn_blocking(move || -> Result<crate::core::memory::MemoryItem, String> {
+            if !store.is_visible(&id, &dir_path)? {
+                return Err("记忆不存在或不在当前知识库的可见域内".into());
+            }
+            let existing = store.get(&id)?.ok_or_else(|| "记忆不存在".to_string())?;
+            let title = title_opt.unwrap_or_else(|| existing.title.clone()).trim().to_string();
+            let body = body_opt.unwrap_or_else(|| existing.body.clone()).trim().to_string();
+            if title.is_empty() {
+                return Err("记忆标题不能为空".into());
+            }
+            if title.chars().count() > 60 {
+                return Err("记忆标题最多 60 个字符".into());
+            }
+            if body.is_empty() {
+                return Err("记忆内容不能为空".into());
+            }
+            if body.chars().count() > 2000 {
+                return Err("记忆内容最多 2000 个字符".into());
+            }
+            let keywords = keywords_opt.unwrap_or_else(|| existing.keywords.clone());
+            let kind = kind_opt.unwrap_or_else(|| existing.kind.clone());
+            let kind = if kind.trim().is_empty() { "fact".to_string() } else { kind };
+            if !matches!(kind.as_str(), "fact" | "preference" | "reference") {
+                return Err(format!("非法记忆类型: {kind}"));
+            }
+            let scope = scope_opt.unwrap_or_else(|| existing.scope.clone());
+            let scope = if scope.trim().is_empty() { "project".to_string() } else { scope };
+            if !matches!(scope.as_str(), "project" | "global") {
+                return Err(format!("非法作用域: {scope}"));
+            }
+            let pinned = pinned_opt.unwrap_or(existing.pinned);
+            let expires_at = match expires_in_days {
+                Some(0) => None,
+                Some(days) => Some(now_ms.saturating_add(days.saturating_mul(24 * 60 * 60 * 1000))),
+                None => existing.expires_at,
+            };
+            let dir_for_item = if scope == "global" { String::new() } else { dir_path.clone() };
+            let content_changed = title != existing.title
+                || body != existing.body
+                || keywords != existing.keywords;
+            let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
+                &title,
+                &body,
+                &keywords,
+            );
+            if content_changed && !confirm_sensitive && !sensitive.is_empty() {
+                return Err(format!(
+                    "更新内容包含敏感信息（{}）。请先向用户确认；确认后在参数中设置 confirm_sensitive=true 再调用。",
+                    sensitive.join("、")
+                ));
+            }
+            let input = crate::core::memory::MemoryInput {
+                title,
+                body,
+                keywords,
+                scope,
+                dir_path: dir_for_item,
+                kind,
+                source_ref: None,
+                expires_at,
+                pinned,
+            };
+            match store.update_with_expected_revision_unique(
+                &id,
+                &input,
+                expected_revision,
+                &dir_path,
+            )? {
+                crate::core::memory::UpdateMemoryResult::Updated(item) => Ok(item),
+                crate::core::memory::UpdateMemoryResult::Duplicate(dup) => Err(format!(
+                    "更新会与已有记忆完全重复（id={}，revision={}）：{}",
+                    dup.id, dup.revision, dup.title
+                )),
+                crate::core::memory::UpdateMemoryResult::NotFound => {
+                    let current = store.get(&id)?.map(|item| item.revision);
+                    Err(format!(
+                        "更新失败：revision 不匹配（expected={}，当前={:?}）；请先 search_memory 获取最新版本后重试",
+                        expected_revision, current
+                    ))
+                }
+            }
+        })
+        .await
+        {
+            Ok(Ok(item)) => {
+                let msg = format!(
+                    "已更新记忆（id={}，revision={}）：{}\n{}",
+                    item.id, item.revision, item.title, item.body
+                );
+                let summary = format!("id={} revision={}", item.id, item.revision);
+                ctx.sink.on_result(ctx.call_id, "update_memory", true, &summary, Some(&msg));
+                Ok(Value::String(msg))
+            }
+            Ok(Err(e)) => {
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &e, Some(&e));
+                Err(ToolError::Failed(e))
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                Err(ToolError::Failed(msg))
             }
         }
     }

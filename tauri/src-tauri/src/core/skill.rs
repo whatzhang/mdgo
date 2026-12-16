@@ -42,7 +42,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "search_github_stars", "get_github_star",
     "mail_accounts", "mail_list", "mail_search", "mail_get", "mail_related_docs", "mail_send", "mail_save_draft", "mail_save_to_kb",
     "deep_research", "read_subagent_result", "spawn_subagent", "parallel_research", "self_review",
-    "remember", "forget", "search_memory", "todo_write", "ask_user_question",
+    "remember", "forget", "search_memory", "update_memory", "todo_write", "ask_user_question",
     "ai_usage", "agent_schedule",
 ];
 
@@ -102,6 +102,7 @@ fn tool_label(key: &str) -> String {
         "remember" => "记住(agent记忆)".into(),
         "forget" => "遗忘(agent记忆遗忘)".into(),
         "search_memory" => "搜索agent记忆".into(),
+        "update_memory" => "更新agent记忆".into(),
         "todo_write" => "任务清单".into(),
         "ai_usage" => "AI 使用统计 / usage 查询".into(),
         "agent_schedule" => "定时 Agent 任务管理".into(),

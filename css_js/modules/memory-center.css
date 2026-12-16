@@ -1,0 +1,105 @@
+/* ============================================================
+   Agent 记忆中心局部视觉
+   所有规则限定在 #memory-center-container 内，避免影响其他视图。
+   ============================================================ */
+
+/* 概览：6 个紧凑指标面板 */
+#memory-center-container .mc-metrics {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+}
+#memory-center-container .mc-metrics .sync-metric {
+    padding: 9px 9px;
+}
+#memory-center-container .mc-metrics .sync-metric-top {
+    gap: 4px;
+    font-size: 11.5px;
+}
+#memory-center-container .mc-metrics .sync-metric-top > span:first-child {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#memory-center-container .mc-metrics .sync-metric-value {
+    margin-top: 6px;
+    font-size: 17px;
+}
+#memory-center-container .mc-metrics .sync-metric-foot {
+    margin-top: 3px;
+    font-size: 10.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 面板/详情图标徽章 */
+#memory-center-container .mc-metric-icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    box-shadow: inset 0 0 0 1px rgba(47, 111, 237, .10), 0 1px 2px rgba(16, 24, 40, .04);
+}
+#memory-center-container .mc-metric-icon svg {
+    display: block;
+    width: 18px;
+    height: 18px;
+}
+#memory-center-container .mc-metric-icon.mc-tone-blue {
+    background: linear-gradient(145deg, #f7faff, #e9f2ff);
+    color: #2f6fed;
+    box-shadow: inset 0 0 0 1px rgba(47, 111, 237, .12), 0 1px 2px rgba(47, 111, 237, .08);
+}
+#memory-center-container .mc-metric-icon.mc-tone-green {
+    background: linear-gradient(145deg, #f5fcf8, #e8f7ee);
+    color: #1a8f4c;
+    box-shadow: inset 0 0 0 1px rgba(26, 143, 76, .12), 0 1px 2px rgba(26, 143, 76, .07);
+}
+#memory-center-container .mc-metric-icon.mc-tone-amber {
+    background: linear-gradient(145deg, #fffbf2, #fff2dd);
+    color: #b7791f;
+    box-shadow: inset 0 0 0 1px rgba(183, 121, 31, .14), 0 1px 2px rgba(183, 121, 31, .07);
+}
+#memory-center-container .mc-metric-icon.mc-tone-violet {
+    background: linear-gradient(145deg, #faf8ff, #f0eaff);
+    color: #7a5cd6;
+    box-shadow: inset 0 0 0 1px rgba(122, 92, 214, .14), 0 1px 2px rgba(122, 92, 214, .07);
+}
+
+/* 知识库名称（紧凑脚注） */
+#memory-center-container .mc-dir-pill {
+    display: inline-block;
+    max-width: 100%;
+    padding: 1px 6px;
+    border: 1px solid rgba(47, 111, 237, .12);
+    border-radius: 999px;
+    background: #f6f9ff;
+    color: #667085;
+    font-size: 10px;
+    line-height: 1.5;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+}
+
+/* 有效期：无论是否显示自定义日期，选择框都占固定半栏宽度 */
+#memory-center-container .mc-expiry-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+}
+
+/* 右侧详情抽屉左上角图标 */
+#memory-center-container .mc-detail-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 11px;
+}
+#memory-center-container .mc-detail-icon svg {
+    width: 16px;
+    height: 16px;
+}

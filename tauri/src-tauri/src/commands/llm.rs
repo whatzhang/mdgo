@@ -907,6 +907,298 @@ pub fn agent_task_get(
     state.agent_tasks.get(&request_id)
 }
 
+const MEMORY_INJECT_TOP_K: usize = 3;
+const MEMORY_INJECT_MAX_ITEM_CHARS: usize = 1000;
+const MEMORY_INJECT_MAX_TOTAL_CHARS: usize = 3000;
+const MEMORY_PINNED_TOP_K: usize = 5;
+const MEMORY_PINNED_MAX_ITEM_CHARS: usize = 500;
+const MEMORY_PINNED_MAX_TOTAL_CHARS: usize = 1500;
+
+/// 轻量记忆检索 query 改写：当前问题极短（≤3 字）或含指代词时，拼上一轮用户问题作为上下文。
+///
+/// 只拼接上一条用户消息（最多 200 字），不把整段对话或 assistant 长回复带进检索；
+/// 当前问题本身已足够具体时不改写。
+fn build_memory_search_query(current: &str, messages: &[ChatMessage]) -> String {
+    let current = current.trim();
+    if current.is_empty() {
+        return String::new();
+    }
+    let lower = current.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    const ZH_DEICTIC: &[&str] = &[
+        "这个", "那个", "它", "它们", "刚才", "上面", "前面", "继续", "这些", "那些",
+        "此事", "这样", "那样", "上次", "之前",
+    ];
+    const EN_DEICTIC: &[&str] = &[
+        "this", "that", "it", "they", "those", "these", "continue", "previous", "above",
+    ];
+    let needs_context = current.chars().count() <= 3
+        || ZH_DEICTIC.iter().any(|word| lower.contains(word))
+        || EN_DEICTIC.iter().any(|word| tokens.iter().any(|token| token == word));
+    if !needs_context {
+        return current.to_string();
+    }
+    let previous = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "user")
+        .map(|message| message.content.trim())
+        .find(|content| !content.is_empty() && *content != current);
+    match previous {
+        Some(previous) => {
+            let previous: String = previous.chars().take(200).collect();
+            format!("{previous} {current}")
+        }
+        None => current.to_string(),
+    }
+}
+
+/// 已选入本轮自动注入的记忆（正文可能因 Token/字符预算被截断，仅影响注入）。
+struct InjectedMemory {
+    id: String,
+    title: String,
+    body: String,
+    path: String,
+    score: f32,
+    pinned: bool,
+}
+
+/// 取自动注入所需的长期记忆：
+/// - 常驻（pinned）记忆不依赖查询，按可见域取 top-5 / 正文 1500 字独立预算；
+/// - 查询命中走混合检索 + 相关性阈值、top-3 / 正文 3000 字预算，并排除已注入的常驻项；
+/// - 全部写入使用审计。
+async fn memory_injection_items(
+    app: &AppHandle,
+    state: &crate::AppState,
+    query: &str,
+    dir_path: &str,
+    target: &str,
+    request_id: &str,
+    session_id: &str,
+) -> Vec<InjectedMemory> {
+    if !crate::commands::memory::memory_reference_enabled(app) {
+        return Vec::new();
+    }
+
+    // 常驻记忆：不依赖查询；查询为空时仍会注入。
+    let pinned_store = state.memory_store.clone();
+    let pinned_dir = dir_path.to_string();
+    let pinned_raw = match tokio::task::spawn_blocking(move || {
+        pinned_store.list_pinned_visible(&pinned_dir, MEMORY_PINNED_TOP_K)
+    })
+    .await
+    {
+        Ok(Ok(items)) => items,
+        Ok(Err(e)) => {
+            log::warn!("[memory] 常驻记忆读取失败: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            log::warn!("[memory] 常驻记忆读取任务失败: {e}");
+            Vec::new()
+        }
+    };
+    let pinned = select_pinned_memories(pinned_raw);
+    let pinned_ids: std::collections::HashSet<String> =
+        pinned.iter().map(|item| item.id.clone()).collect();
+
+    let query = query.trim();
+    let query_hits = if query.is_empty() {
+        Vec::new()
+    } else {
+        // 多取几条，便于排除常驻项后仍能补足查询命中的 top-3。
+        match crate::core::memory::search_hybrid_hits(
+            state.memory_store.clone(),
+            state.memory_vectors.clone(),
+            query,
+            MEMORY_INJECT_TOP_K + MEMORY_PINNED_TOP_K,
+            dir_path,
+        )
+        .await
+        {
+            Ok(hits) => hits,
+            Err(e) => {
+                log::warn!("[memory] 自动注入检索失败: {e}");
+                Vec::new()
+            }
+        }
+    };
+
+    let mut items = pinned;
+    items.extend(select_injected_memories(query_hits, &pinned_ids));
+    if items.is_empty() {
+        return items;
+    }
+
+    // 使用审计：失败只记告警，不影响回答主流程。
+    let records: Vec<crate::core::memory::MemoryInjectionRecord> = items
+        .iter()
+        .map(|item| crate::core::memory::MemoryInjectionRecord {
+            memory_id: item.id.clone(),
+            target: target.to_string(),
+            path: item.path.clone(),
+            score: item.score,
+            request_id: request_id.to_string(),
+            session_id: session_id.to_string(),
+        })
+        .collect();
+    let store = state.memory_store.clone();
+    // 审计是旁路写：不阻塞回答主流程；失败只记告警。
+    let target_audit = target.to_string();
+    let session_audit = session_id.to_string();
+    let request_audit = request_id.to_string();
+    tokio::task::spawn(async move {
+        match tokio::task::spawn_blocking(move || store.record_memory_injections(&records)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!(
+                "[memory] 写入注入审计失败 target={} session={} request={}: {e}",
+                target_audit,
+                session_audit,
+                request_audit
+            ),
+            Err(e) => log::warn!("[memory] 注入审计任务失败: {e}"),
+        }
+    });
+    log::info!(
+        "[memory] inject target={} session={} request={} ids={:?}",
+        target,
+        session_id,
+        request_id,
+        items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>()
+    );
+    items
+}
+
+/// 从检索结果中按 top-k 与字符预算选出最终注入项。
+///
+/// 预算只作用于注入文本，不截断数据库中的完整正文；单条超长时在注入内截断并加省略号。
+fn select_injected_memories(
+    hits: Vec<crate::core::memory::MemorySearchHit>,
+    exclude_ids: &std::collections::HashSet<String>,
+) -> Vec<InjectedMemory> {
+    let mut out = Vec::new();
+    let mut remaining = MEMORY_INJECT_MAX_TOTAL_CHARS;
+    for hit in hits.into_iter().filter(|hit| !exclude_ids.contains(&hit.item.id)) {
+        if out.len() >= MEMORY_INJECT_TOP_K {
+            break;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let path = hit.path_label().to_string();
+        let score = hit.score;
+        let item = hit.item;
+        let limit = MEMORY_INJECT_MAX_ITEM_CHARS.min(remaining);
+        let mut body = item.body;
+        if body.chars().count() > limit {
+            body = body.chars().take(limit.saturating_sub(1)).collect::<String>();
+            body.push('…');
+        }
+        remaining = remaining.saturating_sub(body.chars().count());
+        out.push(InjectedMemory {
+            id: item.id,
+            title: item.title,
+            body,
+            path,
+            score,
+            pinned: false,
+        });
+    }
+    out
+}
+
+/// 从可见的 pinned 记忆中选择最终注入项（独立预算）。
+fn select_pinned_memories(items: Vec<crate::core::memory::MemoryItem>) -> Vec<InjectedMemory> {
+    let mut out = Vec::new();
+    let mut remaining = MEMORY_PINNED_MAX_TOTAL_CHARS;
+    for item in items.into_iter().take(MEMORY_PINNED_TOP_K) {
+        if remaining == 0 {
+            break;
+        }
+        let limit = MEMORY_PINNED_MAX_ITEM_CHARS.min(remaining);
+        let mut body = item.body;
+        if body.chars().count() > limit {
+            body = body.chars().take(limit.saturating_sub(1)).collect::<String>();
+            body.push('…');
+        }
+        remaining = remaining.saturating_sub(body.chars().count());
+        out.push(InjectedMemory {
+            id: item.id,
+            title: item.title,
+            body,
+            path: "pinned".to_string(),
+            score: 0.0,
+            pinned: true,
+        });
+    }
+    out
+}
+
+/// 将已选记忆格式化为 Agent/Chat/DocAgent 统一的长期记忆块。
+fn format_memory_block(items: &[InjectedMemory]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut sections = Vec::new();
+    let pinned: Vec<&InjectedMemory> = items.iter().filter(|item| item.pinned).collect();
+    let query: Vec<&InjectedMemory> = items.iter().filter(|item| !item.pinned).collect();
+    if !pinned.is_empty() {
+        let mut section = String::from("【常驻记忆（固定参考，不依赖本次问题）】");
+        for item in pinned {
+            section.push_str(&format!("\n- {}：{}", item.title, item.body));
+        }
+        sections.push(section);
+    }
+    if !query.is_empty() {
+        let mut section = String::from("【长期记忆（与本问题相关，供参考）】");
+        for item in query {
+            section.push_str(&format!("\n- {}：{}", item.title, item.body));
+        }
+        sections.push(section);
+    }
+    sections.join("\n")
+}
+
+/// 供子代理/定时任务复用的自动记忆注入块（全局开关与预算在内部统一处理）。
+pub(crate) async fn memory_injection_block(
+    app: &AppHandle,
+    state: &crate::AppState,
+    query: &str,
+    dir_path: &str,
+    target: &str,
+    request_id: &str,
+    session_id: &str,
+) -> String {
+    let items = memory_injection_items(app, state, query, dir_path, target, request_id, session_id).await;
+    format_memory_block(&items)
+}
+
+/// 把一段动态上下文追加到已有 system 消息；没有 system 消息时在开头插入。
+/// 供 Chat 的过程摘要 / 长期记忆（Anthropic 协议）等动态上下文复用。
+fn append_system_context(messages: &mut Vec<ChatMessage>, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    if let Some(last_sys) = messages.iter_mut().rev().find(|m| m.role == "system") {
+        last_sys.content.push_str("\n\n");
+        last_sys.content.push_str(text);
+    } else {
+        messages.insert(
+            0,
+            ChatMessage {
+                id: None,
+                role: "system".into(),
+                content: text.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        );
+    }
+}
+
 
 /// RAG 查询：技能解析 → 查询扩展 → 混合检索 → 文档聚合 → RAG Agent 生成（全流式）
 #[tauri::command]
@@ -920,6 +1212,7 @@ pub async fn agent_query(
     request_id: String,
     top_k: u32,
     session_id: Option<String>,
+    include_memory: Option<bool>,
 ) -> Result<(), String> {
     let cancel = task_registry.register(&request_id).await;
     // Phase 1：后台任务状态中心注册（切出页面任务继续、切回恢复视图）。
@@ -1869,27 +2162,31 @@ pub async fn agent_query(
     };
 
     // P0-2/O1：注入相关长期记忆（关键词 ∪ 向量融合检索，RRF；embedding
-    // 不可用时 search_hybrid 内部降级纯关键词；检索失败/无命中不注入）。
+    // 不可用时 search_hybrid 内部降级纯关键词；向量低于阈值/检索失败/无命中不注入）。
     // 两级记忆（P0-3）：仅注入「当前知识库 ∪ 全局」的记忆，切换目录后自动隔离。
-    let memory_block = match crate::core::memory::search_hybrid(
-        state.memory_store.clone(),
-        state.memory_vectors.clone(),
-        &query,
-        3,
-        &dir_path,
-    )
-    .await
-    {
-        Ok(items) if !items.is_empty() => {
-            let mut s = String::from("\n\n【长期记忆（与本问题相关，供参考）】\n");
-            for it in &items {
-                s.push_str(&format!("- {}：{}\n", it.title, it.body));
-            }
-            s
-        }
-        _ => String::new(),
+    // 全局总开关（memory.reference_enabled）关闭时不注入；工具行为不变。
+    // 自动注入最多 3 条，正文总预算 3000 字（见 memory_injection_items）。
+    let memory_query = build_memory_search_query(&query, &messages);
+    let memory_items = if include_memory.unwrap_or(true) {
+        memory_injection_items(
+            &app,
+            state.inner(),
+            &memory_query,
+            &dir_path,
+            "agent",
+            &request_id,
+            session_id.as_deref().unwrap_or(""),
+        )
+        .await
+    } else {
+        Vec::new()
     };
-    let context = format!("{}{}", context, memory_block);
+    let memory_block = format_memory_block(&memory_items);
+    let context = if memory_block.is_empty() {
+        context
+    } else {
+        format!("{}\n\n{}", context, memory_block)
+    };
 
     // 构建 Agent（v3：LoopAgent 由 agent_generate_loop_v2 组装，此处仅完成 Stage 0-3 产物）
     // 取第一个预激活技能的 ID 作为工具轨迹标注来源
@@ -1970,6 +2267,7 @@ pub async fn agent_query(
         search_sink: search_sink.clone(),
         app_handle: app.clone(),
         cancel: Some(cancel.clone()),
+        memory_enabled: include_memory.unwrap_or(true),
     };
     // Agent 规约（角色/语言/安全边界）从资源目录加载，打包后跟随安装包
     let agent_rules = load_agent_rules(&app, "rag_agent.md");
@@ -2040,13 +2338,14 @@ pub async fn kb_llm_query(
     messages: Vec<crate::services::llm::ChatMessage>,
     request_id: String,
     session_id: Option<String>,
+    include_memory: Option<bool>,
 ) -> Result<(), String> {
     let cancel = task_registry.register(&request_id).await;
     // Phase 1：后台任务状态中心注册（chat 模式同样支持后台运行与切回恢复）
     let rag_prompt = messages.last().map(|m| m.content.clone()).unwrap_or_default();
     state
         .agent_tasks
-        .register(&request_id, session_id.clone(), "", "chat", &rag_prompt);
+        .register(&request_id, session_id.clone(), &dir_path, "chat", &rag_prompt);
 
     // 从中央化内存配置读取 LLM 配置
     let llm_cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2056,25 +2355,32 @@ pub async fn kb_llm_query(
     // （取走即清除，仅紧邻下一轮生效；OpenAI/Anthropic 两路共用）
     let mut messages = messages;
     if let Some(summary) = take_process_summary(&state) {
-        if let Some(last_sys) = messages.iter_mut().rev().find(|m| m.role == "system") {
-            last_sys.content.push_str("\n\n");
-            last_sys.content.push_str(&summary);
-        } else {
-            messages.insert(
-                0,
-                crate::services::llm::ChatMessage {
-                    id: None,
-                    role: "system".into(),
-                    content: summary,
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
-            );
-        }
+        append_system_context(&mut messages, &summary);
     }
+
+    // 长期记忆注入（Chat 模式）：与 Agent 同源的混合检索，最多 3 条/正文 3000 字预算；
+    // 全局总开关关闭、无命中或全部低于相关性阈值时不注入。
+    // v3 走本轮 context（保持 system 静态、命中前缀缓存）；Anthropic 通道走 system。
+    let memory_query = build_memory_search_query(&rag_prompt, &messages);
+    let memory_items = if include_memory.unwrap_or(true) {
+        memory_injection_items(
+            &app,
+            state.inner(),
+            &memory_query,
+            &dir_path,
+            "chat",
+            &request_id,
+            session_id.as_deref().unwrap_or(""),
+        )
+        .await
+    } else {
+        Vec::new()
+    };
+    let memory_block = format_memory_block(&memory_items);
 
     // v2：Anthropic Messages 协议走独立流式通道（普通对话，不含 Agent 工具编排）
     if llm_cfg.protocol == "anthropic" {
+        append_system_context(&mut messages, &memory_block);
         return kb_llm_query_anthropic(&app, &state, task_registry, messages, request_id, llm_cfg).await;
     }
 
@@ -2085,6 +2391,7 @@ pub async fn kb_llm_query(
         task_registry,
         dir_path,
         messages,
+        memory_block,
         request_id,
         session_id,
         llm_cfg,
@@ -2230,6 +2537,7 @@ async fn kb_llm_query_loop_v2(
     task_registry: tauri::State<'_, TaskRegistry>,
     dir_path: String,
     messages: Vec<ChatMessage>,
+    memory_context: String,
     request_id: String,
     session_id: Option<String>,
     llm_cfg: crate::LlmConfig,
@@ -2284,9 +2592,15 @@ async fn kb_llm_query_loop_v2(
     let prompt_content = prompt.last().map(|m| m.content.clone()).unwrap_or_default();
 
     // 3) LoopAgent（无工具纯对话；系统规约与 rig 版一致）
-    // system 保持**静态**（前缀缓存可命中），过程摘要这类逐轮变化的内容走 turn context。
+    // system 保持**静态**（前缀缓存可命中），过程摘要/长期记忆这类逐轮变化的内容走 turn context。
     let system_prompt = load_agent_rules(app, "chat_agent.md");
-    let turn_context = take_process_summary(&state).unwrap_or_default();
+    let mut turn_context = take_process_summary(&state).unwrap_or_default();
+    if !memory_context.trim().is_empty() {
+        if !turn_context.trim().is_empty() {
+            turn_context.push_str("\n\n");
+        }
+        turn_context.push_str(memory_context.trim());
+    }
     let mut config = LoopConfig::new(crate::core::agent::DEFAULT_MAX_TURNS, system_prompt);
     config.max_tokens = llm_cfg.max_tokens;
     config.budget = context_budget(&llm_cfg);
@@ -2664,19 +2978,26 @@ pub async fn doc_agent_query(
     system_prompt.push_str(&doc_block);
 
     // 长期记忆注入（P2-4）：开启时把与该知识库相关的记忆片段并入 system
-    // （两级记忆：project=dir_path 内、global=跨库）。同步 SQLite 轻查询。
+    // （两级记忆：project=dir_path 内、global=跨库）。
+    // 全局总开关关闭时不注入；DocAgent 复选框与总开关取并集。
+    // 自动注入与 Agent/Chat 同源：常驻记忆独立小预算 + 查询命中 top-3 / 3000 字预算。
+    let memory_query = build_memory_search_query(&prompt, &messages);
     if include_memory.unwrap_or(false) {
-        let mems = state
-            .memory_store
-            .search(&prompt, 5, &dir_path)
-            .unwrap_or_default();
-        if !mems.is_empty() {
-            system_prompt.push_str("\n\n【长期记忆（用户曾记录的相关偏好/事实）】\n");
-            for m in mems {
-                let title = if m.title.trim().is_empty() { m.kind } else { m.title.clone() };
-                system_prompt.push_str(&format!("- {}：{}\n", title, m.body));
-            }
-            system_prompt.push_str("（以上记忆仅作上下文参考；若与文档冲突，以文档为准）\n");
+        let memory_items = memory_injection_items(
+            &app,
+            state.inner(),
+            &memory_query,
+            &dir_path,
+            "doc_agent",
+            &request_id,
+            session_id.as_deref().unwrap_or(""),
+        )
+        .await;
+        let memory_block = format_memory_block(&memory_items);
+        if !memory_block.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&memory_block);
+            system_prompt.push_str("\n（以上记忆仅作上下文参考；若与文档冲突，以文档为准）\n");
         }
     }
     // 会话级提示模板（T1-6a）：有界长度，仅作风格/输出约束，不覆盖核心规约
@@ -3549,10 +3870,151 @@ pub fn trace_recent(limit: Option<usize>) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod anti_hallucination_tests {
     use super::{
-        apply_anti_hallucination_guard, apply_grounding_validator, seed_session_from_messages,
+        append_system_context, apply_anti_hallucination_guard, apply_grounding_validator,
+        build_memory_search_query, format_memory_block, seed_session_from_messages,
+        select_injected_memories, select_pinned_memories,
     };
     use crate::core::r#loop::{LlmRole, Session};
+    use crate::core::memory::{MemoryItem, MemorySearchHit};
     use crate::services::llm::ChatMessage;
+
+    fn memory_hit(id: &str, body: String) -> MemorySearchHit {
+        MemorySearchHit {
+            item: MemoryItem {
+                id: id.into(),
+                scope: "project".into(),
+                dir_path: String::new(),
+                kind: "fact".into(),
+                title: id.into(),
+                body,
+                keywords: String::new(),
+                source_ref: None,
+                expires_at: None,
+                created_at: 0,
+                updated_at: 0,
+                revision: 1,
+                pinned: false,
+            },
+            score: 0.1,
+            keyword: true,
+            vector: false,
+        }
+    }
+
+    #[test]
+    fn memory_injection_selection_enforces_top3_and_char_budget() {
+        let hits = vec![
+            memory_hit("a", "甲".repeat(1500)),
+            memory_hit("b", "乙".repeat(1500)),
+            memory_hit("c", "丙".repeat(1500)),
+            memory_hit("d", "丁".into()),
+        ];
+        let selected = select_injected_memories(hits, &std::collections::HashSet::new());
+        assert_eq!(selected.len(), 3, "最多注入 3 条");
+        assert!(selected.iter().all(|item| item.body.chars().count() <= 1000));
+        assert_eq!(
+            selected.iter().map(|item| item.body.chars().count()).sum::<usize>(),
+            3000,
+            "正文总预算应不超过 3000 字"
+        );
+        assert!(selected[0].body.ends_with('…'), "超长正文仅注入时截断");
+        assert_eq!(selected[0].path, "keyword");
+        assert!(format_memory_block(&selected).contains("【长期记忆"));
+    }
+
+    #[test]
+    fn memory_search_query_rewrites_short_or_deictic_questions() {
+        let chat = |role: &str, content: &str| ChatMessage {
+            id: None,
+            role: role.into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+        let history = vec![
+            chat("user", "Rust 生命周期怎么理解"),
+            chat("assistant", "……"),
+            chat("user", "这个呢"),
+        ];
+        let q = build_memory_search_query("这个呢", &history);
+        assert!(q.contains("Rust 生命周期怎么理解"), "短问题应带上一条用户问题");
+        assert!(q.ends_with("这个呢"));
+        assert_eq!(
+            build_memory_search_query("请解释 Rust 所有权系统的规则", &history),
+            "请解释 Rust 所有权系统的规则",
+            "足够具体的当前问题不改写"
+        );
+        assert_eq!(build_memory_search_query("这个呢", &[]), "这个呢");
+        assert_eq!(
+            build_memory_search_query("Rust", &history),
+            "Rust",
+            "独立短词不应仅因 ≤6 字误拼上一轮"
+        );
+        assert_eq!(
+            build_memory_search_query("新问题", &history),
+            "这个呢 新问题",
+            "≤3 字的极短追问仍应带上文"
+        );
+        // 英文单词 with 不应被当作指代词 it 的子串命中
+        let english = "Explain how to work with directories in Rust";
+        assert_eq!(build_memory_search_query(english, &history), english);
+    }
+
+    #[test]
+    fn pinned_memory_selection_uses_independent_budget() {
+        let items = (0..6)
+            .map(|i| MemoryItem {
+                id: format!("p{i}"),
+                scope: "global".into(),
+                dir_path: String::new(),
+                kind: "fact".into(),
+                title: format!("常驻{i}"),
+                body: "钉".repeat(600),
+                keywords: String::new(),
+                source_ref: None,
+                expires_at: None,
+                created_at: 0,
+                updated_at: 0,
+                revision: 1,
+                pinned: true,
+            })
+            .collect();
+        let selected = select_pinned_memories(items);
+        assert_eq!(selected.len(), 3, "常驻正文独立预算 1500 字");
+        assert_eq!(
+            selected.iter().map(|item| item.body.chars().count()).sum::<usize>(),
+            1500
+        );
+        assert!(selected.iter().all(|item| item.pinned && item.path == "pinned"));
+        assert!(format_memory_block(&selected).contains("【常驻记忆"));
+    }
+
+    #[test]
+    fn append_system_context_creates_or_extends_system_message() {
+        let mut messages = vec![ChatMessage {
+            id: None,
+            role: "user".into(),
+            content: "你好".into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        append_system_context(&mut messages, "【长期记忆】\n- 偏好：先给结论");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert!(messages[0].content.contains("先给结论"));
+        assert_eq!(messages[1].role, "user");
+
+        let mut with_system = vec![ChatMessage {
+            id: None,
+            role: "system".into(),
+            content: "已有系统提示".into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        append_system_context(&mut with_system, "【过程摘要】");
+        assert_eq!(with_system.len(), 1);
+        assert_eq!(with_system[0].content, "已有系统提示\n\n【过程摘要】");
+    }
 
     #[test]
     fn appends_warning_when_claims_schedule_without_call() {

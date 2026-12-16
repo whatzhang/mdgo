@@ -5919,6 +5919,92 @@ summary:hover .file-item-more-btn {
     flex-wrap: nowrap;
 }
 
+/* 顶部会话/勿记开关 */
+.chat-switch-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    height: 1.75rem;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--t2, #8b949e);
+    font-family: inherit;
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    user-select: none;
+    transition: color .15s ease, border-color .15s ease, background-color .15s ease;
+}
+.chat-switch-btn:hover:not(:disabled) {
+    color: var(--color-primary);
+}
+.chat-switch-btn:disabled {
+    opacity: .5;
+    cursor: not-allowed;
+}
+.chat-switch-label {
+    white-space: nowrap;
+}
+.chat-switch-track {
+    position: relative;
+    flex: none;
+    width: 1.55rem;
+    height: 0.9rem;
+    border-radius: 999px;
+    background: var(--color-border);
+    transition: background-color .18s ease;
+}
+.chat-switch-thumb {
+    position: absolute;
+    top: 0.1rem;
+    left: 0.1rem;
+    width: 0.7rem;
+    height: 0.7rem;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .18);
+    transition: transform .18s ease;
+}
+.chat-switch-btn.on {
+    color: var(--color-primary);
+}
+.chat-switch-btn.on .chat-switch-track {
+    background: var(--color-primary);
+}
+.chat-switch-btn.on .chat-switch-thumb {
+    transform: translateX(0.65rem);
+}
+.chat-switch-btn.chat-switch-warn.on {
+    color: var(--color-warning);
+}
+.chat-switch-btn.chat-switch-warn.on .chat-switch-track {
+    background: var(--color-warning);
+}
+.chat-switch-btn.chat-switch-warn:hover:not(:disabled) {
+    color: var(--color-warning);
+}
+
+/* 输入框工具栏：记忆自动参考状态（联网图标右侧） */
+.chat-toolbar-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--t2, #8b949e);
+    cursor: default;
+    line-height: 1;
+}
+.chat-toolbar-status svg {
+    display: block;
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+}
+.chat-toolbar-status.memory-on {
+    color: var(--color-primary);
+}
+
 .chat-mode-group {
     display: flex;
     align-items: center;

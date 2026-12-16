@@ -732,6 +732,42 @@ pub fn run() {
                     Err(e) => log::error!("[setup] WebSocket 桥启动失败: {}", e),
                 }
             });
+            // P2 后台整理：低频扫描记忆库并生成整理建议（只写建议表，不改记忆）。
+            // 默认开启，可在记忆中心关闭；首轮延迟启动，避免拖慢应用启动。
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+                    loop {
+                        if crate::commands::memory::memory_consolidation_background_enabled(&handle) {
+                            if let Some(state) = handle.try_state::<crate::AppState>() {
+                                let store = state.memory_store.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    store.scan_consolidation_suggestions(None)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(count)) if count > 0 => {
+                                        log::info!("[memory] 后台整理新增建议 {} 条", count);
+                                        let _ = handle.emit(
+                                            "memory:suggestions-changed",
+                                            serde_json::json!({ "count": count }),
+                                        );
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => log::warn!("[memory] 后台整理扫描失败: {e}"),
+                                    Err(e) => log::warn!("[memory] 后台整理任务失败: {e}"),
+                                }
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                });
+            }
+            // 记忆自动抽取：持久队列 + 单并发 worker；前端完成事件只是快速入队入口。
+            crate::commands::memory::start_extraction_worker(app.handle().clone());
+            // 记忆使用明细保留 180 天；任务历史保留 7 天（累计统计已固化到总量表）。
+            crate::commands::memory::start_usage_retention_worker(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -813,6 +849,29 @@ pub fn run() {
             commands::bookmark::bookmark_get,
             commands::bookmark::bookmark_tree,
             commands::bookmark::bookmark_worker_start,
+            // Agent 记忆中心命令（UI 入口：列表/搜索/详情/增删改/设置）
+            commands::memory::memory_list,
+            commands::memory::memory_search,
+            commands::memory::memory_get,
+            commands::memory::memory_create,
+            commands::memory::memory_update,
+            commands::memory::memory_delete,
+            commands::memory::memory_settings_get,
+            commands::memory::memory_settings_set,
+            commands::memory::memory_usage_stats,
+            commands::memory::memory_session_no_record_get,
+            commands::memory::memory_session_no_record_set,
+            commands::memory::memory_auto_extract_settings_get,
+            commands::memory::memory_auto_extract_settings_set,
+            commands::memory::memory_candidates_list,
+            commands::memory::memory_candidate_approve,
+            commands::memory::memory_candidate_reject,
+            commands::memory::memory_consolidation_settings_get,
+            commands::memory::memory_consolidation_settings_set,
+            commands::memory::memory_consolidation_scan,
+            commands::memory::memory_suggestions_list,
+            commands::memory::memory_suggestion_apply,
+            commands::memory::memory_suggestion_dismiss,
             // GitHub 星标知识库命令（token/连接/同步/列表/检索/统计/详情/富化/设置）
             commands::githubstars::githubstars_set_token,
             commands::githubstars::githubstars_test_connection,

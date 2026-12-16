@@ -449,7 +449,7 @@
 }
 .gs-card-pushed { margin-left: auto; }
 .gs-card-foot {
-    display: flex; align-items: center; gap: 2px;
+    display: flex; align-items: center; gap: 4px;
     padding-top: 8px;
     border-top: 1px dashed var(--color-border-light, #eee);
 }

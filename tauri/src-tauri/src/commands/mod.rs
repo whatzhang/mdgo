@@ -22,6 +22,7 @@ pub mod knowledge;
 pub mod llm;
 pub mod llm_chat;
 pub mod mcp;
+pub mod memory;
 pub mod model_catalog;
 pub mod open_url;
 pub mod plan;
