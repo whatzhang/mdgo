@@ -78,14 +78,13 @@
     display: flex;
     min-width: 0;
     min-height: 64px;
-    border: 1px solid var(--card-border, #edf0f4);
     border-radius: var(--radius-xl);
     background: linear-gradient(180deg, #fcfdfe 0%, #f8fafc 100%);
+    box-shadow: var(--shadow-sm-qp);
     transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .qp-tile:hover {
-    border-color: #dbe5f4;
     box-shadow: 0 4px 12px rgba(23, 43, 77, 0.07);
     transform: translateY(-1px);
 }
@@ -244,11 +243,20 @@
     color: var(--color-primary);
     cursor: pointer;
     transition: background-color 0.15s ease, color 0.15s ease;
+    border: 1px solid var(--card-border, #edf0f4);
+}
+.qp-sync-btn.red {
+    color: var(--color-danger);
+    border: 1px solid var(--todo-event-red-bg);
 }
 
 .qp-sync-btn:hover:not(:disabled) {
     background: #eaf2ff;
     color: var(--color-primary);
+}
+.qp-sync-btn.red:hover:not(:disabled) {
+    background: var(--todo-event-red-bg);
+    color: var(--color-danger);
 }
 
 .qp-sync-btn:focus-visible {
@@ -270,6 +278,11 @@
     color: var(--color-primary);
     opacity: 1;
 }
+.qp-sync-btn.red.is-busy {
+    background: var(--todo-event-red-bg);
+    color: var(--color-danger);
+    opacity: 1;
+}
 
 /* 批量重绘时暂停卡片过渡，避免高频刷新下 :hover 反复触发位移动画。 */
 .qp-panel.qp-render-flush .qp-tile,
@@ -288,7 +301,6 @@
 }
 
 .qp-tile.is-warn {
-    border-color: #f4e4c7;
     background: linear-gradient(180deg, #fffdf9 0%, #fffaf2 100%);
 }
 
@@ -297,7 +309,6 @@
 }
 
 .qp-tile.is-error {
-    border-color: #f2d1cd;
     background: linear-gradient(180deg, #fffdfc 0%, #fff7f6 100%);
 }
 
@@ -308,7 +319,7 @@
 /* 最新类型文档（六类创作文件） */
 .qp-creations {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
 }
 

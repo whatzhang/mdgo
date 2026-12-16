@@ -673,7 +673,7 @@
                 + ' title="' + esc(options.switchTooltip || '切换 VPN') + '"' + switchDisabled + '></button>'
             : '';
         const syncBtnHtml = options.syncAction
-            ? '<button type="button" class="qp-sync-btn' + (options.syncBusy ? ' is-busy' : '') + '"'
+            ? '<button type="button" class="qp-sync-btn' + (options.syncAction==='sync-now' ? ' red' : '') + (options.syncBusy ? ' is-busy' : '') + '"'
                 + ' data-qp-act="' + esc(options.syncAction) + '"'
                 + ' aria-label="' + esc(options.syncLabel || '立即同步') + '"'
                 + ' title="' + esc(options.syncTooltip || '立即同步') + '"'
