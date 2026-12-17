@@ -1895,6 +1895,12 @@
     function unmount() {
         mounted = false;
         if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+        // 切库时清空运行时状态，避免下次 mount 时残留上一库的列表/设置
+        state.repos = [];
+        state.settings = null;
+        state.stats = {};
+        state.settingsError = '';
+        state.rootPath = '';
         if (root) {
             root.removeEventListener('click', onClick);
             root.removeEventListener('input', onInput);

@@ -928,7 +928,7 @@
                 return `<div class="activity-item${canOpen ? '' : ' is-static'}"${openAttr}>
                     <div class="activity-time" style="width: auto;max-width: 2.5rem;" title="${escapeHtml(formatTime(i.time))}">${timeAge(i.time)}</div>
                     <div class="activity-content">
-                        <div class="activity-file" title="${escapeHtml(i.path || '')}">${escapeHtml(i.name || '')}</div>
+                        <div class="activity-file" title="${escapeHtml(canOpen ? (i.path || '') : (i.name || ''))}">${escapeHtml(i.name || '')}</div>
                     </div>` + tagHtml;
             }).join('');
             renderMarkerDash();

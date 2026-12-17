@@ -1228,6 +1228,16 @@
         if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
         if (unlistenState) { try { unlistenState(); } catch (e) {} unlistenState = null; }
         if (unlistenProgress) { try { unlistenProgress(); } catch (e) {} unlistenProgress = null; }
+        // 切库时清空运行时状态，避免下次 mount 时短暂显示上一库的路径/任务
+        state.task = null;
+        state.backend = null;
+        state.backendStatus = '';
+        state.backendMessage = '';
+        state.backendHistory = [];
+        state.backendFiles = 0;
+        state.backendAuthorized = false;
+        state.progress = null;
+        state.rootPath = '';
         if (root) {
             root.removeEventListener('click', onClick);
             root.removeEventListener('input', onInput);

@@ -15,7 +15,7 @@ REM ============================================================================
 
 REM -- Version Info --
 set "SCRIPT_VERSION=1.2.0"
-set "PROJECT_VERSION=0.1.0"
+set "PROJECT_VERSION=1.2.0"
 
 REM -- Path Settings --
 set "SCRIPT_DIR=%~dp0"

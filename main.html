@@ -2354,12 +2354,12 @@
                                     <span class="chat-switch-label">勿记</span>
                                     <span class="chat-switch-track"><span class="chat-switch-thumb"></span></span>
                                 </button>
-                                <button class="btn btn-sm btn-primary" id="chat-agent-schedule-btn"
+                                <button class="btn btn-sm btn-warning" id="chat-agent-schedule-btn"
                                     onclick="openAgentScheduleView('aiChat')"
                                     title="打开定时 Agent 任务">定时Agent任务</button>
                                 <button class="btn btn-orange btn-sm" onclick="clearChatMessages()"
                                     title="清空对话">清空</button>
-                                <button class="btn btn-warning btn-sm" onclick="createNewChatSession()"
+                                <button class="btn btn-primary btn-sm" onclick="createNewChatSession()"
                                     title="新建对话">新建对话</button>
                                 <button class="btn btn-primary btn-sm" id="toggle-history-btn"
                                     onclick="toggleChatHistory()" title="展开历史面板">对话历史</button>
@@ -3689,9 +3689,10 @@
         const LAST_FILE_KEY = "last_opened_File_path";           // 最后打开的文件路径
         const EXPANDED_STATE_KEY = 'directory_expanded_states'; // 目录展开状态
         const LEVEL_SELECTION_KEY = 'level_selection';         // 级别选择状态
-        const VIEW_SUM_KEY = 'index_view_sum';         // 浏览记录键名
-        const VIEW_OPER_RECORDS_KEY = 'index_view_records';         // 操作记录键名（全局 localStorage）
+        const VIEW_SUM_KEY = 'index_view_sum';         // 浏览记录键名（按库隔离后加 :root 后缀）
+        const VIEW_OPER_RECORDS_KEY = 'index_view_records';         // 操作记录键名（按库隔离后加 :root 后缀）
         const OPERATION_RECORDS_LIMIT = 100;                       // 操作记录最多保留条数
+        const VIEW_DATA_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;    // 操作/浏览记录保留 7 天，过期自动清理
         const TOC_VISIBLE_KEY = 'toc_visible_state';     // TOC 目录可见性状态键名
         const GRAPH_PARAMS_KEY = 'graph_params'; // 图谱参数键名
         const VIDEO_HISTORY_KEY = 'video_play_history'; // 视频播放历史键名
@@ -3938,6 +3939,16 @@
                 if (openHistory) {
                     try { openHistory.reloadForRoot(); } catch (e) { /* ignore */ }
                 }
+                // 切库时主动清理 Chat 状态：用户可能停留在 Dashboard，下次进 Chat 前先清空旧 DOM
+                if (typeof cleanupChatState === 'function') {
+                    try { cleanupChatState(); } catch (e) { /* ignore */ }
+                }
+                // 操作记录/浏览记录按库隔离：切库时清掉内存缓存，Dashboard 下次渲染自动读新库数据
+                try { resetOperationRecordsStore(); } catch (e) { /* ignore */ }
+                // 切库时如果正在看书签页，强制刷新（后端已按库隔离，只是前端没重载）
+                if (contentCommonContainer && contentCommonContainer.style.display !== 'none' && !_bookmarkDestroyed) {
+                    try { toggleDashboardBookmarkView(); } catch (e) { /* ignore */ }
+                }
                 // Dashboard 可见时切换知识库：快捷面板立即按新库重载，
                 // 避免 clearOldData() 清理后面板留在空白/旧数据。
                 try {
@@ -4078,13 +4089,13 @@
             // 行为统计：先入队（不依赖 localStorage 记录是否存在），由 flushUsage 批量落库
             queueUsage('view_ms', filePath, durationMs);
             try {
-                const stored = safeLocalStorageGet(VIEW_SUM_KEY);
+                const stored = safeLocalStorageGet(_viewSumKey());
                 if (!stored) return;
                 const viewData = JSON.parse(stored);
                 const record = viewData.viewRecords.find(r => r.path === filePath);
                 if (record) {
                     record.durationMs = (record.durationMs || 0) + durationMs;
-                    safeLocalStorageSet(VIEW_SUM_KEY, JSON.stringify(viewData));
+                    safeLocalStorageSet(_viewSumKey(), JSON.stringify(viewData));
                 }
             } catch (e) {
                 console.warn('累计浏览时长失败:', e);
@@ -14986,7 +14997,7 @@
 
         async function updateFilePathInViewRecords(oldPath, newPath, newName) {
             try {
-                const stored = safeLocalStorageGet(VIEW_SUM_KEY);
+                const stored = safeLocalStorageGet(_viewSumKey());
                 if (stored) {
                     let viewData = JSON.parse(stored);
                     let changed = false;
@@ -14998,7 +15009,7 @@
                         return record;
                     });
                     if (changed) {
-                        safeLocalStorageSet(VIEW_SUM_KEY, JSON.stringify(viewData));
+                        safeLocalStorageSet(_viewSumKey(), JSON.stringify(viewData));
                     }
                 }
                 // 更新操作记录（走内存缓存，避免与批量落盘竞争）
@@ -16345,10 +16356,25 @@
         }
 
         // 最近7天查看次数统计
+        function _viewSumKey() {
+            const root = String(currentRootPath || '').replace(/[\/\\]+$/, '');
+            return VIEW_SUM_KEY + ':' + (root || '__no_root__');
+        }
+        function _operRecordsKey() {
+            const root = String(currentRootPath || '').replace(/[\/\\]+$/, '');
+            return VIEW_OPER_RECORDS_KEY + ':' + (root || '__no_root__');
+        }
+        function _pruneOldViewRecords(list) {
+            const cutoff = Date.now() - VIEW_DATA_RETENTION_MS;
+            return (list || []).filter(r => {
+                const t = Number(r.viewTime || r.lastViewTime || r.firstViewTime || 0);
+                return t >= cutoff;
+            });
+        }
         function recordView(filePath, fileName) {
             try {
                 let viewData = { viewRecords: [], lastUpdate: Date.now() };
-                const stored = safeLocalStorageGet(VIEW_SUM_KEY);
+                const stored = safeLocalStorageGet(_viewSumKey());
                 if (stored) {
                     viewData = JSON.parse(stored);
                 }
@@ -16370,9 +16396,9 @@
                 }
                 viewData.viewRecords.sort((a, b) => b.count - a.count);
                 // 最多保留20条浏览记录
-                viewData.viewRecords = viewData.viewRecords.slice(0, 20);
+                viewData.viewRecords = viewData.viewRecords.slice(0, 50);
                 viewData.lastUpdate = Date.now();
-                safeLocalStorageSet(VIEW_SUM_KEY, JSON.stringify(viewData));
+                safeLocalStorageSet(_viewSumKey(), JSON.stringify(viewData));
                 recordOperation(fileName, filePath, OPERATION_TYPES.VIEW);
                 queueUsage('open', filePath, 1);
             } catch (e) {
@@ -16410,7 +16436,7 @@
             if (_operationRecordsCache) return _operationRecordsCache;
             let list = [];
             try {
-                const raw = safeLocalStorageGet(VIEW_OPER_RECORDS_KEY);
+                const raw = safeLocalStorageGet(_operRecordsKey());
                 if (raw) {
                     const parsed = JSON.parse(raw);
                     if (Array.isArray(parsed)) {
@@ -16420,6 +16446,8 @@
             } catch (error) {
                 console.warn('读取操作记录失败:', error);
             }
+            // 7 天时效性清理
+            list = _pruneOldViewRecords(list);
             list.sort((a, b) => (Number(b.viewTime) || 0) - (Number(a.viewTime) || 0));
             if (list.length > OPERATION_RECORDS_LIMIT) list.length = OPERATION_RECORDS_LIMIT;
             _operationRecordsCache = list;
@@ -16443,13 +16471,15 @@
             }
             if (!_operationRecordsDirty || !_operationRecordsCache) return;
             _operationRecordsDirty = false;
+            // 落盘前做一次 7 天时效过滤
+            _operationRecordsCache = _pruneOldViewRecords(_operationRecordsCache);
             try {
-                safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(_operationRecordsCache));
+                safeLocalStorageSet(_operRecordsKey(), JSON.stringify(_operationRecordsCache));
             } catch (error) {
                 // 配额不足时丢弃较旧的一半再重试，确保最近的记录仍然可落盘。
                 try {
                     _operationRecordsCache.length = Math.max(1, Math.ceil(_operationRecordsCache.length / 2));
-                    safeLocalStorageSet(VIEW_OPER_RECORDS_KEY, JSON.stringify(_operationRecordsCache));
+                    safeLocalStorageSet(_operRecordsKey(), JSON.stringify(_operationRecordsCache));
                 } catch (retryError) {
                     console.warn('保存操作记录失败:', retryError);
                 }
@@ -16654,9 +16684,14 @@
 
         function loadViewData() {
             let sum = {}, list = [];
-            const viewData = safeLocalStorageGet(VIEW_SUM_KEY);
+            const viewData = safeLocalStorageGet(_viewSumKey());
             if (viewData) {
                 sum = JSON.parse(viewData);
+                // 加载时再清理一次超 7 天的浏览记录
+                if (sum && Array.isArray(sum.viewRecords)) {
+                    const cutoff = Date.now() - VIEW_DATA_RETENTION_MS;
+                    sum.viewRecords = sum.viewRecords.filter(r => Number(r.lastViewTime || 0) >= cutoff);
+                }
             }
             list = getOperationRecords();
 
@@ -18361,8 +18396,8 @@
             safeLocalStorageRemove(LAST_FILE_KEY);
             safeLocalStorageRemove(EXPANDED_STATE_KEY);
             safeLocalStorageRemove(LEVEL_SELECTION_KEY);
-            safeLocalStorageRemove(VIEW_SUM_KEY);
-            safeLocalStorageRemove(VIEW_OPER_RECORDS_KEY);
+            // 操作记录与浏览记录已改为按知识库隔离（key 带 :root 后缀），
+            // 切库时不能再删除；切库后由 loadViewData() 自动加载新库自己的一份。
             resetOperationRecordsStore();
             safeLocalStorageRemove(GRAPH_PARAMS_KEY);
             safeLocalStorageRemove(VIDEO_HISTORY_KEY);
