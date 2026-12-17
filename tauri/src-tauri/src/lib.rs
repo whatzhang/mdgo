@@ -1098,6 +1098,8 @@ pub fn run() {
             commands::sync::sync_google_auth,
             // ── Dashboard 左卡片快捷面板聚合 ──
             commands::dashboard::dashboard_quick_overview,
+            // ── Dashboard 右卡片 Agent 总览 ──
+            commands::dashboard::dashboard_agent_overview,
             // ── Markdown 内联续写（Ghost Text）──
             commands::inline_completion::complete_markdown_inline,
             commands::inline_completion::cancel_markdown_completion,

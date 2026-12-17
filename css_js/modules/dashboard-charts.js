@@ -59,11 +59,18 @@
                 renderDashActivity(sortedByMtimeTop10, viewData),
                 Promise.resolve()
                     .then(() => {
-                        if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.render === 'function') {
-                            window.DashboardQuickPanel.render({
-                                force: !!(opts && opts.quickPanelForce),
-                            });
-                        }
+                        try {
+                            if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.render === 'function') {
+                                window.DashboardQuickPanel.render({
+                                    force: !!(opts && opts.quickPanelForce),
+                                });
+                            }
+                        } catch (e) { console.warn('[dashboard] 左卡片快捷面板渲染失败:', e); }
+                        try {
+                            if (window.AgentOverviewPanel && typeof window.AgentOverviewPanel.render === 'function') {
+                                window.AgentOverviewPanel.render();
+                            }
+                        } catch (e) { console.warn('[dashboard] 右卡片 Agent 总览渲染失败:', e); }
                     })
                     .catch(() => { /* 快捷面板失败不影响 Dashboard 其它板块 */ }),
             ]);
@@ -1195,12 +1202,12 @@
                     seriesIndex: 0,
                     pieces: [
                         { value: 0, color: '#ebedf0' },
-                        { value: 1, color: '#c8e6c9' },
-                        { gte: 1, lt: 3, color: '#a5d6a7' },
-                        { gte: 3, lt: 8, color: '#81c784' },
-                        { gte: 8, lt: 15, color: '#66bb6a' },
-                        { gte: 15, lt: 30, color: '#43a047' },
-                        { gte: 30, color: '#2e7d32' }
+                        { gte: 0, lt: 3, color: '#c8e6c9' },
+                        { gte: 3, lt: 7, color: '#a5d6a7' },
+                        { gte: 7, lt: 15, color: '#81c784' },
+                        { gte: 15, lt: 20, color: '#66bb6a' },
+                        { gte: 20, lt: 25, color: '#43a047' },
+                        { gte: 25, color: '#2e7d32' }
                     ]
                 },
                 calendar: {

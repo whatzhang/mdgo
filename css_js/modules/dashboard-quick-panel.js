@@ -64,8 +64,6 @@
         git: { tone: '#57606a', bg: '#f0f2f5', icon: 'git' },
         search: { tone: '#2563eb', bg: '#e8f1ff', icon: 'search' },
         email: { tone: '#d9487a', bg: '#ffe9f1', icon: 'email' },
-        agent: { tone: '#7c5cfc', bg: '#f0edff', icon: 'agent' },
-        chat: { tone: '#0f9d8f', bg: '#e3f7f4', icon: 'chat' },
     };
 
     const SVG_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
@@ -88,8 +86,6 @@
         git: SVG_OPEN_FILL + '<circle cx="12" cy="12" r="3" /><path d="M3 12h6M15 12h6" /></svg>',
         search: SVG_OPEN + '<circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>',
         email: SVG_OPEN + '<rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3 7 9 6 9-6" /></svg>',
-        agent: SVG_OPEN + '<path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3Z" /><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" /></svg>',
-        chat: SVG_OPEN + '<path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 2v-6.1A8.5 8.5 0 1 1 21 11.5Z" /></svg>',
         empty: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16" /><path d="M6 16V8l6-4 6 4v8" /><path d="M9 20v-6h6v6" /></svg>',
     };
 
@@ -446,24 +442,6 @@
         };
     }
 
-    function normalizeConversation(raw) {
-        const value = raw && typeof raw === 'object' ? raw : {};
-        let session = null;
-        if (value.session && typeof value.session === 'object') {
-            session = {
-                id: String(value.session.id || ''),
-                title: String(value.session.title || ''),
-                updated_at_ms: num(value.session.updated_at_ms),
-                user_message_count: num(value.session.user_message_count),
-            };
-        }
-        return {
-            state: typeof value.state === 'string' && value.state ? value.state : 'unconfigured',
-            session,
-            error: value.error ? String(value.error) : null,
-        };
-    }
-
     function normalizeSnapshot(raw, rootPath) {
         const data = raw && typeof raw === 'object' ? raw : {};
         const vpn = data.vpn || {};
@@ -524,8 +502,6 @@
                 message: normalizeEmailMessage(email.message),
                 error: email.error ? String(email.error) : null,
             },
-            agent: normalizeConversation(data.agent),
-            chat: normalizeConversation(data.chat),
             creations: {
                 items: Array.isArray(creations.items)
                     ? creations.items
@@ -618,7 +594,7 @@
         if (!root) return;
         const tiles = new Array(4).fill('<div class="qp-skeleton qp-skeleton-tile"></div>').join('');
         const creations = new Array(6).fill('<div class="qp-skeleton qp-skeleton-creation"></div>').join('');
-        const records = new Array(5).fill('<div class="qp-skeleton qp-skeleton-record"></div>').join('');
+        const records = new Array(3).fill('<div class="qp-skeleton qp-skeleton-record"></div>').join('');
         root.innerHTML =
             '<section class="qp-section" aria-labelledby="qp-actions-title">'
             + sectionHead('快捷操作', 'bolt', '', 'qp-actions-title')
@@ -1123,40 +1099,6 @@
         });
     }
 
-    function conversationRecordHtml(key, conversation, label) {
-        const isAgent = key === 'agent';
-        const state = conversation.state;
-        let title = isAgent ? '未配置 Agent' : '未配置对话模型';
-        let metaHtml = '<span>前往配置模型</span>';
-        let time = '';
-        let cls = ' is-muted';
-        let tooltip = isAgent ? '打开 Agent 页面' : '打开 Chat 页面';
-        let action = isAgent ? 'open-agent-page' : 'open-chat-page';
-        let data = '';
-        if (state === 'ok' && conversation.session) {
-            const session = conversation.session;
-            title = session.title || '新对话';
-            metaHtml = '<span>' + esc(label) + ' · ' + fmtCount(session.user_message_count) + ' 轮对话</span>';
-            time = timeText(session.updated_at_ms);
-            cls = '';
-            tooltip = (isAgent ? '恢复 Agent 会话：' : '恢复 Chat 会话：') + title;
-            action = isAgent ? 'open-agent-session' : 'open-chat-session';
-            data = 'data-qp-id="' + esc(session.id) + '"';
-        } else if (state === 'empty') {
-            title = isAgent ? '暂无 Agent 对话' : '暂无 Chat 对话';
-            metaHtml = '<span>' + (isAgent ? '开始一次 Agent 对话' : '开始一次普通对话') + '</span>';
-            tooltip = isAgent ? '打开 Agent 页面' : '打开 Chat 页面';
-        } else if (state === 'error') {
-            title = isAgent ? 'Agent 对话读取失败' : 'Chat 对话读取失败';
-            metaHtml = '<span>查看详情</span>';
-            cls = ' is-error';
-            tooltip = title + (conversation.error ? '：' + conversation.error : '');
-        }
-        return recordHtml({
-            key, action, titleHtml: '<span>' + esc(title) + '</span>', metaHtml, time, cls, tooltip, data,
-        });
-    }
-
     function panelHtml() {
         const hasCreations = snapshot.creations.items.length > 0;
         return '<section class="qp-section" aria-labelledby="qp-actions-title">'
@@ -1173,8 +1115,6 @@
             + gitRecordHtml()
             + searchRecordHtml()
             + emailRecordHtml()
-            + conversationRecordHtml('agent', snapshot.agent, 'Agent')
-            + conversationRecordHtml('chat', snapshot.chat, 'Chat')
             + '</div>'
             + '</section>';
     }
@@ -1285,18 +1225,6 @@
         }
     }
 
-    async function openAgentPage() {
-        await openView('aiChat');
-    }
-
-    async function openChatPage() {
-        await openView('aiChat');
-        const setMode = window.setChatMode || (typeof setChatMode === 'function' ? setChatMode : null);
-        if (typeof setMode === 'function') {
-            await setMode('normal');
-        }
-    }
-
     async function openSearch(query) {
         const search = window.mdgoSearch;
         if (search && typeof search.open === 'function') {
@@ -1338,17 +1266,6 @@
         if (result && typeof result.catch === 'function') {
             result.catch((e) => console.warn('[DashboardQuickPanel] 打开文件失败:', e));
         }
-    }
-
-    async function openSession(sessionId) {
-        if (!sessionId) return;
-        const host = window.__mdgoHost;
-        if (host && typeof host.openChatSession === 'function') {
-            const ok = await host.openChatSession(sessionId);
-            if (ok === false) notify('恢复会话失败：未找到会话', 'warning');
-            return;
-        }
-        notify('无法恢复会话：宿主入口缺失', 'error');
     }
 
     async function refreshAfterAction(rootAtStart) {
@@ -1550,13 +1467,6 @@
                 return openEmailPage();
             case 'open-email-message':
                 return openEmailMessage(element.getAttribute('data-qp-id') || '');
-            case 'open-agent-page':
-                return openAgentPage();
-            case 'open-chat-page':
-                return openChatPage();
-            case 'open-agent-session':
-            case 'open-chat-session':
-                return openSession(element.getAttribute('data-qp-id') || '');
             case 'open-file':
                 openFile(element.getAttribute('data-qp-path') || '');
                 return;

@@ -525,6 +525,39 @@ impl ChatStore {
             .unwrap_or(0)
     }
 
+    /// 仪表盘 Agent 总览：会话总数与本月新增会话数（单次读取，失败可上报）。
+    ///
+    /// `month_start_ms` 为本地自然月第一天的毫秒时间戳，与 `created_at` 同口径。
+    pub fn session_overview_counts(&self, month_start_ms: i64) -> Result<(u32, u32), String> {
+        self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END), 0)
+                 FROM chat_sessions",
+                rusqlite::params![month_start_ms],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .map_err(|e| format!("会话统计查询失败: {}", e))
+        })
+    }
+
+    /// 仪表盘 Agent 总览：消息总数（全部角色）与用户提问数（`role='user'`）。
+    ///
+    /// 与 `get_message_count()` 的「仅用户消息」口径区分开，前端分别用于
+    /// “消息”主数值与“用户提问”副文案。
+    pub fn message_overview_counts(&self) -> Result<(u32, u32), String> {
+        self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0)
+                 FROM chat_messages",
+                [],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)),
+            )
+            .map_err(|e| format!("消息统计查询失败: {}", e))
+        })
+    }
+
     /// 获取指定类型的会话消息总数（含 user + assistant 所有角色消息）。
     ///
     /// **注意**：此方法使用 `chat_sessions.message_count` 列的 SUM，包含所有消息，
@@ -2140,5 +2173,34 @@ mod session_events_tests {
         s.delete_session(&session.id).expect("delete");
         assert!(s.load_session_events(&session.id).expect("load").is_empty());
         assert!(s.recent_eval_outcomes(10).expect("eval list").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dashboard_overview_tests {
+    use super::*;
+
+    /// 仪表盘总览复用这两个统计方法：消息总数含全部角色，用户提问只算 role='user'；
+    /// 会话本月新增按传入的月首毫秒阈值计算。口径一旦变化，本测试先失败。
+    #[test]
+    fn overview_counts_separate_message_roles_and_month_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s = ChatStore::new(dir.path().to_str().unwrap()).expect("ChatStore::new");
+        let (session, _deleted) = s.create_session("t", "regular").expect("create");
+        s.save_message(&session.id, "user", "question", 0, None, None)
+            .expect("save user");
+        s.save_message(&session.id, "assistant", "answer", 42, None, None)
+            .expect("save assistant");
+
+        assert_eq!(s.message_overview_counts().expect("message counts"), (2, 1));
+        // 旧口径（仅用户消息）保持不变，避免影响既有调用方。
+        assert_eq!(s.get_message_count(), 1);
+
+        let (total, added) = s.session_overview_counts(0).expect("session counts");
+        assert_eq!((total, added), (1, 1));
+        let (total_future, added_future) = s
+            .session_overview_counts(i64::MAX / 2)
+            .expect("session counts future");
+        assert_eq!((total_future, added_future), (1, 0));
     }
 }

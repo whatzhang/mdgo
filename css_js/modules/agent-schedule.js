@@ -222,12 +222,13 @@
       host._agentScheduleBuilt = true;
       host.innerHTML = `
         <div class="agent-schedule-page">
-          <div class="as-page-header">
-            <div class="as-page-heading">
+          <div class="gs-hero" style="margin-bottom:10px;padding: 8px 12px;">
+            <div style="display: flex; align-items: baseline; gap: 12px;">
+              <div class="gs-hero-title">定时 Agent</div>
             </div>
             <div class="as-page-actions">
-              <button class="btn btn-sm btn-success" type="button" data-as-action="back" id="as-back-btn">返回</button>
-              <button class="btn btn-sm btn-primary" type="button" data-as-action="refresh">刷新</button>
+                <button class="btn btn-sm btn-success" type="button" data-as-action="back" id="as-back-btn">返回</button>
+                <button class="btn btn-sm btn-primary" type="button" data-as-action="refresh">刷新</button>
             </div>
           </div>
           <div class="as-layout">
@@ -235,7 +236,6 @@
               <div class="as-panel-head">
                 <div>
                   <div class="as-panel-title" id="as-editor-title">新建任务</div>
-                  <div class="as-panel-sub">与日历弹窗共用字段、校验与创建逻辑</div>
                 </div>
               </div>
               <div class="as-form-body" id="as-editor-host"></div>
@@ -395,9 +395,9 @@
           <span>Token ${esc((r.prompt_tokens || 0) + (r.completion_tokens || 0))}</span>
         </div>
         <div class="as-run-actions">
-          ${canRetry ? `<button class="btn btn-sm" type="button" data-as-action="retry-run" data-run-id="${esc(r.id)}">重试</button>` : ''}
-          <button class="btn btn-sm btn-danger" type="button" data-as-action="delete-run" data-run-id="${esc(r.id)}">删除</button>
-          <button class="btn btn-sm btn-success" type="button" data-as-action="open-run" data-run-id="${esc(r.id)}">查看详情</button>
+          ${canRetry ? `<button class="btn btn-sm no-shadow" type="button" data-as-action="retry-run" data-run-id="${esc(r.id)}">重试</button>` : ''}
+          <button class="btn btn-sm no-shadow" type="button" data-as-action="delete-run" data-run-id="${esc(r.id)}">删除</button>
+          <button class="btn btn-sm no-shadow" type="button" data-as-action="open-run" data-run-id="${esc(r.id)}">查看详情</button>
         </div>
       </article>`;
     }).join('');
@@ -838,7 +838,7 @@
       if (title) title.textContent = `${run.task_title || '定时任务'} · ${statusLabel(run.status)}`;
       const trace = Array.isArray(run.tool_trace) ? run.tool_trace : [];
       const notifyText = (notifications || []).map((n) => {
-        const target = n.channel === 'email' ? `邮件 → ${n.target}` : '应用内卡片';
+        const target = n.channel === 'email' ? `邮件 → ${n.target}` : '消息提示';
         return `${target}: ${({ sent: '已发送', failed: '失败', pending: '处理中', skipped: '跳过' })[n.status] || n.status}${n.error ? '（' + n.error + '）' : ''}`;
       }).join('\n');
       if (body) {

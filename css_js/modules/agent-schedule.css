@@ -34,18 +34,6 @@
   background: var(--color-bg-secondary);
 }
 
-.as-page-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-
-.as-page-heading {
-  min-width: 0;
-  flex: 1;
-}
-
 .as-page-actions {
   display: flex;
   align-items: center;
@@ -63,7 +51,6 @@
 .as-panel {
   min-width: 0;
   background: var(--color-bg);
-  border: 1px solid var(--color-border-light);
   border-radius: var(--radius-xxl);
   box-shadow: var(--shadow-sm-l);
   overflow: hidden;
@@ -81,12 +68,6 @@
 .as-panel-title {
   font-size: 15px;
   font-weight: 700;
-}
-
-.as-panel-sub {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--t3);
 }
 
 .as-form-body {
@@ -304,7 +285,7 @@
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-lg);
   background: var(--color-bg);
-  padding: 12px 13px;
+  padding: 8px 10px;
   margin-bottom: 10px;
 }
 

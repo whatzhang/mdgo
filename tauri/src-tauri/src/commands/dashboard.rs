@@ -2,7 +2,7 @@
 
 use tauri::AppHandle;
 
-use crate::services::dashboard::{self, DashboardQuickSnapshot};
+use crate::services::dashboard::{self, AgentOverviewSnapshot, DashboardQuickSnapshot};
 
 /// 一次 IPC 返回 Dashboard 左卡片全部数据。
 ///
@@ -26,4 +26,13 @@ pub async fn dashboard_quick_overview(
         &file_blacklist,
     )
     .await
+}
+
+/// 一次 IPC 返回 Dashboard 右卡片（Agent 总览）全部数据。
+#[tauri::command]
+pub async fn dashboard_agent_overview(
+    app: AppHandle,
+    dir_path: String,
+) -> Result<AgentOverviewSnapshot, String> {
+    dashboard::gather_agent_overview(&app, &dir_path).await
 }

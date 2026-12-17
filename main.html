@@ -113,6 +113,7 @@
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
     <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
+    <link rel="stylesheet" href="./css_js/modules/agent-overview-panel.css" />
 </head>
 
 <body>
@@ -990,10 +991,7 @@
                 </div>
                 <div class="activity-section-two" id="dashboard-info-panel">
                     <div class="chart-card qp-panel" id="dashboard-info-left"></div>
-                    <div class="chart-card">
-                        <div class="activity-column" id="dashboard-info-right">
-                        </div>
-                    </div>
+                    <div class="chart-card" id="dashboard-info-right"></div>
                 </div>
                 <div class="heatmap-section" style="padding: 0;">
                     <div class="activity-section" style="gap:0">
@@ -3950,6 +3948,14 @@
                         }
                     }
                 } catch (e) { /* ignore */ }
+                try {
+                    if (window.AgentOverviewPanel && typeof window.AgentOverviewPanel.render === 'function') {
+                        const dash = document.getElementById('dashboard-container');
+                        if (dash && dash.style.display !== 'none') {
+                            window.AgentOverviewPanel.render();
+                        }
+                    }
+                } catch (e) { /* 独立容错：左卡片失败不影响右卡片 */ }
             }
             return currentRootPath;
         }
@@ -5987,6 +5993,9 @@
             TimerManager.clear('dashboardTime');
             if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.destroy === 'function') {
                 window.DashboardQuickPanel.destroy();
+            }
+            if (window.AgentOverviewPanel && typeof window.AgentOverviewPanel.destroy === 'function') {
+                window.AgentOverviewPanel.destroy();
             }
         }
 
@@ -15870,12 +15879,17 @@
             await updateTimeAll();
             const _scanStart = performance.now();
             await switchToView(dashboardContainer);
-            // 扫描 Dashboard 文件信息前先挂载左卡片骨架屏，避免扫描期间空白。
+            // 扫描 Dashboard 文件信息前先挂载两侧卡片骨架屏，避免扫描期间空白。
             try {
                 if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.prepare === 'function') {
                     window.DashboardQuickPanel.prepare();
                 }
-            } catch (e) { /* 快捷面板失败不影响 Dashboard */ }
+            } catch (e) { /* 面板失败不影响 Dashboard */ }
+            try {
+                if (window.AgentOverviewPanel && typeof window.AgentOverviewPanel.prepare === 'function') {
+                    window.AgentOverviewPanel.prepare();
+                }
+            } catch (e) { /* 独立容错：左卡片失败不影响右卡片 */ }
             // 确保所有 dashboard ECharts 实例都能响应窗口 resize
             if (!chartsResizeBound) {
                 window.addEventListener('resize', resizeDashboardCharts);
@@ -31952,6 +31966,7 @@
     <script src="./css_js/modules/kanban-view.js"></script>
     <script src="./css_js/modules/image-viewer.js"></script>
     <script src="./css_js/modules/dashboard-quick-panel.js"></script>
+    <script src="./css_js/modules/agent-overview-panel.js"></script>
     <script src="./css_js/modules/memory-center.js"></script>
     <script src="./css_js/modules/dashboard-charts.js"></script>
     <!-- 剩余大功能模块（已从 main.html 拆出；保留原全局入口兼容） -->

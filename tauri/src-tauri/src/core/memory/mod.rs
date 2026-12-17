@@ -880,6 +880,27 @@ impl MemoryStore {
         })
     }
 
+    /// 统计自 since_ms 起、当前知识库可见域内（本库 ∪ 全局）的记忆注入次数
+    /// （Dashboard Agent 总览用）。
+    ///
+    /// `memory_usage` 是系统级审计表，不携带 dir_path；只能通过 `memory_items`
+    /// 关联回可见域，否则会把其它知识库的注入也算到当前库头上。
+    /// 覆盖 Agent / Chat / 文档小助手三个注入入口，与真实调用方 target 对齐。
+    pub fn injection_count_since(&self, dir_path: &str, since_ms: i64) -> Result<u64, String> {
+        self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_usage u
+                 JOIN memory_items m ON m.id = u.memory_id
+                 WHERE u.created_at >= ?1
+                   AND u.target IN ('agent','chat','doc_agent')
+                   AND (m.dir_path = ?2 OR m.dir_path = '')",
+                rusqlite::params![since_ms, dir_path],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计记忆注入次数失败: {}", e))
+        })
+    }
+
     /// 设置/清除会话「勿记」标记（后端权威状态，持久化到 memory.db）。
     pub fn set_session_no_record(&self, session_id: &str, no_record: bool) -> Result<(), String> {
         let session_id = session_id.trim();

@@ -85,8 +85,7 @@
 }
 
 .qp-tile:hover {
-    box-shadow: 0 4px 12px rgba(23, 43, 77, 0.07);
-    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(23, 43, 77, 0.1);
 }
 
 .qp-tile-main {
@@ -424,7 +423,7 @@
 /* 最近工具记录 */
 .qp-records {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     gap: 8px;
     margin: 0;
 }
@@ -590,7 +589,7 @@
 }
 
 .qp-skeleton-records {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     gap: 4px;
 }
 

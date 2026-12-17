@@ -3255,6 +3255,7 @@ summary:hover .file-item-more-btn {
     cursor: pointer;
     transition: all 0.15s;
     white-space: nowrap;
+    box-shadow: none;
 }
 
 .json-btn:hover {

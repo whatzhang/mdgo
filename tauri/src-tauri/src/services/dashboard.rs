@@ -27,13 +27,11 @@ use crate::core::knowledge::githubstars;
 use crate::core::sync::types::SyncSnapshot;
 use crate::core::sync::SyncManager;
 use crate::core::vpn::VpnManager;
-use crate::core::{ChatSession, Indexer};
-use crate::services::chat::ChatStore;
+use crate::core::Indexer;
 use crate::AppState;
 
 const GIT_TTL: Duration = Duration::from_secs(10);
 const EMAIL_TTL: Duration = Duration::from_secs(10);
-const CHAT_TTL: Duration = Duration::from_secs(10);
 const GITHUB_TTL: Duration = Duration::from_secs(15);
 const CREATIONS_TTL: Duration = Duration::from_secs(20);
 const VPN_NODE_TTL: Duration = Duration::from_secs(10);
@@ -54,8 +52,6 @@ pub struct DashboardQuickSnapshot {
     pub github_stars: DashboardGithubStars,
     pub git: DashboardGit,
     pub email: DashboardEmail,
-    pub agent: DashboardConversation,
-    pub chat: DashboardConversation,
     pub creations: DashboardCreations,
 }
 
@@ -138,22 +134,6 @@ pub struct DashboardEmailMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
-pub struct DashboardConversation {
-    /// ok | empty | unconfigured | error
-    pub state: String,
-    pub session: Option<DashboardConversationSession>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct DashboardConversationSession {
-    pub id: String,
-    pub title: String,
-    pub updated_at_ms: i64,
-    pub user_message_count: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
 pub struct DashboardCreations {
     pub items: Vec<DashboardCreation>,
     pub error: Option<String>,
@@ -166,17 +146,6 @@ pub struct DashboardCreation {
     pub name: String,
     pub path: String,
     pub mtime_ms: i64,
-}
-
-impl DashboardConversation {
-    fn error(message: impl Into<String>) -> Self {
-        let message = message.into();
-        Self {
-            state: "error".into(),
-            error: Some(truncate_message(&message)),
-            ..Default::default()
-        }
-    }
 }
 
 impl DashboardGit {
@@ -282,7 +251,6 @@ struct GithubBase {
 struct DashboardCaches {
     git: TtlCache<DashboardGit>,
     email: TtlCache<DashboardEmail>,
-    chat: TtlCache<(DashboardConversation, DashboardConversation)>,
     github: TtlCache<GithubBase>,
     creations: TtlCache<Vec<DashboardCreation>>,
     vpn_node: TtlCache<VpnNodeMeta>,
@@ -293,7 +261,6 @@ fn caches() -> &'static DashboardCaches {
     CACHE.get_or_init(|| DashboardCaches {
         git: TtlCache::new(),
         email: TtlCache::new(),
-        chat: TtlCache::new(),
         github: TtlCache::new(),
         creations: TtlCache::new(),
         vpn_node: TtlCache::new(),
@@ -320,18 +287,11 @@ pub async fn gather(
     let canonical = crate::core::db::global::sanitize_kb_dir(dir_path)?;
     let dir = canonical.to_string_lossy().to_string();
 
-    let (indexer, email_store, chat_store, model_configured, vpn_manager, sync_manager) = {
+    let (indexer, email_store, vpn_manager, sync_manager) = {
         let state = app.state::<AppState>();
-        let chat_store = state.get_chat_store(&dir);
-        let model_configured = {
-            let cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner());
-            !cfg.endpoint.trim().is_empty() && !cfg.model.trim().is_empty()
-        };
         (
             state.indexer.clone(),
             state.email_store.clone(),
-            chat_store,
-            model_configured,
             app.state::<Arc<VpnManager>>().inner().clone(),
             crate::core::sync::manager(app),
         )
@@ -355,30 +315,6 @@ pub async fn gather(
     let email_handle =
         tokio::task::spawn_blocking(move || gather_email(email_store, force_refresh));
 
-    let dir_for_chat = dir.clone();
-    let chat_fut = async move {
-        match chat_store {
-            Ok(store) => tokio::task::spawn_blocking(move || {
-                gather_conversations(store, model_configured, &dir_for_chat, force_refresh)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                let msg = format!("会话查询任务执行失败: {}", e);
-                (
-                    DashboardConversation::error(msg.clone()),
-                    DashboardConversation::error(msg),
-                )
-            }),
-            Err(e) => {
-                let msg = format!("打开会话数据库失败: {}", e);
-                (
-                    DashboardConversation::error(msg.clone()),
-                    DashboardConversation::error(msg),
-                )
-            }
-        }
-    };
-
     let dir_for_creations = dir.clone();
     let dir_blacklist = dir_blacklist.to_vec();
     let file_blacklist = file_blacklist.to_vec();
@@ -391,7 +327,7 @@ pub async fn gather(
         )
     });
 
-    let (vpn, index, sync_res, github_res, git_res, email_res, (agent, chat), creations_res) =
+    let (vpn, index, sync_res, github_res, git_res, email_res, creations_res) =
         tokio::join!(
             vpn_fut,
             index_fut,
@@ -399,7 +335,6 @@ pub async fn gather(
             github_handle,
             git_handle,
             email_handle,
-            chat_fut,
             creations_handle
         );
 
@@ -422,8 +357,6 @@ pub async fn gather(
         github_stars,
         git,
         email,
-        agent,
-        chat,
         creations,
     })
 }
@@ -897,64 +830,6 @@ fn fetch_email(store: &EmailStore) -> DashboardEmail {
     }
 }
 
-// ─── Agent / Chat 会话 ───
-
-fn gather_conversations(
-    store: Arc<ChatStore>,
-    model_configured: bool,
-    dir_path: &str,
-    force_refresh: bool,
-) -> (DashboardConversation, DashboardConversation) {
-    if !force_refresh {
-        if let Some(cached) = caches().chat.get(dir_path, CHAT_TTL) {
-            return cached;
-        }
-    }
-    let agent = conversation_from(
-        store.latest_session_with_user_count("rag"),
-        model_configured,
-    );
-    let chat = conversation_from(
-        store.latest_session_with_user_count("regular"),
-        model_configured,
-    );
-    // 仅在确有历史对话时缓存：空/未配置状态本身读取很轻，若缓存它们，
-    // 用户刚保存模型配置或刚开始对话后切回 Dashboard 会短暂显示旧状态。
-    if agent.state == "ok" && chat.state == "ok" {
-        caches()
-            .chat
-            .set(dir_path.to_string(), (agent.clone(), chat.clone()));
-    }
-    (agent, chat)
-}
-
-fn conversation_from(
-    result: Result<Option<(ChatSession, u32)>, String>,
-    model_configured: bool,
-) -> DashboardConversation {
-    match result {
-        Err(e) => DashboardConversation::error(e),
-        Ok(Some((session, user_message_count))) => DashboardConversation {
-            state: "ok".into(),
-            session: Some(DashboardConversationSession {
-                id: session.id,
-                title: session.title,
-                updated_at_ms: session.updated_at as i64,
-                user_message_count,
-            }),
-            error: None,
-        },
-        Ok(None) => DashboardConversation {
-            state: if model_configured {
-                "empty".into()
-            } else {
-                "unconfigured".into()
-            },
-            ..Default::default()
-        },
-    }
-}
-
 // ─── 最近新增 ───
 
 #[derive(Clone)]
@@ -1231,6 +1106,579 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+// ─── Agent 总览（右卡片 #dashboard-info-right） ───
+
+/// Token 趋势窗口：含今天在内的最近 7 个自然日。
+const AGENT_TOKEN_TREND_DAYS: usize = 7;
+/// 记忆注入统计窗口（近 30 天）。
+const AGENT_MEMORY_INJECT_DAYS: i64 = 30;
+
+/// 一次 IPC 返回 Dashboard 右卡片（Agent 总览）全部数据。
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentOverviewSnapshot {
+    pub dir_path: String,
+    pub generated_at: i64,
+    pub model: AgentModelInfo,
+    pub kpi: AgentKpi,
+    pub token_series: Vec<AgentTokenDay>,
+    pub assets: AgentAssets,
+    pub recent_sessions: Vec<AgentRecentSession>,
+    pub recent_runs: Vec<AgentRecentRun>,
+    pub active_tasks: Vec<AgentActiveTask>,
+    /// 非致命分区错误：单个数据源失败时仍返回其余板块，前端可提示“部分数据暂不可用”。
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentModelInfo {
+    pub configured: bool,
+    /// 完整 endpoint 仅用于前端匹配模型接入层名称，不应直接展示（URL 过长会撑破头部）。
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentKpi {
+    /// 全部会话数（含 Agent / Chat / 文档小助手）。
+    pub session_count: u32,
+    /// 本月新建会话数（本地自然月）。
+    pub session_added_this_month: u32,
+    /// 全部角色的消息总数。
+    pub message_count: u32,
+    /// 用户提问数（role='user'）。
+    pub user_message_count: u32,
+    /// 近 7 个自然日（含今天）的 Token 合计。
+    pub token_total: u64,
+    /// 未删除的定时任务数。
+    pub scheduled_task_count: u32,
+    pub scheduled_enabled_count: u32,
+    pub scheduled_paused_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentTokenDay {
+    /// 本地日期 YYYY-MM-DD。
+    pub date: String,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentAssets {
+    /// 当前知识库可见记忆数（本库 ∪ 全局）。
+    pub memory: usize,
+    /// 近 30 天当前库可见记忆的注入次数。
+    pub memory_injected_30d: u64,
+    /// 已启用 Skill 数（系统 / 全局 / 项目合并后的当前可见集合）。
+    pub skill_enabled: usize,
+    /// 已连接 MCP Server 数。
+    pub mcp_servers: usize,
+    /// 已连接 MCP Server 提供的工具总数。
+    pub mcp_tools: usize,
+    /// Prompt 模板数（项目 + 全局可见）。
+    pub prompt_templates: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentRecentSession {
+    /// rag | regular
+    pub r#type: String,
+    pub id: String,
+    pub title: String,
+    pub updated_at_ms: i64,
+    pub user_message_count: u32,
+    /// 会话累计 token（与 chat_sessions.token_usage 同口径）。
+    pub token_usage: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentRecentRun {
+    pub id: String,
+    pub task_title: String,
+    pub status: String,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub tool_calls: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentActiveTask {
+    pub request_id: String,
+    /// rag | chat | doc
+    pub mode: String,
+    pub status_message: String,
+    pub created_at_ms: u64,
+}
+
+/// 本地时区「今天」及之前 days-1 天：返回第一天零点毫秒时间戳与升序 YYYY-MM-DD 列表。
+fn agent_local_day_series(days: usize) -> (i64, Vec<String>) {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+    let days = days.max(1);
+    let today = Local::now().date_naive();
+    let start_date = today - ChronoDuration::days(days.saturating_sub(1) as i64);
+    let start_naive = start_date.and_hms_opt(0, 0, 0).expect("00:00:00 恒为合法时间");
+    // DST 切换日的零点在极少数时区可能不存在，退回按 UTC 解释同一 wall-clock 时间。
+    let start_ms = Local
+        .from_local_datetime(&start_naive)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|| start_naive.and_utc().timestamp_millis());
+    let dates = (0..days)
+        .map(|i| {
+            (start_date + ChronoDuration::days(i as i64))
+                .format("%Y-%m-%d")
+                .to_string()
+        })
+        .collect();
+    (start_ms, dates)
+}
+
+/// 本地自然月第一天的零点毫秒时间戳。
+fn agent_local_month_start_ms() -> i64 {
+    use chrono::{Datelike, Local, TimeZone};
+    let now = Local::now();
+    let first = chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
+        .unwrap_or_else(|| now.date_naive());
+    let naive = first.and_hms_opt(0, 0, 0).expect("00:00:00 恒为合法时间");
+    // 与 day_series 相同：极少数 DST 时区没有本地零点时按同一 wall-clock 的 UTC 解释兜底。
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(|| naive.and_utc().timestamp_millis())
+}
+
+/// 聚合右卡片（Agent 总览）数据。各 section 独立采集、独立容错。
+pub async fn gather_agent_overview(
+    app: &AppHandle,
+    dir_path: &str,
+) -> Result<AgentOverviewSnapshot, String> {
+    let requested_dir = dir_path.trim().to_string();
+    let canonical = crate::core::db::global::sanitize_kb_dir(&requested_dir)?;
+    let canonical_dir = canonical.to_string_lossy().to_string();
+
+    // 共享句柄：先读一份配置快照，再并行采集各分区。
+    let (
+        chat_store_result,
+        model_cfg,
+        memory_store,
+        skill_registry,
+        mcp_registry,
+        agent_tasks,
+        schedule_store,
+    ) = {
+        let state = app.state::<AppState>();
+        let chat_store_result = state
+            .get_chat_store(&canonical_dir)
+            .map_err(|e| format!("打开会话数据库失败: {e}"));
+        let model_cfg = {
+            let cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner());
+            let endpoint = cfg.endpoint.trim().to_string();
+            let model = cfg.model.trim().to_string();
+            AgentModelInfo {
+                configured: !endpoint.is_empty() && !model.is_empty(),
+                endpoint: if endpoint.is_empty() {
+                    None
+                } else {
+                    Some(endpoint)
+                },
+                model: if model.is_empty() {
+                    None
+                } else {
+                    Some(model)
+                },
+            }
+        };
+        (
+            chat_store_result,
+            model_cfg,
+            state.memory_store.clone(),
+            state.skill_registry.clone(),
+            state.mcp.clone(),
+            state.agent_tasks.clone(),
+            app.try_state::<crate::core::agent_schedule::store::AgentScheduleStore>()
+                .map(|s| s.inner().clone()),
+        )
+    };
+
+    // Token 趋势窗口只计算一次：聊天与定时任务的按日聚合共用同一组本地日期。
+    let (series_start_ms, series_dates) = agent_local_day_series(AGENT_TOKEN_TREND_DAYS);
+
+    // 1) 会话 / 消息 / Token 趋势 / 最近会话
+    let chat_handle = tokio::task::spawn_blocking(
+        move || -> Result<(AgentKpi, Vec<AgentTokenDay>, Vec<AgentRecentSession>, Vec<String>), String> {
+            let store = chat_store_result?;
+            let mut warnings: Vec<String> = Vec::new();
+
+            let (session_count, session_added_this_month) = store
+                .session_overview_counts(agent_local_month_start_ms())
+                .map_err(|e| format!("会话统计: {e}"))?;
+            let (message_count, user_message_count) = store
+                .message_overview_counts()
+                .map_err(|e| format!("消息统计: {e}"))?;
+
+            // 零填充最近 7 个自然日：没有消息的日子也保留为 0，避免折线图少点、日期不等距。
+            let rows = store
+                .daily_messages_since(series_start_ms)
+                .map_err(|e| format!("Token 统计: {e}"))?;
+            let by_day: HashMap<&str, u64> =
+                rows.iter().map(|(date, _cnt, tk)| (date.as_str(), *tk)).collect();
+            let token_series: Vec<AgentTokenDay> = series_dates
+                .into_iter()
+                .map(|date| {
+                    let tokens = by_day.get(date.as_str()).copied().unwrap_or(0);
+                    AgentTokenDay { date, tokens }
+                })
+                .collect();
+            let token_total = token_series.iter().map(|d| d.tokens).sum();
+
+            // 最近会话：Agent(RAG) 与 Chat 各取最近一条，再按更新时间倒序；
+            // 只取 rag 会漏掉普通 Chat，与设计稿的“最近会话（Agent / Chat 各一条）”不符。
+            let mut recent_sessions: Vec<AgentRecentSession> = Vec::new();
+            for session_type in ["rag", "regular"] {
+                match store.latest_session_with_user_count(session_type) {
+                    Ok(Some((s, user_count))) => recent_sessions.push(AgentRecentSession {
+                        r#type: session_type.to_string(),
+                        id: s.id,
+                        title: s.title,
+                        updated_at_ms: s.updated_at as i64,
+                        user_message_count: user_count,
+                        token_usage: s.token_usage,
+                    }),
+                    Ok(None) => {}
+                    Err(e) => warnings.push(format!("最近会话读取失败（{session_type}）: {e}")),
+                }
+            }
+            recent_sessions.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            let kpi = AgentKpi {
+                session_count,
+                session_added_this_month,
+                message_count,
+                user_message_count,
+                token_total,
+                ..Default::default()
+            };
+            Ok((kpi, token_series, recent_sessions, warnings))
+        },
+    );
+
+    // 2) memory：当前库可见记忆数 + 近 30 天本库可见记忆注入次数
+    // memory_items.dir_path 由 memory_create 写入的是前端传入的原始目录字符串；
+    // 这里必须用 requested_dir（Windows 下 canonical 会带 \\?\ 前缀）才能命中。
+    let mem_dir = requested_dir.clone();
+    let mem_handle = tokio::task::spawn_blocking(move || -> (usize, u64, Vec<String>) {
+        let mut warnings = Vec::new();
+        let memory_count = match memory_store.list_visible(&mem_dir, 10_000) {
+            Ok(items) => items.len(),
+            Err(e) => {
+                warnings.push(format!("记忆读取失败: {e}"));
+                0
+            }
+        };
+        let since_ms = now_ms() - AGENT_MEMORY_INJECT_DAYS * 24 * 3600 * 1000;
+        let injected = match memory_store.injection_count_since(&mem_dir, since_ms) {
+            Ok(n) => n,
+            Err(e) => {
+                warnings.push(format!("记忆注入统计失败: {e}"));
+                0
+            }
+        };
+        (memory_count, injected, warnings)
+    });
+
+    // 3) skill：先按当前知识库确保注册表已加载，再统计已启用数。
+    // 注册表是进程级单例，未 ensure_loaded 时读到的是上一个知识库的数据。
+    let skill_dir = requested_dir.clone();
+    let skill_handle = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        skill_registry.ensure_loaded(&skill_dir)?;
+        Ok(skill_registry
+            .list(None)
+            .into_iter()
+            .filter(|s| s.enabled)
+            .count())
+    });
+
+    // 4) MCP：先让注册表对应当前知识库，再读取已连接 Server 与其工具数。
+    let mcp_dir = requested_dir.clone();
+    let mcp_handle = async move {
+        mcp_registry.set_root(&mcp_dir).await;
+        let infos = mcp_registry.list().await;
+        let connected = infos.iter().filter(|i| i.status == "connected").count();
+        let tools: usize = infos
+            .iter()
+            .filter(|i| i.status == "connected")
+            .map(|i| i.tool_count)
+            .sum();
+        (connected, tools)
+    };
+
+    // 5) prompt：project 可见数 + global 可见数（global PromptStore 含系统内置种子）
+    let prompt_dir = canonical_dir.clone();
+    let prompt_app = app.clone();
+    let prompt_handle = tokio::task::spawn_blocking(move || -> (usize, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut total = 0usize;
+        let state = prompt_app.state::<AppState>();
+        match state.prompt_store_for(&prompt_dir) {
+            Ok(store) => match store.list_visible() {
+                Ok(items) => total += items.len(),
+                Err(e) => warnings.push(format!("项目 Prompt 读取失败: {e}")),
+            },
+            Err(e) => warnings.push(format!("项目 Prompt 读取失败: {e}")),
+        }
+        match state.global_prompt_store(&prompt_app) {
+            Ok(store) => match store.list_visible() {
+                Ok(items) => total += items.len(),
+                Err(e) => warnings.push(format!("全局 Prompt 读取失败: {e}")),
+            },
+            Err(e) => warnings.push(format!("全局 Prompt 读取失败: {e}")),
+        }
+        (total, warnings)
+    });
+
+    // 6) 定时任务：AgentScheduleStore 的 dir_path 来自前端 currentRootPath（原始写法），
+    // 不能用 canonical 去查，否则 Windows 下会恒为 0 个任务 / 0 条运行记录。
+    // 兼容历史上已按 canonical 写入的行：原始目录查不到时回退一次 canonical。
+    let sched_raw = requested_dir.clone();
+    let sched_canonical = canonical_dir.clone();
+    let sched_handle = tokio::task::spawn_blocking(
+        move || -> (u32, u32, u32, Vec<AgentRecentRun>, Vec<(String, u64)>, Vec<String>) {
+            let mut warnings = Vec::new();
+            let Some(store) = schedule_store else {
+                return (0, 0, 0, Vec::new(), Vec::new(), warnings);
+            };
+            // 同时覆盖原始写法与 canonical 写法，合并去重，避免混写时漏数据。
+            let dirs: Vec<&str> = if sched_raw == sched_canonical {
+                vec![sched_raw.as_str()]
+            } else {
+                vec![sched_raw.as_str(), sched_canonical.as_str()]
+            };
+
+            let mut tasks = Vec::new();
+            let mut seen_task_ids = std::collections::HashSet::new();
+            for dir in &dirs {
+                match store.list_tasks(dir) {
+                    Ok(list) => {
+                        for task in list {
+                            if seen_task_ids.insert(task.id.clone()) {
+                                tasks.push(task);
+                            }
+                        }
+                    }
+                    Err(e) => warnings.push(format!("定时任务读取失败: {e}")),
+                }
+            }
+
+            // “最近定时任务”只展示最新一条：两个目录写法各取 1 条，合并排序后再截断到 1 条。
+            let mut runs_by_id = HashMap::new();
+            for dir in &dirs {
+                match store.list_runs(dir, 1) {
+                    Ok(list) => {
+                        for run in list {
+                            runs_by_id.entry(run.id.clone()).or_insert(run);
+                        }
+                    }
+                    Err(e) => warnings.push(format!("定时运行记录读取失败: {e}")),
+                }
+            }
+            let mut runs: Vec<_> = runs_by_id.into_values().collect();
+            runs.sort_by(|a, b| {
+                let ta = a
+                    .started_at
+                    .or(a.scheduled_for)
+                    .unwrap_or(a.created_at);
+                let tb = b
+                    .started_at
+                    .or(b.scheduled_for)
+                    .unwrap_or(b.created_at);
+                tb.cmp(&ta).then_with(|| b.created_at.cmp(&a.created_at))
+            });
+            runs.truncate(1);
+
+            let total = tasks.len() as u32;
+            let enabled = tasks.iter().filter(|t| t.enabled).count() as u32;
+            let paused = total.saturating_sub(enabled);
+            let recent_runs = runs
+                .into_iter()
+                .map(|r| AgentRecentRun {
+                    id: r.id,
+                    task_title: r.task_title,
+                    status: r.status,
+                    started_at_ms: r.started_at,
+                    finished_at_ms: r.finished_at,
+                    duration_ms: r.duration_ms,
+                    tool_calls: r.tool_calls,
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.completion_tokens,
+                    error_message: r.error_message,
+                })
+                .collect();
+
+            // 定时运行的真实 Token 用量只在 agent_schedule_runs 里（不写入 chat_messages），
+            // 必须叠加到趋势里，否则“近 7 天 Token”只统计了对话、遗漏了定时任务。
+            let mut tokens_by_day: HashMap<String, u64> = HashMap::new();
+            for dir in &dirs {
+                match store.daily_token_usage_since(dir, series_start_ms) {
+                    Ok(rows) => {
+                        for (date, tokens) in rows {
+                            let entry = tokens_by_day.entry(date).or_insert(0);
+                            *entry = entry.saturating_add(tokens);
+                        }
+                    }
+                    Err(e) => warnings.push(format!("定时任务 Token 统计失败: {e}")),
+                }
+            }
+            let token_days: Vec<(String, u64)> = tokens_by_day.into_iter().collect();
+            (total, enabled, paused, recent_runs, token_days, warnings)
+        },
+    );
+
+    // 7) 当前活跃 Agent 任务（rag/chat/doc 流式中）
+    // agent_tasks 里的 dir_path 同样来自 invoke 入参原始写法；用 same_kb_root 归一比较。
+    let active_dir = requested_dir.clone();
+    let active_handle = tokio::task::spawn_blocking(move || -> Vec<AgentActiveTask> {
+        let mut tasks: Vec<AgentActiveTask> = agent_tasks
+            .list()
+            .into_iter()
+            .filter(|t| {
+                t.status == crate::core::agent::task_store::AgentTaskStatus::Running
+                    && same_kb_root(&t.dir_path, &active_dir)
+            })
+            .map(|t| AgentActiveTask {
+                request_id: t.request_id,
+                mode: t.mode,
+                status_message: t.status_message,
+                created_at_ms: t.created_at,
+            })
+            .collect();
+        tasks.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        tasks
+    });
+
+    // 汇总各分区；任何单分区失败都转成 warning，不拖垮整个面板。
+    let mut warnings: Vec<String> = Vec::new();
+
+    let (mut kpi, mut token_series, recent_sessions) = match chat_handle.await {
+        Ok(Ok((kpi, series, sessions, mut w))) => {
+            warnings.append(&mut w);
+            (kpi, series, sessions)
+        }
+        Ok(Err(e)) => {
+            warnings.push(format!("会话数据读取失败: {e}"));
+            (AgentKpi::default(), Vec::new(), Vec::new())
+        }
+        Err(e) => {
+            warnings.push(format!("会话数据任务异常: {e}"));
+            (AgentKpi::default(), Vec::new(), Vec::new())
+        }
+    };
+
+    let (memory_count, mem_injected) = match mem_handle.await {
+        Ok((count, injected, mut w)) => {
+            warnings.append(&mut w);
+            (count, injected)
+        }
+        Err(e) => {
+            warnings.push(format!("记忆数据任务异常: {e}"));
+            (0, 0)
+        }
+    };
+
+    let skill_count = match skill_handle.await {
+        Ok(Ok(count)) => count,
+        Ok(Err(e)) => {
+            warnings.push(format!("Skill 读取失败: {e}"));
+            0
+        }
+        Err(e) => {
+            warnings.push(format!("Skill 任务异常: {e}"));
+            0
+        }
+    };
+
+    let (mcp_connected, mcp_tools) = mcp_handle.await;
+
+    let prompt_count = match prompt_handle.await {
+        Ok((count, mut w)) => {
+            warnings.append(&mut w);
+            count
+        }
+        Err(e) => {
+            warnings.push(format!("Prompt 数据任务异常: {e}"));
+            0
+        }
+    };
+
+    let (task_total, task_enabled, task_paused, recent_runs, task_token_days) = match sched_handle.await {
+        Ok((total, enabled, paused, runs, token_days, mut w)) => {
+            warnings.append(&mut w);
+            (total, enabled, paused, runs, token_days)
+        }
+        Err(e) => {
+            warnings.push(format!("定时任务数据任务异常: {e}"));
+            (0, 0, 0, Vec::new(), Vec::new())
+        }
+    };
+
+    // 把定时任务的 Token 用量并入同一组本地日期；聊天与定时任务不重复入库，直接相加。
+    if !task_token_days.is_empty() {
+        let scheduled_by_day: HashMap<&str, u64> = task_token_days
+            .iter()
+            .map(|(date, tokens)| (date.as_str(), *tokens))
+            .collect();
+        for day in token_series.iter_mut() {
+            if let Some(extra) = scheduled_by_day.get(day.date.as_str()) {
+                day.tokens = day.tokens.saturating_add(*extra);
+            }
+        }
+        kpi.token_total = token_series.iter().map(|d| d.tokens).sum();
+    }
+
+    let active_tasks = match active_handle.await {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            warnings.push(format!("活跃任务读取失败: {e}"));
+            Vec::new()
+        }
+    };
+
+    kpi.scheduled_task_count = task_total;
+    kpi.scheduled_enabled_count = task_enabled;
+    kpi.scheduled_paused_count = task_paused;
+
+    let assets = AgentAssets {
+        memory: memory_count,
+        memory_injected_30d: mem_injected,
+        skill_enabled: skill_count,
+        mcp_servers: mcp_connected,
+        mcp_tools,
+        prompt_templates: prompt_count,
+    };
+
+    Ok(AgentOverviewSnapshot {
+        dir_path: requested_dir,
+        generated_at: now_ms(),
+        model: model_cfg,
+        kpi,
+        token_series,
+        assets,
+        recent_sessions,
+        recent_runs,
+        active_tasks,
+        warnings,
+    })
+}
+
+
 fn truncate_message(message: &str) -> String {
     let trimmed = message.trim();
     let mut out: String = trimmed.chars().take(ERROR_MAX_CHARS).collect();
@@ -1289,5 +1737,27 @@ mod tests {
         );
         assert!(items.iter().any(|i| i.name == "board.md"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod agent_overview_tests {
+    use super::*;
+
+    /// 折线图的 7 天窗口必须连续、升序、以今天结尾；否则前端会少点或日期错位。
+    #[test]
+    fn local_day_series_is_contiguous_and_ends_today() {
+        let (start_ms, dates) = agent_local_day_series(AGENT_TOKEN_TREND_DAYS);
+        assert_eq!(dates.len(), 7);
+        let today = chrono::Local::now().date_naive();
+        assert_eq!(dates.last().unwrap(), &today.format("%Y-%m-%d").to_string());
+        let first = chrono::NaiveDate::parse_from_str(&dates[0], "%Y-%m-%d").expect("date");
+        assert_eq!((today - first).num_days(), 6);
+        for pair in dates.windows(2) {
+            let a = chrono::NaiveDate::parse_from_str(&pair[0], "%Y-%m-%d").expect("date");
+            let b = chrono::NaiveDate::parse_from_str(&pair[1], "%Y-%m-%d").expect("date");
+            assert_eq!((b - a).num_days(), 1);
+        }
+        assert!(start_ms > 0);
     }
 }

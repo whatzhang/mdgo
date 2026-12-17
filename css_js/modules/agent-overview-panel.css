@@ -1,0 +1,511 @@
+/* Dashboard 右卡片 Agent 总览面板（#dashboard-info-right）
+ * 版式对齐设计稿（头部 / 状态标签 / 4 KPI / Token 趋势 + 资产 / 最近会话 / 最近定时任务），
+ * 视觉语言复用左卡片 DashboardQuickPanel 的全局令牌与卡片基调；类名统一 aop- 前缀隔离。
+ */
+
+.aop-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    /* .activity-column 默认 overflow:hidden，会裁掉列表卡片的 hover 阴影；内容宽度由各子块自行收缩 */
+    overflow: visible;
+    --aop-line: #f1f3f6;
+    --aop-border: #edf0f4;
+    --aop-card-bg: #fbfcfd;
+    --aop-blue: #2563eb;
+    --aop-green: #0f9d8f;
+    --aop-amber: #c47a0a;
+    --aop-purple: #7c5cff;
+}
+.aop-panel *,
+.aop-panel *::before,
+.aop-panel *::after { box-sizing: border-box; }
+
+/* 左右大卡片是同一网格行的两个直接子项：显式拉伸，保证 #dashboard-info-left 与
+ * #dashboard-info-right 始终等高；右卡片内部再用 flex 把多余高度分配给图表行。 */
+#dashboard-info-panel { align-items: stretch; }
+#dashboard-info-panel > .chart-card { align-self: stretch; min-height: 0; }
+
+/* ─── 头部 ─── */
+.aop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.aop-head-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--color-text);
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.3;
+}
+.aop-head-title > svg { flex: none; width: 1rem; height: 1rem; color: var(--color-text); }
+.aop-head-title > span:not(.aop-head-hint) { flex: none; white-space: nowrap; }
+.aop-head-hint {
+    min-width: 0;
+    margin-left: 2px;
+    color: var(--t3);
+    font-size: 11px;
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aop-link {
+    flex: none;
+    padding: 2px 5px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--color-primary);
+    font-family: inherit;
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+.aop-link:hover { background: #eef4ff; }
+.aop-link:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+
+/* ─── 状态标签 ─── */
+.aop-status-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+.aop-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+    padding: 3px 8px;
+    border: 1px solid var(--aop-border);
+    border-radius: 999px;
+    background: linear-gradient(180deg, #fcfdfe 0%, #f8fafc 100%);
+    color: var(--t2);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.35;
+}
+.aop-pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.aop-pill { cursor: pointer; transition: border-color 0.15s ease, background-color 0.15s ease; }
+button.aop-pill:hover { border-color: #dbe5f4; background: #ffffff; }
+button.aop-pill:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+.aop-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--t4); }
+.aop-pill.is-ok .aop-dot { background: var(--green); box-shadow: 0 0 0 2px rgba(52, 199, 36, 0.13); }
+.aop-pill.is-warn .aop-dot { background: var(--amber, #f09c00); box-shadow: 0 0 0 2px rgba(240, 156, 0, 0.14); animation: aop-pulse 1.4s ease-in-out infinite; }
+.aop-pill.is-err .aop-dot { background: var(--color-danger); box-shadow: 0 0 0 2px rgba(207, 34, 46, 0.13); }
+.aop-pill.is-muted .aop-dot { background: var(--t4); }
+
+/* ─── KPI 指标卡 ─── */
+.aop-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.aop-kpi {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 76px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xl);
+    background: linear-gradient(180deg, #fcfdfe 0%, #f8fafc 100%);
+    box-shadow: var(--shadow-sm-qp);
+}
+.aop-kpi:hover {
+    box-shadow: 0 4px 12px rgba(23, 43, 77, 0.1);
+}
+.aop-kpi-label {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--t2);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+}
+.aop-kpi-label svg { flex: none; width: 13px; height: 13px; }
+.aop-kpi-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aop-kpi-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--t4); }
+.aop-kpi-dot.is-ok { background: var(--green); box-shadow: 0 0 0 2px rgba(52, 199, 36, 0.13); }
+.aop-kpi-dot.is-warn { background: var(--amber, #f09c00); box-shadow: 0 0 0 2px rgba(240, 156, 0, 0.14); }
+.aop-kpi-dot.is-err { background: var(--color-danger); box-shadow: 0 0 0 2px rgba(207, 34, 46, 0.13); }
+.aop-kpi-dot.is-muted { background: var(--t4); }
+.aop-kpi-value {
+    margin-top: 1px;
+    color: var(--t1);
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.2;
+    margin: 2px 0;
+    font-variant-numeric: tabular-nums;
+}
+.aop-kpi-sub {
+    color: var(--t3);
+    font-size: 10.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* ─── 图表 / 资产 双列子卡片 ─── */
+.aop-chart-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: 8px;
+    margin-bottom: 11px;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+.aop-panel-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--aop-border);
+    border-radius: var(--radius-xl);
+    background: var(--aop-card-bg);
+}
+.aop-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+    margin-bottom: 3px;
+}
+.aop-panel-title {
+    min-width: 0;
+    color: var(--t2);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aop-panel-note { flex: none; color: var(--t3); font-size: 10.5px; line-height: 1.35; white-space: nowrap; }
+
+/* Token 折线图 */
+.aop-chart-plot { position: relative; flex: 1 1 auto; min-width: 0; min-height: 104px; margin-top: 2px; }
+/* 绝对定位让 SVG 的 viewBox 比例不参与父级高度计算，避免图表高度随宽度无限等比放大 */
+.aop-chart-svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
+.aop-chart-grid { stroke: var(--color-border-light, #e9ebef); stroke-width: 1; stroke-dasharray: 2 3; }
+.aop-chart-axis { fill: var(--t3); font-family: inherit; font-size: 10px; }
+.aop-chart-area { fill: var(--color-primary); fill-opacity: 0.08; }
+.aop-chart-line { fill: none; stroke: var(--color-primary); stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+.aop-chart-dot { fill: var(--color-primary); stroke: #ffffff; stroke-width: 1; }
+.aop-chart-point { cursor: default; }
+.aop-chart-point:hover .aop-chart-dot { fill: var(--color-primary-hover, #055bc5); }
+
+/* Agent 资产概览 */
+.aop-assets {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    justify-content: space-evenly;
+    gap: 5px;
+    min-height: 0;
+    margin-top: 2px;
+}
+.aop-asset-row {
+    display: grid;
+    grid-template-columns: 70px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 11px;
+    line-height: 1.3;
+}
+.aop-asset-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    color: var(--t2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aop-asset-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.aop-asset-swatch { flex: none; width: 7px; height: 7px; border-radius: 2px; background: var(--t4); }
+.aop-asset-swatch.is-memory { background: var(--aop-blue); }
+.aop-asset-swatch.is-skill { background: var(--aop-green); }
+.aop-asset-swatch.is-mcp { background: var(--aop-amber); }
+.aop-asset-swatch.is-prompt { background: var(--aop-purple); }
+.aop-asset-bar {
+    position: relative;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--color-bg-tertiary, #f2f4f7);
+    overflow: hidden;
+}
+.aop-asset-fill {
+    display: block;
+    height: 100%;
+    min-width: 2px;
+    border-radius: inherit;
+    background: var(--t4);
+    transition: width 0.25s ease;
+}
+.aop-asset-fill.is-memory { background: var(--aop-blue); }
+.aop-asset-fill.is-skill { background: var(--aop-green); }
+.aop-asset-fill.is-mcp { background: var(--aop-amber); }
+.aop-asset-fill.is-prompt { background: var(--aop-purple); }
+.aop-asset-value {
+    min-width: 2ch;
+    text-align: right;
+    color: var(--t1);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.aop-asset-note {
+    margin-top: 5px;
+    color: var(--t3);
+    font-size: 10.5px;
+    line-height: 1.45;
+    word-break: break-word;
+}
+
+/* ─── 空态 ─── */
+.aop-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 52px;
+    padding: 10px 8px;
+    border: 1px dashed #e2e7ee;
+    border-radius: 8px;
+    background: #fcfdfe;
+    color: var(--t3);
+    font-size: 11px;
+    line-height: 1.5;
+    text-align: center;
+}
+.aop-empty strong { color: var(--t2); font-size: 11.5px; font-weight: 500; }
+.aop-empty small { color: var(--t3); font-size: 10.5px; line-height: 1.45; }
+.aop-empty-chart { flex: 1; min-height: 82px; margin-top: 2px; }
+
+/* ─── 最近会话 / 最近定时任务 ─── */
+.aop-section { padding-top: 11px; border-top: 1px solid var(--aop-line); }
+.aop-section + .aop-section { margin-top: 11px; }
+.aop-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.aop-section-title {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    color: var(--color-text);
+    font-size: 1rem;
+    font-weight: 600;
+    line-height: 1.3;
+}
+.aop-section-title > svg { flex: none; width: 1rem; height: 1rem; color: var(--color-text); }
+.aop-section-title > span { white-space: nowrap; }
+
+.aop-list { display: flex; flex-direction: column; gap: 6px; }
+.aop-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--aop-border);
+    border-radius: var(--radius-xl);
+    background: var(--color-bg, #ffffff);
+    color: inherit;
+    font-family: inherit;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease, background-color 0.18s ease;
+}
+.aop-row:hover {
+    border-color: #dbe5f4;
+    background: var(--color-bg, #ffffff);
+    box-shadow: 0 4px 12px rgba(23, 43, 77, 0.07);
+    transform: translateY(-1px);
+}
+.aop-row:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 1px; }
+.aop-row-ico {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: #f1f3f6;
+    color: #9aa4b2;
+}
+.aop-row-ico svg { width: 15px; height: 15px; }
+.aop-row-ico.is-agent { background: #f0edff; color: var(--aop-purple); }
+.aop-row-ico.is-chat { background: #e3f7f4; color: var(--aop-green); }
+.aop-row-ico.is-ok { background: #e7f6ec; color: #1a7f37; }
+.aop-row-ico.is-err { background: #fff0ee; color: var(--color-danger); }
+.aop-row-ico.is-warn { background: #fff3df; color: var(--aop-amber); }
+.aop-row-ico.is-muted { background: #f1f3f6; color: #9aa4b2; }
+.aop-row-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.aop-row-title {
+    color: var(--t1);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aop-row-meta {
+    color: var(--t3);
+    font-size: 11px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aop-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    padding: 1px 6px;
+    border-radius: 9px;
+    background: #f1f3f6;
+    color: var(--t2);
+    font-size: 10.5px;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+.aop-badge.is-agent { background: #f0edff; color: var(--aop-purple); }
+.aop-badge.is-chat { background: #e3f7f4; color: var(--aop-green); }
+.aop-badge.is-ok { background: #e7f6ec; color: #1a7f37; }
+.aop-badge.is-err { background: #fff0ee; color: var(--color-danger); }
+.aop-badge.is-warn { background: #fff3df; color: var(--aop-amber); }
+.aop-badge.is-muted { background: #f1f3f6; color: var(--t2); }
+.aop-row-time {
+    flex: none;
+    color: var(--t3);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+/* ─── 行内错误 / 部分降级提示 ─── */
+.aop-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 9px;
+    border: 1px solid #f2d1cd;
+    border-radius: 8px;
+    background: #fff7f6;
+    color: #9f232b;
+    font-size: 11px;
+    line-height: 1.45;
+}
+.aop-banner.is-warn { border-color: #f3e0b8; background: #fffbf2; color: #8a5a00; }
+.aop-banner-text { flex: 1; min-width: 0; word-break: break-word; }
+.aop-banner .aop-link { color: inherit; padding: 0 2px; text-decoration: underline; }
+
+/* ─── 整卡状态 / 骨架屏 ─── */
+.aop-state-block {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: 240px;
+    padding: 20px;
+    border: 1px dashed #e2e7ee;
+    border-radius: var(--radius-xl);
+    background: #fcfdfe;
+    color: var(--t3);
+    font-size: 12px;
+    line-height: 1.6;
+    text-align: center;
+}
+.aop-state-block.is-error { border-color: #f2d1cd; background: #fffaf9; }
+.aop-state-block strong { color: var(--t1); font-size: 13px; font-weight: 600; }
+.aop-state-block small { max-width: 420px; color: var(--t3); font-size: 11px; word-break: break-word; }
+.aop-retry-btn {
+    padding: 5px 12px;
+    border: 1px solid #e2e7ee;
+    border-radius: 7px;
+    background: #ffffff;
+    color: var(--t1);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+.aop-retry-btn:hover { border-color: #cfd8e3; background: #f8fafc; }
+
+.aop-skel {
+    display: block;
+    border: 1px solid var(--aop-border);
+    border-radius: var(--radius-xl);
+    background: linear-gradient(90deg, #f3f5f8 25%, #fafbfd 37%, #f3f5f8 63%);
+    background-size: 400% 100%;
+    animation: aop-shimmer 1.4s ease infinite;
+}
+.aop-skel-kpi { height: 76px; }
+.aop-skel-card { height: 140px; }
+.aop-skel-row { height: 44px; }
+
+@keyframes aop-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: 0 0; }
+}
+@keyframes aop-pulse {
+    0%, 100% { box-shadow: 0 0 0 2px rgba(240, 156, 0, 0.14); }
+    50% { box-shadow: 0 0 0 4px rgba(240, 156, 0, 0.04); }
+}
+
+/* 批量重绘时暂停过渡，避免轮询下 hover 位移动画反复触发 */
+.aop-render-flush .aop-row,
+.aop-render-flush .aop-kpi,
+.aop-render-flush .aop-pill,
+.aop-render-flush .aop-asset-fill { transition: none; }
+
+/* 极窄宽度兜底：保持与设计稿相同的区块顺序，只做单列折行，不隐藏数据 */
+@media (max-width: 720px) {
+    .aop-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .aop-chart-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .aop-skel { animation: none; }
+    .aop-pill.is-warn .aop-dot { animation: none; }
+    .aop-row,
+    .aop-asset-fill,
+    button.aop-pill { transition: none; }
+}

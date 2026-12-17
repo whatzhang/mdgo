@@ -511,6 +511,35 @@ impl AgentScheduleStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取运行失败: {e}"))
     }
 
+    /// Agent 总览：按本地自然日聚合本知识库定时运行的真实 Token 用量（prompt + completion）。
+    ///
+    /// 时间字段优先 started_at，缺失回退 created_at（排队记录）；`since_ms` 为毫秒时间戳。
+    /// 返回 (YYYY-MM-DD, tokens) 升序。定时运行不写入 chat_messages，因此与聊天 Token
+    /// 统计叠加不会重复计数。
+    pub fn daily_token_usage_since(
+        &self,
+        dir_path: &str,
+        since_ms: i64,
+    ) -> Result<Vec<(String, u64)>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT strftime('%Y-%m-%d', COALESCE(started_at, created_at) / 1000, 'unixepoch', 'localtime') AS day,
+                        COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS tokens
+                 FROM agent_schedule_runs
+                 WHERE dir_path = ?1 AND COALESCE(started_at, created_at) >= ?2
+                 GROUP BY day ORDER BY day ASC",
+            )
+            .map_err(|e| format!("查询定时任务 Token 用量失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![dir_path, since_ms], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })
+            .map_err(|e| format!("查询定时任务 Token 用量失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取定时任务 Token 用量失败: {e}"))
+    }
+
     pub fn list_runs_for_task(&self, task_id: &str, limit: usize) -> Result<Vec<AgentScheduleRun>, String> {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         let sql = format!(
@@ -959,5 +988,41 @@ mod tests {
             .iter()
             .filter(|r| r.status == "missed")
             .all(|r| r.finished_at.is_some()));
+    }
+
+    /// 总览 Token 趋势的定时任务部分：只统计指定知识库与时间窗口，prompt+completion 合并，
+    /// 避免把别的库或窗口外的运行算进当前 Dashboard。
+    #[test]
+    fn daily_token_usage_is_scoped_by_dir_and_window() {
+        let (_dir, store) = temp_store();
+        let task = store.create_task("G:/kb", make_input()).unwrap();
+        let occ = 1_700_000_000_000i64;
+        let run = store
+            .create_queued_run(
+                &store.get_task_including_deleted(&task.id).unwrap().unwrap(),
+                Some(occ),
+                "schedule",
+            )
+            .unwrap()
+            .expect("run");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE agent_schedule_runs
+                 SET started_at=?1, prompt_tokens=100, completion_tokens=20
+                 WHERE id=?2",
+                params![occ, run.id],
+            )
+            .unwrap();
+        }
+
+        let rows = store.daily_token_usage_since("G:/kb", 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, 120);
+        assert!(store.daily_token_usage_since("G:/other", 0).unwrap().is_empty());
+        assert!(store
+            .daily_token_usage_since("G:/kb", i64::MAX / 2)
+            .unwrap()
+            .is_empty());
     }
 }
