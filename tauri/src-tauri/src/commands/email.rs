@@ -1,4 +1,4 @@
-﻿//! 邮件相关 Tauri 命令（P0）。
+//! 邮件相关 Tauri 命令（P0）。
 
 use std::sync::Arc;
 
@@ -41,6 +41,23 @@ fn is_gmail_account(email: &str) -> bool {
     e.ends_with("@gmail.com") || e.ends_with("@googlemail.com")
 }
 
+/// 当前版本明确支持的邮箱服务商：163、Gmail、QQ（含其官方别名域名）。
+fn is_supported_mailbox_email(email: &str) -> bool {
+    let domain = email
+        .trim()
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    domain == "gmail.com"
+        || domain == "googlemail.com"
+        || domain == "163.com"
+        || domain.ends_with(".163.com")
+        || domain == "qq.com"
+        || domain.ends_with(".qq.com")
+        || domain == "foxmail.com"
+}
+
 /// 把服务商原始错误翻译成可操作的中文提示（目前主要覆盖 Gmail 认证）。
 fn friendly_mail_error(email: &str, err: String) -> String {
     let lower = err.to_ascii_lowercase();
@@ -74,6 +91,9 @@ pub fn email_accounts_list(state: State<'_, crate::AppState>) -> Result<Vec<Emai
 
 #[tauri::command]
 pub async fn email_account_test(req: AddAccountRequest) -> Result<(), String> {
+    if !is_supported_mailbox_email(&req.email) {
+        return Err("当前仅支持 163 邮箱、Gmail、QQ 邮箱".to_string());
+    }
     let email = req.email.clone();
     let account = req.clone().into_account();
     let provider = ImapSmtpProvider::new(
@@ -92,6 +112,9 @@ pub async fn email_account_add(
     state: State<'_, crate::AppState>,
     req: AddAccountRequest,
 ) -> Result<EmailAccount, String> {
+    if !is_supported_mailbox_email(&req.email) {
+        return Err("当前仅支持 163 邮箱、Gmail、QQ 邮箱".to_string());
+    }
     // 单账号模式：已有账号时直接拒绝，且在连接测试前检查，避免无谓的外部连接。
     if !store(&state).accounts()?.is_empty() {
         return Err("当前仅支持一个邮箱账号，请先移除现有账号后再添加".to_string());
@@ -111,6 +134,10 @@ pub async fn email_account_add(
         let _ = email::delete_password(&account.id);
         return Err(e);
     }
+    // 新账号立即启动后台同步（首次全量：索引先行 + 正文后台补齐）。
+    if let Err(e) = state.email_sync.ensure_account(&account.id) {
+        log::warn!("[email] 启动新账号后台同步失败: {}", e);
+    }
     Ok(account)
 }
 
@@ -119,14 +146,38 @@ pub fn email_account_remove(
     state: State<'_, crate::AppState>,
     account_id: String,
 ) -> Result<(), String> {
-    let _ = email::delete_password(&account_id);
-    let attachments = data_dir(&store(&state))
-        .join("attachments")
-        .join(&account_id);
-    if attachments.exists() {
-        let _ = std::fs::remove_dir_all(&attachments);
+    let local = store(&state);
+    // 必须先校验账号真实存在且 id 字符安全，避免未校验路径拼接导致目录穿越删除。
+    if local.account(&account_id)?.is_none() {
+        return Err("邮件账号不存在".to_string());
     }
-    store(&state).remove_account(&account_id)
+    if account_id.is_empty()
+        || !account_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("非法邮件账号 ID".to_string());
+    }
+    state.email_sync.remove_account(&account_id);
+    if let Err(e) = email::delete_password(&account_id) {
+        log::warn!("[email] 删除邮箱凭据失败: {}", e);
+    }
+    let attachments_root = data_dir(&local).join("attachments");
+    let attachments = attachments_root.join(&account_id);
+    if attachments.exists() {
+        let root_real = std::fs::canonicalize(&attachments_root).ok();
+        let target_real = std::fs::canonicalize(&attachments).ok();
+        let safe = matches!(
+            (root_real, target_real),
+            (Some(root), Some(target)) if target.starts_with(&root)
+        );
+        if safe {
+            let _ = std::fs::remove_dir_all(&attachments);
+        } else {
+            log::warn!("[email] 跳过不安全的附件目录删除: {}", attachments.display());
+        }
+    }
+    local.remove_account(&account_id)
 }
 
 #[tauri::command]
@@ -137,23 +188,52 @@ pub fn email_folders(
     store(&state).folders(&account_id)
 }
 
-/// 同步整个账号：推送离线状态 → 按优先级增量同步各文件夹 → 补索引任务。
+/// 兼容旧前端：触发一次新增增量（只拉新增，不触发首次全量补齐），并等待本轮结果。
 #[tauri::command]
 pub async fn email_sync(
     state: State<'_, crate::AppState>,
     account_id: String,
 ) -> Result<SyncResult, String> {
-    sync_account_impl(&state, &account_id, None).await
+    state.email_sync.sync_and_wait(&account_id, None).await
 }
 
-/// 只同步单个文件夹（自动轮询收件箱用，开销小、可高频调用）。
+/// 只同步单个文件夹（只新增；用于兼容旧调用/手动刷新单个文件夹）。
 #[tauri::command]
 pub async fn email_sync_folder(
     state: State<'_, crate::AppState>,
     account_id: String,
     folder_id: String,
 ) -> Result<SyncResult, String> {
-    sync_account_impl(&state, &account_id, Some(folder_id)).await
+    let folder = store(&state)
+        .folder(&folder_id)?
+        .ok_or_else(|| "文件夹不存在".to_string())?;
+    state
+        .email_sync
+        .sync_and_wait(&account_id, Some(folder.path))
+        .await
+}
+
+/// 非阻塞触发新增增量：立即返回，完成情况通过 `email://sync-state` / `email://changed` 推送。
+#[tauri::command]
+pub async fn email_sync_request(
+    state: State<'_, crate::AppState>,
+    account_id: String,
+    folder_id: Option<String>,
+) -> Result<bool, String> {
+    let folder_path = match folder_id {
+        Some(fid) => Some(
+            store(&state)
+                .folder(&fid)?
+                .ok_or_else(|| "文件夹不存在".to_string())?
+                .path,
+        ),
+        None => None,
+    };
+    state
+        .email_sync
+        .trigger_delta(&account_id, folder_path)
+        .await?;
+    Ok(true)
 }
 
 /// 返回账号各文件夹的同步检查点（供 UI 诊断/展示）。
@@ -177,67 +257,6 @@ pub fn email_sync_state(
         }
     }
     Ok(out)
-}
-
-async fn sync_account_impl(
-    state: &State<'_, crate::AppState>,
-    account_id: &str,
-    only_folder: Option<String>,
-) -> Result<SyncResult, String> {
-    let provider = provider_for(state, account_id).await?;
-    let local = store(state);
-    // 单文件夹轮询直接用本地文件夹记录，避免每次轮询都 LIST 整个邮箱。
-    let folders = match only_folder.as_deref() {
-        Some(fid) => vec![local
-            .folder(fid)?
-            .ok_or_else(|| "文件夹不存在".to_string())?],
-        None => {
-            let all = provider.list_folders().await?;
-            for folder in &all {
-                local.upsert_folder(folder)?;
-            }
-            all
-        }
-    };
-
-    // 每轮同步（含单文件夹轮询）都先推送离线 FLAGS，避免本地状态被服务器旧值覆盖。
-    if let Err(e) = email::sync::drain_pending_flags(&provider, account_id, &local).await {
-        log::warn!("[email] 推送离线状态失败（保留队列）: {}", e);
-    }
-
-    let mut targets: Vec<&EmailFolder> = folders.iter().collect();
-    if let Some(fid) = only_folder.as_deref() {
-        targets.retain(|f| f.id == fid);
-    }
-    targets.sort_by_key(|f| email::sync::role_priority(&f.role));
-
-    let mut result = SyncResult {
-        folders: folders.len() as u32,
-        messages: 0,
-        attachments: 0,
-        purged: 0,
-        removed: 0,
-        flags_updated: 0,
-        index_jobs: 0,
-    };
-    for folder in targets {
-        // 单文件夹轮询不补齐历史，保证高频调用足够轻。
-        let allow_backfill = only_folder.is_none();
-        match email::sync::sync_folder(&provider, folder, &local, allow_backfill).await {
-            Ok(out) => {
-                result.messages += out.messages;
-                result.attachments += out.attachments;
-                result.purged += out.purged;
-                result.removed += out.removed;
-                result.flags_updated += out.flags_updated;
-            }
-            Err(e) => log::warn!("[email] 同步文件夹 {} 失败: {}", folder.path, e),
-        }
-        local.update_folder_counts(&folder.id)?;
-    }
-    // 注意：同步不再自动建立向量索引任务。
-    // 向量化只发生在用户手动「沉淀到知识库 → 生成文档」时（见 store.add_relation）。
-    Ok(result)
 }
 
 #[tauri::command]

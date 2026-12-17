@@ -81,6 +81,10 @@ jobs:
     name: 构建 ${{ matrix.bundle_name }}
     needs: prepare
     timeout-minutes: 180
+    # ort_sys/onnxruntime 的预编译产物最低 macOS 13.4；job 级环境变量同时约束
+    # rustc 最终链接、cc-rs/cmake 编译的 C++ 依赖以及 Xcode 链接器版本校验。
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.4"
     strategy:
       # 让两个平台独立构建，避免任一平台失败时取消其他平台
       fail-fast: false

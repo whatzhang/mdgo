@@ -15113,6 +15113,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .doc-qa-msg.assistant .markdown-body {
     background: transparent;
+    font-size: 13px;
 }
 
 .doc-qa-msg .doc-qa-cite {

@@ -34,8 +34,6 @@
     page: 1,
     hasMore: false,
     assistantMsgs: [],
-    pollTimer: null,
-    pollFailures: 0,
     remoteAllowed: new Set(),
     selected: new Set(),
     markerFilter: '',
@@ -276,6 +274,7 @@
   /* ───────── DOM ───────── */
   function ensureDom() {
     if ($('#mail-app')) return;
+    setupMailSyncEvents();
     const app = document.createElement('div');
     app.id = 'mail-app';
     app.className = 'mail-app';
@@ -334,8 +333,8 @@
               <label>SMTP 服务器<input id="f-smtp-host" placeholder="smtp.example.com" /></label>
               <label>端口<input id="f-smtp-port" type="number" value="465" /></label>
             </div>
-            <div class="mail-form-tip">密码只写入系统凭据库（keyring），不写入数据库。支持 Gmail / Outlook / QQ / 163 等标准 IMAP/SMTP 邮箱。</div>
-      <div class="mail-form-tip">Gmail：需先在 Gmail「设置 → 转发和 POP/IMAP」启用 IMAP，并开启两步验证后生成 16 位「应用专用密码」，此处密码填该应用专用密码（不是 Google 登录密码）。</div>
+            <div class="mail-form-tip">密码只写入系统凭据库（keyring），不写入数据库。当前支持 163 邮箱、Gmail、QQ 邮箱（均使用 993/465 隐式 TLS）。</div>
+      <div class="mail-form-tip">Gmail：请在 Gmail 设置中启用 IMAP，开启两步验证后生成 16 位「应用专用密码」。163/QQ：请开启 IMAP/SMTP 并使用邮箱生成的「授权码」，不要填写网页登录密码。</div>
             <div class="mail-form-actions">
               <button class="btn btn-sm" id="mail-account-cancel">取消</button>
               <button class="btn btn-sm btn-primary" id="mail-account-save">测试并保存</button>
@@ -453,12 +452,11 @@
     document.addEventListener('visibilitychange', () => {
       const app = $('#mail-app');
       if (!app || !app.classList.contains('show')) return;
-      if (document.hidden) {
-        stopPolling();
-      } else {
-        state.pollFailures = 0;
-        pollOnce();
-      }
+      if (document.hidden) return;
+      // 回到前台：先刷新本地缓存，再请求后端做一次新增增量。
+      // 自动收信由 Rust 常驻服务负责，不再依赖页面可见性和前端定时器。
+      refreshMailView();
+      requestSync();
     });
   }
 
@@ -466,12 +464,8 @@
     const domain = String(email || '').split('@')[1] || '';
     const presets = {
       'gmail.com': ['imap.gmail.com', 993, 'smtp.gmail.com', 465],
-      'outlook.com': ['outlook.office365.com', 993, 'smtp.office365.com', 587],
-      'hotmail.com': ['outlook.office365.com', 993, 'smtp.office365.com', 587],
-      'live.com': ['outlook.office365.com', 993, 'smtp.office365.com', 587],
       'qq.com': ['imap.qq.com', 993, 'smtp.qq.com', 465],
       '163.com': ['imap.163.com', 993, 'smtp.163.com', 465],
-      '126.com': ['imap.126.com', 993, 'smtp.126.com', 465],
     };
     const preset = presets[domain.toLowerCase()];
     if (!preset) return;
@@ -486,7 +480,7 @@
     ensureDom();
     $('#mail-app').classList.add('show');
     await reloadAccounts();
-    startPolling();
+    requestSync();
     // 进入邮箱后自动打开收件箱第一封
     if (!state.selectedId && state.messages.length) {
       await openMessage(state.messages[0].id);
@@ -494,7 +488,6 @@
   }
 
   function close() {
-    stopPolling();
     const app = $('#mail-app');
     if (app) app.classList.remove('show');
     closeAssistant();
@@ -566,76 +559,130 @@
     await loadMessages();
   }
 
-  const POLL_BASE_MS = 60 * 1000;
-
-  function schedulePoll() {
-    if (state.pollTimer) clearTimeout(state.pollTimer);
+  /** 请求后端做一次新增增量（非阻塞；结果由 email://changed / email://sync-state 推送）。 */
+  async function requestSync() {
     if (!state.accountId) return;
-    const delay = Math.min(POLL_BASE_MS * Math.pow(2, state.pollFailures), 10 * 60 * 1000);
-    state.pollTimer = setTimeout(pollOnce, delay);
-  }
-
-  function startPolling() {
-    stopPolling();
-    state.pollFailures = 0;
-    schedulePoll();
-  }
-
-  function stopPolling() {
-    if (state.pollTimer) {
-      clearTimeout(state.pollTimer);
-      state.pollTimer = null;
-    }
-  }
-
-  /** 轻量轮询收件箱：只跑增量，不补齐历史，失败指数退避。 */
-  async function pollOnce() {
-    state.pollTimer = null;
-    if (!state.accountId || state.syncing) { schedulePoll(); return; }
-    const inbox = state.folders.find((f) => f.role === 'inbox');
-    if (!inbox) { schedulePoll(); return; }
     try {
-      const result = await invoke('email_sync_folder', {
+      await invoke('email_sync_request', {
         accountId: state.accountId,
-        folderId: inbox.id,
+        folderId: state.folderId || null,
       });
-      state.pollFailures = 0;
-      if (result && (result.messages > 0 || result.flagsUpdated > 0 || result.removed > 0 || result.purged > 0)) {
-        state.folders = await invoke('email_folders', { accountId: state.accountId });
-        renderRail();
-        await loadMessages();
-      }
+      const status = $('#mail-status');
+      if (status) status.textContent = '正在同步…';
     } catch (e) {
-      state.pollFailures = Math.min(state.pollFailures + 1, 6);
-    } finally {
-      schedulePoll();
+      const status = $('#mail-status');
+      if (status) status.textContent = '同步失败';
+      toast('请求同步失败：' + e, 'error');
     }
   }
 
   async function syncNow(initial) {
-    if (!state.accountId || state.syncing) return;
+    if (!state.accountId) return;
     state.syncing = true;
     const status = $('#mail-status');
-    if (status) status.textContent = '同步中…';
+    if (status) status.textContent = initial ? '首次同步准备中…' : '正在同步…';
     try {
-      const result = await invoke('email_sync', { accountId: state.accountId });
-      state.folders = await invoke('email_folders', { accountId: state.accountId });
-      if (!state.folderId) {
-        const inbox = state.folders.find((f) => f.role === 'inbox') || state.folders[0];
-        state.folderId = inbox ? inbox.id : null;
-      }
-      renderRail();
-      await loadMessages();
-      toast(`同步完成：${result.folders} 个文件夹 / ${result.messages} 封邮件`);
+      // 只触发新增增量：首次全量由后端常驻服务负责，点击同步不会重启或等待整轮全量。
+      await invoke('email_sync_request', {
+        accountId: state.accountId,
+        folderId: state.folderId || null,
+      });
     } catch (e) {
       toast('同步失败：' + e, 'error');
       if (status) status.textContent = '同步失败';
-    } finally {
       state.syncing = false;
-      if (status) status.textContent = initial ? '' : '刚刚同步';
-      state.pollFailures = 0;
-      schedulePoll();
     }
+  }
+
+  async function refreshMailView() {
+    if (!state.accountId) return;
+    try {
+      state.folders = await invoke('email_folders', { accountId: state.accountId });
+      if (!state.folderId && state.folders.length) {
+        const inbox = state.folders.find((f) => f.role === 'inbox') || state.folders[0];
+        state.folderId = inbox.id;
+      }
+      renderRail();
+      const app = $('#mail-app');
+      if (app && app.classList.contains('show')) {
+        await loadMarkerCounts();
+        await loadMessages();
+        // 当前打开的是仅索引邮件：正文后台补齐后自动刷新阅读区。
+        if (state.selectedId && state.detail && state.detail.bodyState === 'pending') {
+          try {
+            const refreshed = await invoke('email_message', { messageId: state.selectedId });
+            if (refreshed && refreshed.bodyState === 'ready') {
+              state.detail = refreshed;
+              renderReader();
+            }
+          } catch (e) { /* 阅读区刷新失败不影响列表 */ }
+        }
+      }
+    } catch (e) { /* 刷新失败不影响下一次事件 */ }
+  }
+
+  let mailRefreshTimer = null;
+  let mailSyncEventsBound = false;
+
+  function scheduleMailRefresh() {
+    if (mailRefreshTimer) clearTimeout(mailRefreshTimer);
+    mailRefreshTimer = setTimeout(() => {
+      mailRefreshTimer = null;
+      refreshMailView();
+    }, 450);
+  }
+
+  /** 注册后端同步事件（模块加载即注册，不依赖邮件页面是否打开）。 */
+  function notifyNewMail(p) {
+    if (!p || p.folderRole !== 'inbox' || !(p.newMailCount > 0)) return false;
+    const app = $('#mail-app');
+    const mailVisible = app && app.classList.contains('show');
+    // 正在收件箱页面里时列表会直接刷新，不需要再弹一次；其他页面/窗口隐藏时提示。
+    if (mailVisible && state.accountId === p.accountId && state.folderId === p.folderId) return false;
+    const count = Number(p.newMailCount) || 1;
+    const message = count > 1 ? `收到 ${count} 封新邮件` : '收到 1 封新邮件';
+    if (typeof window.showNotification === 'function') {
+      window.showNotification('📬 ' + message, 'info', 5000);
+      return true;
+    }
+    return false;
+  }
+
+  function setupMailSyncEvents() {
+    const eventApi = window.__TAURI__ && window.__TAURI__.event;
+    if (!eventApi || typeof eventApi.listen !== 'function' || mailSyncEventsBound) return;
+    mailSyncEventsBound = true;
+    eventApi.listen('email://changed', (ev) => {
+      const p = ev && ev.payload ? ev.payload : ev;
+      if (!p) return;
+      // 提示不依赖邮件页面是否打开或 state.accountId 是否已初始化，确保后台收信可见。
+      notifyNewMail(p);
+      if (!state.accountId || p.accountId !== state.accountId) return;
+      const app = $('#mail-app');
+      if (!app || !app.classList.contains('show')) return;
+      scheduleMailRefresh();
+    }).catch(() => {});
+    eventApi.listen('email://sync-state', (ev) => {
+      const p = ev && ev.payload ? ev.payload : ev;
+      if (!p || !state.accountId || p.accountId !== state.accountId) return;
+      const status = $('#mail-status');
+      if (!status) return;
+      if (p.mode === 'initial') {
+        status.textContent = p.pendingQueue ? `首次同步中…（待处理 ${p.pendingQueue}）` : '首次同步中…';
+      } else if (p.mode === 'syncing') {
+        status.textContent = '同步中…';
+      } else if (p.mode === 'backoff' || p.mode === 'auth_error') {
+        status.textContent = p.lastError ? ('同步异常：' + String(p.lastError).slice(0, 80)) : '正在重连…';
+        state.syncing = false;
+      } else if (p.mode === 'idle') {
+        status.textContent = p.lastError ? ('部分邮件同步失败：' + String(p.lastError).slice(0, 60))
+          : (p.lastSuccessAt ? '已同步' : '');
+        state.syncing = false;
+        if (!state.folders.length && state.accountId) scheduleMailRefresh();
+      } else if (p.mode === 'stopped') {
+        status.textContent = '';
+      }
+    }).catch(() => {});
   }
 
   function showAccountForm() {
@@ -665,6 +712,15 @@
     };
     if (!req.email || !req.password || !req.imapHost || !req.smtpHost) {
       toast('请填写邮箱、密码、IMAP/SMTP 服务器', 'error');
+      return;
+    }
+    const mailDomain = req.email.split('@').pop().toLowerCase();
+    const supportedMail = mailDomain === 'gmail.com' || mailDomain === 'googlemail.com'
+      || mailDomain === '163.com' || mailDomain.endsWith('.163.com')
+      || mailDomain === 'qq.com' || mailDomain.endsWith('.qq.com')
+      || mailDomain === 'foxmail.com';
+    if (!supportedMail) {
+      toast('当前仅支持 163 邮箱、Gmail、QQ 邮箱', 'error');
       return;
     }
     const btn = $('#mail-account-save');
@@ -1115,7 +1171,7 @@
   function sanitizeHtml(html, allowRemote) {
     if (!html) return { html: '', blocked: 0 };
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    doc.querySelectorAll('script, style, iframe, object, embed, form, meta, link, base').forEach((n) => n.remove());
+    doc.querySelectorAll('script, style, iframe, object, embed, form, meta, link, base, svg, math, video, audio, source, track, picture').forEach((n) => n.remove());
 
     let blocked = 0;
     doc.querySelectorAll('img').forEach((img) => {
@@ -1136,11 +1192,20 @@
         const name = attr.name.toLowerCase();
         const value = String(attr.value || '');
         if (name.startsWith('on') || name === 'srcdoc') el.removeAttribute(attr.name);
+        // srcset/xlink:href/poster 等可绕过 src 白名单加载远程资源或执行脚本，直接移除以安全为先。
+        if (name === 'srcset' || name === 'xlink:href' || name === 'formaction'
+          || name === 'action' || name === 'poster' || name === 'background') {
+          el.removeAttribute(attr.name);
+        }
         if (name === 'style' && (/position\s*:\s*(fixed|absolute|sticky)/i.test(value) || /url\s*\(/i.test(value))) {
           el.removeAttribute(attr.name);
         }
-        if ((name === 'href' || name === 'src' || name === 'srcset' || name === 'background')
-            && /^\s*(javascript|vbscript|data:text\/html)/i.test(value)) {
+        const normalized = value.replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
+        if (name === 'href') {
+          // 链接只允许明确的 schemes，阻止 javascript/vbscript/file/自定义协议。
+          if (!/^(https?:|mailto:|tel:|#)/.test(normalized)) el.removeAttribute(attr.name);
+        } else if ((name === 'src' || name === 'cite' || name === 'longdesc')
+            && /^(javascript|vbscript|data:text\/html)/i.test(normalized)) {
           el.removeAttribute(attr.name);
         }
       });
@@ -1166,9 +1231,12 @@
     const s = m.summary;
     const allowRemote = state.remoteAllowed.has(s.id) || isSenderAllowed(s.from.email);
     const safe = m.bodyHtml ? sanitizeHtml(m.bodyHtml, allowRemote) : { html: '', blocked: 0 };
-    const body = m.bodyHtml
-      ? `<div class="mail-html-body">${safe.html}</div>`
-      : `<pre class="mail-text">${esc(m.bodyText || s.snippet || '')}</pre>`;
+    const bodyPending = m.bodyState === 'pending' && !m.bodyHtml && !m.bodyText;
+    const body = bodyPending
+      ? '<div class="mail-empty"><div>邮件正文正在后台下载，稍后会自动显示…</div></div>'
+      : (m.bodyHtml
+        ? `<div class="mail-html-body">${safe.html}</div>`
+        : `<pre class="mail-text">${esc(m.bodyText || s.snippet || '')}</pre>`);
     const imgBanner = safe.blocked
       ? `<div class="mail-img-banner">
           <span class="mail-img-banner-text">此邮件包含 ${safe.blocked} 张远程图片，为保护隐私已阻止加载。</span>
@@ -1425,7 +1493,7 @@
     const cc = $('#compose-cc') ? $('#compose-cc').value.trim() : c.cc;
     const subject = $('#compose-subject') ? $('#compose-subject').value.trim() : c.subject;
     const body = $('#compose-body') ? $('#compose-body').value : c.body;
-    if (!to && !subject && !String(body).trim() && !c.attachments.length) return;
+    if (!to && !subject && !String(body).trim() && !c.attachments.length && !c.draftId) return;
     try {
       const id = await invoke('email_save_draft', {
         req: {
@@ -1466,6 +1534,16 @@
   /** 切换/关闭编辑器前确认；内容已自动保存为草稿，所以文案要说明。 */
   async function confirmDiscardCompose() {
     if (!state.compose || !composeHasContent()) return true;
+    const c = state.compose;
+    if (c.dirty || c.timer) {
+      if (c.timer) { clearTimeout(c.timer); c.timer = null; }
+      setComposeStatus('正在保存草稿…');
+      await autosaveDraft();
+      if (c.dirty) {
+        toast('草稿自动保存失败，请重试或继续编辑', 'error');
+        return false;
+      }
+    }
     return confirmDialog('当前内容已自动保存为草稿。\n是否退出编辑？（草稿可在草稿箱继续编辑）', {
       title: '退出编辑',
       okText: '退出',
@@ -1871,7 +1949,7 @@
     const bodyWrap = document.createElement('div');
     bodyWrap.className = 'chat-message-body';
     bodyWrap.style.marginLeft = '0';
-    bodyWrap.style.padding = '0 0.125rem';
+    bodyWrap.style.padding = '4px 6px';
     const body = document.createElement('div');
     body.className = 'markdown-body';
     bodyWrap.appendChild(body);
@@ -1935,6 +2013,7 @@
       { id: 'decisions', label: '提取结论' },
       { id: 'related', label: '找相关文档' },
       { id: 'draft', label: '起草回复' },
+      { id: 'translate', label: '翻译为中文' },
     ];
     const chipBox = $('#mail-as-chips');
     if (chipBox) {
@@ -2007,7 +2086,7 @@
   async function askAssistant(kindOrText) {
     if (!state.detail || state.assistantBusy) return;
     const detail = state.detail;
-    const labels = { summary: '总结这封邮件', decisions: '提取结论', related: '找相关文档', draft: '起草回复' };
+    const labels = { summary: '总结这封邮件', decisions: '提取结论', related: '找相关文档', draft: '起草回复', translate: '翻译为中文' };
     const text = labels[kindOrText] || String(kindOrText || '').trim();
     if (!text) return;
     const input = $('#mail-as-text');
@@ -2371,5 +2450,7 @@
     });
   }
 
+  // 模块随主页面加载即监听 Rust 后台同步事件，保证不在邮件页面时也能更新状态/缓存。
+  setupMailSyncEvents();
   window.MdEmail = { open, close, openMessage: openMessageById, renderDocRelations };
 })();

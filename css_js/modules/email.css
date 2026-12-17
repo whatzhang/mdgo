@@ -13,7 +13,7 @@
 .mail-app.show { display: flex; }
 
 .mail-top {
-  height: 40px;
+  height: 39px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -95,7 +95,7 @@
   flex-shrink: 0;
 }
 .mail-account-name {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   display: block;
   max-width: 100%;
@@ -104,14 +104,19 @@
   white-space: nowrap;
 }
 .mail-account-mail {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
   display: block;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
+  margin-top: 4px;
+  -webkit-user-select:text !important;
+  -moz-user-select:text !important;
+  -ms-user-select:text !important;
+  user-select: text !important;
+ }
 .mail-folder-list { flex: 1; }
 .mail-folder {
   display: flex; align-items: center; gap: 8px;
@@ -143,6 +148,7 @@
   min-width: 0;
 }
 .mail-list-head {
+  height: 24px;
   display: flex; align-items: center;
   padding: 8px 12px;
   border-bottom: 1px solid var(--color-border-light);
@@ -183,7 +189,7 @@
 .mail-empty { flex: 1; display: grid; place-items: center; color: var(--t3); font-size: 12.5px; }
 .mail-empty-icon { font-size: 34px; opacity: .35; text-align: center; margin-bottom: 6px; }
 .mail-reader-toolbar {
-  height: 44px; flex-shrink: 0;
+  height: 40px; flex-shrink: 0;
   display: flex; align-items: center; gap: 6px;
   padding: 0 12px;
   border-bottom: 1px solid var(--color-border-light);
@@ -344,7 +350,7 @@
 /* 小助手（邮件上下文，右侧吸附） */
 .mail-assistant {
   position: fixed; top: 0; right: 0; bottom: 0;
-  width: min(400px, 96vw);
+  width: 40%;
   background: var(--color-bg);
   border-left: 1px solid var(--color-border-light);
   box-shadow: -4px 0 12px rgba(0, 0, 0, .06);

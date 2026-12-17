@@ -168,6 +168,8 @@ pub struct AppState {
     pub memory_store: Arc<crate::core::memory::MemoryStore>,
     /// 邮件本地缓存（账号/文件夹/邮件/附件，全局单例）
     pub email_store: Arc<crate::core::email::EmailStore>,
+    /// 常驻邮件同步服务（后台 worker + 收件箱 IDLE/轮询）
+    pub email_sync: Arc<crate::core::email::MailSyncService>,
     /// 记忆向量索引（O1：内存惰性增量，embedding 本地 BGE 模型）
     pub memory_vectors: Arc<crate::core::memory::vector::MemoryVectorIndex>,
     /// AI 用量统计缓存（内存，30s TTL，dashboard 热力图数据源）
@@ -600,6 +602,10 @@ pub fn run() {
             crate::core::email::install_global_store(Arc::clone(&email_store));
             // 进程重启后把上次遗留的 running 索引任务复位，避免永久卡住。
             let _ = email_store.reset_running_index_jobs();
+            let email_sync_service = Arc::new(crate::core::email::MailSyncService::new(
+                app.handle().clone(),
+                Arc::clone(&email_store),
+            ));
             app.manage(AppState {
                 config_store,
                 indexer,
@@ -640,6 +646,7 @@ pub fn run() {
                         .expect("初始化 MemoryStore 失败"),
                 ),
                 email_store: Arc::clone(&email_store),
+                email_sync: Arc::clone(&email_sync_service),
                 memory_vectors: Arc::new(crate::core::memory::vector::MemoryVectorIndex::new(
                     Arc::new(crate::core::memory::vector::LocalEmbedder),
                 )),
@@ -653,6 +660,8 @@ pub fn run() {
                 schedule_scheduler: Arc::new(crate::core::schedule::scheduler::ScheduleScheduler::new()),
                 agent_tasks: Arc::new(crate::core::agent::task_store::AgentTaskStore::new()),
             });
+            // 启动常驻邮件同步：不依赖邮件页面是否打开，托盘常驻期间持续收信。
+            email_sync_service.start();
             // 启动日程提醒调度器（后台 tokio 循环）
             {
                 let sched = app.state::<AppState>().schedule_scheduler.clone();
@@ -923,6 +932,7 @@ pub fn run() {
             commands::email::email_folders,
             commands::email::email_sync,
             commands::email::email_sync_folder,
+            commands::email::email_sync_request,
             commands::email::email_sync_state,
             commands::email::email_messages,
             commands::email::email_message,

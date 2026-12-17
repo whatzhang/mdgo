@@ -5,20 +5,111 @@
 //! - 密码/OAuth token 不落库，只存 keyring；
 //! - 所有写入使用事务/幂等 upsert，避免同步中断造成半条数据。
 
+use std::collections::HashSet;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::types::{
     EmailAccount, EmailAddress, EmailAttachment, EmailDetail, EmailFolder, EmailSummary,
-    PendingFlagOp, SyncState,
+    PendingFlagOp, SyncQueueItem, SyncState,
 };
+
+struct ReadPoolInner {
+    idle: Vec<Connection>,
+    open: usize,
+}
+
+/// 只读连接池：WAL 下与专用写连接并行读取，避免列表/详情/搜索与同步写入互相阻塞。
+struct ReadPool {
+    path: PathBuf,
+    max_conns: usize,
+    inner: Mutex<ReadPoolInner>,
+    ready: Condvar,
+}
+
+struct ReadConn<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("read connection present")
+    }
+}
+
+impl Drop for ReadConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Ok(mut inner) = self.pool.inner.lock() {
+                inner.idle.push(conn);
+                self.pool.ready.notify_one();
+            }
+        }
+    }
+}
+
+impl ReadPool {
+    fn new(path: PathBuf, max_conns: usize) -> Self {
+        Self {
+            path,
+            max_conns: max_conns.max(1),
+            inner: Mutex::new(ReadPoolInner { idle: Vec::new(), open: 0 }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Result<ReadConn<'_>, String> {
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        loop {
+            if let Some(conn) = inner.idle.pop() {
+                return Ok(ReadConn { pool: self, conn: Some(conn) });
+            }
+            if inner.open < self.max_conns {
+                inner.open += 1;
+                drop(inner);
+                let result = Connection::open(&self.path).and_then(|conn| {
+                    conn.execute_batch(
+                        "PRAGMA query_only=ON; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;",
+                    )?;
+                    Ok(conn)
+                });
+                match result {
+                    Ok(conn) => {
+                        return Ok(ReadConn { pool: self, conn: Some(conn) });
+                    }
+                    Err(e) => {
+                        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+                        inner.open = inner.open.saturating_sub(1);
+                        self.ready.notify_one();
+                        return Err(format!("打开邮件只读连接失败: {}", e));
+                    }
+                }
+            }
+            inner = self.ready.wait(inner).map_err(|e| e.to_string())?;
+        }
+    }
+}
 
 pub struct EmailStore {
     conn: Mutex<Connection>,
+    read_pool: ReadPool,
     db_path: PathBuf,
     fts: bool,
+}
+
+/// 批量落库项（借用已有解析结果，避免复制大正文）。
+pub struct MessageBatchItem<'a> {
+    pub summary: &'a EmailSummary,
+    pub cc: &'a [EmailAddress],
+    pub body_text: &'a str,
+    pub body_html: &'a str,
+    pub attachments: &'a [EmailAttachment],
+    pub local_only: bool,
 }
 
 impl EmailStore {
@@ -31,6 +122,8 @@ impl EmailStore {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA busy_timeout=5000;
             PRAGMA foreign_keys=ON;
 
             CREATE TABLE IF NOT EXISTS email_accounts (
@@ -143,6 +236,10 @@ impl EmailStore {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE email_messages ADD COLUMN body_state TEXT NOT NULL DEFAULT 'ready'",
+            [],
+        );
+        let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_email_msg_marker ON email_messages(account_id, marker)",
             [],
         );
@@ -192,8 +289,31 @@ impl EmailStore {
                 last_success_at   INTEGER NOT NULL DEFAULT 0,
                 status            TEXT NOT NULL DEFAULT 'idle',
                 last_error        TEXT NOT NULL DEFAULT '',
+                initial_index_done INTEGER NOT NULL DEFAULT 0,
+                initial_sync_done  INTEGER NOT NULL DEFAULT 0,
+                initial_high_uid   INTEGER NOT NULL DEFAULT 0,
+                last_reconcile_at  INTEGER NOT NULL DEFAULT 0,
+                last_flags_at      INTEGER NOT NULL DEFAULT 0,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                next_retry_at      INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (account_id, folder_path)
             );
+
+            CREATE TABLE IF NOT EXISTS email_sync_queue (
+                account_id   TEXT NOT NULL,
+                folder_path  TEXT NOT NULL,
+                uid          INTEGER NOT NULL,
+                uid_validity INTEGER NOT NULL,
+                stage        TEXT NOT NULL DEFAULT 'full',
+                source       TEXT NOT NULL DEFAULT 'delta',
+                attempts     INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0,
+                created_at   INTEGER NOT NULL,
+                PRIMARY KEY (account_id, folder_path, uid, uid_validity)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_email_sync_queue_due
+                ON email_sync_queue(account_id, folder_path, uid_validity, next_retry_at);
 
             CREATE TABLE IF NOT EXISTS email_index_jobs (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,6 +339,67 @@ impl EmailStore {
             "#,
         )
         .map_err(|e| format!("初始化邮件同步表失败: {}", e))?;
+        // 旧库迁移：补同步状态新列（新库已在上面的 CREATE TABLE 中包含，重复执行安全）。
+        for ddl in [
+            "ALTER TABLE email_sync_state ADD COLUMN initial_index_done INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN initial_sync_done INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN initial_high_uid INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN last_reconcile_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN last_flags_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE email_sync_state ADD COLUMN next_retry_at INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
+        // 旧版只有 history_done；完成过的视为已初始全量完成（旧邮件保持 ready）。
+        // 未完成的保持 initial_high_uid=0，由新同步服务按全量索引重新发现剩余 UID。
+        let _ = conn.execute(
+            "UPDATE email_sync_state
+             SET initial_sync_done=1, initial_index_done=1,
+                 initial_high_uid=CASE WHEN initial_high_uid=0 THEN uid_next ELSE initial_high_uid END
+             WHERE history_done=1 AND initial_sync_done=0",
+            [],
+        );
+        // 进程上次异常退出时残留的 syncing 状态复位（真正进度以队列/检查点为准）。
+        let _ = conn.execute(
+            "UPDATE email_sync_state SET status='idle' WHERE status='syncing'",
+            [],
+        );
+        // 修复旧版本“HEADER.FIELDS 被 async-imap 解析为空导致全部邮件被误隔离”的遗留数据。
+        // 仅执行一次：恢复被误 park 的 UID，并重置对应文件夹的首次同步状态让它重新进入消费。
+        let schema_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        if schema_version < 2 {
+            let _ = conn.execute_batch(
+                r#"
+                UPDATE email_sync_state
+                SET initial_index_done=0, initial_sync_done=0, history_done=0,
+                    status='idle', consecutive_failures=0, next_retry_at=0, last_error=''
+                WHERE EXISTS (
+                    SELECT 1 FROM email_sync_queue q
+                    WHERE q.account_id=email_sync_state.account_id
+                      AND q.folder_path=email_sync_state.folder_path
+                      AND q.stage='failed'
+                );
+                UPDATE email_sync_queue
+                SET stage = CASE
+                    WHEN source='delta' THEN 'full'
+                    WHEN EXISTS (
+                        SELECT 1 FROM email_messages m
+                        JOIN email_folders f ON f.id=m.folder_id
+                        WHERE f.account_id=email_sync_queue.account_id
+                          AND f.path=email_sync_queue.folder_path
+                          AND m.uid=email_sync_queue.uid
+                    ) THEN 'body'
+                    ELSE 'index'
+                END,
+                attempts=0, next_retry_at=0
+                WHERE stage='failed';
+                PRAGMA user_version = 2;
+                "#,
+            );
+        }
         let _ = conn.execute(
             "ALTER TABLE email_pending_flags ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
             [],
@@ -252,6 +433,7 @@ impl EmailStore {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            read_pool: ReadPool::new(path.to_path_buf(), 4),
             db_path: path.to_path_buf(),
             fts,
         })
@@ -265,8 +447,12 @@ impl EmailStore {
         self.conn.lock().map_err(|e| e.to_string())
     }
 
+    fn read(&self) -> Result<ReadConn<'_>, String> {
+        self.read_pool.acquire()
+    }
+
     pub fn accounts(&self) -> Result<Vec<EmailAccount>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, display_name, email, imap_host, imap_port, imap_tls,
@@ -329,9 +515,21 @@ impl EmailStore {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM email_attachments WHERE message_id IN (SELECT id FROM email_messages WHERE account_id=?1)", params![id])
             .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_vectors WHERE email_id IN (SELECT id FROM email_messages WHERE account_id=?1)", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_index_jobs WHERE message_id IN (SELECT id FROM email_messages WHERE account_id=?1)", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_relations WHERE email_id IN (SELECT id FROM email_messages WHERE account_id=?1)", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_pending_flags WHERE message_id IN (SELECT id FROM email_messages WHERE account_id=?1)", params![id])
+            .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM email_messages WHERE account_id=?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM email_folders WHERE account_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_sync_queue WHERE account_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM email_sync_state WHERE account_id=?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM email_accounts WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -363,7 +561,7 @@ impl EmailStore {
     }
 
     pub fn folders(&self, account_id: &str) -> Result<Vec<EmailFolder>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, account_id, path, name, role, unread, total
@@ -391,7 +589,7 @@ impl EmailStore {
     }
 
     pub fn folder(&self, id: &str) -> Result<Option<EmailFolder>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT id, account_id, path, name, role, unread, total FROM email_folders WHERE id=?1",
             params![id],
@@ -411,6 +609,67 @@ impl EmailStore {
         .map_err(|e| e.to_string())
     }
 
+    /// 服务器侧已不存在的文件夹：清理本地文件夹、消息、同步状态与队列，避免每轮低频同步反复失败。
+    pub fn prune_missing_folders(
+        &self,
+        account_id: &str,
+        keep_paths: &HashSet<String>,
+    ) -> Result<u32, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, path FROM email_folders WHERE account_id=?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![account_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        let mut removed_folders = 0u32;
+        for (folder_id, path) in existing {
+            if keep_paths.contains(&path) {
+                continue;
+            }
+            // 服务器文件夹消失时不能连纯本地草稿/已发送副本一起删掉；保留该文件夹，
+            // 让用户仍能看到并恢复本地草稿。
+            let local_only_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM email_messages WHERE folder_id=?1 AND local_only=1",
+                    params![folder_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if local_only_count > 0 {
+                continue;
+            }
+            for sql in [
+                "DELETE FROM email_attachments WHERE message_id IN (SELECT id FROM email_messages WHERE folder_id=?1)",
+                "DELETE FROM email_vectors WHERE email_id IN (SELECT id FROM email_messages WHERE folder_id=?1)",
+                "DELETE FROM email_index_jobs WHERE message_id IN (SELECT id FROM email_messages WHERE folder_id=?1)",
+                "DELETE FROM email_relations WHERE email_id IN (SELECT id FROM email_messages WHERE folder_id=?1)",
+                "DELETE FROM email_messages WHERE folder_id=?1",
+            ] {
+                tx.execute(sql, params![folder_id]).map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "DELETE FROM email_sync_queue WHERE account_id=?1 AND folder_path=?2",
+                params![account_id, path],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM email_sync_state WHERE account_id=?1 AND folder_path=?2",
+                params![account_id, path],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM email_folders WHERE id=?1", params![folder_id])
+                .map_err(|e| e.to_string())?;
+            removed_folders += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed_folders)
+    }
+
     /// 写入邮件。
     ///
     /// 两种来源：
@@ -419,8 +678,8 @@ impl EmailStore {
     ///   避免"本地副本 + 服务器副本"重复。
     /// - `local_only = true`：本地创建的草稿/已发送副本，uid 传 0 时自动分配高位本地 UID，
     ///   不参与服务器 UID 核对。
-    pub fn upsert_message(
-        &self,
+    fn upsert_message_in_tx(
+        tx: &rusqlite::Transaction<'_>,
         summary: &EmailSummary,
         cc: &[EmailAddress],
         body_text: &str,
@@ -428,8 +687,6 @@ impl EmailStore {
         attachments: &[EmailAttachment],
         local_only: bool,
     ) -> Result<(), String> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let to_json = serde_json::to_string(&summary.to).unwrap_or_else(|_| "[]".into());
         let cc_json = serde_json::to_string(cc).unwrap_or_else(|_| "[]".into());
         let flags = summary.flags.join(" ");
@@ -474,7 +731,7 @@ impl EmailStore {
                    uid=?2, message_id=?3, subject=?4, from_name=?5, from_email=?6,
                    to_json=?7, cc_json=?8, date=?9, flags=?10, snippet=?11,
                    body_text=?12, body_html=?13, has_attachments=?14,
-                   local_only=0, server_pushed=1, server_uid=?2
+                   local_only=0, server_pushed=1, server_uid=?2, body_state='ready'
                  WHERE id=?1",
                 params![
                     target_id,
@@ -499,9 +756,9 @@ impl EmailStore {
                 "INSERT INTO email_messages
                  (id, account_id, folder_id, uid, message_id, subject, from_name, from_email,
                   to_json, cc_json, date, flags, snippet, body_text, body_html, has_attachments,
-                  marker,
+                  marker, body_state,
                   created_at, local_only, server_pushed, server_uid)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,'ready',?18,?19,?20,?21)
                  ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
                    message_id=excluded.message_id, subject=excluded.subject,
                    from_name=excluded.from_name, from_email=excluded.from_email,
@@ -509,7 +766,7 @@ impl EmailStore {
                    flags=excluded.flags, snippet=excluded.snippet, body_text=excluded.body_text,
                    body_html=excluded.body_html, has_attachments=excluded.has_attachments,
                    local_only=excluded.local_only, server_pushed=excluded.server_pushed,
-                   server_uid=excluded.server_uid",
+                   server_uid=excluded.server_uid, body_state='ready'",
                 params![
                     target_id,
                     summary.account_id,
@@ -550,8 +807,139 @@ impl EmailStore {
             )
             .map_err(|e| format!("保存附件失败: {}", e))?;
         }
+        Ok(())
+    }
+
+    pub fn upsert_message(
+        &self,
+        summary: &EmailSummary,
+        cc: &[EmailAddress],
+        body_text: &str,
+        body_html: &str,
+        attachments: &[EmailAttachment],
+        local_only: bool,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Self::upsert_message_in_tx(&tx, summary, cc, body_text, body_html, attachments, local_only)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// 一个同步批次的解析结果在同一个 SQLite 事务内落库（大幅减少 fsync/事务开销）。
+    pub fn upsert_messages_batch(&self, items: &[MessageBatchItem<'_>]) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for item in items {
+            Self::upsert_message_in_tx(
+                &tx,
+                item.summary,
+                item.cc,
+                item.body_text,
+                item.body_html,
+                item.attachments,
+                item.local_only,
+            )?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 首次全量索引阶段：只写入摘要字段（主题/发件人/收件人/时间/FLAGS），
+    /// 正文标记 `body_state='pending'`，等待后台正文阶段补齐。
+    ///
+    /// - 已存在同一 UID 且正文已 ready 时只刷新摘要/FLAGS，不覆盖正文；
+    /// - 同一文件夹存在同 Message-ID 的 local_only 草稿/已发送时跳过索引行，
+    ///   后续正文阶段由 `upsert_message` 合并，避免出现重复草稿。
+    /// - 返回是否插入了新的邮件行（已有行更新返回 false）。
+    fn upsert_message_index_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        summary: &EmailSummary,
+    ) -> Result<bool, String> {
+        let to_json = serde_json::to_string(&summary.to).unwrap_or_else(|_| "[]".into());
+        let flags = summary.flags.join(" ");
+        let now = chrono::Utc::now().timestamp();
+
+        if !summary.message_id.trim().is_empty() {
+            let local_dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM email_messages
+                     WHERE account_id=?1 AND folder_id=?2 AND message_id=?3 AND local_only=1
+                     LIMIT 1",
+                    params![summary.account_id, summary.folder_id, summary.message_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if local_dup.is_some() {
+                return Ok(false);
+            }
+        }
+
+        let existed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM email_messages
+                               WHERE account_id=?1 AND folder_id=?2 AND uid=?3)",
+                params![summary.account_id, summary.folder_id, summary.uid],
+                |row| Ok(row.get::<_, i32>(0)? != 0),
+            )
+            .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO email_messages
+              (id, account_id, folder_id, uid, message_id, subject, from_name, from_email,
+               to_json, cc_json, date, flags, snippet, body_text, body_html, has_attachments,
+               marker, body_state, created_at, local_only, server_pushed, server_uid)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,?11,'','','',0,'','pending',?12,0,1,?4)
+             ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
+               message_id=excluded.message_id, subject=excluded.subject,
+               from_name=excluded.from_name, from_email=excluded.from_email,
+               to_json=excluded.to_json, date=excluded.date, flags=excluded.flags",
+            params![
+                summary.id,
+                summary.account_id,
+                summary.folder_id,
+                summary.uid,
+                summary.message_id,
+                summary.subject,
+                summary.from.name,
+                summary.from.email,
+                to_json,
+                summary.date,
+                flags,
+                now,
+            ],
+        )
+        .map_err(|e| format!("保存邮件索引失败: {}", e))?;
+        Ok(!existed)
+    }
+
+    pub fn upsert_message_index(&self, summary: &EmailSummary) -> Result<bool, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = Self::upsert_message_index_in_tx(&tx, summary)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+
+    /// 索引批次在同一个事务内写入；返回新增的邮件行数。
+    pub fn upsert_message_index_batch(&self, summaries: &[EmailSummary]) -> Result<u32, String> {
+        if summaries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut inserted = 0u32;
+        for summary in summaries {
+            if Self::upsert_message_index_in_tx(&tx, summary)? {
+                inserted += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
     }
 
     /// 邮件列表。
@@ -560,7 +948,7 @@ impl EmailStore {
     /// - `folder_id` 为空且 `marker` 非空：按彩色标记跨文件夹查询（左侧「标记」入口使用）；
     /// - `marker` 同时可作为附加过滤条件。
     pub fn list_messages(&self, query: &super::types::ListQuery) -> Result<Vec<EmailSummary>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
         let offset = query.offset.unwrap_or(0) as i64;
         let marker = query.marker.as_deref().unwrap_or("").trim().to_string();
@@ -629,13 +1017,13 @@ impl EmailStore {
     }
 
     pub fn message(&self, id: &str) -> Result<Option<EmailDetail>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let row = conn
             .query_row(
-                "SELECT id, account_id, folder_id, uid, message_id, subject, from_name, from_email,
-                        to_json, cc_json, date, flags, snippet, body_text, body_html, has_attachments,
-                        marker
-                 FROM email_messages WHERE id=?1",
+            "SELECT id, account_id, folder_id, uid, message_id, subject, from_name, from_email,
+                    to_json, cc_json, date, flags, snippet, body_text, body_html, has_attachments,
+                    marker, body_state
+             FROM email_messages WHERE id=?1",
                 params![id],
                 |row| {
                     let to_json: String = row.get(8)?;
@@ -668,6 +1056,7 @@ impl EmailStore {
                         body_text: row.get(13)?,
                         body_html: row.get(14)?,
                         attachments: Vec::new(),
+                        body_state: row.get(17)?,
                     })
                 },
             )
@@ -900,10 +1289,12 @@ impl EmailStore {
 
     /// 读取文件夹同步检查点。
     pub fn sync_state(&self, account_id: &str, folder_path: &str) -> Result<Option<SyncState>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT account_id, folder_path, uid_validity, uid_next, oldest_synced_uid,
-                    history_done, last_sync_at, last_success_at, status, last_error
+                    history_done, last_sync_at, last_success_at, status, last_error,
+                    initial_index_done, initial_sync_done, initial_high_uid,
+                    last_reconcile_at, last_flags_at, consecutive_failures, next_retry_at
              FROM email_sync_state WHERE account_id=?1 AND folder_path=?2",
             params![account_id, folder_path],
             |row| {
@@ -918,6 +1309,13 @@ impl EmailStore {
                     last_success_at: row.get(7)?,
                     status: row.get(8)?,
                     last_error: row.get(9)?,
+                    initial_index_done: row.get::<_, i32>(10)? != 0,
+                    initial_sync_done: row.get::<_, i32>(11)? != 0,
+                    initial_high_uid: row.get(12)?,
+                    last_reconcile_at: row.get(13)?,
+                    last_flags_at: row.get(14)?,
+                    consecutive_failures: row.get::<_, i64>(15)? as u32,
+                    next_retry_at: row.get(16)?,
                 })
             },
         )
@@ -930,13 +1328,22 @@ impl EmailStore {
         conn.execute(
             "INSERT INTO email_sync_state
              (account_id, folder_path, uid_validity, uid_next, oldest_synced_uid,
-              history_done, last_sync_at, last_success_at, status, last_error)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+              history_done, last_sync_at, last_success_at, status, last_error,
+              initial_index_done, initial_sync_done, initial_high_uid,
+              last_reconcile_at, last_flags_at, consecutive_failures, next_retry_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT(account_id, folder_path) DO UPDATE SET
                uid_validity=excluded.uid_validity, uid_next=excluded.uid_next,
                oldest_synced_uid=excluded.oldest_synced_uid, history_done=excluded.history_done,
                last_sync_at=excluded.last_sync_at, last_success_at=excluded.last_success_at,
-               status=excluded.status, last_error=excluded.last_error",
+               status=excluded.status, last_error=excluded.last_error,
+               initial_index_done=excluded.initial_index_done,
+               initial_sync_done=excluded.initial_sync_done,
+               initial_high_uid=excluded.initial_high_uid,
+               last_reconcile_at=excluded.last_reconcile_at,
+               last_flags_at=excluded.last_flags_at,
+               consecutive_failures=excluded.consecutive_failures,
+               next_retry_at=excluded.next_retry_at",
             params![
                 state.account_id,
                 state.folder_path,
@@ -948,15 +1355,351 @@ impl EmailStore {
                 state.last_success_at,
                 state.status,
                 state.last_error,
+                state.initial_index_done as i32,
+                state.initial_sync_done as i32,
+                state.initial_high_uid,
+                state.last_reconcile_at,
+                state.last_flags_at,
+                state.consecutive_failures as i64,
+                state.next_retry_at,
             ],
         )
         .map_err(|e| format!("保存同步状态失败: {}", e))?;
         Ok(())
     }
 
+    /// 把待拉取 UID 幂等写入持久化同步队列。
+    /// `source`: `initial` | `delta`；`stage`: `index` | `body` | `full`。
+    pub fn enqueue_sync_uids(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uids: &[u32],
+        stage: &str,
+        source: &str,
+    ) -> Result<usize, String> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().timestamp();
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO email_sync_queue
+                     (account_id, folder_path, uid, uid_validity, stage, source, attempts, next_retry_at, created_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,0,0,?7)",
+                )
+                .map_err(|e| e.to_string())?;
+            for uid in uids {
+                inserted += stmt
+                    .execute(params![
+                        account_id,
+                        folder_path,
+                        *uid,
+                        uid_validity,
+                        stage,
+                        source,
+                        now
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+
+    /// 获取到期可执行的队列项（优先级：新增完整邮件 > 首次索引 > 首次正文；同阶段新 UID 优先）。
+    pub fn due_sync_queue(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        limit: u32,
+    ) -> Result<Vec<SyncQueueItem>, String> {
+        let conn = self.read()?;
+        let now = chrono::Utc::now().timestamp();
+        let mut stmt = conn
+            .prepare(
+                "SELECT uid, stage, source, attempts
+                 FROM email_sync_queue
+                 WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND next_retry_at<=?4
+                   AND stage IN ('full','index','body')
+                 ORDER BY CASE stage WHEN 'full' THEN 0 WHEN 'index' THEN 1 WHEN 'body' THEN 2 ELSE 3 END,
+                          CASE source WHEN 'delta' THEN 0 ELSE 1 END,
+                          uid DESC
+                 LIMIT ?5",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![account_id, folder_path, uid_validity, now, limit],
+                |row| {
+                    Ok(SyncQueueItem {
+                        uid: row.get(0)?,
+                        stage: row.get(1)?,
+                        source: row.get(2)?,
+                        attempts: row.get::<_, i64>(3)? as u32,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// 索引成功后把队列项推进到正文阶段（正文补齐用）。
+    pub fn advance_sync_queue_stage(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uid: u32,
+        stage: &str,
+    ) -> Result<bool, String> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                "UPDATE email_sync_queue
+                 SET stage=?5, attempts=0, next_retry_at=0
+                 WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND uid=?4",
+                params![account_id, folder_path, uid_validity, uid, stage],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// 单个 UID 拉取/解析失败：保留队列项并安排退避重试，不影响其它邮件。
+    pub fn fail_sync_queue_item(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uid: u32,
+        stage: &str,
+        attempts: u32,
+        next_retry_at: i64,
+    ) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE email_sync_queue
+             SET attempts=?6, next_retry_at=?7
+             WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND uid=?4 AND stage=?5",
+            params![account_id, folder_path, uid_validity, uid, stage, attempts as i64, next_retry_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 达到最大重试次数的毒丸 UID：移出活跃队列（保留记录，不再阻塞首轮完成/持续重试）。
+    pub fn park_sync_queue_item(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uid: u32,
+        stage: &str,
+        attempts: u32,
+    ) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE email_sync_queue
+             SET stage='failed', attempts=?6, next_retry_at=0
+             WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND uid=?4 AND stage=?5",
+            params![account_id, folder_path, uid_validity, uid, stage, attempts as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 某一批 UID 的网络拉取失败时，把它们延后重试（防止网络失败后的空转热循环）。
+    pub fn defer_sync_queue_items(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uids: &[u32],
+        next_retry_at: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE email_sync_queue SET next_retry_at=?5
+                     WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND uid=?4
+                       AND stage IN ('full','index','body')",
+                )
+                .map_err(|e| e.to_string())?;
+            for uid in uids {
+                stmt.execute(params![account_id, folder_path, uid_validity, uid, next_retry_at])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 文件夹 SELECT/SEARCH 失败时，延后该文件夹全部到期队列项。
+    pub fn defer_due_sync_queue(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        next_retry_at: i64,
+    ) -> Result<usize, String> {
+        let conn = self.lock()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "UPDATE email_sync_queue SET next_retry_at=?5
+             WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND next_retry_at<=?4
+               AND stage IN ('full','index','body')",
+            params![account_id, folder_path, uid_validity, now, next_retry_at],
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// 完成一批 UID：从队列删除（仅在邮件已成功落库后调用）。
+    pub fn complete_sync_queue_items(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        uids: &[u32],
+    ) -> Result<usize, String> {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "DELETE FROM email_sync_queue
+                     WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND uid=?4",
+                )
+                .map_err(|e| e.to_string())?;
+            for uid in uids {
+                removed += stmt
+                    .execute(params![account_id, folder_path, uid_validity, uid])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed)
+    }
+
+    pub fn clear_sync_queue(&self, account_id: &str, folder_path: &str) -> Result<usize, String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM email_sync_queue WHERE account_id=?1 AND folder_path=?2",
+            params![account_id, folder_path],
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn sync_queue_count(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+    ) -> Result<u32, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM email_sync_queue
+             WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3
+               AND stage IN ('full','index','body')",
+            params![account_id, folder_path, uid_validity],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn sync_queue_stage_count(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        uid_validity: u32,
+        stage: &str,
+    ) -> Result<u32, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM email_sync_queue
+             WHERE account_id=?1 AND folder_path=?2 AND uid_validity=?3 AND stage=?4",
+            params![account_id, folder_path, uid_validity, stage],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn account_pending_sync_count(&self, account_id: &str) -> Result<u32, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM email_sync_queue
+             WHERE account_id=?1 AND stage IN ('full','index','body')",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn account_due_sync_count(&self, account_id: &str) -> Result<u32, String> {
+        let conn = self.read()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.query_row(
+            "SELECT COUNT(*) FROM email_sync_queue
+             WHERE account_id=?1 AND next_retry_at<=?2 AND stage='full'",
+            params![account_id, now],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// 下一次需要唤醒后台同步的时间（用于毒丸/失败退避时精确 sleep，避免 3s 轮询）。
+    pub fn account_next_sync_retry_at(&self, account_id: &str) -> Result<Option<i64>, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT MIN(next_retry_at) FROM email_sync_queue
+             WHERE account_id=?1 AND next_retry_at>0 AND stage IN ('full','index','body')",
+            params![account_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn sync_queue_failed_count(&self, account_id: &str) -> Result<u32, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM email_sync_queue WHERE account_id=?1 AND stage='failed'",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn has_pending_initial_sync(&self, account_id: &str) -> Result<bool, String> {
+        let conn = self.read()?;
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM email_folders f
+                LEFT JOIN email_sync_state s
+                  ON s.account_id=f.account_id AND s.folder_path=f.path
+                WHERE f.account_id=?1
+                  AND (s.account_id IS NULL OR s.initial_sync_done=0 OR s.initial_high_uid=0)
+             )",
+            params![account_id],
+            |row| Ok(row.get::<_, i32>(0)? != 0),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// 本地已缓存的邮件数量（用于和服务器 EXISTS 对比，判断是否需要核对删除）。
     pub fn folder_message_count(&self, folder_id: &str) -> Result<u32, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT COUNT(*) FROM email_messages WHERE folder_id=?1 AND local_only=0",
             params![folder_id],
@@ -967,7 +1710,7 @@ impl EmailStore {
 
     /// 本地已缓存的 UID 集合。
     pub fn folder_uids(&self, folder_id: &str) -> Result<Vec<u32>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare("SELECT uid FROM email_messages WHERE folder_id=?1 AND local_only=0 ORDER BY uid ASC")
             .map_err(|e| e.to_string())?;
@@ -1024,6 +1767,47 @@ impl EmailStore {
         Ok(removed as u32)
     }
 
+    /// UIDVALIDITY 变化时原子重置：清服务器邮件映射 + 待拉取队列 + 同步状态；
+    /// 本地草稿/已发送副本（local_only）保留。部署层应在新全量成功前决定是否展示旧缓存。
+    pub fn reset_folder_for_uidvalidity(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        folder_id: &str,
+    ) -> Result<u32, String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let removed: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM email_messages WHERE folder_id=?1 AND local_only=0",
+                params![folder_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        for sql in [
+            "DELETE FROM email_attachments WHERE message_id IN (SELECT id FROM email_messages WHERE folder_id=?1 AND local_only=0)",
+            "DELETE FROM email_vectors WHERE email_id IN (SELECT id FROM email_messages WHERE folder_id=?1 AND local_only=0)",
+            "DELETE FROM email_index_jobs WHERE message_id IN (SELECT id FROM email_messages WHERE folder_id=?1 AND local_only=0)",
+            "DELETE FROM email_relations WHERE email_id IN (SELECT id FROM email_messages WHERE folder_id=?1 AND local_only=0)",
+            "DELETE FROM email_pending_flags WHERE message_id IN (SELECT id FROM email_messages WHERE folder_id=?1 AND local_only=0)",
+            "DELETE FROM email_messages WHERE folder_id=?1 AND local_only=0",
+        ] {
+            tx.execute(sql, params![folder_id]).map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM email_sync_queue WHERE account_id=?1 AND folder_path=?2",
+            params![account_id, folder_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM email_sync_state WHERE account_id=?1 AND folder_path=?2",
+            params![account_id, folder_path],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(removed as u32)
+    }
+
     /// 删除服务器上已不存在的本地邮件（EXPUNGE 核对）。
     pub fn delete_messages_by_uids(&self, folder_id: &str, uids: &[u32]) -> Result<u32, String> {
         if uids.is_empty() {
@@ -1059,18 +1843,30 @@ impl EmailStore {
     }
 
     /// 按 (folder, uid) 更新 FLAGS（服务器状态合并）。
-    pub fn upsert_flags_by_uid(&self, folder_id: &str, uid: u32, flags: &[String]) -> Result<(), String> {
+    pub fn upsert_flags_by_uid(&self, folder_id: &str, uid: u32, flags: &[String]) -> Result<bool, String> {
         let conn = self.lock()?;
+        let new_flags = flags.join(" ");
+        let old: Option<String> = conn
+            .query_row(
+                "SELECT flags FROM email_messages WHERE folder_id=?1 AND uid=?2",
+                params![folder_id, uid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if old.as_deref() == Some(new_flags.as_str()) {
+            return Ok(false);
+        }
         conn.execute(
             "UPDATE email_messages SET flags=?3 WHERE folder_id=?1 AND uid=?2",
-            params![folder_id, uid, flags.join(" ")],
+            params![folder_id, uid, new_flags],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn message_id_by_uid(&self, folder_id: &str, uid: u32) -> Result<Option<String>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT id FROM email_messages WHERE folder_id=?1 AND uid=?2",
             params![folder_id, uid],
@@ -1082,7 +1878,7 @@ impl EmailStore {
 
     /// 取出到期的索引任务（含正文，供 embedding 使用）。
     pub fn due_index_jobs(&self, limit: u32) -> Result<Vec<(i64, String, String, u32)>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let now = chrono::Utc::now().timestamp();
         let mut stmt = conn
             .prepare(
@@ -1131,7 +1927,7 @@ impl EmailStore {
     }
 
     pub fn pending_index_job_count(&self) -> Result<u32, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT COUNT(*) FROM email_index_jobs WHERE status IN ('pending','failed')",
             [],
@@ -1142,7 +1938,7 @@ impl EmailStore {
 
     /// 服务器上的真实 UID（0 表示未知）。
     pub fn server_uid(&self, id: &str) -> Result<Option<u32>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT server_uid FROM email_messages WHERE id=?1",
             params![id],
@@ -1168,7 +1964,7 @@ impl EmailStore {
 
     /// 草稿是否已成功 APPEND 到服务器。
     pub fn is_server_pushed(&self, id: &str) -> Result<bool, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT server_pushed FROM email_messages WHERE id=?1",
             params![id],
@@ -1191,7 +1987,7 @@ impl EmailStore {
 
     /// 该邮件是否为本地创建（草稿/已发送副本，没有服务器 UID）。
     pub fn is_local_only(&self, id: &str) -> Result<bool, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT local_only FROM email_messages WHERE id=?1",
             params![id],
@@ -1260,7 +2056,7 @@ impl EmailStore {
 
     /// 取出待推送的 FLAGS 变更（关联出 folder path 与 uid 供 IMAP 使用）。
     pub fn pending_flag_ops(&self, account_id: &str) -> Result<Vec<PendingFlagOp>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare(
                 "SELECT p.message_id, m.account_id, f.path, m.uid, p.seen, p.starred, p.retry_count
@@ -1299,7 +2095,7 @@ impl EmailStore {
 
     /// 统计某账号各标记颜色的邮件数（左侧「标记」入口用）。
     pub fn marker_counts(&self, account_id: &str) -> Result<Vec<(String, u32)>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare(
                 "SELECT marker, COUNT(*) FROM email_messages
@@ -1330,7 +2126,7 @@ impl EmailStore {
     }
 
     pub fn load_embeddings(&self) -> Result<Vec<(String, Vec<f32>)>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare("SELECT email_id, embedding FROM email_vectors")
             .map_err(|e| e.to_string())?;
@@ -1363,7 +2159,7 @@ impl EmailStore {
         }
         let expr = terms.join(" OR ");
         let ids: Vec<String> = {
-            let conn = self.lock()?;
+            let conn = self.read()?;
             let mut stmt = conn
                 .prepare(
                     "SELECT m.id FROM email_fts f JOIN email_messages m ON m.rowid=f.rowid
@@ -1411,7 +2207,7 @@ impl EmailStore {
 
     /// 取某个邮件的待执行索引任务（沉淀后立即处理用）。
     pub fn due_job_for(&self, message_id: &str) -> Result<Option<(i64, String, u32)>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         conn.query_row(
             "SELECT j.id, m.subject || ' ' || m.snippet || ' ' || substr(m.body_text, 1, 2000),
                     j.retry_count
@@ -1426,7 +2222,7 @@ impl EmailStore {
     }
 
     pub fn related_docs(&self, email_id: &str) -> Result<Vec<String>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn
             .prepare("SELECT doc_path FROM email_relations WHERE email_id=?1 ORDER BY created_at DESC")
             .map_err(|e| e.to_string())?;
@@ -1437,7 +2233,7 @@ impl EmailStore {
     }
 
     pub fn emails_for_doc(&self, doc_path: &str) -> Result<Vec<String>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let alt = doc_path.replace('/', "\\");
         let mut stmt = conn
             .prepare("SELECT email_id FROM email_relations WHERE doc_path=?1 OR doc_path=?2 ORDER BY created_at DESC")
@@ -1449,7 +2245,7 @@ impl EmailStore {
     }
 
     pub fn search_all(&self, query: &str, limit: u32) -> Result<Vec<EmailSummary>, String> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let like = format!("%{}%", query.trim().replace('%', "\\%").replace('_', "\\_"));
         let limit = limit.clamp(1, 100) as i64;
         let mut stmt = conn
@@ -1629,6 +2425,7 @@ mod tests {
             last_success_at: 2,
             status: "idle".into(),
             last_error: String::new(),
+            ..Default::default()
         };
         store.upsert_sync_state(&state).unwrap();
         let got = store.sync_state("acc-1", "INBOX").unwrap().unwrap();
@@ -2062,5 +2859,189 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].retry_count, 2);
         assert_eq!(ops[0].seen, Some(true));
+    }
+
+    #[test]
+    fn sync_queue_stages_and_index_body_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EmailStore::open(&dir.path().join("email.db")).unwrap();
+        store.add_account(&account()).unwrap();
+        let folder = EmailFolder {
+            id: "acc-1:INBOX".into(),
+            account_id: "acc-1".into(),
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: "inbox".into(),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+
+        // 入队幂等
+        assert_eq!(
+            store
+                .enqueue_sync_uids("acc-1", "INBOX", 77, &[10, 11], "index", "initial")
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .enqueue_sync_uids("acc-1", "INBOX", 77, &[10, 11], "index", "initial")
+                .unwrap(),
+            0
+        );
+        let due = store.due_sync_queue("acc-1", "INBOX", 77, 10).unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].uid, 11, "同阶段新 UID 优先");
+        assert_eq!(due[0].stage, "index");
+
+        // 索引阶段只写摘要并标记正文 pending；重复索引不覆盖已有正文。
+        let summary = synced_summary("acc-1:acc-1:INBOX:10", &folder.id, 10, "<m10@x>");
+        assert!(store.upsert_message_index(&summary).unwrap());
+        assert!(!store.upsert_message_index(&summary).unwrap());
+        let detail = store.message(&summary.id).unwrap().unwrap();
+        assert_eq!(detail.body_state, "pending");
+        assert_eq!(detail.body_text, "");
+
+        store.upsert_message(&summary, &[], "full body", "<p>full</p>", &[], false).unwrap();
+        assert_eq!(store.message(&summary.id).unwrap().unwrap().body_state, "ready");
+        // 重新索引只刷新摘要，不覆盖已补齐的正文。
+        store.upsert_message_index(&summary).unwrap();
+        let detail = store.message(&summary.id).unwrap().unwrap();
+        assert_eq!(detail.body_text, "full body");
+        assert_eq!(detail.body_state, "ready");
+
+        // 索引完成推进到正文；失败项按退避时间延后、不阻塞其它队列项。
+        store
+            .advance_sync_queue_stage("acc-1", "INBOX", 77, 10, "body")
+            .unwrap();
+        assert_eq!(store.sync_queue_stage_count("acc-1", "INBOX", 77, "index").unwrap(), 1);
+        assert_eq!(store.sync_queue_stage_count("acc-1", "INBOX", 77, "body").unwrap(), 1);
+        store
+            .fail_sync_queue_item("acc-1", "INBOX", 77, 10, "body", 0, 4_000_000_000)
+            .unwrap();
+        let due_now = store.due_sync_queue("acc-1", "INBOX", 77, 10).unwrap();
+        assert!(due_now.iter().all(|item| item.uid != 10));
+
+        store
+            .complete_sync_queue_items("acc-1", "INBOX", 77, &[11, 10])
+            .unwrap();
+        assert_eq!(store.sync_queue_count("acc-1", "INBOX", 77).unwrap(), 0);
+
+        // 新 UID 的 full 阶段优先级高于首次全量的 index/body。
+        store
+            .enqueue_sync_uids("acc-1", "INBOX", 77, &[20], "full", "delta")
+            .unwrap();
+        store
+            .enqueue_sync_uids("acc-1", "INBOX", 77, &[21], "index", "initial")
+            .unwrap();
+        let due = store.due_sync_queue("acc-1", "INBOX", 77, 10).unwrap();
+        assert_eq!(due[0].uid, 20);
+        assert_eq!(due[0].stage, "full");
+    }
+
+    #[test]
+    fn sync_queue_park_defer_and_prune_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EmailStore::open(&dir.path().join("email.db")).unwrap();
+        store.add_account(&account()).unwrap();
+        let folder = EmailFolder {
+            id: "acc-1:INBOX".into(),
+            account_id: "acc-1".into(),
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: "inbox".into(),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+        store
+            .enqueue_sync_uids("acc-1", "INBOX", 9, &[1, 2], "full", "delta")
+            .unwrap();
+        assert_eq!(store.account_due_sync_count("acc-1").unwrap(), 2);
+        store
+            .defer_sync_queue_items("acc-1", "INBOX", 9, &[1], 4_000_000_000)
+            .unwrap();
+        assert_eq!(store.account_due_sync_count("acc-1").unwrap(), 1);
+        assert_eq!(
+            store.account_next_sync_retry_at("acc-1").unwrap(),
+            Some(4_000_000_000)
+        );
+        store
+            .park_sync_queue_item("acc-1", "INBOX", 9, 2, "full", 5)
+            .unwrap();
+        assert_eq!(store.sync_queue_count("acc-1", "INBOX", 9).unwrap(), 1);
+        assert_eq!(store.sync_queue_failed_count("acc-1").unwrap(), 1);
+        assert_eq!(store.account_due_sync_count("acc-1").unwrap(), 0);
+
+        // 服务器删除文件夹时清理本地 folder/状态/队列，不再反复失败。
+        store.upsert_folder(&EmailFolder {
+            id: "acc-1:Old".into(),
+            account_id: "acc-1".into(),
+            path: "Old".into(),
+            name: "Old".into(),
+            role: "custom".into(),
+            unread: 0,
+            total: 0,
+        }).unwrap();
+        let keep: HashSet<String> = ["INBOX".to_string()].into_iter().collect();
+        assert_eq!(store.prune_missing_folders("acc-1", &keep).unwrap(), 1);
+        assert_eq!(store.folders("acc-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_parked_queue_is_recovered_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("email.db");
+        {
+            let store = EmailStore::open(&db).unwrap();
+            store.add_account(&account()).unwrap();
+            let folder = EmailFolder {
+                id: "acc-1:INBOX".into(),
+                account_id: "acc-1".into(),
+                path: "INBOX".into(),
+                name: "INBOX".into(),
+                role: "inbox".into(),
+                unread: 0,
+                total: 0,
+            };
+            store.upsert_folder(&folder).unwrap();
+            store
+                .enqueue_sync_uids("acc-1", "INBOX", 5, &[1501601385], "index", "initial")
+                .unwrap();
+            store
+                .park_sync_queue_item("acc-1", "INBOX", 5, 1501601385, "index", 5)
+                .unwrap();
+            let mut state = store.sync_state("acc-1", "INBOX").unwrap().unwrap_or_default();
+            state.account_id = "acc-1".into();
+            state.folder_path = "INBOX".into();
+            state.uid_validity = 5;
+            state.initial_high_uid = 1501601386;
+            state.initial_index_done = true;
+            state.initial_sync_done = true;
+            store.upsert_sync_state(&state).unwrap();
+            // 模拟旧版本数据库（升级前 user_version=0）
+            store
+                .lock()
+                .unwrap()
+                .execute_batch("PRAGMA user_version=0")
+                .unwrap();
+        }
+        let store = EmailStore::open(&db).unwrap();
+        let due = store.due_sync_queue("acc-1", "INBOX", 5, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].uid, 1501601385);
+        assert_eq!(due[0].stage, "index");
+        assert_eq!(due[0].attempts, 0);
+        let state = store.sync_state("acc-1", "INBOX").unwrap().unwrap();
+        assert!(!state.initial_sync_done);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 }

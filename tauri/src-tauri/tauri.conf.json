@@ -38,6 +38,9 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "13.4"
+    },
     "resources": ["resources/skills", "resources/agent", "resources/prompt"],
     "icon": [
       "icons/32x32.png",

@@ -146,6 +146,10 @@ pub struct EmailDetail {
     pub body_text: String,
     pub body_html: String,
     pub attachments: Vec<EmailAttachment>,
+    /// `pending` = 只有索引（主题/发件人/时间等），正文尚未后台补齐；
+    /// `ready` = 正文与附件已补齐（旧数据默认 ready）。
+    #[serde(default)]
+    pub body_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +248,72 @@ pub struct SyncState {
     /// `idle` | `syncing` | `error`
     pub status: String,
     pub last_error: String,
+    /// 首次索引阶段是否完成（已枚举服务器全部 UID 并写入摘要）。
+    #[serde(default)]
+    pub initial_index_done: bool,
+    /// 首次全量是否彻底完成（索引 + 正文/附件全部补齐）。
+    #[serde(default)]
+    pub initial_sync_done: bool,
+    /// 首次枚举时的 UIDNEXT 快照；同时作为“已做过全集发现”的标记（>0）。
+    #[serde(default)]
+    pub initial_high_uid: u32,
+    /// 上次完整 UID 集合（删除）核对时间。
+    #[serde(default)]
+    pub last_reconcile_at: i64,
+    /// 上次 FLAGS 核对时间。
+    #[serde(default)]
+    pub last_flags_at: i64,
+    /// 连续失败次数与下次重试时间（后台调度用）。
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub next_retry_at: i64,
+}
+
+/// 持久化待拉取 UID 队列项。
+#[derive(Debug, Clone)]
+pub struct SyncQueueItem {
+    pub uid: u32,
+    /// `index`（只取摘要）| `body`（补齐正文）| `full`（直接取完整 MIME，用于新增邮件）
+    pub stage: String,
+    /// `initial` | `delta`
+    pub source: String,
+    pub attempts: u32,
+}
+
+/// 推送给前端的同步状态事件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailSyncStateEvent {
+    pub account_id: String,
+    /// `starting` | `initial` | `syncing` | `idle` | `backoff` | `auth_error` | `stopped`
+    pub mode: String,
+    /// `initial_index` | `initial_body` | `delta` | `reconcile` | `idle`
+    pub phase: String,
+    pub initial_done: bool,
+    pub pending_queue: u32,
+    pub last_error: String,
+    pub consecutive_failures: u32,
+    pub next_retry_at: i64,
+    pub last_success_at: i64,
+}
+
+/// 推送给前端的邮件变化事件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailChangedEvent {
+    pub account_id: String,
+    pub folder_id: Option<String>,
+    /// inbox / drafts / sent 等文件夹角色，前端据此只对收件箱新邮件弹提示。
+    pub folder_role: String,
+    pub added: u32,
+    pub removed: u32,
+    pub flags_updated: u32,
+    /// 仅 Delta 新邮件入库时大于 0；首次同步历史邮件不计入。
+    #[serde(default)]
+    pub new_mail_count: u32,
+    /// 首次全量是否已完成（前端可据此停止进度显示）。
+    pub initial_done: bool,
 }
 
 /// 离线期间产生的 FLAGS 变更（待推送到服务器）。
@@ -266,6 +336,7 @@ pub struct PendingFlagOp {
 pub struct FolderStatus {
     pub uid_validity: u32,
     pub uid_next: u32,
+    #[allow(dead_code)]
     pub exists: u32,
 }
 

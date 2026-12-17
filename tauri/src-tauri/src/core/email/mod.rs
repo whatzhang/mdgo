@@ -7,16 +7,44 @@ pub mod provider;
 pub mod store;
 pub mod sync;
 pub mod types;
+pub mod worker;
 
 pub use provider::ImapSmtpProvider;
 pub use store::EmailStore;
 pub use types::*;
+pub use worker::MailSyncService;
 
 /// 账号密码在系统凭据库中的 service 名。
 pub const KEYRING_SERVICE: &str = "mdgo-mail";
 
 /// 全局邮件缓存（Agent 工具/命令层共享；应用启动时安装）。
 static GLOBAL_STORE: std::sync::OnceLock<std::sync::Arc<EmailStore>> = std::sync::OnceLock::new();
+
+/// 每账号 IMAP 操作串行锁：同步 worker 与用户操作（标记/移动/删除/发送归档等）共享，
+/// 避免同一账号同时 SELECT 不同文件夹 / 改 UID 状态导致竞争。锁只在网络批次期间持有。
+static ACCOUNT_OP_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+pub fn account_operation_lock(account_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let map = ACCOUNT_OP_LOCKS.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::HashMap::new())
+    });
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(account_id.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 账号移除后释放对应的操作锁表项，避免长期运行下 Map 无界增长。
+pub fn forget_account_operation_lock(account_id: &str) {
+    if let Some(map) = ACCOUNT_OP_LOCKS.get() {
+        if let Ok(mut guard) = map.lock() {
+            guard.remove(account_id);
+        }
+    }
+}
 
 pub fn install_global_store(store: std::sync::Arc<EmailStore>) {
     let _ = GLOBAL_STORE.set(store);
@@ -286,4 +314,3 @@ fn sanitize_component(value: &str) -> String {
         trimmed.chars().take(120).collect()
     }
 }
-

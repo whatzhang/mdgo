@@ -7,8 +7,10 @@
 //! P0 只做密码/应用专用密码；OAuth2（XOAUTH2）在 P1 接入。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_imap::types::{Flag, NameAttribute};
+use async_imap::extensions::idle::IdleResponse;
 use base64::Engine;
 use futures::TryStreamExt;
 use mail_parser::MimeHeaders;
@@ -26,6 +28,7 @@ use super::store::EmailStore;
 
 type ImapSession = async_imap::Session<TlsStream<TcpStream>>;
 
+#[derive(Clone)]
 pub struct ImapSmtpProvider {
     account: EmailAccount,
     password: String,
@@ -44,7 +47,19 @@ impl ImapSmtpProvider {
         }
     }
 
+    async fn lock_account_ops(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        super::account_operation_lock(&self.account.id)
+            .lock_owned()
+            .await
+    }
+
     async fn connect(&self) -> Result<ImapSession, String> {
+        tokio::time::timeout(Duration::from_secs(30), self.connect_inner())
+            .await
+            .map_err(|_| "连接 IMAP 超时".to_string())?
+    }
+
+    async fn connect_inner(&self) -> Result<ImapSession, String> {
         let host = self.account.imap_host.trim();
         if host.is_empty() {
             return Err("IMAP 服务器地址为空".into());
@@ -86,11 +101,17 @@ impl ImapSmtpProvider {
             .unwrap_or("")
             .to_ascii_lowercase();
         let imap_host = self.account.imap_host.to_ascii_lowercase();
-        if matches!(domain.as_str(), "163.com" | "126.com" | "yeah.net" | "188.com" | "vip.163.com")
+        if matches!(
+            domain.as_str(),
+            "163.com" | "126.com" | "yeah.net" | "188.com" | "vip.163.com"
+                | "qq.com" | "foxmail.com" | "vip.qq.com"
+        )
             || imap_host.contains("163.com")
             || imap_host.contains("126.com")
             || imap_host.contains("yeah.net")
             || imap_host.contains("188.com")
+            || imap_host.contains("qq.com")
+            || imap_host.contains("foxmail.com")
         {
             let id_cmd = "ID (\"name\" \"mdgo\" \"version\" \"1.0.0\" \"vendor\" \"mdgo\" \"support-email\" \"support@mdgo.local\")";
             if let Err(e) = session.run_command_and_check_ok(id_cmd).await {
@@ -101,6 +122,7 @@ impl ImapSmtpProvider {
     }
 
     pub async fn test(&self) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         let _: Vec<_> = session
             .list(None, Some("INBOX"))
@@ -114,6 +136,7 @@ impl ImapSmtpProvider {
     }
 
     pub async fn list_folders(&self) -> Result<Vec<EmailFolder>, String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         let names: Vec<_> = session
             .list(None, Some("*"))
@@ -124,6 +147,14 @@ impl ImapSmtpProvider {
             .map_err(|e| format!("读取文件夹失败: {}", e))?;
         let mut out = Vec::new();
         for name in names {
+            // RFC 3501 \Noselect（例如 Gmail 的 [Gmail] 容器）不可 SELECT，不能写入本地文件夹列表。
+            if name
+                .attributes()
+                .iter()
+                .any(|attr| matches!(attr, NameAttribute::NoSelect))
+            {
+                continue;
+            }
             let path = name.name().to_string();
             if path.is_empty() {
                 continue;
@@ -168,7 +199,9 @@ impl ImapSmtpProvider {
     }
 
     /// SELECT 文件夹并返回 UIDVALIDITY / UIDNEXT / EXISTS（增量同步的检查点来源）。
+    #[allow(dead_code)]
     pub async fn folder_status(&self, folder_path: &str) -> Result<FolderStatus, String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         let mailbox = session
             .select(folder_path)
@@ -184,7 +217,9 @@ impl ImapSmtpProvider {
     }
 
     /// 按 IMAP 搜索条件取 UID 列表，例如 `"100:*"`、`"SINCE 01-Jan-2026"`。
+    #[allow(dead_code)]
     pub async fn search_uids(&self, folder_path: &str, criteria: &str) -> Result<Vec<u32>, String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         session
             .select(folder_path)
@@ -203,12 +238,14 @@ impl ImapSmtpProvider {
     }
 
     /// 拉取指定 UID 的完整邮件（正文 + 附件）并落库，按 50 个一批。
+    #[allow(dead_code)]
     pub async fn fetch_uids(
         &self,
         folder: &EmailFolder,
         uids: &[u32],
         store: &EmailStore,
     ) -> Result<(u32, u32), String> {
+        let _op_guard = self.lock_account_ops().await;
         if uids.is_empty() {
             return Ok((0, 0));
         }
@@ -260,11 +297,13 @@ impl ImapSmtpProvider {
     }
 
     /// 只拉 FLAGS（服务器状态合并用，避免重复下载正文）。
+    #[allow(dead_code)]
     pub async fn fetch_flags(
         &self,
         folder_path: &str,
         uids: &[u32],
     ) -> Result<Vec<(u32, Vec<String>)>, String> {
+        let _op_guard = self.lock_account_ops().await;
         if uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -312,6 +351,7 @@ impl ImapSmtpProvider {
         folder_path: &str,
         message_id: &str,
     ) -> Result<Option<u32>, String> {
+        let _op_guard = self.lock_account_ops().await;
         let trimmed = message_id.trim().trim_start_matches('<').trim_end_matches('>');
         if trimmed.is_empty() {
             return Ok(None);
@@ -343,14 +383,14 @@ impl ImapSmtpProvider {
         Ok(found)
     }
 
-    fn parse_and_save(
+    /// 纯解析（含附件落盘），不访问数据库；可安全放入 spawn_blocking 解析池。
+    pub fn parse_full_message(
         &self,
         folder: &EmailFolder,
         uid: u32,
         raw: &[u8],
         flags: &[String],
-        store: &EmailStore,
-    ) -> Result<u32, String> {
+    ) -> Result<ParsedMessage, String> {
         let parsed = mail_parser::MessageParser::default()
             .parse(raw)
             .ok_or_else(|| "MIME 解析失败".to_string())?;
@@ -403,7 +443,7 @@ impl ImapSmtpProvider {
             .replace('\n', " ");
 
         let message_id_key = format!("{}:{}:{}", self.account.id, folder.id, uid);
-        let attachments = self.save_attachments(&message_id_key, &parsed);
+        let attachments = self.save_attachments(&message_id_key, &parsed)?;
 
         let summary = EmailSummary {
             id: message_id_key,
@@ -422,22 +462,65 @@ impl ImapSmtpProvider {
             starred: flags.iter().any(|f| f == "\\Flagged"),
             marker: String::new(),
         };
-        store.upsert_message(&summary, &cc, &body_text, &body_html, &attachments, false)?;
-        Ok(attachments.len() as u32)
+        Ok(ParsedMessage {
+            summary,
+            cc,
+            body_text,
+            body_html,
+            attachments,
+        })
+    }
+
+    fn parse_and_save(
+        &self,
+        folder: &EmailFolder,
+        uid: u32,
+        raw: &[u8],
+        flags: &[String],
+        store: &EmailStore,
+    ) -> Result<u32, String> {
+        let parsed = self.parse_full_message(folder, uid, raw, flags)?;
+        let attachment_count = parsed.attachments.len() as u32;
+        store.upsert_message(
+            &parsed.summary,
+            &parsed.cc,
+            &parsed.body_text,
+            &parsed.body_html,
+            &parsed.attachments,
+            false,
+        )?;
+        Ok(attachment_count)
     }
 
     fn save_attachments(
         &self,
         message_key: &str,
         parsed: &mail_parser::Message<'_>,
-    ) -> Vec<EmailAttachment> {
+    ) -> Result<Vec<EmailAttachment>, String> {
         let mut out = Vec::new();
+        let mut used_names = std::collections::HashSet::new();
         for (index, part) in parsed.attachments().enumerate() {
             let name = part
                 .attachment_name()
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| format!("attachment-{}", index + 1));
-            let filename = sanitize_filename(&name);
+            let base_name = sanitize_filename(&name);
+            let mut filename = base_name.clone();
+            let mut suffix = 1usize;
+            while !used_names.insert(filename.clone()) {
+                let path = std::path::Path::new(&base_name);
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("attachment");
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                filename = if ext.is_empty() {
+                    format!("{}-{}", stem, suffix)
+                } else {
+                    format!("{}-{}.{}", stem, suffix, ext)
+                };
+                suffix += 1;
+            }
             let content = part.contents();
             if content.len() > 25 * 1024 * 1024 {
                 continue;
@@ -447,13 +530,11 @@ impl ImapSmtpProvider {
                 .join("attachments")
                 .join(sanitize_filename(&self.account.id))
                 .join(sanitize_filename(message_key));
-            if std::fs::create_dir_all(&dir).is_err() {
-                continue;
-            }
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("创建附件目录失败: {}", e))?;
             let path = dir.join(&filename);
-            if std::fs::write(&path, content).is_err() {
-                continue;
-            }
+            std::fs::write(&path, content)
+                .map_err(|e| format!("写入附件失败: {}", e))?;
             let mime = part
                 .content_type()
                 .map(|ct| {
@@ -471,7 +552,7 @@ impl ImapSmtpProvider {
                 text,
             });
         }
-        out
+        Ok(out)
     }
 
     pub async fn set_flags(
@@ -481,6 +562,7 @@ impl ImapSmtpProvider {
         seen: Option<bool>,
         starred: Option<bool>,
     ) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         session
             .select(folder_path)
@@ -513,6 +595,7 @@ impl ImapSmtpProvider {
         to_folder: &str,
         uid: u32,
     ) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         session
             .select(from_folder)
@@ -543,6 +626,7 @@ impl ImapSmtpProvider {
 
     /// 删除邮件（移到垃圾箱由上层决定；此方法仅在源文件夹内彻底删除）。
     pub async fn delete_message(&self, folder_path: &str, uid: u32) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         session
             .select(folder_path)
@@ -574,6 +658,7 @@ impl ImapSmtpProvider {
         raw: &[u8],
         flags: Option<&str>,
     ) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         session
             .append(folder_path, flags, None, raw)
@@ -595,6 +680,7 @@ impl ImapSmtpProvider {
         seen: Option<bool>,
         starred: Option<bool>,
     ) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         if uids.is_empty() {
             return Ok(());
         }
@@ -641,6 +727,7 @@ impl ImapSmtpProvider {
         to_folder: &str,
         uids: &[u32],
     ) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         if uids.is_empty() {
             return Ok(());
         }
@@ -685,6 +772,7 @@ impl ImapSmtpProvider {
 
     /// 批量彻底删除。
     pub async fn delete_batch(&self, folder_path: &str, uids: &[u32]) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         if uids.is_empty() {
             return Ok(());
         }
@@ -795,6 +883,7 @@ impl ImapSmtpProvider {
 
     /// 发送已构建的消息（SMTP）。
     pub async fn send_message(&self, email: lettre::Message) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         use lettre::transport::smtp::authentication::Credentials;
         use lettre::transport::smtp::client::{Tls, TlsParameters};
         use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
@@ -831,6 +920,7 @@ impl ImapSmtpProvider {
 
     /// 清空文件夹：标记全部 \Deleted 并 EXPUNGE（垃圾箱清空）。
     pub async fn delete_all_in_folder(&self, folder_path: &str) -> Result<(), String> {
+        let _op_guard = self.lock_account_ops().await;
         let mut session = self.connect().await?;
         let mailbox = session
             .select(folder_path)
@@ -867,6 +957,518 @@ impl ImapSmtpProvider {
         }
         let _ = session.logout().await;
         Ok(())
+    }
+}
+
+/// 从 IMAP FETCH 流拿到的原始邮件数据（网络层与解析/落库层解耦）。
+pub struct ParsedMessage {
+    pub summary: EmailSummary,
+    pub cc: Vec<EmailAddress>,
+    pub body_text: String,
+    pub body_html: String,
+    pub attachments: Vec<EmailAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawFetchedMessage {
+    pub uid: u32,
+    pub flags: Vec<String>,
+    pub raw: Vec<u8>,
+    #[allow(dead_code)]
+    pub size: u32,
+}
+
+/// 单次 IDLE 等待结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleWait {
+    /// 服务器有变化（EXISTS/RECENT/FETCH/EXPUNGE 等）。
+    Changed,
+    /// 等待超时（用于周期兜底检查）。
+    Timeout,
+}
+
+/// 可复用的同步专用 IMAP 连接。
+///
+/// 旧的 `ImapSmtpProvider` 每个方法各自 connect+login，单文件夹一轮就要多次 TLS 握手；
+/// 同步 worker 使用本结构在账号生命周期内保持一个工作连接（失败时自动丢弃、下次重连）。
+pub struct ImapSyncSession {
+    provider: ImapSmtpProvider,
+    session: Option<ImapSession>,
+    selected_folder: Option<String>,
+}
+
+impl ImapSyncSession {
+    pub fn new(provider: ImapSmtpProvider) -> Self {
+        Self {
+            provider,
+            session: None,
+            selected_folder: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.session = None;
+        self.selected_folder = None;
+    }
+
+    pub fn provider_clone(&self) -> ImapSmtpProvider {
+        self.provider.clone()
+    }
+
+    async fn ensure_session(&mut self) -> Result<&mut ImapSession, String> {
+        if self.session.is_none() {
+            let session = tokio::time::timeout(Duration::from_secs(30), self.provider.connect())
+                .await
+                .map_err(|_| "连接 IMAP 超时".to_string())??;
+            self.session = Some(session);
+            self.selected_folder = None;
+        }
+        Ok(self.session.as_mut().expect("session just ensured"))
+    }
+
+    /// SELECT 文件夹并返回 UIDVALIDITY / UIDNEXT / EXISTS。
+    pub async fn select_folder(&mut self, folder_path: &str) -> Result<FolderStatus, String> {
+        let result = {
+            let session = match self.ensure_session().await {
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            tokio::time::timeout(Duration::from_secs(30), session.select(folder_path)).await
+        };
+        match result {
+            Ok(Ok(mailbox)) => {
+                self.selected_folder = Some(folder_path.to_string());
+                Ok(FolderStatus {
+                    uid_validity: mailbox.uid_validity.unwrap_or(0),
+                    uid_next: mailbox.uid_next.unwrap_or(0),
+                    exists: mailbox.exists,
+                })
+            }
+            Ok(Err(e)) => {
+                self.reset();
+                Err(format!("选择文件夹失败: {}", e))
+            }
+            Err(_) => {
+                self.reset();
+                Err("选择文件夹超时".to_string())
+            }
+        }
+    }
+
+    /// 在当前已 SELECT 的文件夹内 UID SEARCH。
+    pub async fn search_uids(&mut self, criteria: &str) -> Result<Vec<u32>, String> {
+        let result = {
+            let session = match self.ensure_session().await {
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            tokio::time::timeout(Duration::from_secs(45), session.uid_search(criteria)).await
+        };
+        match result {
+            Ok(Ok(set)) => {
+                let mut list: Vec<u32> = set.into_iter().collect();
+                list.sort_unstable();
+                list.dedup();
+                Ok(list)
+            }
+            Ok(Err(e)) => {
+                self.reset();
+                Err(format!("搜索邮件失败: {}", e))
+            }
+            Err(_) => {
+                self.reset();
+                Err("搜索邮件超时".to_string())
+            }
+        }
+    }
+
+    /// 批量获取邮件原始数据。`header_only=true` 只取摘要所需邮件头（索引阶段），
+    /// 否则取完整 MIME（BODY.PEEK[] 不改变服务器 \Seen 状态）。
+    pub async fn fetch_batch(
+        &mut self,
+        uids: &[u32],
+        header_only: bool,
+    ) -> Result<Vec<RawFetchedMessage>, String> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let query = if header_only {
+            // 注意：async-imap 的 Fetch::header() 只识别 BODY[HEADER] / RFC822.HEADER，
+            // 不支持 BODY[HEADER.FIELDS (...)] 的 section，后者 body()/header() 都拿不到数据。
+            "(UID FLAGS BODY.PEEK[HEADER])"
+        } else {
+            "(UID FLAGS BODY.PEEK[])"
+        };
+        for chunk in uids.chunks(50) {
+            let set = chunk
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let result = {
+                let session = match self.ensure_session().await {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                tokio::time::timeout(Duration::from_secs(180), async {
+                    let mut stream = session
+                        .uid_fetch(&set, query)
+                        .await
+                        .map_err(|e| format!("拉取邮件失败: {}", e))?;
+                    let mut items = Vec::new();
+                    while let Some(item) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| format!("读取邮件流失败: {}", e))?
+                    {
+                        let uid = match item.uid {
+                            Some(uid) => uid,
+                            None => continue,
+                        };
+                        let raw = if header_only {
+                            item.header().or_else(|| item.body())
+                        } else {
+                            item.body()
+                        };
+                        let raw = match raw {
+                            Some(body) => body.to_vec(),
+                            None => {
+                                log::warn!(
+                                    "[email] FETCH 返回 UID {} 但没有可解析的头部/正文数据",
+                                    uid
+                                );
+                                continue;
+                            }
+                        };
+                        items.push(RawFetchedMessage {
+                            uid,
+                            flags: normalize_flags(item.flags()),
+                            size: item.size.unwrap_or(raw.len() as u32),
+                            raw,
+                        });
+                    }
+                    Ok::<Vec<RawFetchedMessage>, String>(items)
+                })
+                .await
+            };
+            match result {
+                Ok(Ok(mut items)) => out.append(&mut items),
+                Ok(Err(e)) => {
+                    self.reset();
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.reset();
+                    return Err("拉取邮件超时".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 只拉 FLAGS（服务器状态合并用，不下载正文）。
+    pub async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Vec<String>)>, String> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in uids.chunks(200) {
+            let set = chunk
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let result = {
+                let session = match self.ensure_session().await {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    let mut stream = session
+                        .uid_fetch(&set, "(UID FLAGS)")
+                        .await
+                        .map_err(|e| format!("拉取邮件状态失败: {}", e))?;
+                    let mut items = Vec::new();
+                    while let Some(item) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| format!("读取邮件状态失败: {}", e))?
+                    {
+                        if let Some(uid) = item.uid {
+                            items.push((uid, normalize_flags(item.flags())));
+                        }
+                    }
+                    Ok::<Vec<(u32, Vec<String>)>, String>(items)
+                })
+                .await
+            };
+            match result {
+                Ok(Ok(mut items)) => out.append(&mut items),
+                Ok(Err(e)) => {
+                    self.reset();
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.reset();
+                    return Err("拉取邮件状态超时".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 只取 RFC822.SIZE，用于按字节预算切分正文批次，避免 30 封大附件邮件一次性进内存。
+    pub async fn fetch_sizes(&mut self, uids: &[u32]) -> Result<Vec<(u32, u32)>, String> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in uids.chunks(500) {
+            let set = chunk
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let result = {
+                let session = match self.ensure_session().await {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    let mut stream = session
+                        .uid_fetch(&set, "(UID RFC822.SIZE)")
+                        .await
+                        .map_err(|e| format!("拉取邮件大小失败: {}", e))?;
+                    let mut items = Vec::new();
+                    while let Some(item) = stream
+                        .try_next()
+                        .await
+                        .map_err(|e| format!("读取邮件大小失败: {}", e))?
+                    {
+                        if let Some(uid) = item.uid {
+                            items.push((uid, item.size.unwrap_or(0)));
+                        }
+                    }
+                    Ok::<Vec<(u32, u32)>, String>(items)
+                })
+                .await
+            };
+            match result {
+                Ok(Ok(mut items)) => out.append(&mut items),
+                Ok(Err(e)) => {
+                    self.reset();
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.reset();
+                    return Err("拉取邮件大小超时".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 索引阶段：解析邮件头摘要并写入本地（正文待后续正文阶段补齐）。
+    /// 返回是否新增了邮件行。
+    #[allow(dead_code)]
+    pub fn store_index_message(
+        &self,
+        folder: &EmailFolder,
+        raw: &RawFetchedMessage,
+        store: &EmailStore,
+    ) -> Result<bool, String> {
+        let summary = self.provider.parse_index_summary(
+            folder,
+            raw.uid,
+            &raw.raw,
+            &raw.flags,
+        )?;
+        store.upsert_message_index(&summary)
+    }
+
+    /// 正文阶段（或新增邮件 full 阶段）：解析完整 MIME、落盘附件并写入正文。
+    /// 返回附件数量。
+    #[allow(dead_code)]
+    pub fn store_full_message(
+        &self,
+        folder: &EmailFolder,
+        raw: &RawFetchedMessage,
+        store: &EmailStore,
+    ) -> Result<u32, String> {
+        self.provider
+            .parse_and_save(folder, raw.uid, &raw.raw, &raw.flags, store)
+    }
+}
+
+impl ImapSmtpProvider {
+    /// 只解析邮件头构造摘要（不体解析正文/附件）。
+    pub fn parse_index_summary(
+        &self,
+        folder: &EmailFolder,
+        uid: u32,
+        raw: &[u8],
+        flags: &[String],
+    ) -> Result<EmailSummary, String> {
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw)
+            .ok_or_else(|| "MIME 头部解析失败".to_string())?;
+        let subject = repair_opt(parsed.subject());
+        let from = parsed
+            .from()
+            .and_then(|list| list.first())
+            .map(|addr| EmailAddress {
+                name: repair_opt(addr.name()),
+                email: addr.address().unwrap_or_default().to_string(),
+            })
+            .unwrap_or_else(|| EmailAddress {
+                name: String::new(),
+                email: String::new(),
+            });
+        let to: Vec<EmailAddress> = parsed
+            .to()
+            .map(|list| {
+                list.iter()
+                    .map(|addr| EmailAddress {
+                        name: repair_opt(addr.name()),
+                        email: addr.address().unwrap_or_default().to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let date = parsed
+            .date()
+            .map(|d| d.to_timestamp())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let message_id = parsed.message_id().unwrap_or_default().to_string();
+        Ok(EmailSummary {
+            id: format!("{}:{}:{}", self.account.id, folder.id, uid),
+            account_id: self.account.id.clone(),
+            folder_id: folder.id.clone(),
+            uid,
+            message_id,
+            subject,
+            from,
+            to,
+            date,
+            flags: flags.to_vec(),
+            snippet: String::new(),
+            has_attachments: false,
+            unread: !flags.iter().any(|f| f == "\\Seen"),
+            starred: flags.iter().any(|f| f == "\\Flagged"),
+            marker: String::new(),
+        })
+    }
+}
+
+/// 收件箱 IDLE 监听器（专用长连接）。
+///
+/// 使用项目已有的 `async-imap` 0.11：`Session::idle()` → `Handle::init()` →
+/// `wait_with_timeout()` → `Handle::done()`；每次等待上限应小于服务器 29 分钟建议值。
+pub struct ImapIdleWatcher {
+    provider: ImapSmtpProvider,
+    folder: String,
+    session: Option<ImapSession>,
+    idle_supported: Option<bool>,
+}
+
+impl ImapIdleWatcher {
+    pub fn new(provider: ImapSmtpProvider, folder: String) -> Self {
+        Self {
+            provider,
+            folder,
+            session: None,
+            idle_supported: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.session = None;
+        self.idle_supported = None;
+    }
+
+    async fn ensure_ready(&mut self) -> Result<bool, String> {
+        if self.session.is_none() {
+            let session = tokio::time::timeout(Duration::from_secs(30), self.provider.connect())
+                .await
+                .map_err(|_| "IDLE 连接 IMAP 超时".to_string())??;
+            self.session = Some(session);
+        }
+        if self.idle_supported.is_none() {
+            let caps = {
+                let session = self.session.as_mut().unwrap();
+                tokio::time::timeout(Duration::from_secs(30), session.capabilities())
+                    .await
+                    .map_err(|_| "读取 IMAP CAPABILITY 超时".to_string())?
+                    .map_err(|e| format!("读取 IMAP CAPABILITY 失败: {}", e))?
+            };
+            self.idle_supported = Some(caps.has_str("IDLE"));
+            if self.idle_supported == Some(true) {
+                let select_result = {
+                    let session = self.session.as_mut().unwrap();
+                    tokio::time::timeout(Duration::from_secs(30), session.select(&self.folder)).await
+                };
+                match select_result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        self.reset();
+                        return Err(format!("IDLE 选择收件箱失败: {}", e));
+                    }
+                    Err(_) => {
+                        self.reset();
+                        return Err("IDLE 选择收件箱超时".to_string());
+                    }
+                }
+            }
+        }
+        Ok(self.idle_supported == Some(true))
+    }
+
+    /// 返回服务器是否支持 IDLE（不支持时调用方降级轮询）。
+    pub async fn supports_idle(&mut self) -> Result<bool, String> {
+        self.ensure_ready().await
+    }
+
+    /// 等待一次 IDLE 变化/超时。调用前必须 ensure_ready 且支持 IDLE。
+    pub async fn wait_once(&mut self, wait: Duration) -> Result<IdleWait, String> {
+        let session = match self.session.take() {
+            Some(s) => s,
+            None => {
+                if !self.ensure_ready().await? {
+                    return Err("服务器不支持 IDLE".to_string());
+                }
+                self.session.take().ok_or_else(|| "IDLE 连接未就绪".to_string())?
+            }
+        };
+        let mut handle = session.idle();
+        let init_result = tokio::time::timeout(Duration::from_secs(30), handle.init()).await;
+        match init_result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("IDLE 启动失败: {}", e)),
+            Err(_) => return Err("IDLE 启动超时".to_string()),
+        }
+        let (fut, _stop) = handle.wait_with_timeout(wait);
+        let wait_result = tokio::time::timeout(wait + Duration::from_secs(30), fut).await;
+        let parsed = match wait_result {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => return Err(format!("IDLE 等待失败: {}", e)),
+            Err(_) => return Err("IDLE 等待超时".to_string()),
+        };
+        let done_result = tokio::time::timeout(Duration::from_secs(15), handle.done()).await;
+        match done_result {
+            Ok(Ok(session)) => {
+                self.session = Some(session);
+            }
+            _ => {
+                self.reset();
+                return Err("IDLE 结束失败，准备重连".to_string());
+            }
+        }
+        match parsed {
+            IdleResponse::NewData(_) => Ok(IdleWait::Changed),
+            IdleResponse::Timeout => Ok(IdleWait::Timeout),
+            IdleResponse::ManualInterrupt => Ok(IdleWait::Timeout),
+        }
     }
 }
 
