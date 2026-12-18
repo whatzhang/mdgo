@@ -3351,7 +3351,7 @@
         // nginx 配置地址
         let NGINX_CONF_PATH = '/usr/local/etc/openresty/sites/index.conf';
         // 忽略的目录
-        let DIR_BLACKLIST = ['.*/', '$*/', 'assets/', 'node_modules/', 'vendor/', 'dist/', 'build/', 'target/', '__pycache__/'];
+        let DIR_BLACKLIST = ['.*/', '$*/', 'mdgo_assets/', 'node_modules/', 'vendor/', 'dist/', 'build/', 'target/', '__pycache__/'];
         // 忽略的文件
         let FILE_BLACKLIST = ['.*', '$*', '*.tmp', '*.log', '!.gitignore'];
         // 不能随机打开功能的目录
@@ -5148,7 +5148,7 @@
                 // 若点击的是更多菜单按钮或颜色选择器，不触发文件打开
                 if (event.target.closest('.file-item-more-menu') || event.target.closest('.marker-color-picker')) return;
                 const filePath = fileSpan.dataset.filePath;
-                // 全局防抖：150ms 内只执行最后一次点击
+                // 全局防抖：200ms 内只执行最后一次点击
                 clearTimeout(_fileSwitchTimer);
                 _pendingFileSwitch = { filePath, fileSpan };
                 _fileSwitchTimer = setTimeout(async () => {
@@ -5164,7 +5164,7 @@
                     } catch (e) {
                         console.error('文件切换失败:', e);
                     }
-                }, 150);
+                }, 200);
             };
             treeElement.addEventListener('click', _treeClickHandler);
 
@@ -9523,7 +9523,7 @@
                 const rootHandle = getRootHandle();
                 if (!rootHandle) { showNotification('请先打开根目录', 'error'); return null; }
                 // 确保assets/mind_pic/ 目录存在
-                const assetsDir = await getOrCreateDirectory(rootHandle, 'assets');
+                const assetsDir = await getOrCreateDirectory(rootHandle, 'mdgo_assets');
                 const mindDir = await getOrCreateDirectory(assetsDir, 'mind_pic');
                 // 生成 UUID 文件名
                 const uuid = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9));
@@ -9532,7 +9532,7 @@
                 // 读取文件内容并写入
                 const arrayBuffer = await file.arrayBuffer();
                 await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
-                return { path: joinPath(currentRootPath, 'assets/mind_pic', fileName), fileName: fileName };
+                return { path: joinPath(currentRootPath, 'mdgo_assets/mind_pic', fileName), fileName: fileName };
             } catch (err) {
                 console.error('保存图片失败:', err);
                 showNotification('✗ 保存图片失败: ' + err.message, 'error');
@@ -9948,14 +9948,14 @@
                 try {
                     const rootHandle = getRootHandle();
                     if (!rootHandle) { showNotification('请先打开根目录', 'error'); return; }
-                    const assetsDir = await getOrCreateDirectory(rootHandle, 'assets');
+                    const assetsDir = await getOrCreateDirectory(rootHandle, 'mdgo_assets');
                     const mindDir = await getOrCreateDirectory(assetsDir, 'mind_pic');
                     const uuid = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9));
                     const ext = file.name?.split(DOT).pop()?.toLowerCase() || 'png';
                     const fileName = uuid + DOT + ext;
                     const arrayBuffer = await file.arrayBuffer();
                     await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
-                    const path = joinPath(currentRootPath, 'assets/mind_pic', fileName);
+                    const path = joinPath(currentRootPath, 'mdgo_assets/mind_pic', fileName);
                     node.local_images = path;
                     if (this._customEditTA) {
                         const ta = this._customEditTA; this._customEditTA = null; ta.remove();
@@ -15287,13 +15287,13 @@
             input.className = 'file-rename-input';
             input.style.cssText = `
                 flex: 1;
-                height: 18px;
+                height: 24px;
                 box-sizing: border-box;
                 padding: 2px 4px;
                 border: 1px solid #0d6efd;
                 border-radius: 3px;
-                background: var(--bg-color);
-                color: var(--text-color);
+                background: var(--color-bg-secondary);
+                color: var(--color-text);
                 font-size: inherit;
                 font-family: inherit;
                 outline: none;

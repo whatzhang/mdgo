@@ -15633,3 +15633,6 @@ body {
     padding: 16px 16px 0;
     font-size: 14px;
 }
+.file-item > input::selection {
+  background: #d6d6d6;
+}

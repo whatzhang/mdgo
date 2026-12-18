@@ -254,7 +254,7 @@
     color: var(--color-primary);
 }
 .qp-sync-btn.red:hover:not(:disabled) {
-    background: var(--todo-event-red-bg);
+    background: #fde9e9;
     color: var(--color-danger);
 }
 
@@ -278,7 +278,7 @@
     opacity: 1;
 }
 .qp-sync-btn.red.is-busy {
-    background: var(--todo-event-red-bg);
+    background: #fde9e9;
     color: var(--color-danger);
     opacity: 1;
 }
