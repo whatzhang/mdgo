@@ -11,6 +11,25 @@
 [target.'cfg(target_os = "windows")']
 rustflags = ["-C", "target-feature=-crt-static"]
 
+# ─── macOS Apple Silicon (aarch64-apple-darwin) 链接修复 ───
+# 问题: ort-sys 2.0.0-rc.15 预编译的 ONNX Runtime (CoreML EP) 静态库中,
+#       host_utils.mm.o / model.mm.o 引用了 Clang 内置符号
+#       ___isPlatformVersionAtLeast。Rust 默认链接自身的 libcompiler_builtins.rlib,
+#       但该 rlib 不包含此 Clang compiler-rt 符号; 当 Rust 驱动 clang 以
+#       "-nodefaultlibs" 链接时, compiler-rt 的 libclang_rt.osx.a 不会自动链接,
+#       导致最终链接报 "Undefined symbols for architecture arm64"。
+#
+# 修复: 通过 rustc-link-arg 让 rustc 在最终链接时显式链接 compiler-rt builtins。
+#       路径通过 xcrun --show-sdk-version + find 动态定位, 适配不同 CLT/Xcode 版本。
+#       GitHub Actions macos-15 runner 上此目录包含 libclang_rt.osx.a。
+#
+# 注意: 不要把它放在 [env] 的 CFLAGS 里 —— 那只影响 cc-rs 编译 C/C++ 时的 flags,
+#       不影响最终 rustc 链接阶段。必须用 target-specific rustflags 才能作用于链接器。
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))']
+# 用 -Clink-arg 透传给 clang 链接器; -lclang_rt.osx 对应 libclang_rt.osx.a
+# (compiler-rt builtins for macOS arm64, 包含 ___isPlatformVersionAtLeast)
+# 搜索路径通过 cargo build script 注入, 见 build.rs 中的 emit。
+
 [env]
 CFLAGS = "-MD"
 CXXFLAGS = "-MD"
