@@ -3010,11 +3010,11 @@ pub async fn doc_agent_query(
             system_prompt.push('\n');
         }
     }
-    // P2-2 相关书签（文本条目，不注入外部正文）：前端仅当其可核实时传入
+    // 跨域检索（书签 / GitHub 星标 / 邮件）：文本条目，不注入外部正文；前端仅当其可核实时传入
     if let Some(bms) = extra_bookmarks {
         let mut used = 0usize;
         for line in bms {
-            if used >= 3 {
+            if used >= 6 {
                 break;
             }
             let line = line.trim();
@@ -3022,7 +3022,7 @@ pub async fn doc_agent_query(
                 continue;
             }
             if used == 0 {
-                system_prompt.push_str("\n\n【相关书签（可能相关的收藏/网页）】\n");
+                system_prompt.push_str("\n\n【相关外部资料（书签 / GitHub 星标 / 邮件）】\n");
             }
             system_prompt.push_str("- ");
             system_prompt.push_str(&line.chars().take(400).collect::<String>());
@@ -3043,11 +3043,21 @@ pub async fn doc_agent_query(
     let adapter: Arc<dyn LoopLlmAdapter> = build_adapter(&llm_cfg);
     let mut agent = LoopAgent::new(adapter, config, session_id.as_deref().unwrap_or(&request_id));
     agent.add_hook(Arc::new(crate::core::agent::loop_hooks::OverflowRetryHook));
+    // 写回审批门：给 DocAgent 的 doc_edit 写工具接入与主 Agent 一致的审批策略
+    // （ask=写前弹窗确认；allow-all=直接写；read-only=拒绝写）。
+    if let Some(gate) = state.approval_gate.clone() {
+        agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook { gate }));
+    }
     // 只读取文工具（doc_outline / doc_search / doc_read_section）：
     // 预注入上下文受 token 预算裁剪，长文档只会带 Top 章节；有了这三个工具，
     // 模型对未注入章节可以"自己去取"，而不是只能回答"该章节未纳入上下文"。
     // 工具绑定当前文件，模型无法提供路径 → 无越权读取面。
-    agent.set_tools(crate::core::docagent::tools::doc_file_tools(&dir_path, &file_path));
+    // 另含路径绑定的写回工具 doc_edit，写操作受上方 ApprovalHook 门控。
+    agent.set_tools(crate::core::docagent::tools::doc_file_tools(
+        &dir_path,
+        &file_path,
+        &app,
+    ));
     agent.replace_session(session);
 
     // 流式转发（与纯对话通道一致）

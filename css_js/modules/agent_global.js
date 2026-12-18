@@ -151,6 +151,7 @@
                 const TOOL_LABELS = {
                     delete: '删除文件',
                     edit: '修改文件',
+                    doc_edit: '修改当前文档',
                     write: '写入文件',
                     multi_edit: '批量编辑文件',
                     replace_section: '整节替换章节',

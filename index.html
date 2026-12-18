@@ -7,7 +7,7 @@
     <title>mdgo</title>
     <link rel="icon" type="image/svg+xml"
         href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiMxYTU2ZGIiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjM2I4MmY2Ii8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSIyIiB5PSIyIiB3aWR0aD0iNjAiIGhlaWdodD0iNjAiIHJ4PSIxNCIgcnk9IjE0IiBmaWxsPSJ1cmwoI2JnKSIvPgogIDxyZWN0IHg9IjE4IiB5PSIxMiIgd2lkdGg9IjQiIGhlaWdodD0iNDAiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMSIvPgogIDxyZWN0IHg9IjI2IiB5PSIxMiIgd2lkdGg9IjIwIiBoZWlnaHQ9IjQiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMC45Ii8+CiAgPHJlY3QgeD0iMjYiIHk9IjIxIiB3aWR0aD0iMTciIGhlaWdodD0iNCIgcng9IjIiIGZpbGw9IndoaXRlIiBvcGFjaXR5PSIwLjgiLz4KICA8cmVjdCB4PSIyNiIgeT0iMzAiIHdpZHRoPSIxNCIgaGVpZ2h0PSI0IiByeD0iMiIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuNyIvPgogIDxyZWN0IHg9IjI2IiB5PSIzOSIgd2lkdGg9IjExIiBoZWlnaHQ9IjQiIHJ4PSIyIiBmaWxsPSJ3aGl0ZSIgb3BhY2l0eT0iMC42Ii8+CiAgPHJlY3QgeD0iMjYiIHk9IjQ4IiB3aWR0aD0iOCIgaGVpZ2h0PSI0IiByeD0iMiIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuNSIvPgo8L3N2Zz4=">
-    <!-- 第三方 CSS 库：编辑器、代码高亮、Markdown 渲染、GraphQL、思维导图等 -->
+    <!-- 第三方 CSS 库：编辑器、代码高亮、Markdown 渲染、思维导图等 -->
     <link rel="stylesheet" href="./css_js/cdn/atom-one-dark.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsonTree.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/editor.main.css" media="print" onload="this.media='all'" />
@@ -48,7 +48,6 @@
     <script src="./css_js/cdn/d3-force.min.js"></script>
     <script src="./css_js/cdn/swagger-editor-standalone-preset.min.js"></script>
     <script src="./css_js/cdn/swagger-editor-bundle.js"></script>
-    <script src="./css_js/cdn/graphql-playground.js"></script>
     <!-- Prettier: 必须在 Monaco 之前同步加载，避免 AMD define 冲突 -->
     <script src="./css_js/cdn/prettier/standalone.js"></script>
     <script src="./css_js/cdn/prettier/parser-babel.js"></script>
@@ -14519,8 +14518,6 @@
                     </div>
                 </div>
             </div>
-            <!-- GraphQL Playground（备用 IDE） -->
-            <div id="graphql-playground-container" class="graphql-container" style="display: none;"></div>
             <!-- OpenResty Nginx 配置编辑器 -->
             <div id="openresty-editor-container" class="openresty-editor-container" style="display: none;"></div>
             <!-- 通用 iframe（嵌入外部页面） -->
@@ -16298,7 +16295,6 @@
         })(window.mdgo.core);
 
         // ====== 后端服务地址 ======
-        let GRAPHQL_ENDPOINT = 'http://localhost:8091/graphql';
         let HOLIDAY_API = 'https://timor.tech/api/holiday/year/'; // 节假日接口，拼接年份使用
         // ====== 本地 LLM 配置 ======
         let LOCAL_LLM_ENDPOINT = 'http://192.168.31.152:12345/v1/chat/completions';
@@ -17230,9 +17226,7 @@
         let rootExcalidraw = null;          // 根目录的 excalidraw 实例
         let aiPanelVisible = false;         // AI 面板可见性状态
         let swaggerEditor = null;           // Swagger 编辑器实例（全局单例，只创建一次）
-        let graphqlReactRoot = null;        // GraphQL React 实例根元素
-        let _cardCheckboxDebounce = false;  // GraphQL React 实例
-        let graphqlInitialized = false;     // 是否初始化了GraphQL Playground
+        let _cardCheckboxDebounce = false;  // 卡片复选框防抖
         // 图片布局相关
         let currentPhotoDirData = [];       // 当前目录图片数据
         let _treeLoadDuration = null;       // 文件树加载耗时(ms)
@@ -17353,7 +17347,6 @@
         const dirSpaceContainer = document.getElementById('dir-space-container');
         const dashboardContainer = document.getElementById('dashboard-container');
         const dashboardButtons = document.getElementById('tools-buttons-container');
-        const graphqlPlaygroundContainer = document.getElementById('graphql-playground-container');
         const openrestyEditorContainer = document.getElementById('openresty-editor-container');
         const iframeCommonContainer = document.getElementById('iframe-common-container');
         const aiFabContainer = document.getElementById('ai-fab-container');
@@ -17386,7 +17379,7 @@
             contentMain, contentEdit, contentCommonContainer, dashboardContainer,
             skillContainer, openrestyEditorContainer, graphViewContainer,
             iframeCommonContainer, mermaidAppContainer, timelineAppContainer,
-            graphqlPlaygroundContainer, regexTestContainer, calendarContainer,
+            regexTestContainer, calendarContainer,
             cronViewContainer, videoViewContainer, gitRecordsContainer,
             swaggerEditorContainer, dirSpaceContainer, chatContainer, knowledgeContainer,
             mcpContainer,
@@ -17569,8 +17562,6 @@
             } else if (type === 'renderFile') {
                 await renderFile(data.relativePath, data.fileSpan); 
                 openHistory.addItem('renderFile', '', data.relativePath, { 'relativePath': data.relativePath });
-            } else if (type === 'graphQLPlayground') {
-                await openGraphQLPlayground(); openHistory.addItem('graphQLPlayground');
             } else if (type === 'openRestyEditor') {
                 await openOpenRestyEditor(); openHistory.addItem('openRestyEditor');
             } else if (type === 'swaggerDemo') {
@@ -22561,6 +22552,13 @@
                 // 方案B: parseOPML 直接生成含 id/_parent 的完整树，无需 _buildTree 二次遍历
                 this._root = parseOPML(opmlText);
                 this.toc = [];
+                // 点击任意非右键菜单区域时关闭右键菜单（OPML 大纲无 jsMind 的全局关闭监听，需自行注册）
+                this._docClickCloseMenu = (e) => {
+                    if (!(e.target && e.target.closest && e.target.closest('.jsmind-context-menu'))) {
+                        this._removeContextMenu();
+                    }
+                };
+                document.addEventListener('click', this._docClickCloseMenu);
             }
             getToc() { return this.toc; }
             getTreeData() { return this._root; }
@@ -22669,6 +22667,8 @@
             _initEventDelegation(wrapper) {
                 // 单击：选中节点 / 图片预览
                 wrapper.addEventListener('click', (e) => {
+                    // 任何左键点击先关闭右键菜单（覆盖图片点击 stopPropagation 的场景）
+                    this._removeContextMenu();
                     // 图片点击：触发预览（兼容 Tauri 直链和 Browser 懒加载图片）
                     const imgEl = e.target.closest('.mindmap-images-row img');
                     if (imgEl && !e.target.closest('[data-action="toggle"]')) {
@@ -22860,7 +22860,6 @@
                     await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
                     const path = joinPath(currentRootPath, 'assets/mind_pic', fileName);
                     node.local_images = path;
-                    if (!node.head) node.head = fileName;
                     if (this._customEditTA) {
                         const ta = this._customEditTA; this._customEditTA = null; ta.remove();
                     }
@@ -22868,7 +22867,18 @@
                     const nodeEl = this._container?.querySelector(`.mindmap-node[data-node-id="${node.id}"]`);
                     if (nodeEl) {
                         const headRow = nodeEl.querySelector('.mindmap-head-row');
-                        if (headRow) { headRow.innerHTML = getTitle(0, node.head); }
+                        if (headRow) {
+                            if (node.head) {
+                                const level = parseInt(nodeEl.dataset.level || '0', 10);
+                                if (hasMarkdown(node.head)) {
+                                    headRow.innerHTML = `<div class="markdown-body" style="zoom:0.9;">${await markedParse(parseObsidianToHTML(normalizeMarkdownTable(node.head)))}</div>`;
+                                } else {
+                                    headRow.innerHTML = getTitle(level, node.head);
+                                }
+                            } else {
+                                headRow.innerHTML = '<span class="mindmap-node-content">&nbsp;</span>';
+                            }
+                        }
                         // 更新/创建图片行
                         let imgRow = nodeEl.querySelector('.mindmap-images-row');
                         if (!imgRow) {
@@ -23381,6 +23391,10 @@
             async destroy() {
                 await this._endEdit(true);
                 this._removeContextMenu();
+                if (this._docClickCloseMenu) {
+                    document.removeEventListener('click', this._docClickCloseMenu);
+                    this._docClickCloseMenu = null;
+                }
                 this._container = null;
                 this._root = null;
                 this._selectedNodeId = null;
@@ -26067,9 +26081,11 @@ kanban-plugin: basic
         }
 
         function updateActiveButton(level) {
+            const targetLevel = Number(level);
             [1, 2, 3, 4, 5, 6].forEach(l => {
                 const btn = document.getElementById('btn-l' + l);
-                if (l === level) {
+                if (!btn) return;
+                if (l === targetLevel) {
                     btn.classList.add('btn-active');
                 } else {
                     btn.classList.remove('btn-active');
@@ -34089,39 +34105,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
             const overlay = modal.querySelector('.ai-result-overlay');
             overlay.removeEventListener('click', closeAIResultModal);
             overlay.addEventListener('click', closeAIResultModal);
-        }
-
-        async function openGraphQLPlayground() {
-            await switchToView(graphqlPlaygroundContainer);
-            if (graphqlInitialized) return;
-            if (typeof window.GraphQLPlayground !== 'undefined') {
-                window.GraphQLPlayground.init(graphqlPlaygroundContainer, {
-                    endpoint: GRAPHQL_ENDPOINT,
-                    tabs: [
-                        {
-                            name: '示例查询',
-                            endpoint: GRAPHQL_ENDPOINT,
-                            query: `query {
-  heartbeat {
-    status
-    timestamp
-    service
-  }
-}`,
-                        }
-                    ],
-                    settings: {
-                        'editor.fontSize': 13,
-                        'editor.theme': 'light',
-                        'editor.cursorShape': 'line',
-                        'editor.reuseHeaders': true,
-                        'tracing.hideTracingResponse': false,
-                        'schema.polling.enable': true,
-                        'schema.polling.interval': 60000
-                    }
-                });
-                graphqlInitialized = true;
-            }
         }
 
         async function openOpenRestyEditor() {
@@ -49109,10 +49092,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                         <div class="setting-section">
                             <div class="setting-section-title">服务配置</div>
                             <div class="setting-section-body">
-                                <div class="setting-row">
-                                    <label>GraphQL 地址</label>
-                                    <input class="setting-text" id="${inputId('graphql')}" value="${escapeHtml(GRAPHQL_ENDPOINT)}">
-                                </div>
                                 <div class="setting-row" ${nginxDisplay ? '' : 'style="display: none;"'}>
                                     <label>Nginx 路径</label>
                                     <input class="setting-text" id="${inputId('nginx')}" value="${escapeHtml(NGINX_CONF_PATH)}">
@@ -49198,13 +49177,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
 
             document.getElementById(inputId('save')).addEventListener('click', async () => {
                 try {
-                    const graphqlVal = document.getElementById(inputId('graphql')).value.trim();
-                    // URL 格式校验
-                    const urlPattern = /^https?:\/\/.+/i;
-                    if (graphqlVal && !urlPattern.test(graphqlVal)) {
-                        showNotification('✗ GraphQL 地址格式不正确，需以 http:// 或 https:// 开头', 'warning');
-                        return;
-                    }
                     if (isInit) {
                         const dirDom = document.getElementById(inputId('currentRootPath'))
                         let trimmedPath = dirDom.value.trim();
@@ -49225,7 +49197,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                         await idbPut(DIRECTORY_STORE_NAME, 'handles', 'default', getRootHandle());
                         await initAll();
                     }
-                    GRAPHQL_ENDPOINT = graphqlVal;
                     NGINX_CONF_PATH = document.getElementById(inputId('nginx')).value.trim();
                     // 模型接入：由模型管理区（+新增模型模态）实时保存，此处将活跃模型同步到全局镜像与后端
                     applyActiveProfileToGlobals();
@@ -49235,7 +49206,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                     HTML_CODE_SHOW_BLACKLIST = htmlShowItems;
                     // 持久化设置到 .mdgo/setting.json
                     const settingsJson = JSON.stringify({
-                        graphqlEndpoint: GRAPHQL_ENDPOINT,
                         nginxConfPath: NGINX_CONF_PATH,
                         localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                         localLlmToken: LOCAL_LLM_TOKEN,
@@ -49314,7 +49284,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
             try {
                 const setting = await loadAppSettings();
                 //赋值设置
-                GRAPHQL_ENDPOINT = setting.graphqlEndpoint;
                 NGINX_CONF_PATH = setting.nginxConfPath;
                 LOCAL_LLM_ENDPOINT = normalizeLlmEndpoint(setting.localLlmEndpoint);
                 LOCAL_LLM_TOKEN = setting.localLlmToken;
@@ -49349,7 +49318,6 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
         }
         function getDefaultSetting() {
             return {
-                graphqlEndpoint: GRAPHQL_ENDPOINT,
                 nginxConfPath: NGINX_CONF_PATH,
                 localLlmEndpoint: LOCAL_LLM_ENDPOINT,
                 localLlmToken: LOCAL_LLM_TOKEN,

@@ -1301,42 +1301,42 @@
                     <div class="doc-qa-header-top">
                         <div class="doc-qa-header">
                             <div class="doc-qa-file">
-                                <span id="doc-qa-file-name" class="doc-qa-file-name">未关联文件</span>
+                                <span id="doc-qa-file-name" class="doc-qa-file-name">未打开文件</span>
                                 <span id="doc-qa-file-meta" class="doc-qa-file-meta"></span>
                             </div>
                             <button id="doc-qa-scope-btn" class="doc-qa-mini-btn" onclick="toggleDocQaScope()" title="圈选同目录资料一并作为本轮会话上下文">资料圈</button>
+                            <span class="setting-help doc-qa-help" data-tippy-content="圈选同目录内的其它文档（最多 3 个）一并注入本轮问答上下文，适合需要对照多个文件回答的问题">ⓘ</span>
                             <select id="doc-qa-session-pick" class="doc-qa-depth" title="本文档历史会话">
                                 <option value="">— 新对话 —</option>
                             </select>
                             <button id="doc-qa-new-btn" class="doc-qa-mini-btn" onclick="docQaNew()" title="开启新对话">新对话</button>
-                            <button id="doc-qa-export-btn" class="doc-qa-mini-btn" onclick="docQaExportConversation()" title="把整段会话导出为库内 Markdown 笔记">存会话</button>
-                            <select id="doc-qa-write-mode" class="doc-qa-depth" title="写回模式：Explore=先确认后写入（推荐）；Execute=直接写入（仍可撤销）">
-                                <option value="explore">Explore（先确认）</option>
-                                <option value="execute">Execute（直接改）</option>
-                            </select>
                             <label class="doc-qa-mem-label" title="把长期记忆中与本知识库相关的内容注入本轮问答">
                                 <input type="checkbox" id="doc-qa-memory"> 记忆
                             </label>
-                            <label class="doc-qa-mem-label" title="检索书签（收藏/网页）作为辅助参考（仅文本摘要）">
-                                <input type="checkbox" id="doc-qa-bookmarks"> 书签
+                            <span class="setting-help doc-qa-help" data-tippy-content="开启后，把长期记忆中与本知识库相关的内容注入本轮问答作为背景参考">ⓘ</span>
+                            <label class="doc-qa-mem-label" title="跨域检索：同时检索「书签 / GitHub 星标 / 邮件」作为辅助参考（仅注入文本摘要，不展开外部正文）">
+                                <input type="checkbox" id="doc-qa-bookmarks"> 跨域检索
                             </label>
+                            <span class="setting-help doc-qa-help" data-tippy-content="同时检索「书签 / GitHub 星标 / 邮件」三类外部资料，仅注入文本摘要作为辅助参考，不展开外部正文">ⓘ</span>
                             <select id="doc-qa-template" class="doc-qa-depth" title="会话风格模板（随发送生效）">
                                 <option value="default">默认</option>
                                 <option value="precise">严格核对</option>
                                 <option value="concise">简洁</option>
                                 <option value="tutor">讲解式</option>
                             </select>
+                            <span class="setting-help doc-qa-help" data-tippy-content="本会话的回答风格约束，随发送生效；选择会被记住，下次打开沿用">ⓘ</span>
                             <select id="doc-qa-depth" class="doc-qa-depth" title="回答档位：自动跟随全局配置 / 快速 / 深度推理">
                                 <option value="auto">自动</option>
                                 <option value="low">快速</option>
                                 <option value="high">深度</option>
                             </select>
+                            <span class="setting-help doc-qa-help" data-tippy-content="自动=跟随全局配置；快速=关闭深度推理（更快）；深度=更高推理强度（更慢更细）">ⓘ</span>
                         </div>
                     </div>
                     <div class="doc-qa-actions">
                         <button class="doc-qa-chip" onclick="docQaQuick('summarize')" title="对当前文档做结构化总结">总结</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('analyze')" title="分析文档观点/结构与关键结论">分析</button>
-                        <button class="doc-qa-chip" onclick="docQaQuick('reformat')" title="评估排版并给出改写建议">排版</button>
+                        <button class="doc-qa-chip" onclick="docQaQuick('reformat')" title="评估排版并给出改写建议">排版建议</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('outline')" title="基于当前文档生成大纲">大纲</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('mindmap')" title="把当前文档要点生成思维导图（Mermaid）">脑图</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('ask')" title="关于全文自由提问（请继续在输入框补充问题）">提问</button>
@@ -1356,7 +1356,7 @@
                     <div class="doc-qa-input-area">
                         <div class="doc-qa-textarea-wrap">
                             <textarea id="doc-qa-input" rows="4"
-                                placeholder="对当前文档提问（Enter 发送，Shift+Enter 换行）"></textarea>
+                                placeholder="对当前文档提问..."></textarea>
                         </div>
                         <button id="doc-qa-send" onclick="docQaSend()" title="发送消息" aria-label="发送">
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
@@ -4616,6 +4616,10 @@
             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
             fileSpan.classList.add('active-file');
             currentActiveItem = fileSpan;
+            // 小助手面板跟随文件切换：所有文件类型统一在此触发一次。
+            // 原先只有 md/html 的渲染分支触发，切到代码/opml/图片等文件时
+            // 面板左上角路径停留在旧文件（本 bug 的成因）。
+            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 0);
             safeLocalStorageSet(LAST_FILE_KEY, relativePath);
             await switchToView(contentMain);
             // 打开新文件：先清掉上一个文件遗留的"待用真目录 / 转换类文档"标记。
@@ -4726,8 +4730,6 @@
             } else if (fileName.endsWith('.mmd')) {
                 await renderMermaidFile(await getFileText());
             } else if (CONVERTED_DOC_EXT_SET.has(getExt(fileName).toLowerCase())) {
-                // Plan B v2 / Phase 2：Office/ODF/RTF/EPUB 走后端转换预览
-                // （**必须在 else 之前**：否则会落到 enterEditMode + getFileText → UTF-8 乱码）
                 await renderConvertedDocFile(relativePath);
             } else {
                 try {
@@ -6181,6 +6183,8 @@
                             currentFileName = fileName;
                             topRightBtnDisplay(fileName);
                             enterEditMode(false, '');
+                            // 新建文件也会切换当前文件：小助手路径同步跟随
+                            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
 
                             recordOperation(fileName, newRelativePath, OPERATION_TYPES.CREATE);
                             showNotification(`✓ 已创建文件: ${newRelativePath}`, 'success');
@@ -9631,6 +9635,13 @@
                 // 方案B: parseOPML 直接生成含 id/_parent 的完整树，无需 _buildTree 二次遍历
                 this._root = parseOPML(opmlText);
                 this.toc = [];
+                // 点击任意非右键菜单区域时关闭右键菜单（OPML 大纲无 jsMind 的全局关闭监听，需自行注册）
+                this._docClickCloseMenu = (e) => {
+                    if (!(e.target && e.target.closest && e.target.closest('.jsmind-context-menu'))) {
+                        this._removeContextMenu();
+                    }
+                };
+                document.addEventListener('click', this._docClickCloseMenu);
             }
             getToc() { return this.toc; }
             getTreeData() { return this._root; }
@@ -9739,6 +9750,8 @@
             _initEventDelegation(wrapper) {
                 // 单击：选中节点 / 图片预览
                 wrapper.addEventListener('click', (e) => {
+                    // 任何左键点击先关闭右键菜单（覆盖图片点击 stopPropagation 的场景）
+                    this._removeContextMenu();
                     // 图片点击：触发预览（兼容 Tauri 直链和 Browser 懒加载图片）
                     const imgEl = e.target.closest('.mindmap-images-row img');
                     if (imgEl && !e.target.closest('[data-action="toggle"]')) {
@@ -9890,10 +9903,12 @@
                     return;
                 }
                 this._editingNewNodeId = null;
-                // 内容被清空后回车 → 直接删除该节点（根节点不可删除，恢复原文）
+                // 内容被清空后回车 → 仅当节点除标题外无其它内容（备注/图片/子节点）时才删除；
+                // 仍含图片/备注/子节点的节点保留，只清空标题（根节点不可删除，恢复原文）
                 if (!cancel && newHead === '' && nodeId) {
                     const emptyNode = this._findNode(nodeId);
-                    if (emptyNode && emptyNode._parent) {
+                    const hasExtra = !!(emptyNode && (emptyNode.note || emptyNode.images || emptyNode.local_images || (emptyNode.children && emptyNode.children.length > 0)));
+                    if (emptyNode && emptyNode._parent && !hasExtra) {
                         this._deleteNode(nodeId);
                         return;
                     }
@@ -9942,7 +9957,6 @@
                     await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
                     const path = joinPath(currentRootPath, 'assets/mind_pic', fileName);
                     node.local_images = path;
-                    if (!node.head) node.head = fileName;
                     if (this._customEditTA) {
                         const ta = this._customEditTA; this._customEditTA = null; ta.remove();
                     }
@@ -9950,7 +9964,18 @@
                     const nodeEl = this._container?.querySelector(`.mindmap-node[data-node-id="${node.id}"]`);
                     if (nodeEl) {
                         const headRow = nodeEl.querySelector('.mindmap-head-row');
-                        if (headRow) { headRow.innerHTML = getTitle(0, node.head); }
+                        if (headRow) {
+                            if (node.head) {
+                                const level = parseInt(nodeEl.dataset.level || '0', 10);
+                                if (hasMarkdown(node.head)) {
+                                    headRow.innerHTML = `<div class="markdown-body" style="zoom:0.9;">${await markedParse(parseObsidianToHTML(normalizeMarkdownTable(node.head)))}</div>`;
+                                } else {
+                                    headRow.innerHTML = getTitle(level, node.head);
+                                }
+                            } else {
+                                headRow.innerHTML = '<span class="mindmap-node-content">&nbsp;</span>';
+                            }
+                        }
                         // 更新/创建图片行
                         let imgRow = nodeEl.querySelector('.mindmap-images-row');
                         if (!imgRow) {
@@ -10474,6 +10499,10 @@
             async destroy() {
                 await this._endEdit(true);
                 this._removeContextMenu();
+                if (this._docClickCloseMenu) {
+                    document.removeEventListener('click', this._docClickCloseMenu);
+                    this._docClickCloseMenu = null;
+                }
                 this._container = null;
                 this._root = null;
                 this._selectedNodeId = null;
@@ -12179,7 +12208,6 @@
         }
 
         async function renderMarkdownFile(text) {
-            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
             mdIsKanban = false;
             if (isObsidianKanban(text)) {
                 mdIsKanban = true;
@@ -12227,7 +12255,6 @@
                 enterEditMode(false, text);
                 return;
             }
-            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
             htmlCanBePng = true;
             setControlsState({ mdImageBtn: true });
             const htmlText = await replaceMediaUrl(text, true);
@@ -12798,12 +12825,6 @@
         let jsonExpandBusy = false;
         let currentJSONData = null;
 
-
-
-
-
-
-
         function updateActiveButton(level) {
             const targetLevel = Number(level);
             [1, 2, 3, 4, 5, 6].forEach(l => {
@@ -12817,18 +12838,11 @@
             });
         }
 
-
         function closeResultPanel() {
             const panel = document.getElementById('json-result-panel');
             panel.classList.remove('show');
             clearJsonHighlight();
         }
-
-
-
-
-
-
 
         function switchExcelSheet(index) {
             document.querySelectorAll('.excel-sheet-btn').forEach((btn, i) => {
@@ -12844,14 +12858,6 @@
                 div.style.display = i === index ? 'block' : 'none';
             });
         }
-
-        // 节点内嵌 Excalidraw 只读预览（官方推荐方案）：
-        // 用官方 exportToSvg 把场景导出为静态 SVG，配合 viewBox + preserveAspectRatio="xMidYMid meet"
-
-
-
-        // parseWiki / parseObsidianToHTML 已迁移至 css_js/modules/markdown-pipeline.js（P0 单一实现源），
-        // 由该模块提供同名全局函数；回归测试见 tests/render-regression.mjs。
 
         function analyzeSelectionMarkdownDOM(fragment) {
             const result = {
@@ -20655,9 +20661,9 @@
         function getCustomPromptsDisplayList(prompts) {
             return prompts.map(p => `
                     <div class="prompt-popup-row" data-id="${escapeHtml(p.id)}" onclick="runSelectionCustomPrompt(this)">
-                        <span class="row-name" id="prompt-name-${escapeHtml(p.id)}">${escapeHtml(p.name)}</span>
-                        ${p.type === 'system' ? `<span class="row-scope system">系统</span>` : ''}
-                        <span class="row-content" id="prompt-content-${escapeHtml(p.id)}" title="${escapeHtml(p.prompt)}">${escapeHtml(p.prompt)}</span>
+                        <span class="row-name" style="font-size: 12px;" id="prompt-name-${escapeHtml(p.id)}">${escapeHtml(p.name)}</span>
+                        ${p.type === 'system' ? `<span class="row-scope system" style="font-size: 12px;">系统</span>` : ''}
+                        <span class="row-content" style="font-size: 12px;" id="prompt-content-${escapeHtml(p.id)}" title="${escapeHtml(p.prompt)}">${escapeHtml(p.prompt)}</span>
                         ${p.type === 'custom' ? `<div class="row-actions" onclick="event.stopPropagation()">
                             <button class="row-action-btn" title="编辑" onclick="editPromptFromRow(this)">
                                 <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">

@@ -695,7 +695,6 @@
   align-items: center;
   gap: 6px;
 }
-.mail-check { flex: none; }
 .mail-batch-bar {
   display: none;
   flex-wrap: wrap;

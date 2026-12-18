@@ -14596,7 +14596,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .prompt-popup-row .row-name {
-    width: 15%;
+    width: 10%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -15033,11 +15033,18 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-self: center;
+    gap: 3px;
     font-size: 12px;
     color: var(--color-text-secondary, #86868b);
     cursor: pointer;
     white-space: nowrap;
+}
+
+/* 小助手工具栏 help 图标：复用设置面板同款 .setting-help（ⓘ + tippy hover 说明），
+   仅收紧左右间距，避免在紧凑的工具栏里显得过于松散 */
+#doc-qa-panel .doc-qa-help {
+    margin: 0 2px 0 -2px;
 }
 
 .doc-qa-scope-select {
@@ -15053,6 +15060,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .doc-qa-mem-label input {
     margin: 0;
+    width: 11px;
+    height: 11px;
 }
 
 .doc-qa-msg-actions {
