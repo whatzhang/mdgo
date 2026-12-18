@@ -274,7 +274,7 @@
 
             const input = document.createElement('textarea');
             input.placeholder = '输入回答…';
-            input.style.cssText = 'width:100%;box-sizing:border-box;min-height:4.5rem;border:1px solid #d0d0d0;border-radius:6px;padding:0.5rem;font-size:0.85rem;resize:vertical;';
+            input.style.cssText = 'width:100%;box-sizing:border-box;min-height:4.5rem;border:1px solid #d0d0d0;border-radius:6px;padding:0.5rem;font-size:12px;resize:vertical;';
 
             const btns = document.createElement('div');
             btns.style.cssText = 'display:flex;gap:0.5rem;justify-content:flex-end;margin-top:0.8rem;';
