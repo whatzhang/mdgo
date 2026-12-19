@@ -138,13 +138,13 @@ const PAGE_SHELL = `
     ];
     const DOC_TYPE_META = {
         'Markdown':   { abbr: 'MD',  color: '#165bfa', soft: '#eaf1ff' },
-        'HTML':       { abbr: '<>',  color: '#d67224', soft: '#fff1e3' },
+        'HTML':       { abbr: 'HTL',  color: '#d67224', soft: '#fff1e3' },
         '文本':       { abbr: 'TXT', color: '#16808c', soft: '#e8f6f8' },
-        '大纲笔记':   { abbr: 'OPML', color: '#6d42c9', soft: '#f2edff' },
+        '大纲笔记':   { abbr: 'OPL', color: '#6d42c9', soft: '#f2edff' },
         '思维导图':   { abbr: 'MM',   color: '#0f766e', soft: '#e7f7f4' },
         'PDF':        { abbr: 'PDF', color: '#d14343', soft: '#ffeded' },
-        'Word':       { abbr: 'W',   color: '#2b5fa8', soft: '#eaf2fd' },
-        'PowerPoint': { abbr: 'P',   color: '#c1582a', soft: '#fff0e7' },
+        'Word':       { abbr: 'WRD',   color: '#2b5fa8', soft: '#eaf2fd' },
+        'PowerPoint': { abbr: 'PPT',   color: '#c1582a', soft: '#fff0e7' },
         '其他':       { abbr: '…',   color: '#6f7b8e', soft: '#f0f3f7' }
     };
     function docTypeMeta(type) { return DOC_TYPE_META[type] || DOC_TYPE_META['其他']; }
@@ -857,7 +857,6 @@ const PAGE_SHELL = `
                         <span class="am-label">排序</span>
                         <select id="extSort" class="gs-select am-filter" data-change="ext-sort" aria-label="类型排序指标">${extSortOptions}</select>
                         <button type="button" class="gs-btn gs-btn-icon" data-action="ext-dir" title="切换${v.extDir === 'desc' ? '升序' : '降序'}" aria-label="切换升序或降序">${icon(v.extDir === 'desc' ? 'arrowDown' : 'arrowUp', 15)}</button>
-                        <span class="am-muted">当前按「${esc(curSortLabel)}」${v.extDir === 'desc' ? '从高到低' : '从低到高'}</span>
                     </div>
                 </div>
 
@@ -1713,7 +1712,7 @@ const PAGE_SHELL = `
 
     function renderStatusView() {
         if (state.loading) {
-            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state">
+            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon">${icon('refresh', 28, 'am-spin')}</div>
                 <h2>正在分析知识库附件…</h2>
                 <p>并行读取 mdgo_assets、解析文档引用、校验失效引用与重复文件。</p>
@@ -1721,21 +1720,17 @@ const PAGE_SHELL = `
             </div></div>`;
         }
         if (state.loadError) {
-            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state">
+            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon error">${icon('alertTriangle', 28)}</div>
                 <h2>资源附件分析暂时不可用</h2>
                 <p class="am-blank-detail">${esc(state.loadError)}</p>
-                <div class="am-blank-actions"><button type="button" class="btn btn-primary btn-sm" data-action="scan">重新扫描</button></div>
-                <p class="am-foot-hint">不会修改任何附件或文档；请确认已打开知识库并重试。</p>
             </div></div>`;
         }
         if (state.assetsMissing || state.files.length === 0) {
             const emptyDir = !state.assetsMissing && !!state.lastScan.at;
-            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state">
+            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon">${icon('folderOpen', 28)}</div>
                 <h2>${emptyDir ? 'mdgo_assets 目录里还没有附件' : '还没有可以分析的附件'}</h2>
-                <p>${emptyDir ? '把文档引用的图片、PDF 等附件放入知识库根目录的 mdgo_assets/ 后，重新扫描即可分析。' : '当前知识库未找到 mdgo_assets/ 目录。请创建该目录并放入文档引用的附件，或切换到已有附件的知识库。'}</p>
-                <div class="am-blank-actions"><button type="button" class="btn btn-primary btn-sm" data-action="scan">重新扫描</button></div>
                 <p class="am-foot-hint">扫描只读取当前知识库；支持 Markdown / HTML / 文本 / 大纲笔记 / 思维导图引用解析，其余格式会列入“不支持解析”。</p>
             </div></div>`;
         }
@@ -1870,14 +1865,13 @@ const PAGE_SHELL = `
             ${isRef ? `<p class="am-foot-hint">同一附件被同一文档重复引用时，引用次数增加，引用文档数不变。文件大小只在资源总量中计一次。</p>` : ''}
         `;
         const footer = `
-            <span class="am-foot-hint">${isRef ? '引用数据来自 ' + esc(state.lastScan.id) : '清理前将重新校验引用关系'}</span>
             <button type="button" class="btn btn-primary " data-action="copy" data-copy="mdgo_assets/${esc(f.path)}">复制路径</button>
             <button type="button" class="btn btn-primary " data-action="open-location" data-path="${esc(f.path)}">打开位置</button>
             ${!isRef ? `<button type="button" class="btn btn-primary btn-sm" data-action="drawer-clean" data-id="${f.id}" ${state.cleanupBlocked ? 'disabled' : ''}>${state.cleanupBlocked ? '自动清理已暂停' : '清理此附件…'}</button>` : ''}
         `;
         return drawerShell({
             label: '附件详情',
-            leading: fileThumbHtml(f),
+            leading: '',
             title: esc(f.name),
             sub: `${extBadge(f.ext)} <span>${fmtFileSize(f.sizeMB)}</span><span>·</span><span>${isRef ? `已引用 · ${f.refDocs} 篇文档` : '未发现引用'}</span>`,
             body, footer
@@ -2503,11 +2497,9 @@ const PAGE_SHELL = `
             <h3>${esc(titleText)}</h3>
             <div class="am-doc-view-path">${esc(doc.path)}</div>
             <p>这是一篇 <b>${esc(doc.type)}</b> 文档。当前快照中，它引用了 <b>${fmtInt(doc.assets)}</b> 个有效附件，共出现 <b>${fmtInt(doc.refs)}</b> 次可解析的附件引用。</p>
-            <p>具体的引用位置由后端解析器在扫描时记录。若需要修复失效引用，请从「引用分析 → 失效引用」进入对应条目定位到行。</p>
         `;
         const body = `
             <div class="am-doc-view">${inner}</div>
-            <p class="am-foot-hint">只读信息：文档与引用的对应关系来自最近一次后端扫描快照。</p>
         `;
         const foot = b
             ? `<span class="am-foot-left">${esc(doc.name)} · ${esc(loc)}</span>

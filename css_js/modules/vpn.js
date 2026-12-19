@@ -670,8 +670,7 @@
                 </div>
             </div>`;
         }).join('')}
-        </div>
-        <div class="vpn-hint vpn-mt">订阅令牌默认打码显示；「版本」可回滚最近 3 次更新。</div>`;
+        </div>`;
     }
 
     // ─────────────────────────── 规则页 ───────────────────────────
@@ -691,8 +690,7 @@
                 <thead><tr><th style="width:56px">#</th><th style="width:156px">类型</th><th>内容</th><th style="width:180px">策略</th><th style="width:84px">备注</th></tr></thead>
                 <tbody id="vpn-rule-body">${vpnRuleRows()}</tbody>
             </table>
-        </div>
-        <div class="vpn-hint vpn-mt">末条 <b>MATCH</b> 为兜底规则：前面规则都未命中时使用。</div>`;
+        </div>`;
     }
 
     function vpnRuleRows() {
@@ -1513,7 +1511,10 @@
             case 'update': vpnUpdateProfile(id); break;
             case 'update-all': vpnUpdateAll(); break;
             case 'activate': vpnActivateProfile(id); break;
-            case 'remove': vpnOpenModal('remove-profile', id); break;
+            case 'remove':
+                if (vpnState.modal === 'remove-profile') vpnRemoveProfile(id);
+                else vpnOpenModal('remove-profile', { id });
+                break;
             case 'versions': vpnOpenVersions(id); break;
             case 'rollback': vpnRollback(element.getAttribute('data-vpn-ts')); break;
             case 'kill': vpnInvoke('vpn_kill_connection', { id }, 15000).then(() => vpnLoadConnections()).catch((e) => vpnToast(String(e.message || e), 'error')); break;

@@ -3460,7 +3460,7 @@
                     { key: '行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'E' },
                     { key: '类型分布', value: 'toggleFile("fileType")', display: true, type: 'E' },
                     { key: '空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'E' },
-                    { key: '资源附件分析', value: 'toggleFile("assetAnalysis")', display: true, type: 'E' },
+                    { key: '文档附件分析', value: 'toggleFile("assetAnalysis")', display: true, type: 'E' },
                 ]
             },
             { key: '番茄钟', value: 'toggleFile("pomodoro")', display: true, type: 'B' },
@@ -30743,10 +30743,15 @@
             if (!a) return;
             const href = a.getAttribute('href');
             if (!href) return;
+            // 只把「显式写全外部协议」或「缺省协议的绝对地址(//host)」判为外链。
+            // 页内锚点(#...)、相对路径(./、../、foo.md)、以及内部自定义协议（tauri://、
+            // mdgoasset:// 等）都是内链，必须放行给既有逻辑（TOC 目录跳转、bindInternalLinks
+            // 打开本地文件等）。否则用 new URL(href, location.href).protocol 会把 #锚点/相对路径
+            // 继承成页面自身的 http(s) 协议而误判为外链，导致目录跳转被 preventDefault 吞掉。
             let external = false;
             try {
-                const u = new URL(href, window.location.href);
-                external = /^(http|https|mailto|tel)$/i.test(u.protocol.replace(':', ''));
+                const raw = String(href || '').trim();
+                external = /^(?:https?|mailto|tel):/i.test(raw) || raw.startsWith('//');
             } catch (err) { /* 非法 URL 交给默认行为 */ }
             if (!external) return;                                 // 内链放行
             e.preventDefault();

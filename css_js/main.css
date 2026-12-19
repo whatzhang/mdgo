@@ -1877,6 +1877,10 @@ iframe {
     padding-right: 0.25rem;
     padding-top: 0.25rem;
     box-sizing: border-box;
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .mindmap-container table {
@@ -1919,7 +1923,7 @@ iframe {
     flex-direction: row;
     align-items: flex-start;
     width: 100%;
-    margin: 3px 0 3px 0;
+    margin: 0;
 }
 
 .mindmap-children {
@@ -2293,7 +2297,7 @@ iframe {
     display: flex;
     padding: 15px;
     padding-top: 0;
-    gap: 12px;
+    gap: 6px;
     align-items: flex-start;
     overflow: auto;
     white-space: nowrap;
@@ -3056,6 +3060,10 @@ summary:hover .file-item-more-btn {
 
 .excel-sheet {
     background-color: var(--color-bg);
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .json-container {
@@ -3195,6 +3203,10 @@ summary:hover .file-item-more-btn {
     padding: 4px;
     margin-left: 8px;
     box-sizing: border-box;
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .jsontree_tree {
@@ -5118,7 +5130,7 @@ summary:hover .file-item-more-btn {
     background: rgba(0, 122, 245, 0.12);
     border-radius: 0.75rem;
     margin-left: 0 !important;
-    padding: 0.5rem 0.75rem;
+    padding: 0.5rem 0.875rem;
 }
 
 /* ── 输入框底部工具栏（v2：模型下拉 + think 分段 + skill/prompt + 用量） ── */
@@ -5368,7 +5380,7 @@ summary:hover .file-item-more-btn {
 
 .chat-message.user {
     align-self: flex-end;
-    color: var(--color-primary);
+    color: var(--color-text);
 }
 
 .chat-message.assistant {
@@ -12899,7 +12911,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 /* ── Git 记录：核心功能补充样式 ── */
 .git-identity-hint {
-    font-size: 0.625rem;
+    font-size: 0.6875rem;
     color: var(--t3);
     padding-top: 3px;
     line-height: 1.4;
@@ -14520,7 +14532,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .chat-message-body>.markdown-body {
     display: block;
-    line-height: 1.7;
+    line-height: 1.5;
     font-size: 13px;
     white-space: normal;
     padding: 0;
