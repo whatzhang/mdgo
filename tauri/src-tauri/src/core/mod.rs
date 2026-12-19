@@ -19,6 +19,7 @@ pub mod trace;
 pub mod validation;
 pub mod schedule;
 pub mod agent_schedule;
+pub mod assets;
 pub mod knowledge;
 pub mod git;
 pub mod vpn;

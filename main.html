@@ -112,6 +112,7 @@
     <link rel="stylesheet" href="./css_js/modules/memory-center.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
+    <link rel="stylesheet" href="./css_js/modules/assets-manager.css" />
     <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
     <link rel="stylesheet" href="./css_js/modules/agent-overview-panel.css" />
 </head>
@@ -3459,6 +3460,7 @@
                     { key: '行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'E' },
                     { key: '类型分布', value: 'toggleFile("fileType")', display: true, type: 'E' },
                     { key: '空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'E' },
+                    { key: '资源附件分析', value: 'toggleFile("assetAnalysis")', display: true, type: 'E' },
                 ]
             },
             { key: '番茄钟', value: 'toggleFile("pomodoro")', display: true, type: 'B' },
@@ -4564,6 +4566,8 @@
                 }
             } else if (type === 'fileType') {
                 await openFileType(); openHistory.addItem('fileType');
+            } else if (type === 'assetAnalysis') {
+                await openAssetAnalysis(); openHistory.addItem('assetAnalysis', '资源附件分析');
             } else if (type === 'picLayoutDisplay') { //目录右键
                 await picLayoutDisplay(data.dirPathStr); openHistory.addItem('picLayoutDisplay', '图片布局', '', data, dirname(data.dirPathStr));
             } else if (type === 'openWordCloudFile') {
@@ -5980,6 +5984,7 @@
                 Promise.resolve(destroyWordCloud()),
                 Promise.resolve(destroyFileGraph()),
                 Promise.resolve(destroyFileType()),
+                Promise.resolve(destroyAssetsManager()),
                 Promise.resolve(disposeOpenRestyEditor()),
                 Promise.resolve(destroyPomodoro()),
                 Promise.resolve(destroyBookmarkPage()),
@@ -23246,6 +23251,43 @@
             }
         }
 
+        /**
+         * 资源附件分析：左侧按钮栏「文档库分析 → 资源附件分析」入口。
+         * 重逻辑（扫描、引用解析、统计、哈希、清理/恢复）全部在 Rust 命令中完成；
+         * 这里只负责切换宿主主内容区、隐藏右侧 TOC 并挂载展示模块。
+         */
+        async function openAssetAnalysis() {
+            await switchToView(contentCommonContainer, 'block');
+            const tocEl = document.getElementById('toc-container');
+            if (tocEl) tocEl.style.display = 'none';
+            const tocToggleEl = document.getElementById('toc-toggle-btn');
+            if (tocToggleEl) tocToggleEl.style.display = 'none';
+            contentCommonContainer.innerHTML = '';
+            const host = window.__mdgoHost;
+            if (!host || typeof host.rootPath !== 'function' || !host.rootPath()) {
+                showNotification('请先打开知识库目录', 'warning');
+                return;
+            }
+            if (!window.AssetsManagerApp || typeof window.AssetsManagerApp.mount !== 'function') {
+                showNotification('资源附件分析模块未加载', 'error', 3500);
+                return;
+            }
+            try {
+                await window.AssetsManagerApp.mount(contentCommonContainer);
+            } catch (err) {
+                console.error('[assets] 打开资源附件分析失败:', err);
+                showNotification('打开资源附件分析失败：' + ((err && err.message) || err || '未知错误'), 'error', 4500);
+            }
+        }
+
+        /** 视图切换统一清理：移除模块 DOM 与全局事件监听，避免重复绑定/残留异步结果。 */
+        function destroyAssetsManager() {
+            if (window.AssetsManagerApp && typeof window.AssetsManagerApp.unmount === 'function') {
+                try { window.AssetsManagerApp.unmount(); } catch (e) { console.warn('[assets] 卸载失败:', e); }
+            }
+            if (contentCommonContainer) contentCommonContainer.classList.remove('assets-manager-active');
+        }
+
         function shuffle(arr) {
             const result = [...arr];
             for (let i = result.length - 1; i > 0; i--) {
@@ -28537,7 +28579,7 @@
             } else if (role === 'user') {
                 div.classList.add('msg-' + mode);
                 const body = document.createElement('div');
-                body.className = 'chat-message-body';
+                body.className = 'chat-message-body user';
                 body.textContent = content;
                 div._body = body;
                 div.appendChild(body);
@@ -31800,6 +31842,17 @@
             rootPath: () => {
                 try { return getDirPath(getRootHandle()); } catch (e) { return ''; }
             },
+            /** 资源附件分析的只读环境：当前根目录 + 与主程序文件扫描一致的忽略规则。 */
+            assetsScanConfig: () => {
+                let root = '';
+                try { root = getDirPath(getRootHandle()) || ''; } catch (e) { root = ''; }
+                return {
+                    rootPath: root,
+                    dirBlacklist: Array.isArray(DIR_BLACKLIST) ? DIR_BLACKLIST.slice() : [],
+                    fileBlacklist: Array.isArray(FILE_BLACKLIST) ? FILE_BLACKLIST.slice() : [],
+                    maxDepth: (typeof MAX_DIR_DEPTH === 'number' ? MAX_DIR_DEPTH : 20)
+                };
+            },
             container: () => globalSearchContainer,
             showSearchView: showGlobalSearchView,
             exitSearch: exitGlobalSearch,
@@ -31990,6 +32043,7 @@
     <script src="./css_js/modules/email.js"></script>
     <div id="agent-global-task-bar" class="agent-global-task-bar" style="display:none;"></div>
     <script src="./css_js/modules/behavior-analysis.js"></script>
+    <script src="./css_js/modules/assets-manager.js"></script>
     <!-- VPN 原生视图（挂载到 #vpn-container，直接调用 Tauri 命令） -->
     <script src="./css_js/modules/vpn.js"></script>
     <!-- 云同步原生视图（挂载到 #sync-container） -->

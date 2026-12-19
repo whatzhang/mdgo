@@ -1504,7 +1504,10 @@ iframe {
     box-shadow: var(--shadow-sm);
     transition: background-color var(--transition-normal), transform var(--transition-normal), box-shadow var(--transition-normal);
 }
-
+.btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
 .btn svg {
     width: 1.125rem;
     height: 1.125rem;
@@ -5111,8 +5114,12 @@ summary:hover .file-item-more-btn {
     padding: 0.5rem;
     margin-left: 1rem;
 }
-
-/* ── 上下文使用率 ── */
+.chat-message-body.user{
+    background: rgba(0, 122, 245, 0.12);
+    border-radius: 0.75rem;
+    margin-left: 0 !important;
+    padding: 0.5rem 0.75rem;
+}
 
 /* ── 输入框底部工具栏（v2：模型下拉 + think 分段 + skill/prompt + 用量） ── */
 .chat-bottom-toolbar {
@@ -5351,7 +5358,7 @@ summary:hover .file-item-more-btn {
     position: relative;
     max-width: 85%;
     border-radius: 0.625rem;
-    font-size: 0.875rem;
+    font-size: 13px;
     line-height: 1.5;
     word-break: break-word;
     white-space: pre-wrap;
@@ -14514,7 +14521,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .chat-message-body>.markdown-body {
     display: block;
     line-height: 1.7;
-    font-size: 0.875rem;
+    font-size: 13px;
     white-space: normal;
     padding: 0;
     cursor: text;
