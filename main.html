@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="./css_js/cdn/swagger-editor.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/github-markdown-light.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/modules/markdown.css" />
+    <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -4983,12 +4984,85 @@
                 </div>`;
         }
 
-        function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '') {
+        function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '', opts = {}) {
+            const withToolbar = !!(opts && opts.toolbar);
+            const innerHeight = withToolbar ? 'calc(100% - 98px)' : 'calc(100% - 60px)';
             return `<div class="editor-container"${containerStyle ? ` style="${containerStyle}"` : ''}>
                 <div class="editor-header">${headerLabel}</div>
-                <div id="${innerId}" style="width:100%;height:calc(100% - 60px);overflow: visible;"></div>
+                ${withToolbar ? `<div class="md-toolbar-slot" id="${innerId}-toolbar"></div>` : ''}
+                <div id="${innerId}" style="width:100%;height:${innerHeight};overflow: visible;"></div>
                 ${createEditorFooter()}
             </div>`;
+        }
+
+        // ====== Markdown 文档编辑器扩展：图片插入 + 格式工具栏（第二行） ======
+        // 当前 Markdown 编辑器所对应的文件相对路径（新建未保存文件为 '' → 图片插入会被禁用并提示）
+        let _mdEditorFileRel = '';
+
+        /** 当前 Markdown 文档的图片插入上下文（未打开工作区 / 未保存文件 → null） */
+        function getMarkdownImageContext() {
+            if (!currentRootPath || !_mdEditorFileRel) return null;
+            return { rootPath: currentRootPath, fileRelPath: _mdEditorFileRel };
+        }
+
+        /** 保存图片附件到 mdgo_assets/md/…：Tauri 用 write_file_base64（自动建父目录）；浏览器回退目录句柄 */
+        async function saveMdgoImageAsset(relPath, bytes, base64) {
+            if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+                const absPath = joinPath(currentRootPath, relPath);
+                await window.__TAURI__.core.invoke('write_file_base64', { path: absPath, content: base64 });
+                return;
+            }
+            const parts = String(relPath).split('/').filter(Boolean);
+            let dir = getRootHandle();
+            if (!dir) throw new Error('工作区未打开');
+            for (let i = 0; i < parts.length - 1; i++) {
+                if (typeof dir.getDirectoryHandle === 'function') {
+                    dir = await dir.getDirectoryHandle(parts[i], { create: true });
+                } else {
+                    dir = await getOrCreateDirectory(dir, parts[i]);
+                }
+            }
+            const fh = typeof dir.getFileHandle === 'function'
+                ? await dir.getFileHandle(parts[parts.length - 1], { create: true })
+                : await getFileHandleByDirHandle(dir, parts[parts.length - 1], { create: true });
+            const writable = await fh.createWritable();
+            try {
+                await writable.write(bytes);
+                await writable.close();
+            } catch (err) {
+                try { await writable.abort(); } catch (_) { }
+                throw err;
+            }
+        }
+
+        /**
+         * 给 Markdown 文档编辑器挂载：图片插入（粘贴/拖拽/按钮/右键） + 格式工具栏（第二行）。
+         * innerId 对应 createEditorContainer 的第二参（工具栏槽位 id = `${innerId}-toolbar`）。
+         */
+        function attachMarkdownEditing(editor, innerId) {
+            if (!editor) return;
+            const relPath = _mdEditorFileRel || '';
+            try {
+                if (typeof MdImageInsert !== 'undefined' && !editor.__mdImageInsert) {
+                    editor.__mdImageInsert = MdImageInsert.attach(editor, {
+                        getContext: () => getMarkdownImageContext(),
+                        notify: (text, type, duration) => showNotification(text, type, duration),
+                        toRelative: (targetRel) => relPath ? getRelativePath(relPath, targetRel) : './' + targetRel,
+                        saveAsset: (relPathArg, bytes, base64) => saveMdgoImageAsset(relPathArg, bytes, base64),
+                    });
+                }
+                if (typeof MdToolbar !== 'undefined' && !editor.__mdToolbar) {
+                    const slot = document.getElementById(innerId + '-toolbar');
+                    if (slot) {
+                        editor.__mdToolbar = MdToolbar.mount(editor, {
+                            slotEl: slot,
+                            notify: (text, type, duration) => showNotification(text, type, duration),
+                        });
+                    }
+                }
+            } catch (e) {
+                console.error('挂载 Markdown 编辑工具栏失败:', e);
+            }
         }
 
         async function enterEditMode(isOtherFile = false, text = '') {
@@ -4997,9 +5071,14 @@
             destroyEditor(true);
             await switchToView(contentEdit, 'flex');
             let initialContent = previewFileText || text || originalContent;
-            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + currentFileName);
-            const editorInner = document.getElementById('editor-inner');
             const isKanban = isObsidianKanban(initialContent);
+            const isMdEditor = /\.(md|markdown)$/i.test(currentFileName) || getMonacoLanguage(currentFileName) === 'markdown';
+            const withToolbar = isMdEditor && !isKanban;
+            // 记录当前 Markdown 编辑器对应的文件相对路径（用于图片附件相对路径 / 禁用未保存文件）
+            _mdEditorFileRel = (withToolbar && currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
+            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + currentFileName, 'editor-inner', '', { toolbar: withToolbar });
+            const editorInner = document.getElementById('editor-inner');
             initMonacoEditor().then(() => {
                 currentEditor = createMonacoEditor(editorInner, {
                     value: initialContent,
@@ -5008,6 +5087,7 @@
                     inlineSuggest: isKanban ? false : undefined
                 });
                 updateStatus(currentEditor, contentEdit, '', false);
+                if (withToolbar) attachMarkdownEditing(currentEditor, 'editor-inner');
                 currentEditor.focus();
             });
             setControlsState({
@@ -5039,6 +5119,8 @@
                 disposeEditor(currentEditor);
                 currentEditor = null;
             }
+            _mdEditorFileRel = (currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
             await switchToView(contentEdit, 'flex');
             contentEdit.innerHTML = '';
             const editorInnerDiv = document.createElement('div');
@@ -5047,7 +5129,7 @@
             editorInnerDiv.style.width = '50%';
             editorInnerDiv.style.height = '100%';
             editorInnerDiv.style.display = 'flex';
-            editorInnerDiv.innerHTML = createEditorContainer('📝 编辑预览模式 - ' + currentFileName, 'editor-inner-live', 'height: 100%;');
+            editorInnerDiv.innerHTML = createEditorContainer('📝 编辑预览模式 - ' + currentFileName, 'editor-inner-live', 'height: 100%;', { toolbar: true });
             const previewInnerDiv = document.createElement('div');
             previewInnerDiv.id = 'content-live-preview ';
             previewInnerDiv.classList.add('content-live-preview');
@@ -5079,6 +5161,8 @@
                 });
                 // 双向滚动同步（编辑器 ⇄ 预览）+ IME 门闩（P1）
                 ensureLivePreviewSync();
+                // Markdown 编辑增强：格式工具栏（第二行） + 图片插入（粘贴/拖拽/按钮/右键）
+                attachMarkdownEditing(currentEditor, 'editor-inner-live');
                 updateStatus(currentEditor, editorInnerDiv, '', false);
                 currentEditor.focus();
             });
@@ -6233,17 +6317,21 @@
             if (isDiary) {
                 fileName = new Date().toLocaleDateString().replace(/\//g, '-') + '.md';
             }
-            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + fileName);
-            const editorInner = document.getElementById('editor-inner');
             const parts = fileName.split(DOT);
             const ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
             newFileExt = ext;
+            const isMdNewFile = /\.(md|markdown)$/i.test(fileName);
+            // 新建文件尚未保存到磁盘：格式工具栏可用，但图片插入无文件相对路径 → 置空（会提示先保存）
+            _mdEditorFileRel = '';
+            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + fileName, 'editor-inner', '', { toolbar: isMdNewFile });
+            const editorInner = document.getElementById('editor-inner');
             initMonacoEditor().then(() => {
                 currentEditor = createMonacoEditor(editorInner, {
                     value: '',
                     language: getMonacoLanguage(fileName)
                 });
                 updateStatus(currentEditor, contentEdit, fileName, true);
+                if (isMdNewFile) attachMarkdownEditing(currentEditor, 'editor-inner');
                 currentEditor.focus();
             });
             setControlsState({
@@ -17745,6 +17833,8 @@
 
         function disposeEditor(editor) {
             if (!editor) return false;
+            try { if (editor.__mdToolbar && typeof editor.__mdToolbar.dispose === 'function') editor.__mdToolbar.dispose(); } catch (e) { }
+            try { if (editor.__mdImageInsert && typeof editor.__mdImageInsert.dispose === 'function') editor.__mdImageInsert.dispose(); } catch (e) { }
             try {
                 const model = editor.getModel();
                 editor.dispose();
@@ -32038,6 +32128,9 @@
     <script src="./css_js/modules/editor/slides.js"></script>
     <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
     <script src="./css_js/modules/editor/inline-suggest.js"></script>
+    <!-- Markdown 编辑器增强：图片插入（粘贴/拖拽/按钮/右键 + 压缩） + 格式工具栏（第二行） -->
+    <script src="./css_js/modules/editor/image-insert.js"></script>
+    <script src="./css_js/modules/editor/md-toolbar.js"></script>
     <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
     <script src="./css_js/modules/editor/tree-completion/ports.js"></script>
     <script src="./css_js/modules/editor/tree-completion/context.js"></script>

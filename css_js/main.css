@@ -14801,8 +14801,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     left: auto;
     right: auto;
     bottom: auto;
-    width: 40%;
-    flex: 0 0 40%;
+    width: 35%;
+    flex: 0 0 35%;
     height: 100%;
     background: var(--color-bg-secondary);
     border-left: 1px solid rgba(0, 0, 0, 0.08);
