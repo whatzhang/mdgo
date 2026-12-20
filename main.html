@@ -5074,12 +5074,8 @@
                     }
                 });
                 currentEditor.onDidChangeModelContent(() => {
-                    TimerManager.setTimeout('livePreview', async () => {
-                        // IME 组合输入中：冻结预览更新，compositionend 后由 ImeGate 补一次
-                        if (livePreviewCtl && livePreviewCtl.ime && livePreviewCtl.ime.composing) return;
-                        const content = currentEditor.getValue();
-                        await updateLivePreviewContent(content, previewContent);
-                    }, 150);
+                    // 节流调度（最小间隔 + 尾随补渲染）：连续输入不再逐字触发渲染
+                    scheduleLivePreviewUpdate();
                 });
                 // 双向滚动同步（编辑器 ⇄ 预览）+ IME 门闩（P1）
                 ensureLivePreviewSync();
@@ -5773,6 +5769,24 @@
             livePreviewCtl = null;
         }
 
+        // ====== 预览渲染调度：最小间隔节流 + 尾随补渲染 ======
+        // 旧实现为 150ms 尾随防抖 —— 慢速打字击键间隔 > 150ms，退化为“打一个字渲染一次”，
+        // 每次渲染伴随块 DOM 重建 + 多次全量布局测量，右侧出现连续抖动。
+        // 现改为：两次渲染至少间隔 LP_MIN_GAP；停顿后（尾随）立即补渲染，保证最终态一致。
+        let _lpLastRun = 0;
+        const LP_MIN_GAP = 300; // ms；连续输入时最多约 3.3 次/秒渲染
+        function scheduleLivePreviewUpdate() {
+            const delay = Math.max(0, _lpLastRun + LP_MIN_GAP - Date.now());
+            TimerManager.setTimeout('livePreview', async () => {
+                if (!currentEditor || !livePreviewCtl) return;
+                // IME 组合输入中：冻结预览更新，compositionend 后由 ImeGate 补一次
+                if (livePreviewCtl.ime && livePreviewCtl.ime.composing) return;
+                _lpLastRun = Date.now();
+                const content = currentEditor.getValue();
+                await updateLivePreviewContent(content, livePreviewCtl.container);
+            }, delay);
+        }
+
         /** 挂载滚动同步 + IME 门闩（控制器创建可能晚于编辑器，如空文件首次输入） */
         function ensureLivePreviewSync() {
             if (!livePreviewCtl || !currentEditor) return;
@@ -5793,30 +5807,35 @@
             livePreviewCtl.ime = new MdIme.ImeGate(
                 currentEditor.getDomNode ? currentEditor.getDomNode() : null,
                 () => {
-                    // 组合输入结束后补一次渲染
-                    TimerManager.setTimeout('livePreview', async () => {
-                        const content = currentEditor.getValue();
-                        await updateLivePreviewContent(content, previewContent);
-                    }, 150);
+                    // 组合输入结束：经同一节流调度补一次渲染
+                    scheduleLivePreviewUpdate();
                 }
             );
         }
 
         async function updateLivePreviewContent(content, container) {
-            if (!container || !content) return;
+            if (!container) return;
             if (!livePreviewCtl || livePreviewCtl.container !== container) {
                 disposeLivePreviewCtl();
-                const scrollEls = [container.closest('.live-preview-render'), container.closest('.content-live-preview')].filter(Boolean);
+                const cands = [container.closest('.live-preview-render'), container.closest('.content-live-preview')].filter(Boolean);
+                // 只绑定真实承载滚动的容器：双滚动容器会让布局基准与实际滚动位置错位
+                const scroller = cands.find(el => el.scrollHeight - el.clientHeight > 1) || cands[0] || container;
+                const scrollEls = [scroller];
                 const renderer = new MdBlocks.BlockRenderer({
                     container,
-                    scrollEl: scrollEls[0] || container,
+                    scrollEl: scroller,
                     renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
                     postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
                 });
                 livePreviewCtl = { container, renderer, sync: null, ime: null, resizeObs: null, scrollEls };
+                // 渲染器程序化滚动（锚点恢复/出图补偿）登记给同步器 → 不回灌编辑器
+                renderer.onProgrammaticScroll = (top) => {
+                    if (livePreviewCtl && livePreviewCtl.sync) livePreviewCtl.sync.noteProgrammaticPreviewScroll(top);
+                };
                 // 异步出图（Mermaid/图片）改变块高后，按锚块恢复阅读位置，滚动不跳
                 if (typeof ResizeObserver !== 'undefined') {
                     livePreviewCtl.resizeObs = new ResizeObserver(() => {
+                        if (livePreviewCtl && livePreviewCtl.renderer) livePreviewCtl.renderer.invalidateLayouts();
                         TimerManager.clear('livePreviewRealign');
                         TimerManager.setTimeout('livePreviewRealign', () => {
                             if (livePreviewCtl && livePreviewCtl.renderer) livePreviewCtl.renderer.realignToSnapshot();
