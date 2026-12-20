@@ -22,6 +22,7 @@
     box-sizing: border-box;
     display: flex;
     align-items: center;
+    justify-content: center;
     position: relative;
     z-index: 9;
     user-select: none;
@@ -33,26 +34,15 @@
     align-items: center;
     gap: 2px;
     height: 100%;
-    width: 100%;
+    /* 内容宽度自适应并整体居中；内容超宽时受 max-width 约束，仍可横向滚动 */
+    width: auto;
+    max-width: 100%;
+    min-width: 0;
+    flex: 0 1 auto;
     overflow-x: auto;
     overflow-y: hidden;
     white-space: nowrap;
     box-sizing: border-box;
-    scrollbar-width: thin;
-    scrollbar-color: var(--color-border) transparent;
-}
-
-.md-toolbar .md-tb-inner::-webkit-scrollbar {
-    height: 4px;
-}
-
-.md-toolbar .md-tb-inner::-webkit-scrollbar-thumb {
-    background: var(--color-border);
-    border-radius: 2px;
-}
-
-.md-toolbar .md-tb-inner::-webkit-scrollbar-track {
-    background: transparent;
 }
 
 .md-tb-group {
@@ -401,31 +391,123 @@
     margin-top: 14px;
 }
 
-.md-tb-help {
-    width: min(560px, 92vw);
-    max-width: 560px;
+/* 快捷键与用法（参考思维导图快捷键面板：分区标题 + 两列对齐 + kbd 键帽） */
+.md-tb-dialog.md-tb-help {
+    width: min(900px, 95vw);
+    max-width: 900px;
+    max-height: 90vh;
+    padding: 14px 20px 12px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
 
-.md-tb-help-body {
-    font-size: 12.5px;
-    line-height: 1.7;
+.md-tb-help-x {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    width: 24px;
+    height: 24px;
+    border: none;
+    background: transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 17px;
+    line-height: 1;
+    color: var(--t2);
+}
+
+.md-tb-help-x:hover {
+    background: var(--color-hover-subtle);
     color: var(--t1);
 }
 
-.md-tb-help-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 4px;
+.md-tb-help-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--color-text);
+    margin-bottom: 8px;
+    padding-right: 30px;
 }
 
-.md-tb-help kbd {
+.md-tb-help-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+    /* 两栏排布 + 紧凑行高：压缩纵向信息密度，常见屏幕高度下无需 Y 轴滚动 */
+    column-count: 2;
+    column-gap: 26px;
+    column-fill: balance;
+}
+
+.md-tb-help-section {
+    margin-bottom: 9px;
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+    page-break-inside: avoid;
+}
+
+.md-tb-help-section:last-child {
+    margin-bottom: 0;
+}
+
+.md-tb-help-section h3 {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--t2);
+    margin: 0 0 3px;
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+}
+
+.md-tb-help-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 1.5px 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--t1);
+}
+
+.md-tb-help-desc {
+    flex: 1 1 auto;
+}
+
+.md-tb-help-keys {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.md-tb-help-keys kbd {
     background: var(--color-bg-secondary);
     border: 1px solid var(--color-border);
-    border-radius: 3px;
-    padding: 0 4px;
-    font-size: 11px;
+    border-bottom-width: 1.5px;
+    border-radius: 4px;
+    padding: 0 5px;
     font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
     color: var(--t1);
+    white-space: nowrap;
+}
+
+.md-tb-help-or {
+    font-size: 10.5px;
+    color: var(--t3);
+}
+
+@media (max-width: 720px) {
+    .md-tb-help-scroll {
+        column-count: 1;
+    }
 }
 
 /* ----------------------------- 全屏专注 ----------------------------- */

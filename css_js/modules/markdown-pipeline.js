@@ -211,20 +211,25 @@
      */
     function findUnbreakableSpans(src) {
         var spans = [];
-        function collect(re) {
+        // 块级构造（注释 / 块级数学）允许跨空行；行内构造（$…$、反引号、[[]]、![[]]）
+        // 不能跨空行——否则两个相邻段落里各有一个未配对的 "$"（如货币 $5 / $10）会被
+        // 配成跨段 span，把块边界误判为“不可分割”，两个块被合并成一个（即时编辑点 B 显示 A+B）。
+        function collect(re, allowBlankLine) {
             var m;
             re.lastIndex = 0;
             while ((m = re.exec(src)) !== null) {
-                spans.push([m.index, m.index + m[0].length]);
+                if (allowBlankLine || !/\n[ \t]*\n/.test(m[0])) {
+                    spans.push([m.index, m.index + m[0].length]);
+                }
                 if (m[0].length === 0) re.lastIndex++;
             }
         }
-        collect(/%%[\s\S]*?%%/g);          // %%注释%%
-        collect(/\$\$[\s\S]*?\$\$/g);      // $$块级数学$$
-        collect(/\$[^$]+\$/g);             // $行内数学$
-        collect(/\!\[\[[\s\S]*?\]\]/g);    // ![[嵌入]]
-        collect(/\[\[[\s\S]*?\]\]/g);      // [[双链]]
-        collect(/`[^`]+`/g);               // `行内代码`（与遮蔽正则一致，可跨段）
+        collect(/%%[\s\S]*?%%/g, true);          // %%注释%%（块级，可跨空行）
+        collect(/\$\$[\s\S]*?\$\$/g, true);      // $$块级数学$$
+        collect(/\$[^$]+\$/g, false);            // $行内数学$（不跨空行）
+        collect(/\!\[\[[\s\S]*?\]\]/g, false);   // ![[嵌入]]
+        collect(/\[\[[\s\S]*?\]\]/g, false);     // [[双链]]
+        collect(/`[^`]+`/g, false);              // `行内代码`（不跨空行）
         return spans;
     }
 
@@ -243,6 +248,11 @@
     function splitBlocks(text) {
         var src = String(text == null ? '' : text);
         if (!src) return [];
+        // 行尾归一化：marked.lexer 会把 CRLF 归一成 LF（token.raw 变短），
+        // 若不归一化，offset !== src.length 会触发「整体降级为单块」——
+        // 表现就是即时编辑点任意段落都显示整篇源码 / 分屏预览只有一个块。
+        // CRLF/CR → LF 不改变行数，startLine/endLine 仍一一对应。
+        src = src.replace(/\r\n?/g, '\n');
         var m = getMarked();
         var blocks = [];
         var offset = 0;
@@ -342,6 +352,8 @@
     /** 渲染入口：增量更新到与 text 一致 */
     BlockRenderer.prototype.update = async function (text) {
         if (!this.container) return;
+        // 后处理（mermaid/公式等）可能替换过块根节点：先刷新 blockNodes 的真实 DOM 引用
+        try { this.syncNodesFromDom(); } catch (e) { }
         var seq = ++this._seq;
         var newBlocks = splitBlocks(text);
         // —— 最长公共前缀 / 后缀裁剪 ——
@@ -398,6 +410,17 @@
         Array.prototype.splice.apply(this.blocks, [lo, hiOld - lo].concat(newBlocks.slice(lo, hiNew)));
         Array.prototype.splice.apply(this.blockNodes, [lo, hiOld - lo].concat(newNodesByBlock));
         Array.prototype.splice.apply(this.blockSentinels, [lo, hiOld - lo].concat(newSentinels));
+        // 未变更的后缀块复用旧对象：上方编辑导致行号变化时须同步刷新 startLine/endLine，
+        // 否则布局/锚点/子锚点缓存的块行号与源码脱节（滚动同步、即时编辑点击映射都会错位）
+        for (var sync = 0; sync < this.blocks.length && sync < newBlocks.length; sync++) {
+            var sb = this.blocks[sync];
+            var nb = newBlocks[sync];
+            if (sb && nb && (sb.startLine !== nb.startLine || sb.endLine !== nb.endLine)) {
+                sb.startLine = nb.startLine;
+                sb.endLine = nb.endLine;
+                sb._subLines = undefined; // 列表/表格子锚点行号需按新 startLine 重算
+            }
+        }
 
         this.invalidateLayouts(); // DOM 已变更：下方锚点恢复需按新布局重测一次
         this._restoreAnchor(anchor, lo, hiOld, hiNew);
@@ -457,6 +480,32 @@
     };
 
     /** 哨兵定位的区间替换：旧 [lo,hiOld) 的哨兵+内容节点 → 新节点 */
+    /**
+     * 按注释哨兵顺序重新归集每块的当前 DOM 元素。
+     * postProcess 会把部分块根节点替换成新元素（mermaid -> div.mermaid-output、
+     * drawio -> iframe、公式 -> 渲染容器等），this.blockNodes 里的旧引用会脱离 DOM，
+     * 导致布局测量为 0 / 再次更新时删不掉旧节点而出现重复内容。
+     */
+    BlockRenderer.prototype.syncNodesFromDom = function () {
+        try {
+            var els = [];
+            var idx = -1;
+            var child = this.container.firstChild;
+            while (child) {
+                if (child.nodeType === 8) {
+                    if (child.nodeValue && String(child.nodeValue).indexOf('mdgo-blk:') === 0) idx++;
+                } else if (child.nodeType === 1) {
+                    if (child.classList && child.classList.contains('md-instant-editor-host')) { child = child.nextSibling; continue; }
+                    if (idx >= 0) { if (!els[idx]) els[idx] = []; els[idx].push(child); }
+                }
+                child = child.nextSibling;
+            }
+            for (var i = 0; i < this.blocks.length; i++) {
+                if (els[i] && els[i].length) this.blockNodes[i] = els[i].slice();
+            }
+        } catch (e) { }
+    };
+
     BlockRenderer.prototype._replaceRange = function (lo, hiOld, newNodesByBlock, newSentinels) {
         var doc = this.container.ownerDocument || document;
         var frag = doc.createDocumentFragment();
@@ -504,6 +553,7 @@
     /** 块布局（相对滚动内容）：[{startLine,endLine,top,height}] */
     BlockRenderer.prototype.getBlockLayouts = function () {
         if (!this._layoutDirty && this._layouts) return this._layouts;
+        try { this.syncNodesFromDom(); } catch (e) { }
         var out = [];
         if (!this.scrollEl) return out;
         var scrollRect = this.scrollEl.getBoundingClientRect();

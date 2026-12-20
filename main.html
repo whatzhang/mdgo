@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="./css_js/cdn/github-markdown-light.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/modules/markdown.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
+    <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -265,7 +266,12 @@
                     </span>
                     <button id="live-preview-btn" class="btn btn-success btn-sm" style="display: none;"
                         onclick="enterLivePreviewMode()">
-                        分屏预览
+                        分屏编辑
+                    </button>
+                    <button id="live-edit-btn" class="btn btn-success btn-sm" style="display: none;"
+                        onclick="enterInstantEditMode()"
+                        title="即时编辑：点击任意段落原地编辑源码，其余段落保持渲染（Esc 完成）">
+                        即时编辑
                     </button>
                     <button id="preview-btn" class="btn btn-success btn-sm" style="display: none;"
                         onclick="previewFile()">
@@ -4211,6 +4217,7 @@
         const fileSaveBtn = document.getElementById('save-btn');
         const previewBtn = document.getElementById('preview-btn');
         const livePreviewBtn = document.getElementById('live-preview-btn');
+        const liveEditBtn = document.getElementById('live-edit-btn');
         const markdownBtn = document.getElementById('markdown-btn');
         const mdImageBtn = document.getElementById('md-image-btn');
         const mdHtmlBtn = document.getElementById('md-html-btn');
@@ -4756,14 +4763,22 @@
             }
             const fileText = currentEditor ? currentEditor.getValue() : originalContent;
             await destroyEditor(currentEditor ? false : true, true);
+            // destroyEditor 在“确认保存”分支不销毁编辑器：预览前显式收尾，
+            // 避免残留编辑器（尤其即时编辑控制器）挂在已切换到预览的视图上
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
             await switchToView(contentMain);
+            const canMdEditFromPreview = isMarkdownDoc(fileName) && !isObsidianKanban(fileText);
             setControlsState({
                 topControls: true,
                 editBtn: true,
                 previewBtn: false,
                 saveBtn: false,
                 copyBtn: true,
-                livePreviewBtn: false,
+                livePreviewBtn: canMdEditFromPreview,
+                liveEditBtn: canMdEditFromPreview,
                 formatBtn: false, opmlBtns: false
             });
             if (isMarkdownDoc(fileName)) {
@@ -4986,12 +5001,16 @@
 
         function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '', opts = {}) {
             const withToolbar = !!(opts && opts.toolbar);
-            const innerHeight = withToolbar ? 'calc(100% - 98px)' : 'calc(100% - 60px)';
+            const withFooter = !(opts && opts.footer === false);
+            // 高度 = 100% - (header 35 + toolbar 38? + footer 25?)
+            const innerHeight = withToolbar
+                ? (withFooter ? 'calc(100% - 98px)' : 'calc(100% - 73px)')
+                : (withFooter ? 'calc(100% - 60px)' : 'calc(100% - 35px)');
             return `<div class="editor-container"${containerStyle ? ` style="${containerStyle}"` : ''}>
                 <div class="editor-header">${headerLabel}</div>
                 ${withToolbar ? `<div class="md-toolbar-slot" id="${innerId}-toolbar"></div>` : ''}
                 <div id="${innerId}" style="width:100%;height:${innerHeight};overflow: visible;"></div>
-                ${createEditorFooter()}
+                ${withFooter ? createEditorFooter() : ''}
             </div>`;
         }
 
@@ -5068,7 +5087,12 @@
         async function enterEditMode(isOtherFile = false, text = '') {
             if (await _confirmTreeUnsaved()) return;
             if (!currentFileHandle) return;
-            destroyEditor(true);
+            // 保存提醒：从其它编辑模式（分屏编辑 / 即时编辑）切换过来时，未保存的修改先询问是否保存
+            await destroyEditor(false, true);
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
             await switchToView(contentEdit, 'flex');
             let initialContent = previewFileText || text || originalContent;
             const isKanban = isObsidianKanban(initialContent);
@@ -5173,8 +5197,179 @@
                 copyBtn: true,
                 previewBtn: true,
                 livePreviewBtn: false,
+                liveEditBtn: true,
                 editBtn: true,
                 formatBtn: false,
+                mdMindmapBtn: false,
+                mdImageBtn: false,
+                mdHtmlBtn: false,
+                mdPdfBtn: false, demoPPTBtn: false,
+            });
+            formatBtn.style.display = 'inline-flex';
+        }
+
+        // ====== 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑 / Typora-like 单栏） ======
+        let instantEditCtl = null;   // MdLiveEdit 控制器（仅即时编辑模式存在）
+        let _instantSaveKeyHandler = null; // 即时编辑模式全局 Ctrl+S（块编辑器未聚焦时也能保存）
+
+        async function enterInstantEditMode() {
+            if (!currentFileHandle) return;
+            if (!currentFileName.endsWith('.md')) {
+                showNotification('即时编辑仅支持 Markdown 文件', 'warning');
+                return;
+            }
+            await destroyEditor(false, true);
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
+            _mdEditorFileRel = (currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
+            await switchToView(contentEdit, 'flex');
+            contentEdit.innerHTML = '';
+            const innerId = 'editor-inner-instant';
+            // 即时编辑不显示底部 editor-footer（其它模式保持显示）
+            contentEdit.innerHTML = createEditorContainer('📝 即时编辑 - ' + currentFileName, innerId, 'height: 100%;', { toolbar: true, footer: false });
+            const innerHost = document.getElementById(innerId);
+            innerHost.innerHTML = ''
+                + '<div class="md-instant-root">'
+                +   '<div class="md-instant-scroll" id="md-instant-scroll">'
+                +     '<article id="md-instant-content" class="markdown-body md-instant-body"></article>'
+                +     '<div class="md-instant-tail">'
+                +       '<button type="button" class="md-instant-add-btn" id="md-instant-add-btn" title="在文末添加一个新段落">＋ 添加段落</button>'
+                +       '<span class="md-instant-hint">点击任意段落即可原地编辑源码 · Esc 完成 · Ctrl+S 保存</span>'
+                +     '</div>'
+                +   '</div>'
+                + '</div>';
+            const scrollEl = document.getElementById('md-instant-scroll');
+            const contentEl = document.getElementById('md-instant-content');
+            let initialContent = previewFileText || originalContent;
+
+            const editorHost = document.createElement('div');
+            editorHost.className = 'md-instant-editor-host';
+            editorHost.style.display = 'none';
+            // 6px 内边距放在宿主上（Monaco 没有横向 padding 选项），里面再放真正的 mount 节点
+            const editorMount = document.createElement('div');
+            editorMount.className = 'md-instant-editor-mount';
+            editorHost.appendChild(editorMount);
+            contentEl.appendChild(editorHost);
+
+            await initMonacoEditor();
+            currentEditor = createMonacoEditor(editorMount, {
+                value: '',
+                language: 'markdown',
+                minimap: { enabled: false },
+                lineNumbers: 'off',
+                wordWrap: 'on',
+                lineNumbersMinChars: 0,
+                scrollbar: { vertical: 'hidden', horizontal: 'hidden', alwaysConsumeMouseWheel: false, scrollByPage: false }
+            });
+            try {
+                currentEditor.updateOptions({
+                    lineNumbers: 'off',
+                    glyphMargin: false,
+                    folding: false,
+                    lineDecorationsWidth: 0,
+                    lineNumbersMinChars: 0,
+                    renderLineHighlight: 'none',
+                    overviewRulerLanes: 0,
+                    hideCursorInOverviewRuler: true,
+                    overviewRulerBorder: false,
+                    padding: { top: 0, bottom: 0 },
+                    wordWrap: 'on'
+                });
+            } catch (e) { }
+
+            // 全文 getValue 适配：现有保存 / 脏检查 / 复制 / 导出等统一读取完整文档
+            try {
+                const _origGetValue = currentEditor.getValue.bind(currentEditor);
+                currentEditor.getValue = function () {
+                    return instantEditCtl ? instantEditCtl.getText() : _origGetValue();
+                };
+            } catch (e) { }
+
+            // 工具栏（第二行）、图片插入（粘贴/拖拽/按钮/右键）、AI 内联建议复用同一编辑器实例
+            attachMarkdownEditing(currentEditor, innerId);
+
+            try {
+                instantEditCtl = MdLiveEdit.mount({
+                    scrollEl: scrollEl,
+                    container: contentEl,
+                    editor: currentEditor,
+                    editorHost: editorHost,
+                    initialText: initialContent,
+                    renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
+                    postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
+                    notify: (text, type, duration) => showNotification(text, type, duration)
+                });
+                await instantEditCtl.render();
+            } catch (e) {
+                console.error('即时编辑初始化失败:', e);
+                showNotification('即时编辑初始化失败: ' + (e && e.message ? e.message : e), 'error');
+                try { disposeEditor(currentEditor); } catch (err) { }
+                currentEditor = null;
+                return;
+            }
+
+            // 撤销 / 重做：块内走 Monaco 原生；提交后的文档级快照走控制器历史栈
+            try {
+                const _origGetAction = currentEditor.getAction.bind(currentEditor);
+                currentEditor.getAction = function (id) {
+                    if (instantEditCtl && (id === 'undo' || id === 'redo')) {
+                        return { run: function () { if (id === 'undo') instantEditCtl.undo(); else instantEditCtl.redo(); } };
+                    }
+                    return _origGetAction(id);
+                };
+                if (window.monaco && monaco.KeyMod && monaco.KeyCode) {
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, function () { if (instantEditCtl) instantEditCtl.undo(); });
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, function () { if (instantEditCtl) instantEditCtl.redo(); });
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, function () { if (instantEditCtl) instantEditCtl.redo(); });
+                }
+            } catch (e) { }
+
+            const addBtn = document.getElementById('md-instant-add-btn');
+            if (addBtn) addBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                if (instantEditCtl) instantEditCtl.beginNewBlockAtEnd();
+            });
+
+            // 未聚焦块编辑器时 Ctrl/Cmd+S 也能保存（阻止浏览器“另存网页”默认行为）
+            try {
+                if (_instantSaveKeyHandler) {
+                    document.removeEventListener('keydown', _instantSaveKeyHandler, true);
+                    _instantSaveKeyHandler = null;
+                }
+                _instantSaveKeyHandler = function (e) {
+                    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+                    if (e.key === 's' || e.key === 'S') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        saveFileOnly().catch(function (err) {
+                            console.error('保存失败:', err);
+                            showNotification('✗ 保存失败: ' + (err && err.message ? err.message : err), 'error');
+                        });
+                        return;
+                    }
+                    // 未聚焦任何块编辑器时（刚提交完），全局 Ctrl+Z / Ctrl+Y 走文档级历史栈
+                    if (instantEditCtl && !instantEditCtl.isEditing()) {
+                        var k = String(e.key || '').toLowerCase();
+                        if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); instantEditCtl.undo(); }
+                        else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); instantEditCtl.redo(); }
+                    }
+                };
+                document.addEventListener('keydown', _instantSaveKeyHandler, true);
+            } catch (e) { }
+
+            // 即时编辑已隐藏 editor-footer，不再调用 updateStatus（其内部依赖 #status-* 元素）
+            setControlsState({
+                topControls: true,
+                editBtn: true,
+                saveBtn: true,
+                copyBtn: true,
+                previewBtn: true,
+                livePreviewBtn: true,
+                liveEditBtn: false,
+                formatBtn: true,
                 mdMindmapBtn: false,
                 mdImageBtn: false,
                 mdHtmlBtn: false,
@@ -5737,6 +5932,28 @@
         }
 
         async function formatEditorValue() {
+            // 即时编辑模式：整篇文档用 Prettier 格式化后重渲染（不依赖 Monaco formatDocument）
+            if (instantEditCtl) {
+                try {
+                    const oldText = instantEditCtl.getText();
+                    const formatted = await executeFormat(oldText, 'markdown', { tabSize: 4, insertSpaces: true });
+                    if (!formatted) return;
+                    if (formatted !== oldText) {
+                        await instantEditCtl.setText(formatted);
+                        try {
+                            let relativePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
+                            if (typeof recordOperation === 'function') recordOperation(currentFileName, relativePath, OPERATION_TYPES.FORMAT);
+                        } catch (e) { }
+                        showNotification('✓ 格式化完成', 'success');
+                    } else {
+                        showNotification('内容已经是格式化后的', 'info');
+                    }
+                } catch (e) {
+                    console.error('即时编辑格式化失败:', e);
+                    showNotification('✗ 格式化失败', 'error');
+                }
+                return;
+            }
             if (!currentEditor) return;
             const model = currentEditor.getModel();
             if (!model) return;
@@ -11737,14 +11954,17 @@
             }
             container.querySelector('#status-language').textContent = model.getLanguageId();
             container.querySelector('#status-encoding').textContent = 'UTF-8';
-            const eol = model.getEOL();
+            const eol = (typeof instantEditCtl !== 'undefined' && instantEditCtl && typeof instantEditCtl.getEOL === 'function')
+                ? instantEditCtl.getEOL() : model.getEOL();
             container.querySelector('#status-eol').textContent = eol === '\n' ? 'LF' : 'CRLF';
             const tabSize = model.getOptions().tabSize || 4;
             container.querySelector('#status-indent').textContent = `空格: ${tabSize}`;
             const position = editor.getPosition();
-            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber}, 列: ${position.column}`;
+            // 即时编辑模式下编辑器只承载当前块：状态栏行号偏移回整篇文档行号
+            const instantLineOffset = () => (typeof instantEditCtl !== 'undefined' && instantEditCtl ? Math.max(0, instantEditCtl.getActiveStartLine() - 1) : 0);
+            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber + instantLineOffset()}, 列: ${position.column}`;
             editor.onDidChangeCursorPosition((e) => {
-                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber}, 列: ${e.position.column}`;
+                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber + instantLineOffset()}, 列: ${e.position.column}`;
             });
             editor.onDidChangeCursorSelection((e) => {
                 const selection = editor.getSelection();
@@ -17470,6 +17690,10 @@
             if (opts.mdImageBtn !== undefined) mdImageBtn.style.display = opts.mdImageBtn ? 'inline-flex' : 'none';
             if (opts.mdMindmapBtn !== undefined) mdMindmapBtn.style.display = opts.mdMindmapBtn ? 'inline-flex' : 'none';
             if (opts.livePreviewBtn !== undefined) livePreviewBtn.style.display = opts.livePreviewBtn ? 'inline-flex' : 'none';
+            // 「即时编辑」按钮：未显式传值时跟随分屏编辑按钮的可见性（两者都只在 Markdown 文档可编辑态出现）
+            let liveEditVisible = opts.liveEditBtn;
+            if (liveEditVisible === undefined && opts.livePreviewBtn !== undefined) liveEditVisible = opts.livePreviewBtn;
+            if (liveEditVisible !== undefined) liveEditBtn.style.display = liveEditVisible ? 'inline-flex' : 'none';
             if (opts.formatBtn !== undefined) formatBtn.style.display = opts.formatBtn ? 'inline-flex' : 'none';
             if (opts.jmImgBtn !== undefined) jmImgBtn.style.display = opts.jmImgBtn ? 'inline-flex' : 'none';
             if (opts.jmSaveOpmlBtn !== undefined) jmSaveOpmlBtn.style.display = opts.jmSaveOpmlBtn ? 'inline-flex' : 'none';
@@ -17833,6 +18057,9 @@
 
         function disposeEditor(editor) {
             if (!editor) return false;
+            // 退出即时编辑模式：清理控制器（文本已实时同步，无需再提交）
+            try { if (instantEditCtl) { instantEditCtl.dispose(); instantEditCtl = null; } } catch (e) { }
+            try { if (_instantSaveKeyHandler) { document.removeEventListener('keydown', _instantSaveKeyHandler, true); _instantSaveKeyHandler = null; } } catch (e) { }
             try { if (editor.__mdToolbar && typeof editor.__mdToolbar.dispose === 'function') editor.__mdToolbar.dispose(); } catch (e) { }
             try { if (editor.__mdImageInsert && typeof editor.__mdImageInsert.dispose === 'function') editor.__mdImageInsert.dispose(); } catch (e) { }
             try {
@@ -32131,6 +32358,8 @@
     <!-- Markdown 编辑器增强：图片插入（粘贴/拖拽/按钮/右键 + 压缩） + 格式工具栏（第二行） -->
     <script src="./css_js/modules/editor/image-insert.js"></script>
     <script src="./css_js/modules/editor/md-toolbar.js"></script>
+    <!-- 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑控制器） -->
+    <script src="./css_js/modules/editor/live-edit.js"></script>
     <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
     <script src="./css_js/modules/editor/tree-completion/ports.js"></script>
     <script src="./css_js/modules/editor/tree-completion/context.js"></script>

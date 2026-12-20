@@ -1416,25 +1416,80 @@
             var box = document.createElement('div');
             box.className = 'md-tb-dialog md-tb-help';
             box.setAttribute('role', 'dialog');
-            box.innerHTML = '<div class="md-tb-dialog-title">格式工具栏 · 快捷键与用法</div>'
-                + '<div class="md-tb-dialog-body md-tb-help-body">'
-                + '<div class="md-tb-help-grid">'
-                + '<div><kbd>加粗</kbd> 选中文字 → B；<kbd>斜体</kbd> → I；<kbd>删除线</kbd> → S</div>'
-                + '<div><kbd>标题</kbd> 光标在行内 → 段落样式下拉 → 标题 1–6（再点一次还原正文）</div>'
-                + '<div><kbd>列表</kbd> 选中多行 → 无序 / 有序 / 任务列表；Tab 缩进可用工具栏 ⇥ ⇤</div>'
-                + '<div><kbd>代码块</kbd> 代码块按钮下拉选语言（也可先选中文字再点）</div>'
-                + '<div><kbd>链接</kbd> 链接按钮 → 插入链接 / 双链 / 移除链接</div>'
-                + '<div><kbd>图片</kbd> 工具栏图片按钮、Ctrl+V 粘贴截图、拖拽图片文件到编辑器</div>'
-                + '<div><kbd>公式</kbd> ∑ 下拉 → 行内 $…$ 或块 $$…$$</div>'
-                + '<div><kbd>提示框</kbd> Callout 按钮下拉选类型（已支持全部 Obsidian 样式）</div>'
-                + '<div><kbd>脚注</kbd> 「更多」→ 脚注，自动取下一个编号并在文末补定义</div>'
-                + '<div><kbd>格式刷</kbd> 先选中带格式文字 → 点格式刷 → 再选中目标文本</div>'
-                + '<div><kbd>撤销</kbd> Ctrl+Z；所有工具栏操作均可整步撤销</div>'
-                + '<div><kbd>全屏</kbd> 全屏专注按钮，Esc 退出；再点一次同样退出</div>'
-                + '<div><kbd>查找</kbd> 工具栏放大镜 / Ctrl+F 打开 Monaco 查找替换</div>'
-                + '<div><kbd>保存</kbd> Ctrl+S 手动保存；插入图片后右下角会有提示</div>'
-                + '</div></div>'
-                + '<div class="md-tb-dialog-buttons"><button type="button" class="btn btn-sm btn-primary md-tb-help-close">知道了</button></div>';
+            box.setAttribute('aria-label', '快捷键与用法');
+            var sections = [
+                {
+                    title: '编辑与导航',
+                    items: [
+                        { desc: '保存当前文档', keys: ['Ctrl/Cmd + S'] },
+                        { desc: '完成当前块编辑（即时编辑）', keys: ['Esc', 'Ctrl + Enter'] },
+                        { desc: '撤销 / 重做', keys: ['Ctrl/Cmd + Z', 'Ctrl/Cmd + Y'] },
+                        { desc: '上一块 / 下一块（即时编辑，光标在首行 / 末行）', keys: ['↑', '↓'] },
+                        { desc: '查找 / 替换（当前块）', keys: ['Ctrl + F'] }
+                    ]
+                },
+                {
+                    title: '格式（先选中文字，再点工具栏按钮）',
+                    items: [
+                        { desc: '段落样式：正文 / 标题 1–6', keys: ['段落 ▾'] },
+                        { desc: '加粗 · 斜体 · 删除线', keys: ['B', 'I', 'S'] },
+                        { desc: '下划线 · 高亮 · 行内代码', keys: ['U', '==', '</>'] },
+                        { desc: '文字颜色 · 背景色 · 字号', keys: ['A ▾', '底色 ▾', '字号'] },
+                        { desc: '清除格式', keys: ['橡皮擦'] },
+                        { desc: '格式刷：先选带格式文字 → 点格式刷 → 再选目标文字', keys: ['🖌'] }
+                    ]
+                },
+                {
+                    title: '结构',
+                    items: [
+                        { desc: '引用 · 无序列表 · 有序列表 · 任务列表', keys: ['❝', '•', '1.', '☑'] },
+                        { desc: '缩进 / 反缩进（对选区多行生效）', keys: ['⇥', '⇤'] },
+                        { desc: '上标 · 下标 · 左 / 中 / 右 / 两端对齐', keys: ['更多 ▾'] }
+                    ]
+                },
+                {
+                    title: '插入',
+                    items: [
+                        { desc: '链接 · 双链 · 移除链接', keys: ['🔗 ▾'] },
+                        { desc: '图片：按钮上传 · 图片链接', keys: ['图片 ▾'] },
+                        { desc: '粘贴截图 / 拖入图片文件', keys: ['Ctrl + V', '拖拽'] },
+                        { desc: '表格（列数 / 数据行数）· 分割线', keys: ['表格', '更多 ▾'] },
+                        { desc: '代码块（选语言）· 数学公式（行内 / 块）', keys: ['代码块 ▾', '∑ ▾'] },
+                        { desc: '提示框 Callout（10 种类型）· 脚注 · 日期时间 · 表情 · 注释 · 标签', keys: ['💬 ▾', '更多 ▾'] }
+                    ]
+                },
+                {
+                    title: '视图与效率',
+                    items: [
+                        { desc: '全屏专注：再点一次或按 Esc 退出', keys: ['⛶'] },
+                        { desc: '自动换行 开 / 关', keys: ['换行'] },
+                        { desc: '选区浮动工具条：选中文字后自动出现', keys: ['加粗 / 斜体 / 链接 / 清除'] },
+                        { desc: '即时编辑：点击任意段落原地编辑，Esc 完成；底部「＋ 添加段落」新建段落', keys: ['即时编辑'] },
+                        { desc: '即时编辑：点击任务复选框直接切换 [ ] / [x]', keys: ['☑'] }
+                    ]
+                }
+            ];
+
+            var html = '<button type="button" class="md-tb-help-x" aria-label="关闭">×</button>'
+                + '<div class="md-tb-help-title">快捷键与用法</div>'
+                + '<div class="md-tb-help-scroll">';
+            for (var si = 0; si < sections.length; si++) {
+                var sec = sections[si];
+                html += '<div class="md-tb-help-section"><h3>' + escAttr(sec.title) + '</h3>';
+                for (var ii = 0; ii < sec.items.length; ii++) {
+                    var it = sec.items[ii];
+                    var keysHtml = '';
+                    for (var ki = 0; ki < it.keys.length; ki++) {
+                        if (ki) keysHtml += '<span class="md-tb-help-or">/</span>';
+                        keysHtml += '<kbd>' + escAttr(it.keys[ki]) + '</kbd>';
+                    }
+                    html += '<div class="md-tb-help-item"><span class="md-tb-help-desc">' + escAttr(it.desc)
+                        + '</span><span class="md-tb-help-keys">' + keysHtml + '</span></div>';
+                }
+                html += '</div>';
+            }
+            html += '</div>';
+            box.innerHTML = html;
             overlay.appendChild(box);
             document.body.appendChild(overlay);
             function cleanup() {
@@ -1447,8 +1502,8 @@
             }
             document.addEventListener('keydown', onKey, true);
             overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) { cleanup(); focusEditor(); } });
-            var closeBtn = box.querySelector('.md-tb-help-close');
-            if (closeBtn) closeBtn.addEventListener('click', function () { cleanup(); focusEditor(); });
+            var xBtn = box.querySelector('.md-tb-help-x');
+            if (xBtn) xBtn.addEventListener('click', function () { cleanup(); focusEditor(); });
             activeDialog = { cleanup: cleanup, el: overlay };
         }
 
