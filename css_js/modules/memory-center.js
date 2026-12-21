@@ -305,7 +305,7 @@
           <strong>Agent 还没有记住任何事</strong><br>
           <span class="gs-empty-hint">当你在对话里说「记住…」，或亲手写下一条，之后的新会话就能用到它。</span>
           <div class="gs-state-actions">
-            <button class="btn btn-primary btn-sm" data-action="new">新建第一条记忆</button>
+            <button class="btn btn-primary" data-action="new">新建第一条记忆</button>
           </div>
         </div>`;
       } else {
@@ -1812,7 +1812,7 @@
     return `
     <div class="gs-view sync-page">
       <div class="sync-overview">
-        <div class="gs-hero" style="margin-bottom:0;padding: 8px 12px;">
+        <div class="gs-hero" style="margin-bottom:0;padding: 8px 12px;box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);">
           <div style="display: flex; align-items: baseline; gap: 12px;">
             <div class="gs-hero-title">记忆中心</div>
           </div>

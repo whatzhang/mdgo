@@ -30,11 +30,15 @@ use crate::core::vpn::VpnManager;
 use crate::core::Indexer;
 use crate::AppState;
 
-const GIT_TTL: Duration = Duration::from_secs(10);
-const EMAIL_TTL: Duration = Duration::from_secs(10);
-const GITHUB_TTL: Duration = Duration::from_secs(15);
-const CREATIONS_TTL: Duration = Duration::from_secs(20);
-const VPN_NODE_TTL: Duration = Duration::from_secs(10);
+// 慢数据源统一 30 分钟缓存：过期后切到 Dashboard 自动重采并回写；
+// 用户也可点面板「快捷操作」行右侧的刷新按钮（force_refresh）立即重采。
+// 实时分区（VPN 状态 / 索引状态 / 同步状态）不走缓存，仍每次现读。
+const SNAPSHOT_TTL: Duration = Duration::from_secs(30 * 60);
+const GIT_TTL: Duration = SNAPSHOT_TTL;
+const EMAIL_TTL: Duration = SNAPSHOT_TTL;
+const GITHUB_TTL: Duration = SNAPSHOT_TTL;
+const CREATIONS_TTL: Duration = SNAPSHOT_TTL;
+const VPN_NODE_TTL: Duration = SNAPSHOT_TTL;
 
 const CREATION_MAX_DEPTH: usize = 20;
 const KANBAN_HEADER_BYTES: usize = 8192;
@@ -221,7 +225,8 @@ impl<T> TtlCache<T> {
     fn set(&self, key: String, value: T) {
         let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() > 128 {
-            guard.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+            // 保留仍可能命中 TTL 的条目，避免高并发下把 30 分钟内的有效缓存误删
+            guard.retain(|_, (at, _)| at.elapsed() < SNAPSHOT_TTL);
         }
         guard.insert(key, (Instant::now(), value));
     }

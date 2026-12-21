@@ -146,11 +146,11 @@
 }
 
 .vpn-power.is-on .vpn-power-state {
-    color: var(--color-success);
+    color: var(--green);
 }
 
 .vpn-power.is-busy .vpn-power-state {
-    color: var(--color-orange);
+    color: var(--todo-event-orange-text);
 }
 
 .vpn-switch {
@@ -579,7 +579,7 @@
     border-radius: 0;
     background: transparent;
     color: #697386;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
     cursor: pointer;
 }
@@ -1293,7 +1293,11 @@
     height: auto;
     min-height: 62px;
     padding: 7px 9px;
-    resize: vertical;
+    resize: none;
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .vpn-set-actions {

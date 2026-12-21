@@ -598,7 +598,7 @@
                         <input class="setting-text" id="vpn-node-search" placeholder="搜索节点" value="${vpnEsc(vpnState.nodeQuery)}">
                     </label>
                     <button class="btn btn-primary btn-sm" data-vpn-act="sort">${vpnState.nodeSort === 'delay' ? '恢复默认' : '按延迟排序'}</button>
-                    <button class="btn btn-primary btn-sm" data-vpn-act="test-group">测速本组</button>
+                    <button class="btn btn-success btn-sm" data-vpn-act="test-group">测速本组</button>
                 </div>
                 <div class="vpn-nodes" id="vpn-node-grid">${nodes.map((n) => vpnNodeCard(n, group)).join('') || '<div class="vpn-muted vpn-small" style="padding:10px">没有匹配的节点</div>'}</div>
                 <div class="vpn-nodes-foot vpn-muted" id="vpn-node-footer">${vpnNodeFooter(group)}</div>
@@ -627,7 +627,7 @@
             ${vpnTag(list.length + ' 个配置')}
             <span class="vpn-hint">自动更新失败会保留旧配置 · 最多保留 3 个版本</span>
             <div class="vpn-spacer"></div>
-            <button class="btn btn-primary" data-vpn-act="update-all">全部更新</button>
+            <button class="btn btn-success" data-vpn-act="update-all">全部更新</button>
             <button class="btn btn-primary" data-vpn-act="import">导入订阅</button>
         </div>
         <div class="vpn-card">
@@ -666,12 +666,11 @@
                     ${active ? '' : `<button class="btn btn-success btn-sm" data-vpn-act="activate" data-vpn-id="${profile.id}">使用</button>`}
                     <button class="btn btn-primary btn-sm" data-vpn-act="update" data-vpn-id="${profile.id}">更新</button>
                     <button class="btn btn-primary btn-sm" data-vpn-act="versions" data-vpn-id="${profile.id}">版本</button>
-                    <button class="btn btn-danger btn-sm" data-vpn-act="remove" data-vpn-id="${profile.id}">${vpnIcon('M4 7h16 M9 7V4h6v3 M6 7l1 14h10l1-14 M10 11v6 M14 11v6', 12)}删除</button>
+                    <button class="btn btn-danger btn-sm" data-vpn-act="remove" data-vpn-id="${profile.id}">删除</button>
                 </div>
             </div>`;
         }).join('')}
-        </div>
-        <div class="vpn-hint vpn-mt">订阅令牌默认打码显示；「版本」可回滚最近 3 次更新。</div>`;
+        </div>`;
     }
 
     // ─────────────────────────── 规则页 ───────────────────────────
@@ -691,8 +690,7 @@
                 <thead><tr><th style="width:56px">#</th><th style="width:156px">类型</th><th>内容</th><th style="width:180px">策略</th><th style="width:84px">备注</th></tr></thead>
                 <tbody id="vpn-rule-body">${vpnRuleRows()}</tbody>
             </table>
-        </div>
-        <div class="vpn-hint vpn-mt">末条 <b>MATCH</b> 为兜底规则：前面规则都未命中时使用。</div>`;
+        </div>`;
     }
 
     function vpnRuleRows() {
@@ -1513,7 +1511,10 @@
             case 'update': vpnUpdateProfile(id); break;
             case 'update-all': vpnUpdateAll(); break;
             case 'activate': vpnActivateProfile(id); break;
-            case 'remove': vpnOpenModal('remove-profile', id); break;
+            case 'remove':
+                if (vpnState.modal === 'remove-profile') vpnRemoveProfile(id);
+                else vpnOpenModal('remove-profile', { id });
+                break;
             case 'versions': vpnOpenVersions(id); break;
             case 'rollback': vpnRollback(element.getAttribute('data-vpn-ts')); break;
             case 'kill': vpnInvoke('vpn_kill_connection', { id }, 15000).then(() => vpnLoadConnections()).catch((e) => vpnToast(String(e.message || e), 'error')); break;

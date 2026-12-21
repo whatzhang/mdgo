@@ -28,9 +28,8 @@
         selText: '',
         selOffsets: null,   // {start,end} 文件字符偏移（选区优先问答用）
         depth: 'auto',
-        writeMode: 'explore', // explore=先确认后写入；execute=直接写入
         remember: false,      // 记忆开关（注入长期记忆上下文）
-        useBookmarks: false,  // P2-2 书签辅助参考
+        useCrossSources: false, // 跨域检索（书签 + GitHub 星标 + 邮件）辅助参考
         template: 'default',  // 会话风格模板（P2-4：选择自动记住，下次打开沿用）
         compressNote: '',     // 本地历史压缩提示（T1-6b）
         scopeFiles: [],       // 会话级资料圈（T1-4b，≤3）
@@ -96,6 +95,12 @@
             closeDocQA();
             return;
         }
+        // 文件类型白名单：切到不支持的类型 → 自动收起面板并右下角提示
+        if (!docQaSupportedFile(rel)) {
+            closeDocQA();
+            showNotification('当前文件类型不支持小助手，已收起面板', 'warning');
+            return;
+        }
         openDocQA(); // 内部：文件变化 → 重置消息并恢复该文件最近 doc 会话；文件未变则保持
     }
     const TEMPLATE_KEY = 'mdgo_doc_template';
@@ -141,6 +146,25 @@
             }
         } catch (e) { /* ignore */ }
         return typeof currentFileName === 'string' ? currentFileName : '';
+    }
+    /**
+     * 文件类型白名单（打开小助手的第二类入口）：
+     *   isMarkdownDoc（md/markdown/mdown/mdx）
+     *   || codeEditEnble（代码类 + html/htm + puml/plantuml + json/jsonl/yaml/yml/xml…，
+     *      swagger 是 yaml/yml/json 的内容子集，被公式天然覆盖）
+     *   || txt / csv / drawio / canvas / mmd / mm / opml
+     * 与 renderFile 的分发分支一一对应；图片/PDF/Excel/Office/视频/excalidraw/raw 等不放行。
+     * 注意传入的是相对路径：先取 basename，保证与 renderFile（按文件名判定）口径一致。
+     */
+    function docQaSupportedFile(path) {
+        if (!path) return false;
+        const p = String(path);
+        const name = (typeof basename === 'function' ? basename(p) : (p.split('/').pop() || p));
+        try {
+            if (typeof isMarkdownDoc === 'function' && isMarkdownDoc(name)) return true;
+            if (typeof codeEditEnble === 'function' && codeEditEnble(name)) return true;
+        } catch (e) { /* 判定函数异常时退回扩展名白名单 */ }
+        return /\.(txt|csv|drawio|canvas|mmd|mm|opml)$/i.test(name);
     }
     const SEND_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" /></svg>';
     const STOP_ICON_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5" /></svg>';
@@ -561,24 +585,40 @@
         updateHint();
     }
 
-    // P2-2 相关书签（前端检索 → 仅文本注入）
-    async function collectBookmarks(text) {
-        if (!state.useBookmarks) return [];
+    // 跨域检索（书签 + GitHub 星标 + 邮件）：三种来源并行检索 → 合并为统一文本行注入（仅摘要）。
+    async function collectCrossSources(text) {
+        if (!state.useCrossSources) return [];
+        const q = String(text || '').trim();
+        if (!q) return [];
+        const lines = [];
+        const push = (kind, title, link, summary) => {
+            let line = kind + '：' + String(title || '（无标题）');
+            if (link) line += ' | ' + String(link);
+            if (summary) line += ' — ' + String(summary).slice(0, 120);
+            lines.push(line);
+        };
+        // 1) 书签
         try {
-            const res = await invoke('bookmark_search', { dirPath: state.dirPath, query: text, opts: { limit: 5 } });
-            if (!Array.isArray(res)) return [];
-            return res.slice(0, 3).map((b) => {
-                const t = b && (b.title || b.name || b.category || '');
-                const url = b && (b.url || b.link || '');
-                const s = b && (b.summary || b.snippet || '');
-                let line = String(t || '');
-                if (url) line += (line ? ' | ' : '') + String(url);
-                if (s) line += ' — ' + String(s).slice(0, 120);
-                return line;
-            }).filter(Boolean);
-        } catch (e) {
-            return [];
-        }
+            const res = await invoke('bookmark_search', { dirPath: state.dirPath, query: q, limit: 3 });
+            if (Array.isArray(res)) {
+                for (const b of res.slice(0, 3)) push('书签', b.title || b.category, b.url, b.summary);
+            }
+        } catch (e) { /* 书签检索失败忽略 */ }
+        // 2) GitHub 星标
+        try {
+            const res = await invoke('githubstars_search', { dirPath: state.dirPath, query: q, limit: 3 });
+            if (Array.isArray(res)) {
+                for (const s of res.slice(0, 3)) push('星标', s.full_name, s.html_url, s.summary || s.description);
+            }
+        } catch (e) { /* 星标检索失败忽略 */ }
+        // 3) 邮件
+        try {
+            const res = await invoke('email_search', { query: q, limit: 3 });
+            if (Array.isArray(res)) {
+                for (const m of res.slice(0, 3)) push('邮件', m.subject, '', m.snippet);
+            }
+        } catch (e) { /* 邮件检索失败忽略 */ }
+        return lines.filter(Boolean).slice(0, 9);
     }
     function trimLocal(list) {
         if (list.length > 60) {
@@ -644,37 +684,6 @@
             title: '保存为 Markdown 笔记',
             getDefaultFileName: () => defaultName,
             getContent: () => backlink + (content || ''),
-            onSave: saveAIResultToFolder,
-        });
-    }
-
-    // 「存会话」：把整段会话导出为库内 Markdown（会话即资产；内容可被全库检索）
-    function docQaExportConversation() {
-        if (typeof showSaveModal !== 'function' || typeof saveAIResultToFolder !== 'function') {
-            showNotification('当前环境不支持导出会话', 'warning');
-            return;
-        }
-        if (state.messages.length === 0) {
-            showNotification('当前没有可导出的对话内容', 'warning');
-            return;
-        }
-        const ts = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        const stamp = `${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}-${pad(ts.getHours())}${pad(ts.getMinutes())}`;
-        const base = state.file ? String(state.file).split('/').pop().replace(/\.(md|txt)$/i, '') : '文档';
-        const header = `# 小助手会话：${state.file || '未关联'}（${stamp}）\n\n> 由小助手自动导出，可在知识库中检索。\n\n---\n\n`;
-        let body = '';
-        let lastRole = '';
-        for (const m of state.messages) {
-            const label = m.role === 'user' ? '**👤 提问**' : '**🤖 小助手**';
-            const sep = m.role === lastRole ? '\n\n' : '\n\n';
-            body += (body ? '\n\n---\n\n' : '') + `${label}\n\n${m.content}`;
-            lastRole = m.role;
-        }
-        showSaveModal({
-            title: '保存会话为 Markdown',
-            getDefaultFileName: () => `${base}-小助手会话-${stamp}.md`,
-            getContent: () => header + body + '\n',
             onSave: saveAIResultToFolder,
         });
     }
@@ -867,20 +876,8 @@
                     return;
                 }
             }
-            if (state.writeMode === 'explore') {
-                openWriteDiffPreview(act, node);
-                return;
-            }
-            if (state.streaming) {
-                showNotification('回答仍在生成，请先停止再写回（Execute）', 'warning');
-                return;
-            }
-            const ok = monacoApply(content, act === 'replace');
-            if (ok) {
-                showNotification(act === 'replace' ? '✓ 已替换选区' : '✓ 已插入到光标处', 'success');
-            } else {
-                showNotification('当前视图无可用编辑器（请在文件编辑态执行插入/替换，或使用“复制”）', 'warning');
-            }
+            // 写回固定为「预览」：先弹差异确认框，确认后才写入编辑器（原 Explore 模式）
+            openWriteDiffPreview(act, node);
         }
     }
 
@@ -1018,6 +1015,11 @@
         const rel = currentRelPath();
         if (!rel) {
             showNotification('请先打开一个 Markdown/文本文件', 'warning');
+            return;
+        }
+        // 文件类型白名单（第二类入口）：非白名单类型不打开面板，右下角提示
+        if (!docQaSupportedFile(rel)) {
+            showNotification('当前文件类型暂不支持小助手（支持 Markdown/文本/代码/HTML/CSV/思维导图/大纲等）', 'warning');
             return;
         }
         // 固定「关联当前文件」：始终以当前打开文件作为上下文
@@ -1262,7 +1264,7 @@
                 if (!merged.includes(f) && merged.length < 3) merged.push(f);
             }
             folders = parsed.folders;
-            bookmarks = await collectBookmarks(text);
+            bookmarks = await collectCrossSources(text);
         } catch (e) {
             // 预处理失败不阻断提问：退化为仅当前文件上下文
             console.warn('[doc-qa] 附加资料解析失败，按当前文件继续:', e);
@@ -1321,7 +1323,7 @@
             const selInfo = state.selText
                 ? (state.selOffsets ? `（选区优先：已携带 ${state.selText.length} 字）` : `（已携带选区 ${state.selText.length} 字，未映射到行，按整篇）`)
                 : '';
-            hint.textContent = `关联文件：${state.file}${selInfo}${state.sessionId ? '' : ' · 首次发送将建立本文档会话'}`;
+            hint.textContent = `关联文件：${state.file}${selInfo}${state.sessionId ? '' : ''}`;
             if (state.scopeFiles && state.scopeFiles.length) hint.textContent += ` · 资料圈 ${state.scopeFiles.length}`;
             if (state.compressNote) hint.textContent += ' · ' + state.compressNote;
         } else {
@@ -1398,10 +1400,16 @@
     document.addEventListener('keydown', (e) => {
         const tag = (e.target && e.target.tagName || '').toLowerCase();
         const typing = tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable);
-        // 全局唤起（P2-3）：Alt+Q 打开/关闭小助手（输入态不拦截）
-        if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'q' || e.key === 'Q')) {
-            if (typing && !state.open) return;
+        // 全局唤起（P2-3）：Alt/Option+Q 打开/关闭小助手（输入态不拦截）
+        // macOS 兼容：Option+Q 产生的 e.key 是特殊字符 'Ω'，用 e.key 永远匹配不上，
+        // 必须用 e.code（与 TreeShortcuts 颜色快捷键同一做法）。
+        // preventDefault 放最前：阻止 macOS 在输入框里把 Option+Q 插入成 'Ω'。
+        if (e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyQ' || e.key === 'q' || e.key === 'Q')) {
             e.preventDefault();
+            // 思维导图/大纲视图：Alt+Q 是「清除文字颜色」的既有快捷键（TreeShortcuts
+            // 在 capture 阶段先执行），此处让路，避免"清色 + 切面板"双动作。
+            if (typeof mmModel !== 'undefined' && (mmModel === 'mm' || mmModel === 'opml')) return;
+            if (typing && !state.open) return;
             if (state.open) {
                 closeDocQA();
             } else {
@@ -1461,11 +1469,6 @@
         depthEl.value = state.depth || 'auto';
         depthEl.addEventListener('change', () => { state.depth = depthEl.value || 'auto'; });
     }
-    const wmEl = $('doc-qa-write-mode');
-    if (wmEl) {
-        wmEl.value = state.writeMode || 'explore';
-        wmEl.addEventListener('change', () => { state.writeMode = wmEl.value || 'explore'; });
-    }
     const memEl = $('doc-qa-memory');
     if (memEl) {
         memEl.checked = !!state.remember;
@@ -1473,8 +1476,8 @@
     }
     const bmEl = $('doc-qa-bookmarks');
     if (bmEl) {
-        bmEl.checked = !!state.useBookmarks;
-        bmEl.addEventListener('change', () => { state.useBookmarks = bmEl.checked; });
+        bmEl.checked = !!state.useCrossSources;
+        bmEl.addEventListener('change', () => { state.useCrossSources = bmEl.checked; });
     }
     const tplEl = $('doc-qa-template');
     if (tplEl) {
@@ -1496,6 +1499,21 @@
         scopeSel.addEventListener('change', () => applyScopeSelection());
     }
 
+    // 工具栏 help 图标（与设置面板同款 ⓘ + tippy hover 说明）
+    function initDocQaHelpTips() {
+        if (typeof tippy !== 'function') return;
+        try {
+            tippy(document.querySelectorAll('#doc-qa-panel .doc-qa-help'), {
+                theme: 'custom',
+                content: (ref) => ref.getAttribute('data-tippy-content') || '',
+                placement: 'bottom',
+                maxWidth: 340,
+                appendTo: () => document.body,
+            });
+        } catch (e) { /* tippy 不可用时忽略：ⓘ 图标仅作为静态标记 */ }
+    }
+    initDocQaHelpTips();
+
     window.openDocQA = openDocQA;
     window.closeDocQA = closeDocQA;
     window.docQaSend = docQaSend;
@@ -1503,7 +1521,6 @@
     window.docQaNew = docQaNew;
     window.docQaQuick = docQaQuick;
     window.docQaSelQuick = docQaSelQuick;
-    window.docQaExportConversation = docQaExportConversation;
     window.closeDocQaPreview = closeDocQaPreview;
     window.insertPreviewToCursor = insertPreviewToCursor;
     window.previewActionApply = previewActionApply;

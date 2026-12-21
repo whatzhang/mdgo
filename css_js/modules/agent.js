@@ -661,9 +661,12 @@ async function updateWebSearchStatusDot() {
         const keyInfo = pid && cfg.keys ? cfg.keys[pid] : null;
         const ready = !!(cfg.enabled && pid && keyInfo && keyInfo.configured);
         trigger.classList.toggle('websearch-active', ready);
+        trigger.title = ready ? '网络搜索：开' : '网络搜索：关';
         if (!ready) trigger.classList.remove('websearch-active');
     } catch (e) {
+        console.warn('[web-search] 更新状态点失败:', e);
         trigger.classList.remove('websearch-active');
+        trigger.title = '网络搜索：关';
     }
 }
 

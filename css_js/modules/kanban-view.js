@@ -281,6 +281,7 @@ kanban-plugin: basic
             //标题栏（左侧渐变竖条 + 右侧 meta 胶囊）
             let title = kanbanData[0].topic || '';
             title = title.replaceAll('#', '').trim();
+            title = title || (currentFileName ? currentFileName.replace('.md', '') : '看板');
             const totalCards = kanbanData.reduce((sum, col) => sum + (col.cards ? col.cards.length : 0), 0);
             const totalCols = kanbanData.length;
             const headerEl = document.createElement('div');

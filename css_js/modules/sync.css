@@ -146,20 +146,20 @@
 .sync-view .sync-overview {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
 }
 
 .sync-view .sync-columns {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 300px;
-    gap: 8px;
+    gap: 10px;
     align-items: start;
 }
 
 .sync-view .sync-col {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     min-width: 0;
 }
 

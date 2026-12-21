@@ -640,38 +640,56 @@ summary:hover {
 }
 
 #toc li {
-    margin-bottom: 0.5rem;
+    margin-bottom: 1px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
 #toc a {
-    color: var(--color-a);
-    text-decoration: none;
+    display: block;
     position: relative;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding: 4px 8px;
+    border-radius: 6px;
+    color: var(--t2);
+    text-decoration: none;
     font-weight: 500 !important;
+    transition: background-color 0.12s ease, color 0.12s ease;
 }
 
 #toc a:hover {
-    text-decoration: underline;
+    background-color: rgba(22, 91, 250, 0.1);
 }
 
-/* 即时 tooltip：替代浏览器原生 title 的延迟显示 */
-#toc a:hover::after {
-    content: attr(data-tooltip);
+#toc .level-1 > a {
+    color: var(--color-text);
+    font-weight: 600 !important;
+}
+
+#toc li.active > a {
+    background-color: rgba(22, 91, 250, 0.14);
+    color: var(--color-a);
+    font-weight: 600 !important;
+    border-radius: 6px;
+}
+
+#toc li.active > a:hover {
+    background-color: rgba(22, 91, 250, 0.2);
+}
+
+#toc li.active > a::before {
+    content: '';
     position: absolute;
-    left: 0;
-    top: 100%;
-    white-space: nowrap;
-    background: #333;
-    color: var(--color-text-white);
-    padding: 0.25rem 0.5rem;
-    border-radius: 0.25rem;
-    font-size: 0.75rem;
-    z-index: 1000;
-    pointer-events: none;
-    margin-top: 0.125rem;
+    left: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--todo-event-orange-text);
 }
 
 /* TOC link 样式 */
@@ -813,6 +831,16 @@ body.dark #toc-link .toc-tag-bubble {
 body.dark #toc-link .toc-tag-bubble:hover {
     background: #2a5a7a;
     border-color: #4fc3f7;
+}
+ 
+#toc-link .bk-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 2px;
+}
+#toc-link .toc-tab-panel[data-tab="toc-backlinks"].active {
+    overflow: hidden;
 }
 
 /* TOC 切换按钮 - 半圆形,贴屏幕右侧边 */
@@ -976,24 +1004,47 @@ body.dark #toc-link .toc-tag-bubble:hover {
 }
 
 #toc .level-2 {
-    padding-left: 0.5rem;
+    padding-left: 0.75rem;
     font-weight: bold;
 }
 
 #toc .level-3 {
-    padding-left: 1rem;
-}
-
-#toc .level-4 {
     padding-left: 1.5rem;
 }
 
+#toc .level-4 {
+    padding-left: 2.25rem;
+}
+
 #toc .level-5 {
-    padding-left: 2rem;
+    padding-left: 3rem;
 }
 
 #toc .level-6 {
-    padding-left: 2.5rem;
+    padding-left: 3.75rem;
+}
+
+/* 窄窗口：目录列只有约 17% 宽，收紧缩进阶梯，避免高层级只剩省略号 */
+@media (max-width: 800px) {
+    #toc .level-2 {
+        padding-left: 0.5rem;
+    }
+
+    #toc .level-3 {
+        padding-left: 1rem;
+    }
+
+    #toc .level-4 {
+        padding-left: 1.5rem;
+    }
+
+    #toc .level-5 {
+        padding-left: 2rem;
+    }
+
+    #toc .level-6 {
+        padding-left: 2.5rem;
+    }
 }
 
 #content-main {
@@ -1504,7 +1555,10 @@ iframe {
     box-shadow: var(--shadow-sm);
     transition: background-color var(--transition-normal), transform var(--transition-normal), box-shadow var(--transition-normal);
 }
-
+.btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
 .btn svg {
     width: 1.125rem;
     height: 1.125rem;
@@ -1874,6 +1928,10 @@ iframe {
     padding-right: 0.25rem;
     padding-top: 0.25rem;
     box-sizing: border-box;
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .mindmap-container table {
@@ -1916,7 +1974,7 @@ iframe {
     flex-direction: row;
     align-items: flex-start;
     width: 100%;
-    margin: 3px 0 3px 0;
+    margin: 0;
 }
 
 .mindmap-children {
@@ -2290,7 +2348,7 @@ iframe {
     display: flex;
     padding: 15px;
     padding-top: 0;
-    gap: 12px;
+    gap: 6px;
     align-items: flex-start;
     overflow: auto;
     white-space: nowrap;
@@ -3053,6 +3111,10 @@ summary:hover .file-item-more-btn {
 
 .excel-sheet {
     background-color: var(--color-bg);
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .json-container {
@@ -3192,6 +3254,10 @@ summary:hover .file-item-more-btn {
     padding: 4px;
     margin-left: 8px;
     box-sizing: border-box;
+    -webkit-user-select: text !important;
+    -moz-user-select: text !important;
+    -ms-user-select: text !important;
+    user-select: text !important;
 }
 
 .jsontree_tree {
@@ -3454,7 +3520,7 @@ summary:hover .file-item-more-btn {
 
 .stat-label {
     color: var(--t2);
-    font-size: 0.75rem;
+    font-size: 0.6875rem;
     margin-top: 0.125rem;
 }
 
@@ -5111,8 +5177,12 @@ summary:hover .file-item-more-btn {
     padding: 0.5rem;
     margin-left: 1rem;
 }
-
-/* ── 上下文使用率 ── */
+.chat-message-body.user{
+    background: rgba(0, 122, 245, 0.12);
+    border-radius: 0.75rem;
+    margin-left: 0 !important;
+    padding: 0.5rem 0.875rem;
+}
 
 /* ── 输入框底部工具栏（v2：模型下拉 + think 分段 + skill/prompt + 用量） ── */
 .chat-bottom-toolbar {
@@ -5120,7 +5190,7 @@ summary:hover .file-item-more-btn {
     align-items: center;
     gap: 0.375rem;
     padding: 0.125rem 0.25rem 0;
-    font-size: 0.75rem;
+    font-size: 12px;
     font-family: var(--font-family);
     color: var(--t2);
     min-height: 1.375rem;
@@ -5253,8 +5323,6 @@ summary:hover .file-item-more-btn {
 }
 
 .context-ring-svg {
-    width: 1rem;
-    height: 1rem;
     transform: rotate(-90deg);
 }
 
@@ -5351,7 +5419,7 @@ summary:hover .file-item-more-btn {
     position: relative;
     max-width: 85%;
     border-radius: 0.625rem;
-    font-size: 0.875rem;
+    font-size: 13px;
     line-height: 1.5;
     word-break: break-word;
     white-space: pre-wrap;
@@ -5361,7 +5429,7 @@ summary:hover .file-item-more-btn {
 
 .chat-message.user {
     align-self: flex-end;
-    color: var(--color-primary);
+    color: var(--color-text);
 }
 
 .chat-message.assistant {
@@ -5424,7 +5492,7 @@ summary:hover .file-item-more-btn {
 .chat-toolbar-btn {
     display: inline-flex;
     align-items: center;
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     color: var(--t2, #8b949e);
@@ -5435,12 +5503,11 @@ summary:hover .file-item-more-btn {
     line-height: 1;
 }
 
-/* 图标统一：强制 16x16、不随文字缩放、垂直居中 */
-.chat-toolbar-btn svg {
+.chat-bottom-toolbar svg {
     flex-shrink: 0;
     display: block;
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
 }
 
 .chat-toolbar-btn span {
@@ -5513,7 +5580,6 @@ summary:hover .file-item-more-btn {
 
 /* 权限审批按钮 label（与模型选择器按钮样式一致） */
 .chat-toolbar-icon #chat-approval-label {
-    font-size: 0.75rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -5993,17 +6059,15 @@ summary:hover .file-item-more-btn {
     align-items: center;
     justify-content: center;
     color: var(--t2, #8b949e);
-    cursor: default;
+    cursor: pointer;
     line-height: 1;
 }
 .chat-toolbar-status svg {
     display: block;
-    width: 15px;
-    height: 15px;
     flex-shrink: 0;
 }
 .chat-toolbar-status.memory-on {
-    color: var(--color-primary);
+    color: var(--color-note);
 }
 
 .chat-mode-group {
@@ -12892,7 +12956,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 /* ── Git 记录：核心功能补充样式 ── */
 .git-identity-hint {
-    font-size: 0.625rem;
+    font-size: 0.6875rem;
     color: var(--t3);
     padding-top: 3px;
     line-height: 1.4;
@@ -13235,7 +13299,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .git-status-empty {
     padding: 12px 14px;
-    font-size: 0.75rem;
+    font-size: 0.6875rem;
     color: var(--t3);
     text-align: center;
 }
@@ -13876,7 +13940,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
     padding: 16px;
     width: 50%;
-    height: 80%;
+    height: auto;
+    max-height: 80%;
     overflow-y: auto;
     z-index: 1000;
     opacity: 1;
@@ -14513,8 +14578,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .chat-message-body>.markdown-body {
     display: block;
-    line-height: 1.7;
-    font-size: 0.875rem;
+    line-height: 1.5;
+    font-size: 13px;
     white-space: normal;
     padding: 0;
     cursor: text;
@@ -14596,7 +14661,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .prompt-popup-row .row-name {
-    width: 15%;
+    width: 10%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -14782,8 +14847,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     left: auto;
     right: auto;
     bottom: auto;
-    width: 40%;
-    flex: 0 0 40%;
+    width: 35%;
+    flex: 0 0 35%;
     height: 100%;
     background: var(--color-bg-secondary);
     border-left: 1px solid rgba(0, 0, 0, 0.08);
@@ -15033,11 +15098,18 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-self: center;
+    gap: 3px;
     font-size: 12px;
     color: var(--color-text-secondary, #86868b);
     cursor: pointer;
     white-space: nowrap;
+}
+
+/* 小助手工具栏 help 图标：复用设置面板同款 .setting-help（ⓘ + tippy hover 说明），
+   仅收紧左右间距，避免在紧凑的工具栏里显得过于松散 */
+#doc-qa-panel .doc-qa-help {
+    margin: 0 2px 0 -2px;
 }
 
 .doc-qa-scope-select {
@@ -15053,6 +15125,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .doc-qa-mem-label input {
     margin: 0;
+    width: 11px;
+    height: 11px;
 }
 
 .doc-qa-msg-actions {
@@ -15623,4 +15697,7 @@ body {
     margin: 0;
     padding: 16px 16px 0;
     font-size: 14px;
+}
+.file-item > input::selection {
+  background: #d6d6d6;
 }

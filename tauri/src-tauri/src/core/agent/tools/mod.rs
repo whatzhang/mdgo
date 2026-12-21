@@ -1740,7 +1740,7 @@ fn list_files_scoped_sync(
             let max_depth = depth.unwrap_or(1).clamp(1, MAX_LIST_DEPTH);
             let ignore = cfg.ignore_matcher.as_ref();
             let start_rel = normalize_rel_prefix(p);
-            // 指定 path 同样必须遵守黑名单/隐藏目录规则，否则 `ls path="assets"` 或
+            // 指定 path 同样必须遵守黑名单/隐藏目录规则，否则 `ls path="mdgo_assets"` 或
             // `ls path=".git"` 会绕过整库列出的过滤（旧 flat 列表不会展示这些目录）。
             let mut prefix = String::new();
             for comp in Path::new(&start_rel).components() {

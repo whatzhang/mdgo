@@ -50,6 +50,55 @@
     white-space: nowrap;
 }
 
+/* 「快捷操作」行右侧的刷新按钮 */
+.qp-refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    margin-left: auto;
+    padding: 0;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t3);
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.qp-refresh-btn:hover {
+    background: #eef4ff;
+    color: var(--color-primary);
+}
+
+.qp-refresh-btn:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+}
+
+.qp-refresh-btn svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* 刷新请求进行中：按钮旋转 + 禁止重复点击 */
+.qp-panel.qp-refreshing .qp-refresh-btn {
+    pointer-events: none;
+    color: var(--color-primary);
+}
+
+.qp-panel.qp-refreshing .qp-refresh-btn svg {
+    animation: qp-refresh-spin 0.9s linear infinite;
+}
+
+@keyframes qp-refresh-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
 .qp-link {
     padding: 2px 5px;
     border: none;
@@ -254,7 +303,7 @@
     color: var(--color-primary);
 }
 .qp-sync-btn.red:hover:not(:disabled) {
-    background: var(--todo-event-red-bg);
+    background: #fde9e9;
     color: var(--color-danger);
 }
 
@@ -278,7 +327,7 @@
     opacity: 1;
 }
 .qp-sync-btn.red.is-busy {
-    background: var(--todo-event-red-bg);
+    background: #fde9e9;
     color: var(--color-danger);
     opacity: 1;
 }

@@ -12,18 +12,24 @@
 //! - [`DocSearchTool`]：按关键词定位行（loci + 所在章节），等价 grep；
 //! - [`DocReadSectionTool`]：按 §id / 标题 / 行号区间取回原文（带行号，可续读）。
 //!
+//! 另有一个**路径绑定的写回工具** [`DocEditTool`]（`doc_edit`）：对当前关联文档做
+//! `old_string → new_string` 锚点替换并落盘，写操作在 Agent 循环内经 `ApprovalHook`
+//! 走与主 Agent 一致的审批门（ask / read-only / allow-all）。
+//!
 //! ## 安全边界
 //!
 //! 工具持有的是宿主传入的 `(dir_path, rel_path)`，**模型无法提供路径**：
 //! 只能读它当前正在被问的那一个文件，不存在目录穿越/越权读取面。
-//! 三个工具都只读，`concurrency_safe = true`（可并行），并有单次超时。
+//! 三个读取工具 `concurrency_safe = true`（可并行）；写回工具 `concurrency_safe = false`（独占）。
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use tauri::Emitter;
 
 use super::{estimate_tokens, read_doc, DocFile, DocSection};
+use crate::core::agent::tools::text_ops;
 use crate::core::r#loop::{
     HashMapToolRegistry, Tool, ToolError, ToolRegistry, ToolRunContext, ToolSpec,
 };
@@ -511,12 +517,137 @@ fn resolve_section<'a>(
     }
 }
 
-/// 构造宿主 A 的只读工具注册表（绑定到「当前关联文件」，模型无法指定路径）。
-pub fn doc_file_tools(dir: &str, rel: &str) -> Arc<dyn ToolRegistry> {
+// ─────────────────────── doc_edit（写回） ───────────────────────
+
+/// 原子写文本（临时文件 + rename；Windows 上 rename 不能覆盖已存在文件，先删目标再改名）。
+fn atomic_write_text(full: &std::path::Path, content: &str) -> Result<(), String> {
+    let tmp = full.with_extension("mdgo_tmp");
+    std::fs::write(&tmp, content.as_bytes()).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        if full.exists() {
+            std::fs::remove_file(full).map_err(|e| format!("替换原文件失败: {e}"))?;
+        }
+    }
+    std::fs::rename(&tmp, full).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("替换文件失败: {e}")
+    })
+}
+
+/// 写回工具：对「当前关联文档」做唯一/全量锚点替换并落盘（路径绑定，模型无法指定路径）。
+pub struct DocEditTool {
+    dir: String,
+    rel: String,
+    app: tauri::AppHandle,
+}
+
+impl DocEditTool {
+    fn new(dir: &str, rel: &str, app: tauri::AppHandle) -> Self {
+        Self {
+            dir: dir.to_string(),
+            rel: rel.to_string(),
+            app,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for DocEditTool {
+    fn spec(&self) -> &ToolSpec {
+        static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| {
+            let mut spec = ToolSpec::new(
+                "doc_edit",
+                "写回并保存到当前关联文档（即正在被问答的同一个文件，无法指定其它路径）。\
+                 用 old_string 定位唯一原文并替换为 new_string；旧文本可含独占一行的省略锚点 `…`（表示中段省略，只写首尾锚点）。\
+                 replace_all=true 时替换全部出现。该写操作会经权限审批门：ask 模式可能弹窗确认，allow-all 直接放行，read-only 拒绝。",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "old_string": { "type": "string", "description": "需替换的原文片段（唯一出现；可含独占一行的省略锚点 `…`）" },
+                        "new_string": { "type": "string", "description": "替换后的新内容" },
+                        "replace_all": { "type": "boolean", "description": "为 true 时替换全部出现（默认 false，要求唯一匹配）" }
+                    },
+                    "required": ["old_string", "new_string"]
+                }),
+            );
+            spec.timeout_ms = Some(TOOL_TIMEOUT_MS);
+            spec.concurrency_safe = false;
+            spec
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let old = args
+            .get("old_string")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let new = args
+            .get("new_string")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if old.is_empty() {
+            return Err(ToolError::InvalidArgs("old_string 为空".into()));
+        }
+        let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let preview = format!(
+            "{}: {} → {} 字符{}",
+            self.rel,
+            old.chars().count(),
+            new.chars().count(),
+            if replace_all { "（全部）" } else { "" }
+        );
+        ctx.sink.on_call(ctx.call_id, "doc_edit", &preview, &args);
+
+        let full = super::resolve_in_root(&self.dir, &self.rel)
+            .map_err(|e| ToolError::Failed(format!("写回定位失败: {e}")))?;
+        let raw = std::fs::read(&full).map_err(|e| ToolError::Failed(format!("读取文件失败: {e}")))?;
+        if raw.contains(&0) {
+            return Err(ToolError::Failed("当前文档是二进制文件，无法文本编辑".into()));
+        }
+        let content = String::from_utf8(raw)
+            .map_err(|_| ToolError::Failed("当前文档不是有效 UTF-8 文本，拒绝编辑".into()))?;
+
+        let (new_content, count) = text_ops::replace_with_anchors(&content, &old, &new, replace_all)
+            .map_err(|e| ToolError::Failed(format!("替换失败: {e}")))?;
+
+        atomic_write_text(&full, &new_content).map_err(ToolError::Failed)?;
+        // 失效文档解析缓存，避免后续 read_doc 命中旧行号/旧全文
+        crate::core::docagent::invalidate_doc_cache(self.dir.as_str(), Some(self.rel.as_str()));
+        // 通知前端：编辑器/文件树刷新（与主 Agent 写工具同事件名）
+        let meta = std::fs::metadata(&full).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = self.app.emit(
+            "agent:file-written",
+            serde_json::json!({ "rel_path": self.rel, "created": false, "size": size, "mtime": mtime }),
+        );
+
+        let msg = format!("已写回并保存 {}（替换 {count} 处）", self.rel);
+        ctx.sink.on_result(ctx.call_id, "doc_edit", true, &msg, Some(&msg));
+        Ok(Value::String(msg))
+    }
+}
+
+/// 构造宿主 A 工具注册表（绑定到「当前关联文件」，模型无法指定路径）：
+/// 三个只读取文工具 + 一个路径绑定的写回工具（doc_edit，写操作经审批门）。
+pub fn doc_file_tools(dir: &str, rel: &str, app: &tauri::AppHandle) -> Arc<dyn ToolRegistry> {
     let mut reg = HashMapToolRegistry::new();
     reg.register(Arc::new(DocOutlineTool { dir: dir.to_string(), rel: rel.to_string() }));
     reg.register(Arc::new(DocSearchTool { dir: dir.to_string(), rel: rel.to_string() }));
     reg.register(Arc::new(DocReadSectionTool { dir: dir.to_string(), rel: rel.to_string() }));
+    reg.register(Arc::new(DocEditTool::new(dir, rel, app.clone())));
     Arc::new(reg)
 }
 

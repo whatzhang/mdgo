@@ -364,7 +364,7 @@ pub fn log_quality_summary() {
 pub struct KbSearchConfig {
     /// 检索的知识库目录
     pub dir_path: String,
-    /// 目录黑名单（gitignore 风格，如 `assets/`、`node_modules/`）：
+    /// 目录黑名单（gitignore 风格，如 `mdgo_assets/`、`node_modules/`）：
     /// `ls`/`glob`/`grep` 文件枚举工具按此过滤目录
     pub dir_blacklist: Vec<String>,
     /// 文件黑名单（gitignore 风格，如 `*.log`）：

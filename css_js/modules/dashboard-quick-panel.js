@@ -86,6 +86,7 @@
         git: SVG_OPEN_FILL + '<circle cx="12" cy="12" r="3" /><path d="M3 12h6M15 12h6" /></svg>',
         search: SVG_OPEN + '<circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>',
         email: SVG_OPEN + '<rect x="3" y="5" width="18" height="14" rx="2" /><path d="m3 7 9 6 9-6" /></svg>',
+        refresh: SVG_OPEN + '<path d="M20.5 12a8.5 8.5 0 1 1-2.49-6.01" /><path d="M20.5 4v5h-5" /></svg>',
         empty: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16" /><path d="M6 16V8l6-4 6 4v8" /><path d="M9 20v-6h6v6" /></svg>',
     };
 
@@ -109,6 +110,7 @@
     let listenerInit = null;
     let listenerGen = 0;
     let _renderFlushTimer = null;
+    let manualRefresh = false; // 手动刷新进行中（驱动 .qp-refreshing 忙碌态）
     const ui = {
         vpnBusy: false,
         indexBusy: false,
@@ -576,6 +578,10 @@
                 setTimeout(() => {
                     if (mounted && currentRoot === rootAtStart) requestLoad(true);
                 }, 0);
+            } else if (manualRefresh) {
+                // 最后一次在途请求结束（没有排队的 force 追加）→ 退出手动刷新忙碌态
+                manualRefresh = false;
+                if (root) root.classList.remove('qp-refreshing');
             }
         });
         return currentFlight.promise;
@@ -583,11 +589,19 @@
 
     // ─── HTML 渲染 ───
 
-    function sectionHead(title, iconName, hint, id) {
+    function sectionHead(title, iconName, hint, id, rightHtml) {
         return '<div class="qp-section-head">'
             + '<div class="qp-section-title"' + (id ? ' id="' + id + '"' : '') + '>' + ICONS[iconName] + esc(title) + '</div>'
             + (hint ? '<span class="qp-section-hint">' + esc(hint) + '</span>' : '')
+            + (rightHtml || '')
             + '</div>';
+    }
+
+    /** 「快捷操作」行右侧的刷新按钮：force 重采并回写后端 30 分钟缓存。 */
+    function refreshBtnHtml() {
+        return '<button type="button" class="qp-refresh-btn" data-qp-act="refresh-manual"'
+            + ' title="刷新快捷面板数据" aria-label="刷新快捷面板数据">'
+            + ICONS.refresh + '</button>';
     }
 
     function renderSkeleton() {
@@ -597,7 +611,7 @@
         const records = new Array(3).fill('<div class="qp-skeleton qp-skeleton-record"></div>').join('');
         root.innerHTML =
             '<section class="qp-section" aria-labelledby="qp-actions-title">'
-            + sectionHead('快捷操作', 'bolt', '', 'qp-actions-title')
+            + sectionHead('快捷操作', 'bolt', '', 'qp-actions-title', refreshBtnHtml())
             + '<div class="qp-skeleton-grid">' + tiles + '</div>'
             + '</section>'
             + '<section class="qp-section" aria-labelledby="qp-new-title">'
@@ -1102,7 +1116,7 @@
     function panelHtml() {
         const hasCreations = snapshot.creations.items.length > 0;
         return '<section class="qp-section" aria-labelledby="qp-actions-title">'
-            + sectionHead('快捷操作', 'bolt', '', 'qp-actions-title')
+            + sectionHead('快捷操作', 'bolt', '', 'qp-actions-title', refreshBtnHtml())
             + '<div class="qp-status-grid">' + vpnTileHtml() + indexTileHtml() + syncTileHtml() + githubTileHtml() + '</div>'
             + '</section>'
             + '<section class="qp-section" aria-labelledby="qp-new-title">'
@@ -1451,6 +1465,22 @@
                 return handleGithubRetry();
             case 'reload-force':
                 return requestLoad(true);
+            case 'refresh-manual': {
+                // 手动刷新：force 重采全部数据并回写后端缓存。
+                // manualRefresh 标记 + 根节点 .qp-refreshing（按钮旋转 + 禁用），
+                // 忙碌态一直保持到「最后一次」在途请求结束（含排队的 force 追加）。
+                manualRefresh = true;
+                if (root) root.classList.add('qp-refreshing');
+                let p;
+                if (flight) {
+                    // 已有请求在途：标记完成后追加一次 force 重采，避免本次点击被丢弃
+                    flight.pendingForce = true;
+                    p = flight.promise;
+                } else {
+                    p = requestLoad(true);
+                }
+                return p;
+            }
             case 'open-knowledge':
                 return openView('knowledge');
             case 'open-sync':
@@ -1542,6 +1572,7 @@
         if (root) {
             try { root.removeEventListener('click', onRootClick); } catch (e) { /* 忽略 */ }
             try { root.classList.remove('qp-render-flush'); } catch (e) { /* 忽略 */ }
+            try { root.classList.remove('qp-refreshing'); } catch (e) { /* 忽略 */ }
             try { root.innerHTML = ''; } catch (e) { /* 忽略 */ }
         }
         root = null;
@@ -1549,6 +1580,7 @@
         snapshot = null;
         loadError = '';
         flight = null;
+        manualRefresh = false;
         requestSeq++;
         resetBusy();
     }
@@ -1568,6 +1600,8 @@
             clearScheduledRefresh();
             stopPolling();
             flight = null;
+            manualRefresh = false;
+            if (root) root.classList.remove('qp-refreshing');
             requestSeq++;
             resetBusy();
         }
@@ -1602,6 +1636,8 @@
             clearScheduledRefresh();
             stopPolling();
             flight = null;
+            manualRefresh = false;
+            if (root) root.classList.remove('qp-refreshing');
             requestSeq++;
             resetBusy();
         }

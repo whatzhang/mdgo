@@ -1,0 +1,115 @@
+/* ==========================================================================
+ * md-instant.css —— 「即时编辑」模式（块聚焦即时编辑，Typora-like 单栏）
+ * ========================================================================== */
+
+.md-instant-root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--color-bg-secondary);
+}
+
+.md-instant-scroll {
+    height: 100%;
+    width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: var(--color-bg-secondary);
+    box-sizing: border-box;
+}
+
+/* 白纸阅读区（复用 .markdown-body 排版；覆盖它的 overflow / padding） */
+.markdown-body.md-instant-body {
+    overflow: visible;
+    max-width: 80%;
+    margin: 0 auto;
+    padding: 18px 26px 8px;
+    min-height: 40vh;
+    box-sizing: border-box;
+    background: var(--color-bg-secondary);
+    cursor: text;
+}
+
+/* 块：可点击进入编辑（hover 给出淡淡的高亮轮廓） */
+.md-instant-body .md-instant-block {
+    transition: outline-color 0.12s ease, background-color 0.12s ease;
+    outline: 1px dashed transparent;
+    outline-offset: 2px;
+}
+
+.md-instant-body .md-instant-block:hover {
+    outline-color: rgba(22, 91, 250, 0.38);
+    background-color: rgba(22, 91, 250, 0.035);
+}
+
+/* 正在编辑的块：隐藏其渲染 DOM */
+.md-instant-body .md-instant-hidden {
+    display: none !important;
+}
+
+/* Monaco 活跃块宿主（深色源码编辑器，与系统其他 Monaco 编辑器一致） */
+.md-instant-editor-host {
+    display: none;
+    width: 100%;
+    position: relative;
+    box-sizing: border-box;
+    padding: 6px;
+    margin: 6px 0;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid var(--color-primary);
+    box-shadow: 0 0 0 3px rgba(22, 91, 250, 0.13);
+    background: #1e1e1e;
+}
+
+.md-instant-editor-mount {
+    width: 100%;
+    height: 100%;
+}
+
+.md-instant-editor-host.md-instant-editor-host-active {
+    display: block;
+}
+
+/* 底部「添加段落」条 */
+.md-instant-tail {
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 6px 26px 48px;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    user-select: none;
+}
+
+.md-instant-add-btn {
+    border: 1px dashed var(--color-border);
+    background: transparent;
+    color: var(--t2);
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+
+.md-instant-add-btn:hover {
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+    background: rgba(22, 91, 250, 0.05);
+}
+
+.md-instant-hint {
+    font-size: 12px;
+    color: var(--t3);
+    user-select: none;
+}
+
+@media (max-width: 720px) {
+    .md-instant-hint {
+        display: none;
+    }
+}

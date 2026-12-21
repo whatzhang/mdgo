@@ -211,20 +211,25 @@
      */
     function findUnbreakableSpans(src) {
         var spans = [];
-        function collect(re) {
+        // 块级构造（注释 / 块级数学）允许跨空行；行内构造（$…$、反引号、[[]]、![[]]）
+        // 不能跨空行——否则两个相邻段落里各有一个未配对的 "$"（如货币 $5 / $10）会被
+        // 配成跨段 span，把块边界误判为“不可分割”，两个块被合并成一个（即时编辑点 B 显示 A+B）。
+        function collect(re, allowBlankLine) {
             var m;
             re.lastIndex = 0;
             while ((m = re.exec(src)) !== null) {
-                spans.push([m.index, m.index + m[0].length]);
+                if (allowBlankLine || !/\n[ \t]*\n/.test(m[0])) {
+                    spans.push([m.index, m.index + m[0].length]);
+                }
                 if (m[0].length === 0) re.lastIndex++;
             }
         }
-        collect(/%%[\s\S]*?%%/g);          // %%注释%%
-        collect(/\$\$[\s\S]*?\$\$/g);      // $$块级数学$$
-        collect(/\$[^$]+\$/g);             // $行内数学$
-        collect(/\!\[\[[\s\S]*?\]\]/g);    // ![[嵌入]]
-        collect(/\[\[[\s\S]*?\]\]/g);      // [[双链]]
-        collect(/`[^`]+`/g);               // `行内代码`（与遮蔽正则一致，可跨段）
+        collect(/%%[\s\S]*?%%/g, true);          // %%注释%%（块级，可跨空行）
+        collect(/\$\$[\s\S]*?\$\$/g, true);      // $$块级数学$$
+        collect(/\$[^$]+\$/g, false);            // $行内数学$（不跨空行）
+        collect(/\!\[\[[\s\S]*?\]\]/g, false);   // ![[嵌入]]
+        collect(/\[\[[\s\S]*?\]\]/g, false);     // [[双链]]
+        collect(/`[^`]+`/g, false);              // `行内代码`（不跨空行）
         return spans;
     }
 
@@ -243,6 +248,11 @@
     function splitBlocks(text) {
         var src = String(text == null ? '' : text);
         if (!src) return [];
+        // 行尾归一化：marked.lexer 会把 CRLF 归一成 LF（token.raw 变短），
+        // 若不归一化，offset !== src.length 会触发「整体降级为单块」——
+        // 表现就是即时编辑点任意段落都显示整篇源码 / 分屏预览只有一个块。
+        // CRLF/CR → LF 不改变行数，startLine/endLine 仍一一对应。
+        src = src.replace(/\r\n?/g, '\n');
         var m = getMarked();
         var blocks = [];
         var offset = 0;
@@ -326,18 +336,24 @@
         this.htmlCache = new Map(); // raw + refIdStart → html（LRU）
         this.cacheCap = opts.cacheCap || 400;
         this._seq = 0;
+        this.onProgrammaticScroll = opts.onProgrammaticScroll || null; // (top)=>{} 程序化滚动登记（防回灌编辑器）
+        this._layouts = null;   // 布局缓存：滚动同步只读，仅渲染/尺寸变化后重测（滚动事件零强制回流）
+        this._layoutDirty = true;
     }
 
     BlockRenderer.prototype.reset = function () {
         this.blocks = [];
         this.blockNodes = [];
         this.blockSentinels = [];
+        this.invalidateLayouts();
         if (this.container) this.container.textContent = '';
     };
 
     /** 渲染入口：增量更新到与 text 一致 */
     BlockRenderer.prototype.update = async function (text) {
         if (!this.container) return;
+        // 后处理（mermaid/公式等）可能替换过块根节点：先刷新 blockNodes 的真实 DOM 引用
+        try { this.syncNodesFromDom(); } catch (e) { }
         var seq = ++this._seq;
         var newBlocks = splitBlocks(text);
         // —— 最长公共前缀 / 后缀裁剪 ——
@@ -376,8 +392,14 @@
             var nodes = Array.prototype.slice.call(tpl.content.childNodes);
             newNodesByBlock.push(nodes);
             newSentinels.push(doc.createComment('mdgo-blk:' + (lo + j)));
+            // 行号锚点属性：块级 data-md-line（调试/外部定位；同步走缓存布局，不依赖它）
+            var blkInfo = newBlocks[lo + j];
+            var lineAttr = blkInfo.startLine + '-' + blkInfo.endLine;
             for (var n = 0; n < nodes.length; n++) {
-                if (nodes[n].nodeType === 1) newRoots.push(nodes[n]);
+                if (nodes[n].nodeType === 1) {
+                    try { nodes[n].setAttribute('data-md-line', lineAttr); } catch (e) { /* 容错 */ }
+                    newRoots.push(nodes[n]);
+                }
             }
         }
 
@@ -388,7 +410,19 @@
         Array.prototype.splice.apply(this.blocks, [lo, hiOld - lo].concat(newBlocks.slice(lo, hiNew)));
         Array.prototype.splice.apply(this.blockNodes, [lo, hiOld - lo].concat(newNodesByBlock));
         Array.prototype.splice.apply(this.blockSentinels, [lo, hiOld - lo].concat(newSentinels));
+        // 未变更的后缀块复用旧对象：上方编辑导致行号变化时须同步刷新 startLine/endLine，
+        // 否则布局/锚点/子锚点缓存的块行号与源码脱节（滚动同步、即时编辑点击映射都会错位）
+        for (var sync = 0; sync < this.blocks.length && sync < newBlocks.length; sync++) {
+            var sb = this.blocks[sync];
+            var nb = newBlocks[sync];
+            if (sb && nb && (sb.startLine !== nb.startLine || sb.endLine !== nb.endLine)) {
+                sb.startLine = nb.startLine;
+                sb.endLine = nb.endLine;
+                sb._subLines = undefined; // 列表/表格子锚点行号需按新 startLine 重算
+            }
+        }
 
+        this.invalidateLayouts(); // DOM 已变更：下方锚点恢复需按新布局重测一次
         this._restoreAnchor(anchor, lo, hiOld, hiNew);
         this.snapshotLayouts();
 
@@ -400,6 +434,8 @@
                 console.error('块后处理失败:', e);
             }
         }
+        // 后处理（KaTeX/出图等）可能再改高度；ResizeObserver 也会兜底失效，此处双保险
+        this.invalidateLayouts();
     };
 
     /** 全文脚注编号累计：refStarts[i] = 第 i 块之前的引用总数（Map 缓存计数） */
@@ -444,6 +480,32 @@
     };
 
     /** 哨兵定位的区间替换：旧 [lo,hiOld) 的哨兵+内容节点 → 新节点 */
+    /**
+     * 按注释哨兵顺序重新归集每块的当前 DOM 元素。
+     * postProcess 会把部分块根节点替换成新元素（mermaid -> div.mermaid-output、
+     * drawio -> iframe、公式 -> 渲染容器等），this.blockNodes 里的旧引用会脱离 DOM，
+     * 导致布局测量为 0 / 再次更新时删不掉旧节点而出现重复内容。
+     */
+    BlockRenderer.prototype.syncNodesFromDom = function () {
+        try {
+            var els = [];
+            var idx = -1;
+            var child = this.container.firstChild;
+            while (child) {
+                if (child.nodeType === 8) {
+                    if (child.nodeValue && String(child.nodeValue).indexOf('mdgo-blk:') === 0) idx++;
+                } else if (child.nodeType === 1) {
+                    if (child.classList && child.classList.contains('md-instant-editor-host')) { child = child.nextSibling; continue; }
+                    if (idx >= 0) { if (!els[idx]) els[idx] = []; els[idx].push(child); }
+                }
+                child = child.nextSibling;
+            }
+            for (var i = 0; i < this.blocks.length; i++) {
+                if (els[i] && els[i].length) this.blockNodes[i] = els[i].slice();
+            }
+        } catch (e) { }
+    };
+
     BlockRenderer.prototype._replaceRange = function (lo, hiOld, newNodesByBlock, newSentinels) {
         var doc = this.container.ownerDocument || document;
         var frag = doc.createDocumentFragment();
@@ -490,33 +552,167 @@
 
     /** 块布局（相对滚动内容）：[{startLine,endLine,top,height}] */
     BlockRenderer.prototype.getBlockLayouts = function () {
+        if (!this._layoutDirty && this._layouts) return this._layouts;
+        try { this.syncNodesFromDom(); } catch (e) { }
         var out = [];
         if (!this.scrollEl) return out;
         var scrollRect = this.scrollEl.getBoundingClientRect();
         var base = scrollRect.top - this.scrollEl.scrollTop;
+        var lastBottom = 0;
         for (var i = 0; i < this.blocks.length; i++) {
+            var b = this.blocks[i];
             var nodes = this.blockNodes[i];
-            if (!nodes || !nodes.length) continue;
             var first = null, last = null;
-            for (var j = 0; j < nodes.length; j++) {
-                if (nodes[j].nodeType !== 1) continue;
-                if (!first) first = nodes[j];
-                last = nodes[j];
+            if (nodes) {
+                for (var j = 0; j < nodes.length; j++) {
+                    if (nodes[j].nodeType !== 1) continue;
+                    if (!first) first = nodes[j];
+                    last = nodes[j];
+                }
             }
-            if (!first) continue;
+            if (!first) {
+                // 无元素节点的块（空白/纯注释）：占位保持行号区间连续，二分查找不错位
+                out.push({ startLine: b.startLine, endLine: b.endLine, top: lastBottom, height: 1, subs: null });
+                lastBottom += 1;
+                continue;
+            }
             var r1 = first.getBoundingClientRect();
             var r2 = last.getBoundingClientRect();
             var top = r1.top - base;
             var bottom = r2.bottom - base;
-            out.push({
-                startLine: this.blocks[i].startLine,
-                endLine: this.blocks[i].endLine,
+            var entry = {
+                startLine: b.startLine,
+                endLine: b.endLine,
                 top: top,
-                height: Math.max(1, bottom - top)
-            });
+                height: Math.max(1, bottom - top),
+                subs: null
+            };
+            var subs = this._measureSubs(b, first, base);
+            if (subs) entry.subs = subs;
+            out.push(entry);
+            if (bottom > lastBottom) lastBottom = bottom;
         }
+        this._layouts = out;
+        this._layoutDirty = false;
         return out;
     };
+
+    /**
+     * 布局缓存失效：DOM 替换 / 后处理 / 容器尺寸变化后调用。
+     * 缓存命中时滚动同步不触发任何 getBoundingClientRect（零强制回流）。
+     */
+    BlockRenderer.prototype.invalidateLayouts = function () {
+        this._layoutDirty = true;
+        this._layouts = null;
+    };
+
+    /**
+     * 子锚点测量：列表按顶层 item、表格按渲染行，行号由源码推导。
+     * 元素数与推导行数不一致（结构意外）→ 返回 null，退回块级线性插值（安全降级）。
+     */
+    BlockRenderer.prototype._measureSubs = function (b, root, base) {
+        var tag = root.tagName;
+        var subLines = null;
+        var els = null;
+        var i;
+        if (tag === 'UL' || tag === 'OL') {
+            if (b._subLines === undefined) b._subLines = computeListItemLines(b.raw, b.startLine);
+            subLines = b._subLines;
+            if (!subLines) return null;
+            els = [];
+            for (i = 0; i < root.children.length; i++) {
+                if (root.children[i].tagName === 'LI') els.push(root.children[i]);
+            }
+        } else if (tag === 'TABLE') {
+            if (b._subLines === undefined) b._subLines = computeTableRowLines(b.raw, b.startLine);
+            subLines = b._subLines;
+            if (!subLines) return null;
+            els = Array.prototype.slice.call(root.querySelectorAll('tr'));
+        } else {
+            return null;
+        }
+        if (!els || els.length !== subLines.length) return null;
+        var subs = [];
+        for (i = 0; i < els.length; i++) {
+            var r = els[i].getBoundingClientRect();
+            var t = r.top - base;
+            var endLine = (i + 1 < subLines.length) ? subLines[i + 1] - 1 : b.endLine;
+            subs.push({
+                line: subLines[i],
+                endLine: Math.max(subLines[i], endLine),
+                top: t,
+                height: Math.max(1, (r.bottom - base) - t)
+            });
+        }
+        return subs;
+    };
+
+    /** 列表块：顶层 item 标记行 → 子锚点行号（嵌套行归属父 item 区间） */
+    function computeListItemLines(raw, startLine) {
+        var lines = String(raw == null ? '' : raw).split('\n');
+        while (lines.length && lines[lines.length - 1] === '') lines.pop();
+        var marker = /^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+/;
+        var indent = null;
+        var out = [];
+        for (var i = 0; i < lines.length; i++) {
+            var m = marker.exec(lines[i]);
+            if (!m) continue;
+            var ind = m[1].replace(/\t/g, '  ').length;
+            if (indent === null) indent = ind;
+            if (ind === indent) out.push(startLine + i);
+        }
+        return out.length > 0 ? out : null;
+    }
+
+    /** 表格块：源码行 → 渲染 tr 行号（header=首行，分隔行不渲染，数据行顺序对应） */
+    function computeTableRowLines(raw, startLine) {
+        var lines = String(raw == null ? '' : raw).split('\n');
+        while (lines.length && lines[lines.length - 1] === '') lines.pop();
+        if (lines.length < 2) return null;
+        var out = [startLine];
+        for (var i = 2; i < lines.length; i++) out.push(startLine + i);
+        return out;
+    }
+
+    /** 二分：首个 endLine >= line 的块（layouts 按文档序、行号连续） */
+    function findBlockIndexByLine(layouts, line) {
+        var lo = 0, hi = layouts.length - 1, res = layouts.length - 1;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (layouts[mid].endLine >= line) { res = mid; hi = mid - 1; } else lo = mid + 1;
+        }
+        return res;
+    }
+
+    /** 二分：首个 bottom > y 的块 */
+    function findBlockIndexByY(layouts, y) {
+        var lo = 0, hi = layouts.length - 1, res = layouts.length - 1;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (layouts[mid].top + layouts[mid].height > y) { res = mid; hi = mid - 1; } else lo = mid + 1;
+        }
+        return res;
+    }
+
+    /** 二分：包含 line 的子锚点（返回最后一个 line <= 目标的项） */
+    function findSubIndexByLine(subs, line) {
+        var lo = 0, hi = subs.length - 1, res = 0;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (subs[mid].line <= line) { res = mid; lo = mid + 1; } else hi = mid - 1;
+        }
+        return res;
+    }
+
+    /** 二分：首个 bottom > y 的子锚点 */
+    function findSubIndexByY(subs, y) {
+        var lo = 0, hi = subs.length - 1, res = 0;
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (subs[mid].top + subs[mid].height > y) { res = mid; hi = mid - 1; } else lo = mid + 1;
+        }
+        return res;
+    }
 
     /** 布局快照：记录当前块布局，供异步高度变化（Mermaid 出图等）后的锚定校正 */
     BlockRenderer.prototype.snapshotLayouts = function () {
@@ -532,20 +728,27 @@
         if (!this.scrollEl || !this._lastLayouts || !this._lastLayouts.length) return;
         var oldLayouts = this._lastLayouts;
         var scrollTop = this.scrollEl.scrollTop;
-        var idx = -1;
-        for (var i = 0; i < oldLayouts.length; i++) {
-            if (oldLayouts[i].top + oldLayouts[i].height > scrollTop) { idx = i; break; }
-        }
-        if (idx < 0) idx = oldLayouts.length - 1;
+        var idx = findBlockIndexByY(oldLayouts, scrollTop);
         var offset = scrollTop - oldLayouts[idx].top;
+        this.invalidateLayouts(); // 出图/尺寸变化后强制重测，不吃陈旧缓存
         var newLayouts = this.getBlockLayouts();
         if (!newLayouts.length) return;
         if (idx >= newLayouts.length) idx = newLayouts.length - 1;
         var target = Math.max(0, newLayouts[idx].top + offset);
         if (Math.abs(scrollTop - target) > 1) {
-            this.scrollEl.scrollTop = target;
+            this._writeScrollTop(target);
         }
         this._lastLayouts = newLayouts;
+    };
+
+    /** 程序化滚动：写入并登记给同步器（回声抑制），杜绝锚点校正反向拖动编辑器 */
+    BlockRenderer.prototype._writeScrollTop = function (target) {
+        if (!this.scrollEl) return;
+        this.scrollEl.scrollTop = target;
+        var actual = this.scrollEl.scrollTop; // 读回实际落点（含边界钳制）
+        if (typeof this.onProgrammaticScroll === 'function') {
+            try { this.onProgrammaticScroll(actual); } catch (e) { /* 同步器容错 */ }
+        }
     };
 
     BlockRenderer.prototype._captureAnchor = function (lo, hiOld) {
@@ -576,15 +779,18 @@
         idx = Math.min(idx, layouts.length - 1);
         var target = Math.max(0, layouts[idx].top + anchor.offset);
         if (Math.abs(this.scrollEl.scrollTop - target) > 1) {
-            this.scrollEl.scrollTop = target;
+            this._writeScrollTop(target);
         }
     };
 
     /* ================================================================
-     * MdScrollSync —— 双向滚动同步（P1）
-     * 编辑器→预览：首个可见行 → 所属块 → 块内比例；
-     * 预览→编辑器：滚动位置 → 所属块 → 行号（getScrolledVisiblePosition 换算）。
-     * 双向互锁 + 微小抖动阈值，防止反馈振荡。
+     * MdScrollSync —— 双向滚动同步（P1 / B 方案）
+     * 编辑器 ⇄ 预览共用同一条“分段线性映射”，两方向互为逆映射（无累积漂移）：
+     *   锚点 = 块 → 块内子锚点（列表 item / 表格行，渲染后实测）；
+     *   编辑器像素区间由 getTopForLineNumber 求取（亚行精度、适配折行）；
+     *   布局读 BlockRenderer 缓存，滚动事件零强制回流。
+     * 防振荡 = 短锁（下一帧释放）+ 写穿值比对；渲染器程序化滚动经
+     *   noteProgrammaticPreviewScroll 登记后不再回灌编辑器。
      * ================================================================ */
     function ScrollSync(opts) {
         this.editor = opts.editor;
@@ -597,11 +803,17 @@
         this._disposed = false;
         this._disposables = [];
         this._lastPreviewTop = this.previewEl ? this.previewEl.scrollTop : 0;
+        this._setEditorTop = 0; // 最近一次程序化写入编辑器的 scrollTop（回声比对）
+        try {
+            if (this.editor && typeof this.editor.getScrollTop === 'function') this._setEditorTop = this.editor.getScrollTop();
+        } catch (e) { /* 容错 */ }
         var self = this;
 
         if (this.editor && typeof this.editor.onDidScrollChange === 'function') {
-            this._disposables.push(this.editor.onDidScrollChange(function () {
+            this._disposables.push(this.editor.onDidScrollChange(function (e) {
                 if (self._disposed || self._lock) return;
+                // 写穿值比对：自己 setScrollTop 触发的回声直接忽略（不依赖时序）
+                if (e && typeof e.scrollTop === 'number' && Math.abs(e.scrollTop - self._setEditorTop) < 1) return;
                 self._fromEditor();
             }));
         }
@@ -630,56 +842,116 @@
         }
     };
 
+    /** 渲染器程序化滚动登记（锚点恢复/出图校正）：更新写穿值 + 短锁，不回灌编辑器 */
+    ScrollSync.prototype.noteProgrammaticPreviewScroll = function (top) {
+        if (this._disposed) return;
+        this._lastPreviewTop = top;
+        this._lockBriefly();
+    };
+
+    /** 编辑器行区间 → 编辑器像素区间（亚行精度；不支持的环境返回 null 走行数回退） */
+    ScrollSync.prototype._editorRange = function (startLine, endLine) {
+        var ed = this.editor;
+        if (!ed || typeof ed.getTopForLineNumber !== 'function' || typeof ed.getScrollTop !== 'function') return null;
+        try {
+            var lineCount = 1;
+            if (typeof ed.getModel === 'function') {
+                var model = ed.getModel();
+                if (model && typeof model.getLineCount === 'function') lineCount = model.getLineCount();
+            }
+            var top = ed.getTopForLineNumber(startLine);
+            if (!(top >= 0)) return null;
+            var bottom;
+            if (endLine < lineCount) {
+                bottom = ed.getTopForLineNumber(endLine + 1); // 下一行行顶 = 本行行底
+            } else {
+                // 末块：越界行会被钳制，用末行 + 行高估算
+                bottom = ed.getTopForLineNumber(endLine);
+                var prev = endLine > 1 ? ed.getTopForLineNumber(endLine - 1) : top;
+                bottom = bottom + Math.max(1, bottom - prev);
+            }
+            if (!(bottom > top)) bottom = top + 1;
+            return { top: top, bottom: bottom };
+        } catch (err) { return null; }
+    };
+
     ScrollSync.prototype._fromEditor = function () {
         if (!this.previewEls.length || !this.renderer) return;
-        var ranges = this.editor.getVisibleRanges ? this.editor.getVisibleRanges() : null;
+        var ed = this.editor;
+        var ranges = ed.getVisibleRanges ? ed.getVisibleRanges() : null;
         if (!ranges || !ranges.length) return;
         var line = ranges[0].startLineNumber;
         var layouts = this.renderer.getBlockLayouts();
         if (!layouts.length) return;
-        var block = null;
-        for (var i = 0; i < layouts.length; i++) {
-            if (layouts[i].endLine >= line) { block = layouts[i]; break; }
+        var block = layouts[findBlockIndexByLine(layouts, line)];
+        var anchor = block;
+        if (block.subs && block.subs.length) {
+            anchor = block.subs[findSubIndexByLine(block.subs, line)];
         }
-        if (!block) block = layouts[layouts.length - 1];
-        var lineCount = Math.max(1, block.endLine - block.startLine + 1);
-        var frac = Math.min(1, Math.max(0, (line - block.startLine) / lineCount));
-        var target = Math.max(0, block.top + frac * block.height + this.offset);
+        // 块级锚点字段为 startLine，子锚点为 line —— 统一取行区间
+        var anchorLine = anchor.line != null ? anchor.line : anchor.startLine;
+        var anchorEnd = anchor.endLine;
+        var frac;
+        var rng = this._editorRange(anchorLine, anchorEnd);
+        if (rng) {
+            // 视口顶在锚点像素区间中的比例（亚行精度、适配折行）
+            frac = (ed.getScrollTop() - rng.top) / (rng.bottom - rng.top);
+        } else {
+            var lineCount = Math.max(1, anchorEnd - anchorLine + 1);
+            frac = (line - anchorLine) / lineCount;
+        }
+        frac = Math.min(1, Math.max(0, frac));
+        var target = Math.max(0, anchor.top + frac * anchor.height + this.offset);
         this._lockBriefly();
-        for (var e = 0; e < this.previewEls.length; e++) {
-            this.previewEls[e].scrollTop = target;
+        for (var i = 0; i < this.previewEls.length; i++) {
+            this.previewEls[i].scrollTop = target;
         }
-        this._lastPreviewTop = target;
+        // 写穿值：记录预览实际落点（含边界钳制），供预览 scroll 回声比对
+        this._lastPreviewTop = this.previewEl ? this.previewEl.scrollTop : target;
     };
 
     ScrollSync.prototype._fromPreview = function (srcEl) {
-        if (!this.editor || !this.renderer) return;
-        var y = (srcEl || this.previewEl).scrollTop;
+        var ed = this.editor;
+        if (!ed || !this.renderer) return;
+        var el = srcEl || this.previewEl;
+        var y = el.scrollTop;
         this._lastPreviewTop = y;
         var layouts = this.renderer.getBlockLayouts();
         if (!layouts.length) return;
-        var block = null;
-        for (var i = 0; i < layouts.length; i++) {
-            if (layouts[i].top + layouts[i].height > y) { block = layouts[i]; break; }
+        var block = layouts[findBlockIndexByY(layouts, y)];
+        var anchor = block;
+        if (block.subs && block.subs.length) {
+            anchor = block.subs[findSubIndexByY(block.subs, y)];
         }
-        if (!block) block = layouts[layouts.length - 1];
-        var h = Math.max(1, block.height);
-        var frac = Math.min(1, Math.max(0, (y - block.top) / h));
-        var lineCount = Math.max(1, block.endLine - block.startLine + 1);
-        var lineF = block.startLine + frac * (lineCount - 1);
-        var lineNo = Math.max(1, Math.round(lineF));
+        // 块级锚点字段为 startLine，子锚点为 line —— 统一取行区间
+        var anchorLine = anchor.line != null ? anchor.line : anchor.startLine;
+        var anchorEnd = anchor.endLine;
+        var frac = Math.min(1, Math.max(0, (y - anchor.top) / Math.max(1, anchor.height)));
         this._lockBriefly();
-        if (typeof this.editor.getScrolledVisiblePosition === 'function' && typeof this.editor.setScrollTop === 'function') {
+        // 主路径：与 _fromEditor 同一条映射的逆向 —— 锚点像素区间 → 编辑器像素 scrollTop
+        var rng = this._editorRange(anchorLine, anchorEnd);
+        if (rng && typeof ed.setScrollTop === 'function') {
+            this._setEditorTop = Math.max(0, rng.top + frac * (rng.bottom - rng.top) + this.offset);
+            ed.setScrollTop(this._setEditorTop);
+            try { this._setEditorTop = ed.getScrollTop(); } catch (e) { /* 读回实际落点 */ }
+            return;
+        }
+        // 回退：行顶对齐（缺像素 API 的环境）
+        var lineCount = Math.max(1, anchorEnd - anchorLine + 1);
+        var lineNo = Math.max(1, Math.round(anchorLine + frac * (lineCount - 1)));
+        if (typeof ed.getScrolledVisiblePosition === 'function' && typeof ed.setScrollTop === 'function') {
             try {
-                var pos = this.editor.getScrolledVisiblePosition({ lineNumber: lineNo, column: 1 });
+                var pos = ed.getScrolledVisiblePosition({ lineNumber: lineNo, column: 1 });
                 if (pos && typeof pos.top === 'number') {
-                    this.editor.setScrollTop(Math.max(0, pos.top + this.offset));
+                    this._setEditorTop = Math.max(0, pos.top + this.offset);
+                    ed.setScrollTop(this._setEditorTop);
+                    try { this._setEditorTop = ed.getScrollTop(); } catch (e) { /* 读回实际落点 */ }
                     return;
                 }
             } catch (e) { /* 回退 */ }
         }
-        if (typeof this.editor.revealLine === 'function') {
-            this.editor.revealLine(lineNo);
+        if (typeof ed.revealLine === 'function') {
+            ed.revealLine(lineNo);
         }
     };
 

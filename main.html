@@ -16,6 +16,8 @@
     <link rel="stylesheet" href="./css_js/cdn/swagger-editor.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/github-markdown-light.min.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/modules/markdown.css" />
+    <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
+    <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -112,6 +114,7 @@
     <link rel="stylesheet" href="./css_js/modules/memory-center.css" />
     <link rel="stylesheet" href="./css_js/modules/behavior-analysis.css" />
     <link rel="stylesheet" href="./css_js/modules/file-type-distribution.css" />
+    <link rel="stylesheet" href="./css_js/modules/assets-manager.css" />
     <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
     <link rel="stylesheet" href="./css_js/modules/agent-overview-panel.css" />
 </head>
@@ -263,7 +266,12 @@
                     </span>
                     <button id="live-preview-btn" class="btn btn-success btn-sm" style="display: none;"
                         onclick="enterLivePreviewMode()">
-                        分屏预览
+                        分屏编辑
+                    </button>
+                    <button id="live-edit-btn" class="btn btn-success btn-sm" style="display: none;"
+                        onclick="enterInstantEditMode()"
+                        title="即时编辑：点击任意段落原地编辑源码，其余段落保持渲染（Esc 完成）">
+                        即时编辑
                     </button>
                     <button id="preview-btn" class="btn btn-success btn-sm" style="display: none;"
                         onclick="previewFile()">
@@ -393,9 +401,9 @@
                             <div class="graph-toolbar-slider-item">
                                 <label>连线长度</label>
                                 <span class="graph-toolbar-row-inline">
-                                    <input type="range" id="graph-link-distance" min="10" max="400" step="5" value="80"
+                                    <input type="range" id="graph-link-distance" min="10" max="400" step="5" value="150"
                                         oninput="updateGraphParam('linkDistance')">
-                                    <span class="graph-toolbar-value" id="graph-link-distance-value">80</span>
+                                    <span class="graph-toolbar-value" id="graph-link-distance-value">150</span>
                                 </span>
                             </div>
                             <div class="graph-toolbar-slider-item">
@@ -1301,42 +1309,42 @@
                     <div class="doc-qa-header-top">
                         <div class="doc-qa-header">
                             <div class="doc-qa-file">
-                                <span id="doc-qa-file-name" class="doc-qa-file-name">未关联文件</span>
+                                <span id="doc-qa-file-name" class="doc-qa-file-name">未打开文件</span>
                                 <span id="doc-qa-file-meta" class="doc-qa-file-meta"></span>
                             </div>
                             <button id="doc-qa-scope-btn" class="doc-qa-mini-btn" onclick="toggleDocQaScope()" title="圈选同目录资料一并作为本轮会话上下文">资料圈</button>
+                            <span class="setting-help doc-qa-help" data-tippy-content="圈选同目录内的其它文档（最多 3 个）一并注入本轮问答上下文，适合需要对照多个文件回答的问题">ⓘ</span>
                             <select id="doc-qa-session-pick" class="doc-qa-depth" title="本文档历史会话">
                                 <option value="">— 新对话 —</option>
                             </select>
                             <button id="doc-qa-new-btn" class="doc-qa-mini-btn" onclick="docQaNew()" title="开启新对话">新对话</button>
-                            <button id="doc-qa-export-btn" class="doc-qa-mini-btn" onclick="docQaExportConversation()" title="把整段会话导出为库内 Markdown 笔记">存会话</button>
-                            <select id="doc-qa-write-mode" class="doc-qa-depth" title="写回模式：Explore=先确认后写入（推荐）；Execute=直接写入（仍可撤销）">
-                                <option value="explore">Explore（先确认）</option>
-                                <option value="execute">Execute（直接改）</option>
-                            </select>
                             <label class="doc-qa-mem-label" title="把长期记忆中与本知识库相关的内容注入本轮问答">
                                 <input type="checkbox" id="doc-qa-memory"> 记忆
                             </label>
-                            <label class="doc-qa-mem-label" title="检索书签（收藏/网页）作为辅助参考（仅文本摘要）">
-                                <input type="checkbox" id="doc-qa-bookmarks"> 书签
+                            <span class="setting-help doc-qa-help" data-tippy-content="开启后，把长期记忆中与本知识库相关的内容注入本轮问答作为背景参考">ⓘ</span>
+                            <label class="doc-qa-mem-label" title="跨域检索：同时检索「书签 / GitHub 星标 / 邮件」作为辅助参考（仅注入文本摘要，不展开外部正文）">
+                                <input type="checkbox" id="doc-qa-bookmarks"> 跨域检索
                             </label>
+                            <span class="setting-help doc-qa-help" data-tippy-content="同时检索「书签 / GitHub 星标 / 邮件」三类外部资料，仅注入文本摘要作为辅助参考，不展开外部正文">ⓘ</span>
                             <select id="doc-qa-template" class="doc-qa-depth" title="会话风格模板（随发送生效）">
                                 <option value="default">默认</option>
                                 <option value="precise">严格核对</option>
                                 <option value="concise">简洁</option>
                                 <option value="tutor">讲解式</option>
                             </select>
+                            <span class="setting-help doc-qa-help" data-tippy-content="本会话的回答风格约束，随发送生效；选择会被记住，下次打开沿用">ⓘ</span>
                             <select id="doc-qa-depth" class="doc-qa-depth" title="回答档位：自动跟随全局配置 / 快速 / 深度推理">
                                 <option value="auto">自动</option>
                                 <option value="low">快速</option>
                                 <option value="high">深度</option>
                             </select>
+                            <span class="setting-help doc-qa-help" data-tippy-content="自动=跟随全局配置；快速=关闭深度推理（更快）；深度=更高推理强度（更慢更细）">ⓘ</span>
                         </div>
                     </div>
                     <div class="doc-qa-actions">
                         <button class="doc-qa-chip" onclick="docQaQuick('summarize')" title="对当前文档做结构化总结">总结</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('analyze')" title="分析文档观点/结构与关键结论">分析</button>
-                        <button class="doc-qa-chip" onclick="docQaQuick('reformat')" title="评估排版并给出改写建议">排版</button>
+                        <button class="doc-qa-chip" onclick="docQaQuick('reformat')" title="评估排版并给出改写建议">排版建议</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('outline')" title="基于当前文档生成大纲">大纲</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('mindmap')" title="把当前文档要点生成思维导图（Mermaid）">脑图</button>
                         <button class="doc-qa-chip" onclick="docQaQuick('ask')" title="关于全文自由提问（请继续在输入框补充问题）">提问</button>
@@ -1356,7 +1364,7 @@
                     <div class="doc-qa-input-area">
                         <div class="doc-qa-textarea-wrap">
                             <textarea id="doc-qa-input" rows="4"
-                                placeholder="对当前文档提问（Enter 发送，Shift+Enter 换行）"></textarea>
+                                placeholder="对当前文档提问..."></textarea>
                         </div>
                         <button id="doc-qa-send" onclick="docQaSend()" title="发送消息" aria-label="发送">
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
@@ -2429,7 +2437,7 @@
                                     </div>
                                     <div class="chat-toolbar-icon" id="chat-websearch-picker">
                                         <button class="chat-toolbar-btn" id="chat-websearch-trigger"
-                                            title="网络搜索" onclick="toggleWebSearchPicker(event)">
+                                            title="网络搜索：关" onclick="toggleWebSearchPicker(event)">
                                             <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" width="16"
                                                 height="16">
                                                 <circle cx="12" cy="12" r="10"></circle>
@@ -3351,7 +3359,7 @@
         // nginx 配置地址
         let NGINX_CONF_PATH = '/usr/local/etc/openresty/sites/index.conf';
         // 忽略的目录
-        let DIR_BLACKLIST = ['.*/', '$*/', 'assets/', 'node_modules/', 'vendor/', 'dist/', 'build/', 'target/', '__pycache__/'];
+        let DIR_BLACKLIST = ['.*/', '$*/', 'mdgo_assets/', 'node_modules/', 'vendor/', 'dist/', 'build/', 'target/', '__pycache__/'];
         // 忽略的文件
         let FILE_BLACKLIST = ['.*', '$*', '*.tmp', '*.log', '!.gitignore'];
         // 不能随机打开功能的目录
@@ -3459,6 +3467,7 @@
                     { key: '行为分析', value: 'toggleFile("behaviorAnalysis")', display: true, type: 'E' },
                     { key: '类型分布', value: 'toggleFile("fileType")', display: true, type: 'E' },
                     { key: '空间分析', value: 'toggleFile("dirSpace")', display: true, type: 'E' },
+                    { key: '文档附件分析', value: 'toggleFile("assetAnalysis")', display: true, type: 'E' },
                 ]
             },
             { key: '番茄钟', value: 'toggleFile("pomodoro")', display: true, type: 'B' },
@@ -4208,6 +4217,7 @@
         const fileSaveBtn = document.getElementById('save-btn');
         const previewBtn = document.getElementById('preview-btn');
         const livePreviewBtn = document.getElementById('live-preview-btn');
+        const liveEditBtn = document.getElementById('live-edit-btn');
         const markdownBtn = document.getElementById('markdown-btn');
         const mdImageBtn = document.getElementById('md-image-btn');
         const mdHtmlBtn = document.getElementById('md-html-btn');
@@ -4564,6 +4574,8 @@
                 }
             } else if (type === 'fileType') {
                 await openFileType(); openHistory.addItem('fileType');
+            } else if (type === 'assetAnalysis') {
+                await openAssetAnalysis(); openHistory.addItem('assetAnalysis', '资源附件分析');
             } else if (type === 'picLayoutDisplay') { //目录右键
                 await picLayoutDisplay(data.dirPathStr); openHistory.addItem('picLayoutDisplay', '图片布局', '', data, dirname(data.dirPathStr));
             } else if (type === 'openWordCloudFile') {
@@ -4616,6 +4628,10 @@
             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
             fileSpan.classList.add('active-file');
             currentActiveItem = fileSpan;
+            // 小助手面板跟随文件切换：所有文件类型统一在此触发一次。
+            // 原先只有 md/html 的渲染分支触发，切到代码/opml/图片等文件时
+            // 面板左上角路径停留在旧文件（本 bug 的成因）。
+            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 0);
             safeLocalStorageSet(LAST_FILE_KEY, relativePath);
             await switchToView(contentMain);
             // 打开新文件：先清掉上一个文件遗留的"待用真目录 / 转换类文档"标记。
@@ -4726,8 +4742,6 @@
             } else if (fileName.endsWith('.mmd')) {
                 await renderMermaidFile(await getFileText());
             } else if (CONVERTED_DOC_EXT_SET.has(getExt(fileName).toLowerCase())) {
-                // Plan B v2 / Phase 2：Office/ODF/RTF/EPUB 走后端转换预览
-                // （**必须在 else 之前**：否则会落到 enterEditMode + getFileText → UTF-8 乱码）
                 await renderConvertedDocFile(relativePath);
             } else {
                 try {
@@ -4749,14 +4763,22 @@
             }
             const fileText = currentEditor ? currentEditor.getValue() : originalContent;
             await destroyEditor(currentEditor ? false : true, true);
+            // destroyEditor 在“确认保存”分支不销毁编辑器：预览前显式收尾，
+            // 避免残留编辑器（尤其即时编辑控制器）挂在已切换到预览的视图上
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
             await switchToView(contentMain);
+            const canMdEditFromPreview = isMarkdownDoc(fileName) && !isObsidianKanban(fileText);
             setControlsState({
                 topControls: true,
                 editBtn: true,
                 previewBtn: false,
                 saveBtn: false,
                 copyBtn: true,
-                livePreviewBtn: false,
+                livePreviewBtn: canMdEditFromPreview,
+                liveEditBtn: canMdEditFromPreview,
                 formatBtn: false, opmlBtns: false
             });
             if (isMarkdownDoc(fileName)) {
@@ -4977,23 +4999,110 @@
                 </div>`;
         }
 
-        function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '') {
+        function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '', opts = {}) {
+            const withToolbar = !!(opts && opts.toolbar);
+            const withFooter = !(opts && opts.footer === false);
+            // 高度 = 100% - (header 35 + toolbar 38? + footer 25?)
+            const innerHeight = withToolbar
+                ? (withFooter ? 'calc(100% - 98px)' : 'calc(100% - 73px)')
+                : (withFooter ? 'calc(100% - 60px)' : 'calc(100% - 35px)');
             return `<div class="editor-container"${containerStyle ? ` style="${containerStyle}"` : ''}>
                 <div class="editor-header">${headerLabel}</div>
-                <div id="${innerId}" style="width:100%;height:calc(100% - 60px);overflow: visible;"></div>
-                ${createEditorFooter()}
+                ${withToolbar ? `<div class="md-toolbar-slot" id="${innerId}-toolbar"></div>` : ''}
+                <div id="${innerId}" style="width:100%;height:${innerHeight};overflow: visible;"></div>
+                ${withFooter ? createEditorFooter() : ''}
             </div>`;
+        }
+
+        // ====== Markdown 文档编辑器扩展：图片插入 + 格式工具栏（第二行） ======
+        // 当前 Markdown 编辑器所对应的文件相对路径（新建未保存文件为 '' → 图片插入会被禁用并提示）
+        let _mdEditorFileRel = '';
+
+        /** 当前 Markdown 文档的图片插入上下文（未打开工作区 / 未保存文件 → null） */
+        function getMarkdownImageContext() {
+            if (!currentRootPath || !_mdEditorFileRel) return null;
+            return { rootPath: currentRootPath, fileRelPath: _mdEditorFileRel };
+        }
+
+        /** 保存图片附件到 mdgo_assets/md/…：Tauri 用 write_file_base64（自动建父目录）；浏览器回退目录句柄 */
+        async function saveMdgoImageAsset(relPath, bytes, base64) {
+            if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+                const absPath = joinPath(currentRootPath, relPath);
+                await window.__TAURI__.core.invoke('write_file_base64', { path: absPath, content: base64 });
+                return;
+            }
+            const parts = String(relPath).split('/').filter(Boolean);
+            let dir = getRootHandle();
+            if (!dir) throw new Error('工作区未打开');
+            for (let i = 0; i < parts.length - 1; i++) {
+                if (typeof dir.getDirectoryHandle === 'function') {
+                    dir = await dir.getDirectoryHandle(parts[i], { create: true });
+                } else {
+                    dir = await getOrCreateDirectory(dir, parts[i]);
+                }
+            }
+            const fh = typeof dir.getFileHandle === 'function'
+                ? await dir.getFileHandle(parts[parts.length - 1], { create: true })
+                : await getFileHandleByDirHandle(dir, parts[parts.length - 1], { create: true });
+            const writable = await fh.createWritable();
+            try {
+                await writable.write(bytes);
+                await writable.close();
+            } catch (err) {
+                try { await writable.abort(); } catch (_) { }
+                throw err;
+            }
+        }
+
+        /**
+         * 给 Markdown 文档编辑器挂载：图片插入（粘贴/拖拽/按钮/右键） + 格式工具栏（第二行）。
+         * innerId 对应 createEditorContainer 的第二参（工具栏槽位 id = `${innerId}-toolbar`）。
+         */
+        function attachMarkdownEditing(editor, innerId) {
+            if (!editor) return;
+            const relPath = _mdEditorFileRel || '';
+            try {
+                if (typeof MdImageInsert !== 'undefined' && !editor.__mdImageInsert) {
+                    editor.__mdImageInsert = MdImageInsert.attach(editor, {
+                        getContext: () => getMarkdownImageContext(),
+                        notify: (text, type, duration) => showNotification(text, type, duration),
+                        toRelative: (targetRel) => relPath ? getRelativePath(relPath, targetRel) : './' + targetRel,
+                        saveAsset: (relPathArg, bytes, base64) => saveMdgoImageAsset(relPathArg, bytes, base64),
+                    });
+                }
+                if (typeof MdToolbar !== 'undefined' && !editor.__mdToolbar) {
+                    const slot = document.getElementById(innerId + '-toolbar');
+                    if (slot) {
+                        editor.__mdToolbar = MdToolbar.mount(editor, {
+                            slotEl: slot,
+                            notify: (text, type, duration) => showNotification(text, type, duration),
+                        });
+                    }
+                }
+            } catch (e) {
+                console.error('挂载 Markdown 编辑工具栏失败:', e);
+            }
         }
 
         async function enterEditMode(isOtherFile = false, text = '') {
             if (await _confirmTreeUnsaved()) return;
             if (!currentFileHandle) return;
-            destroyEditor(true);
+            // 保存提醒：从其它编辑模式（分屏编辑 / 即时编辑）切换过来时，未保存的修改先询问是否保存
+            await destroyEditor(false, true);
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
             await switchToView(contentEdit, 'flex');
             let initialContent = previewFileText || text || originalContent;
-            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + currentFileName);
-            const editorInner = document.getElementById('editor-inner');
             const isKanban = isObsidianKanban(initialContent);
+            const isMdEditor = /\.(md|markdown)$/i.test(currentFileName) || getMonacoLanguage(currentFileName) === 'markdown';
+            const withToolbar = isMdEditor && !isKanban;
+            // 记录当前 Markdown 编辑器对应的文件相对路径（用于图片附件相对路径 / 禁用未保存文件）
+            _mdEditorFileRel = (withToolbar && currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
+            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + currentFileName, 'editor-inner', '', { toolbar: withToolbar });
+            const editorInner = document.getElementById('editor-inner');
             initMonacoEditor().then(() => {
                 currentEditor = createMonacoEditor(editorInner, {
                     value: initialContent,
@@ -5002,6 +5111,7 @@
                     inlineSuggest: isKanban ? false : undefined
                 });
                 updateStatus(currentEditor, contentEdit, '', false);
+                if (withToolbar) attachMarkdownEditing(currentEditor, 'editor-inner');
                 currentEditor.focus();
             });
             setControlsState({
@@ -5033,6 +5143,8 @@
                 disposeEditor(currentEditor);
                 currentEditor = null;
             }
+            _mdEditorFileRel = (currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
             await switchToView(contentEdit, 'flex');
             contentEdit.innerHTML = '';
             const editorInnerDiv = document.createElement('div');
@@ -5041,7 +5153,7 @@
             editorInnerDiv.style.width = '50%';
             editorInnerDiv.style.height = '100%';
             editorInnerDiv.style.display = 'flex';
-            editorInnerDiv.innerHTML = createEditorContainer('📝 编辑预览模式 - ' + currentFileName, 'editor-inner-live', 'height: 100%;');
+            editorInnerDiv.innerHTML = createEditorContainer('📝 编辑预览模式 - ' + currentFileName, 'editor-inner-live', 'height: 100%;', { toolbar: true });
             const previewInnerDiv = document.createElement('div');
             previewInnerDiv.id = 'content-live-preview ';
             previewInnerDiv.classList.add('content-live-preview');
@@ -5068,15 +5180,13 @@
                     }
                 });
                 currentEditor.onDidChangeModelContent(() => {
-                    TimerManager.setTimeout('livePreview', async () => {
-                        // IME 组合输入中：冻结预览更新，compositionend 后由 ImeGate 补一次
-                        if (livePreviewCtl && livePreviewCtl.ime && livePreviewCtl.ime.composing) return;
-                        const content = currentEditor.getValue();
-                        await updateLivePreviewContent(content, previewContent);
-                    }, 150);
+                    // 节流调度（最小间隔 + 尾随补渲染）：连续输入不再逐字触发渲染
+                    scheduleLivePreviewUpdate();
                 });
                 // 双向滚动同步（编辑器 ⇄ 预览）+ IME 门闩（P1）
                 ensureLivePreviewSync();
+                // Markdown 编辑增强：格式工具栏（第二行） + 图片插入（粘贴/拖拽/按钮/右键）
+                attachMarkdownEditing(currentEditor, 'editor-inner-live');
                 updateStatus(currentEditor, editorInnerDiv, '', false);
                 currentEditor.focus();
             });
@@ -5087,8 +5197,179 @@
                 copyBtn: true,
                 previewBtn: true,
                 livePreviewBtn: false,
+                liveEditBtn: true,
                 editBtn: true,
                 formatBtn: false,
+                mdMindmapBtn: false,
+                mdImageBtn: false,
+                mdHtmlBtn: false,
+                mdPdfBtn: false, demoPPTBtn: false,
+            });
+            formatBtn.style.display = 'inline-flex';
+        }
+
+        // ====== 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑 / Typora-like 单栏） ======
+        let instantEditCtl = null;   // MdLiveEdit 控制器（仅即时编辑模式存在）
+        let _instantSaveKeyHandler = null; // 即时编辑模式全局 Ctrl+S（块编辑器未聚焦时也能保存）
+
+        async function enterInstantEditMode() {
+            if (!currentFileHandle) return;
+            if (!currentFileName.endsWith('.md')) {
+                showNotification('即时编辑仅支持 Markdown 文件', 'warning');
+                return;
+            }
+            await destroyEditor(false, true);
+            if (currentEditor) {
+                disposeEditor(currentEditor);
+                currentEditor = null;
+            }
+            _mdEditorFileRel = (currentActiveItem && currentActiveItem.dataset)
+                ? (currentActiveItem.dataset.filePath || '') : '';
+            await switchToView(contentEdit, 'flex');
+            contentEdit.innerHTML = '';
+            const innerId = 'editor-inner-instant';
+            // 即时编辑不显示底部 editor-footer（其它模式保持显示）
+            contentEdit.innerHTML = createEditorContainer('📝 即时编辑 - ' + currentFileName, innerId, 'height: 100%;', { toolbar: true, footer: false });
+            const innerHost = document.getElementById(innerId);
+            innerHost.innerHTML = ''
+                + '<div class="md-instant-root">'
+                +   '<div class="md-instant-scroll" id="md-instant-scroll">'
+                +     '<article id="md-instant-content" class="markdown-body md-instant-body"></article>'
+                +     '<div class="md-instant-tail">'
+                +       '<button type="button" class="md-instant-add-btn" id="md-instant-add-btn" title="在文末添加一个新段落">＋ 添加段落</button>'
+                +       '<span class="md-instant-hint">点击任意段落即可原地编辑源码 · Esc 完成 · Ctrl+S 保存</span>'
+                +     '</div>'
+                +   '</div>'
+                + '</div>';
+            const scrollEl = document.getElementById('md-instant-scroll');
+            const contentEl = document.getElementById('md-instant-content');
+            let initialContent = previewFileText || originalContent;
+
+            const editorHost = document.createElement('div');
+            editorHost.className = 'md-instant-editor-host';
+            editorHost.style.display = 'none';
+            // 6px 内边距放在宿主上（Monaco 没有横向 padding 选项），里面再放真正的 mount 节点
+            const editorMount = document.createElement('div');
+            editorMount.className = 'md-instant-editor-mount';
+            editorHost.appendChild(editorMount);
+            contentEl.appendChild(editorHost);
+
+            await initMonacoEditor();
+            currentEditor = createMonacoEditor(editorMount, {
+                value: '',
+                language: 'markdown',
+                minimap: { enabled: false },
+                lineNumbers: 'off',
+                wordWrap: 'on',
+                lineNumbersMinChars: 0,
+                scrollbar: { vertical: 'hidden', horizontal: 'hidden', alwaysConsumeMouseWheel: false, scrollByPage: false }
+            });
+            try {
+                currentEditor.updateOptions({
+                    lineNumbers: 'off',
+                    glyphMargin: false,
+                    folding: false,
+                    lineDecorationsWidth: 0,
+                    lineNumbersMinChars: 0,
+                    renderLineHighlight: 'none',
+                    overviewRulerLanes: 0,
+                    hideCursorInOverviewRuler: true,
+                    overviewRulerBorder: false,
+                    padding: { top: 0, bottom: 0 },
+                    wordWrap: 'on'
+                });
+            } catch (e) { }
+
+            // 全文 getValue 适配：现有保存 / 脏检查 / 复制 / 导出等统一读取完整文档
+            try {
+                const _origGetValue = currentEditor.getValue.bind(currentEditor);
+                currentEditor.getValue = function () {
+                    return instantEditCtl ? instantEditCtl.getText() : _origGetValue();
+                };
+            } catch (e) { }
+
+            // 工具栏（第二行）、图片插入（粘贴/拖拽/按钮/右键）、AI 内联建议复用同一编辑器实例
+            attachMarkdownEditing(currentEditor, innerId);
+
+            try {
+                instantEditCtl = MdLiveEdit.mount({
+                    scrollEl: scrollEl,
+                    container: contentEl,
+                    editor: currentEditor,
+                    editorHost: editorHost,
+                    initialText: initialContent,
+                    renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
+                    postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
+                    notify: (text, type, duration) => showNotification(text, type, duration)
+                });
+                await instantEditCtl.render();
+            } catch (e) {
+                console.error('即时编辑初始化失败:', e);
+                showNotification('即时编辑初始化失败: ' + (e && e.message ? e.message : e), 'error');
+                try { disposeEditor(currentEditor); } catch (err) { }
+                currentEditor = null;
+                return;
+            }
+
+            // 撤销 / 重做：块内走 Monaco 原生；提交后的文档级快照走控制器历史栈
+            try {
+                const _origGetAction = currentEditor.getAction.bind(currentEditor);
+                currentEditor.getAction = function (id) {
+                    if (instantEditCtl && (id === 'undo' || id === 'redo')) {
+                        return { run: function () { if (id === 'undo') instantEditCtl.undo(); else instantEditCtl.redo(); } };
+                    }
+                    return _origGetAction(id);
+                };
+                if (window.monaco && monaco.KeyMod && monaco.KeyCode) {
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, function () { if (instantEditCtl) instantEditCtl.undo(); });
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, function () { if (instantEditCtl) instantEditCtl.redo(); });
+                    currentEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, function () { if (instantEditCtl) instantEditCtl.redo(); });
+                }
+            } catch (e) { }
+
+            const addBtn = document.getElementById('md-instant-add-btn');
+            if (addBtn) addBtn.addEventListener('click', function (e) {
+                e.preventDefault();
+                if (instantEditCtl) instantEditCtl.beginNewBlockAtEnd();
+            });
+
+            // 未聚焦块编辑器时 Ctrl/Cmd+S 也能保存（阻止浏览器“另存网页”默认行为）
+            try {
+                if (_instantSaveKeyHandler) {
+                    document.removeEventListener('keydown', _instantSaveKeyHandler, true);
+                    _instantSaveKeyHandler = null;
+                }
+                _instantSaveKeyHandler = function (e) {
+                    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+                    if (e.key === 's' || e.key === 'S') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        saveFileOnly().catch(function (err) {
+                            console.error('保存失败:', err);
+                            showNotification('✗ 保存失败: ' + (err && err.message ? err.message : err), 'error');
+                        });
+                        return;
+                    }
+                    // 未聚焦任何块编辑器时（刚提交完），全局 Ctrl+Z / Ctrl+Y 走文档级历史栈
+                    if (instantEditCtl && !instantEditCtl.isEditing()) {
+                        var k = String(e.key || '').toLowerCase();
+                        if (k === 'z' && !e.shiftKey) { e.preventDefault(); e.stopPropagation(); instantEditCtl.undo(); }
+                        else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); e.stopPropagation(); instantEditCtl.redo(); }
+                    }
+                };
+                document.addEventListener('keydown', _instantSaveKeyHandler, true);
+            } catch (e) { }
+
+            // 即时编辑已隐藏 editor-footer，不再调用 updateStatus（其内部依赖 #status-* 元素）
+            setControlsState({
+                topControls: true,
+                editBtn: true,
+                saveBtn: true,
+                copyBtn: true,
+                previewBtn: true,
+                livePreviewBtn: true,
+                liveEditBtn: false,
+                formatBtn: true,
                 mdMindmapBtn: false,
                 mdImageBtn: false,
                 mdHtmlBtn: false,
@@ -5146,7 +5427,7 @@
                 // 若点击的是更多菜单按钮或颜色选择器，不触发文件打开
                 if (event.target.closest('.file-item-more-menu') || event.target.closest('.marker-color-picker')) return;
                 const filePath = fileSpan.dataset.filePath;
-                // 全局防抖：150ms 内只执行最后一次点击
+                // 全局防抖：200ms 内只执行最后一次点击
                 clearTimeout(_fileSwitchTimer);
                 _pendingFileSwitch = { filePath, fileSpan };
                 _fileSwitchTimer = setTimeout(async () => {
@@ -5162,7 +5443,7 @@
                     } catch (e) {
                         console.error('文件切换失败:', e);
                     }
-                }, 150);
+                }, 200);
             };
             treeElement.addEventListener('click', _treeClickHandler);
 
@@ -5651,6 +5932,28 @@
         }
 
         async function formatEditorValue() {
+            // 即时编辑模式：整篇文档用 Prettier 格式化后重渲染（不依赖 Monaco formatDocument）
+            if (instantEditCtl) {
+                try {
+                    const oldText = instantEditCtl.getText();
+                    const formatted = await executeFormat(oldText, 'markdown', { tabSize: 4, insertSpaces: true });
+                    if (!formatted) return;
+                    if (formatted !== oldText) {
+                        await instantEditCtl.setText(formatted);
+                        try {
+                            let relativePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
+                            if (typeof recordOperation === 'function') recordOperation(currentFileName, relativePath, OPERATION_TYPES.FORMAT);
+                        } catch (e) { }
+                        showNotification('✓ 格式化完成', 'success');
+                    } else {
+                        showNotification('内容已经是格式化后的', 'info');
+                    }
+                } catch (e) {
+                    console.error('即时编辑格式化失败:', e);
+                    showNotification('✗ 格式化失败', 'error');
+                }
+                return;
+            }
             if (!currentEditor) return;
             const model = currentEditor.getModel();
             if (!model) return;
@@ -5767,6 +6070,24 @@
             livePreviewCtl = null;
         }
 
+        // ====== 预览渲染调度：最小间隔节流 + 尾随补渲染 ======
+        // 旧实现为 150ms 尾随防抖 —— 慢速打字击键间隔 > 150ms，退化为“打一个字渲染一次”，
+        // 每次渲染伴随块 DOM 重建 + 多次全量布局测量，右侧出现连续抖动。
+        // 现改为：两次渲染至少间隔 LP_MIN_GAP；停顿后（尾随）立即补渲染，保证最终态一致。
+        let _lpLastRun = 0;
+        const LP_MIN_GAP = 300; // ms；连续输入时最多约 3.3 次/秒渲染
+        function scheduleLivePreviewUpdate() {
+            const delay = Math.max(0, _lpLastRun + LP_MIN_GAP - Date.now());
+            TimerManager.setTimeout('livePreview', async () => {
+                if (!currentEditor || !livePreviewCtl) return;
+                // IME 组合输入中：冻结预览更新，compositionend 后由 ImeGate 补一次
+                if (livePreviewCtl.ime && livePreviewCtl.ime.composing) return;
+                _lpLastRun = Date.now();
+                const content = currentEditor.getValue();
+                await updateLivePreviewContent(content, livePreviewCtl.container);
+            }, delay);
+        }
+
         /** 挂载滚动同步 + IME 门闩（控制器创建可能晚于编辑器，如空文件首次输入） */
         function ensureLivePreviewSync() {
             if (!livePreviewCtl || !currentEditor) return;
@@ -5787,30 +6108,35 @@
             livePreviewCtl.ime = new MdIme.ImeGate(
                 currentEditor.getDomNode ? currentEditor.getDomNode() : null,
                 () => {
-                    // 组合输入结束后补一次渲染
-                    TimerManager.setTimeout('livePreview', async () => {
-                        const content = currentEditor.getValue();
-                        await updateLivePreviewContent(content, previewContent);
-                    }, 150);
+                    // 组合输入结束：经同一节流调度补一次渲染
+                    scheduleLivePreviewUpdate();
                 }
             );
         }
 
         async function updateLivePreviewContent(content, container) {
-            if (!container || !content) return;
+            if (!container) return;
             if (!livePreviewCtl || livePreviewCtl.container !== container) {
                 disposeLivePreviewCtl();
-                const scrollEls = [container.closest('.live-preview-render'), container.closest('.content-live-preview')].filter(Boolean);
+                const cands = [container.closest('.live-preview-render'), container.closest('.content-live-preview')].filter(Boolean);
+                // 只绑定真实承载滚动的容器：双滚动容器会让布局基准与实际滚动位置错位
+                const scroller = cands.find(el => el.scrollHeight - el.clientHeight > 1) || cands[0] || container;
+                const scrollEls = [scroller];
                 const renderer = new MdBlocks.BlockRenderer({
                     container,
-                    scrollEl: scrollEls[0] || container,
+                    scrollEl: scroller,
                     renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
                     postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
                 });
                 livePreviewCtl = { container, renderer, sync: null, ime: null, resizeObs: null, scrollEls };
+                // 渲染器程序化滚动（锚点恢复/出图补偿）登记给同步器 → 不回灌编辑器
+                renderer.onProgrammaticScroll = (top) => {
+                    if (livePreviewCtl && livePreviewCtl.sync) livePreviewCtl.sync.noteProgrammaticPreviewScroll(top);
+                };
                 // 异步出图（Mermaid/图片）改变块高后，按锚块恢复阅读位置，滚动不跳
                 if (typeof ResizeObserver !== 'undefined') {
                     livePreviewCtl.resizeObs = new ResizeObserver(() => {
+                        if (livePreviewCtl && livePreviewCtl.renderer) livePreviewCtl.renderer.invalidateLayouts();
                         TimerManager.clear('livePreviewRealign');
                         TimerManager.setTimeout('livePreviewRealign', () => {
                             if (livePreviewCtl && livePreviewCtl.renderer) livePreviewCtl.renderer.realignToSnapshot();
@@ -5978,6 +6304,7 @@
                 Promise.resolve(destroyWordCloud()),
                 Promise.resolve(destroyFileGraph()),
                 Promise.resolve(destroyFileType()),
+                Promise.resolve(destroyAssetsManager()),
                 Promise.resolve(disposeOpenRestyEditor()),
                 Promise.resolve(destroyPomodoro()),
                 Promise.resolve(destroyBookmarkPage()),
@@ -6181,6 +6508,8 @@
                             currentFileName = fileName;
                             topRightBtnDisplay(fileName);
                             enterEditMode(false, '');
+                            // 新建文件也会切换当前文件：小助手路径同步跟随
+                            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
 
                             recordOperation(fileName, newRelativePath, OPERATION_TYPES.CREATE);
                             showNotification(`✓ 已创建文件: ${newRelativePath}`, 'success');
@@ -6205,17 +6534,21 @@
             if (isDiary) {
                 fileName = new Date().toLocaleDateString().replace(/\//g, '-') + '.md';
             }
-            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + fileName);
-            const editorInner = document.getElementById('editor-inner');
             const parts = fileName.split(DOT);
             const ext = parts.length > 1 ? parts.pop().toLowerCase() : '';
             newFileExt = ext;
+            const isMdNewFile = /\.(md|markdown)$/i.test(fileName);
+            // 新建文件尚未保存到磁盘：格式工具栏可用，但图片插入无文件相对路径 → 置空（会提示先保存）
+            _mdEditorFileRel = '';
+            contentEdit.innerHTML = createEditorContainer('📝 编辑模式 - ' + fileName, 'editor-inner', '', { toolbar: isMdNewFile });
+            const editorInner = document.getElementById('editor-inner');
             initMonacoEditor().then(() => {
                 currentEditor = createMonacoEditor(editorInner, {
                     value: '',
                     language: getMonacoLanguage(fileName)
                 });
                 updateStatus(currentEditor, contentEdit, fileName, true);
+                if (isMdNewFile) attachMarkdownEditing(currentEditor, 'editor-inner');
                 currentEditor.focus();
             });
             setControlsState({
@@ -9519,7 +9852,7 @@
                 const rootHandle = getRootHandle();
                 if (!rootHandle) { showNotification('请先打开根目录', 'error'); return null; }
                 // 确保assets/mind_pic/ 目录存在
-                const assetsDir = await getOrCreateDirectory(rootHandle, 'assets');
+                const assetsDir = await getOrCreateDirectory(rootHandle, 'mdgo_assets');
                 const mindDir = await getOrCreateDirectory(assetsDir, 'mind_pic');
                 // 生成 UUID 文件名
                 const uuid = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9));
@@ -9528,7 +9861,7 @@
                 // 读取文件内容并写入
                 const arrayBuffer = await file.arrayBuffer();
                 await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
-                return { path: joinPath(currentRootPath, 'assets/mind_pic', fileName), fileName: fileName };
+                return { path: joinPath(currentRootPath, 'mdgo_assets/mind_pic', fileName), fileName: fileName };
             } catch (err) {
                 console.error('保存图片失败:', err);
                 showNotification('✗ 保存图片失败: ' + err.message, 'error');
@@ -9631,6 +9964,13 @@
                 // 方案B: parseOPML 直接生成含 id/_parent 的完整树，无需 _buildTree 二次遍历
                 this._root = parseOPML(opmlText);
                 this.toc = [];
+                // 点击任意非右键菜单区域时关闭右键菜单（OPML 大纲无 jsMind 的全局关闭监听，需自行注册）
+                this._docClickCloseMenu = (e) => {
+                    if (!(e.target && e.target.closest && e.target.closest('.jsmind-context-menu'))) {
+                        this._removeContextMenu();
+                    }
+                };
+                document.addEventListener('click', this._docClickCloseMenu);
             }
             getToc() { return this.toc; }
             getTreeData() { return this._root; }
@@ -9739,6 +10079,8 @@
             _initEventDelegation(wrapper) {
                 // 单击：选中节点 / 图片预览
                 wrapper.addEventListener('click', (e) => {
+                    // 任何左键点击先关闭右键菜单（覆盖图片点击 stopPropagation 的场景）
+                    this._removeContextMenu();
                     // 图片点击：触发预览（兼容 Tauri 直链和 Browser 懒加载图片）
                     const imgEl = e.target.closest('.mindmap-images-row img');
                     if (imgEl && !e.target.closest('[data-action="toggle"]')) {
@@ -9890,10 +10232,12 @@
                     return;
                 }
                 this._editingNewNodeId = null;
-                // 内容被清空后回车 → 直接删除该节点（根节点不可删除，恢复原文）
+                // 内容被清空后回车 → 仅当节点除标题外无其它内容（备注/图片/子节点）时才删除；
+                // 仍含图片/备注/子节点的节点保留，只清空标题（根节点不可删除，恢复原文）
                 if (!cancel && newHead === '' && nodeId) {
                     const emptyNode = this._findNode(nodeId);
-                    if (emptyNode && emptyNode._parent) {
+                    const hasExtra = !!(emptyNode && (emptyNode.note || emptyNode.images || emptyNode.local_images || (emptyNode.children && emptyNode.children.length > 0)));
+                    if (emptyNode && emptyNode._parent && !hasExtra) {
                         this._deleteNode(nodeId);
                         return;
                     }
@@ -9933,16 +10277,15 @@
                 try {
                     const rootHandle = getRootHandle();
                     if (!rootHandle) { showNotification('请先打开根目录', 'error'); return; }
-                    const assetsDir = await getOrCreateDirectory(rootHandle, 'assets');
+                    const assetsDir = await getOrCreateDirectory(rootHandle, 'mdgo_assets');
                     const mindDir = await getOrCreateDirectory(assetsDir, 'mind_pic');
                     const uuid = crypto.randomUUID ? crypto.randomUUID() : (Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 9));
                     const ext = file.name?.split(DOT).pop()?.toLowerCase() || 'png';
                     const fileName = uuid + DOT + ext;
                     const arrayBuffer = await file.arrayBuffer();
                     await writeFileByDirHandle(mindDir, fileName, arrayBuffer);
-                    const path = joinPath(currentRootPath, 'assets/mind_pic', fileName);
+                    const path = joinPath(currentRootPath, 'mdgo_assets/mind_pic', fileName);
                     node.local_images = path;
-                    if (!node.head) node.head = fileName;
                     if (this._customEditTA) {
                         const ta = this._customEditTA; this._customEditTA = null; ta.remove();
                     }
@@ -9950,7 +10293,18 @@
                     const nodeEl = this._container?.querySelector(`.mindmap-node[data-node-id="${node.id}"]`);
                     if (nodeEl) {
                         const headRow = nodeEl.querySelector('.mindmap-head-row');
-                        if (headRow) { headRow.innerHTML = getTitle(0, node.head); }
+                        if (headRow) {
+                            if (node.head) {
+                                const level = parseInt(nodeEl.dataset.level || '0', 10);
+                                if (hasMarkdown(node.head)) {
+                                    headRow.innerHTML = `<div class="markdown-body" style="zoom:0.9;">${await markedParse(parseObsidianToHTML(normalizeMarkdownTable(node.head)))}</div>`;
+                                } else {
+                                    headRow.innerHTML = getTitle(level, node.head);
+                                }
+                            } else {
+                                headRow.innerHTML = '<span class="mindmap-node-content">&nbsp;</span>';
+                            }
+                        }
                         // 更新/创建图片行
                         let imgRow = nodeEl.querySelector('.mindmap-images-row');
                         if (!imgRow) {
@@ -10474,6 +10828,10 @@
             async destroy() {
                 await this._endEdit(true);
                 this._removeContextMenu();
+                if (this._docClickCloseMenu) {
+                    document.removeEventListener('click', this._docClickCloseMenu);
+                    this._docClickCloseMenu = null;
+                }
                 this._container = null;
                 this._root = null;
                 this._selectedNodeId = null;
@@ -11596,14 +11954,17 @@
             }
             container.querySelector('#status-language').textContent = model.getLanguageId();
             container.querySelector('#status-encoding').textContent = 'UTF-8';
-            const eol = model.getEOL();
+            const eol = (typeof instantEditCtl !== 'undefined' && instantEditCtl && typeof instantEditCtl.getEOL === 'function')
+                ? instantEditCtl.getEOL() : model.getEOL();
             container.querySelector('#status-eol').textContent = eol === '\n' ? 'LF' : 'CRLF';
             const tabSize = model.getOptions().tabSize || 4;
             container.querySelector('#status-indent').textContent = `空格: ${tabSize}`;
             const position = editor.getPosition();
-            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber}, 列: ${position.column}`;
+            // 即时编辑模式下编辑器只承载当前块：状态栏行号偏移回整篇文档行号
+            const instantLineOffset = () => (typeof instantEditCtl !== 'undefined' && instantEditCtl ? Math.max(0, instantEditCtl.getActiveStartLine() - 1) : 0);
+            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber + instantLineOffset()}, 列: ${position.column}`;
             editor.onDidChangeCursorPosition((e) => {
-                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber}, 列: ${e.position.column}`;
+                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber + instantLineOffset()}, 列: ${e.position.column}`;
             });
             editor.onDidChangeCursorSelection((e) => {
                 const selection = editor.getSelection();
@@ -12179,7 +12540,6 @@
         }
 
         async function renderMarkdownFile(text) {
-            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
             mdIsKanban = false;
             if (isObsidianKanban(text)) {
                 mdIsKanban = true;
@@ -12227,7 +12587,6 @@
                 enterEditMode(false, text);
                 return;
             }
-            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 40);
             htmlCanBePng = true;
             setControlsState({ mdImageBtn: true });
             const htmlText = await replaceMediaUrl(text, true);
@@ -12463,10 +12822,12 @@
                 contentMain.style.width = '100%';
                 tocContainer.style.display = 'none';
                 showTocToggleBtn(false);
+                disposeTocSpy(); // 无目录：释放上一文件的滚动联动
             } else {
                 contentMain.style.width = '';
                 tocContainer.style.display = 'flex';
                 tocElement.innerHTML = buildTOC(headings);
+                bindTocSpy(tocElement, contentMain);
                 // HTML 文件不展示 TOC link
                 tocLinkElement.innerHTML = '';
                 tocLinkElement.style.display = 'none';
@@ -12798,12 +13159,6 @@
         let jsonExpandBusy = false;
         let currentJSONData = null;
 
-
-
-
-
-
-
         function updateActiveButton(level) {
             const targetLevel = Number(level);
             [1, 2, 3, 4, 5, 6].forEach(l => {
@@ -12817,18 +13172,11 @@
             });
         }
 
-
         function closeResultPanel() {
             const panel = document.getElementById('json-result-panel');
             panel.classList.remove('show');
             clearJsonHighlight();
         }
-
-
-
-
-
-
 
         function switchExcelSheet(index) {
             document.querySelectorAll('.excel-sheet-btn').forEach((btn, i) => {
@@ -12844,14 +13192,6 @@
                 div.style.display = i === index ? 'block' : 'none';
             });
         }
-
-        // 节点内嵌 Excalidraw 只读预览（官方推荐方案）：
-        // 用官方 exportToSvg 把场景导出为静态 SVG，配合 viewBox + preserveAspectRatio="xMidYMid meet"
-
-
-
-        // parseWiki / parseObsidianToHTML 已迁移至 css_js/modules/markdown-pipeline.js（P0 单一实现源），
-        // 由该模块提供同名全局函数；回归测试见 tests/render-regression.mjs。
 
         function analyzeSelectionMarkdownDOM(fragment) {
             const result = {
@@ -13422,6 +13762,150 @@
             return out;
         }
 
+        // ====== 目录滚动联动======
+        var tocSpy = null;
+        function disposeTocSpy() {
+            if (!tocSpy) return;
+            try { tocSpy.dispose(); } catch (e) { /* 忽略 */ }
+            tocSpy = null;
+        }
+        /**
+         * 绑定「正文滚动 → 目录当前章节高亮」。
+         * @param {Element} tocEl    #toc 容器（其内为 buildTOC 生成的 a[href="#id"]）
+         * @param {Element} scrollEl #content-main（正文滚动容器）
+         */
+        function bindTocSpy(tocEl, scrollEl) {
+            disposeTocSpy();
+            if (!tocEl || !scrollEl) return;
+            const items = [];
+            for (const link of tocEl.querySelectorAll('a[href^="#"]')) {
+                const rawId = (link.getAttribute('href') || '').slice(1);
+                let target = null;
+                try { target = document.getElementById(rawId); } catch (e) { /* 非法 id 字符串 */ }
+                if (!target) {
+                    try { target = document.getElementById(decodeURIComponent(rawId)); } catch (e) { /* 忽略 */ }
+                }
+                if (target) items.push({ link, li: link.closest('li'), el: target });
+            }
+            if (!items.length) return;
+
+            let offsets = [];        // 各标题相对滚动内容顶部的偏移（缓存，滚动时不重测）
+            let activeIndex = -1;
+            let rafId = 0;
+            let measureRafId = 0;
+            let disposed = false;
+            const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+            let observer = null;
+
+            const tocAlive = () => !disposed && tocEl.isConnected && items[0].link.isConnected;
+
+            const setActive = (idx) => {
+                if (idx === activeIndex) return;
+                if (activeIndex >= 0 && items[activeIndex]) {
+                    if (items[activeIndex].li) items[activeIndex].li.classList.remove('active');
+                    items[activeIndex].link.removeAttribute('aria-current');
+                }
+                activeIndex = idx;
+                if (idx < 0 || !items[idx]) return;
+                if (items[idx].li) items[idx].li.classList.add('active');
+                items[idx].link.setAttribute('aria-current', 'location');
+                ensureActiveVisible(items[idx]);
+            };
+
+            // 活动项超出 #toc 可视区时，把目录自身滚到该项（联动的最后一环）
+            const ensureActiveVisible = (item) => {
+                const tocHeight = tocEl.clientHeight;
+                if (!tocHeight || !item.link.isConnected) return; // 目录隐藏时不滚
+                const tocRect = tocEl.getBoundingClientRect();
+                const linkRect = item.link.getBoundingClientRect();
+                if (linkRect.top >= tocRect.top + 4 && linkRect.bottom <= tocRect.bottom - 4) return;
+                const targetTop = Math.max(0, tocEl.scrollTop + (linkRect.top - tocRect.top) - tocHeight / 2 + linkRect.height / 2);
+                try {
+                    if (typeof tocEl.scrollTo === 'function') {
+                        tocEl.scrollTo({ top: targetTop, behavior: reduceMotion ? 'auto' : 'smooth' });
+                    } else {
+                        tocEl.scrollTop = targetTop;
+                    }
+                } catch (e) { tocEl.scrollTop = targetTop; }
+            };
+
+            const measure = () => {
+                measureRafId = 0;
+                if (!tocAlive() || !scrollEl.isConnected) return;
+                const rect = scrollEl.getBoundingClientRect();
+                const base = rect.top - scrollEl.scrollTop; // 视口顶部在滚动内容坐标系中的位置
+                offsets = items.map(item => item.el.getBoundingClientRect().top - base);
+            };
+
+            const update = () => {
+                if (!tocAlive() || !scrollEl.isConnected || !offsets.length) return;
+                // 阅读线取视口顶部附近（视口高的 16%，钳制在 36–96px）
+                const line = scrollEl.scrollTop + Math.min(96, Math.max(36, scrollEl.clientHeight * 0.16));
+                let lo = 0;
+                let hi = offsets.length - 1;
+                let idx = -1;
+                while (lo <= hi) {
+                    const mid = (lo + hi) >> 1;
+                    if (offsets[mid] <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+                }
+                if (idx < 0 && scrollEl.scrollTop < 24) idx = 0; // 文章最顶部：高亮首节
+                // 滚到底部：文末可能没有新标题（正文/图片/脚注/底部留白），高亮最后一节
+                if (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <= 2) idx = items.length - 1;
+                setActive(idx);
+            };
+
+            const onScroll = () => {
+                if (disposed || rafId) return;
+                rafId = requestAnimationFrame(() => { rafId = 0; update(); });
+            };
+
+            const scheduleMeasure = () => {
+                if (disposed || measureRafId) return;
+                measureRafId = requestAnimationFrame(() => { measure(); update(); });
+            };
+
+            const onClick = (evt) => {
+                const link = evt.target && evt.target.closest ? evt.target.closest('a[href^="#"]') : null;
+                if (!link || !tocEl.contains(link)) return;
+                const k = items.findIndex(item => item.link === link);
+                if (k >= 0) setActive(k); // 点击后先同步高亮，滚动到位再由 scroll 校正
+            };
+
+            scrollEl.addEventListener('scroll', onScroll, { passive: true });
+            scrollEl.addEventListener('load', scheduleMeasure, true); // 图片加载改变正文高度
+            tocEl.addEventListener('click', onClick);
+            if (typeof ResizeObserver !== 'undefined') {
+                observer = new ResizeObserver(scheduleMeasure);
+                try {
+                    observer.observe(scrollEl);
+                    const article = scrollEl.querySelector('#content-article') || scrollEl.firstElementChild;
+                    if (article && article !== scrollEl) observer.observe(article);
+                } catch (e) { /* 忽略 */ }
+            }
+            if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(scheduleMeasure).catch(() => { });
+            }
+            measure(); // 目录刚生成：同步测一次，首屏即有正确高亮
+            update();
+
+            tocSpy = {
+                dispose() {
+                    if (disposed) return;
+                    disposed = true;
+                    if (rafId) cancelAnimationFrame(rafId);
+                    if (measureRafId) cancelAnimationFrame(measureRafId);
+                    scrollEl.removeEventListener('scroll', onScroll);
+                    scrollEl.removeEventListener('load', scheduleMeasure, true);
+                    tocEl.removeEventListener('click', onClick);
+                    if (observer) { try { observer.disconnect(); } catch (e) { /* 忽略 */ } }
+                    for (const item of items) {
+                        if (item.li) item.li.classList.remove('active');
+                        item.link.removeAttribute('aria-current');
+                    }
+                }
+            };
+        }
+
         async function generateTOC(markdownText, type, opmlData) {
             // 消费一次即清空，避免影响下一个文件
             const epubToc = _pendingEpubToc;
@@ -13439,6 +13923,7 @@
                 contentMain.style.width = '100%';
                 tocContainer.style.display = 'none';
                 showTocToggleBtn(false);
+                disposeTocSpy(); // 无目录：释放上一文件的滚动联动
                 return;
             }
             // 有标题时恢复布局
@@ -13451,6 +13936,7 @@
             const tocHTML = buildTOC(epubItems.length ? epubItems : headings);
             tocElement.innerHTML = tocHTML;
             showTocToggleBtn(true);
+            bindTocSpy(tocElement, contentMain);
             // TOC link 三页签只对**用户自己的 Markdown 笔记**有意义；
             // 转换类文档（Office/ODF/RTF/EPUB）整块隐藏，理由见 `_pendingConvertedDoc` 注释。
             if (type === 'md' && !convertedDoc) {
@@ -13624,8 +14110,11 @@
                 element = contentMain.querySelector('#' + CSS.escape(id));
             }
             if (element) {
-                // 使用 block:'center' 避免将最后一个 OPML 节点滚动到顶部时露出底部 300px 留白
-                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                // Markdown 正文：标题停在滚动容器顶部，目录高亮才能与跳转目标保持一致
+                // （scrollToHeading 仅由目录 buildTOC 的链接调用）；
+                // OPML / 其它视图仍用 center，避免将最后一个节点滚到顶部时露出底部 300px 留白。
+                const inArticle = !!(element.closest && element.closest('#content-article'));
+                element.scrollIntoView({ behavior: 'smooth', block: inArticle ? 'start' : 'center' });
                 // 高亮效果：短暂闪烁
                 element.style.transition = 'background-color 0.5s ease';
                 element.style.backgroundColor = 'rgba(255, 235, 59, 0.3)';
@@ -15281,13 +15770,13 @@
             input.className = 'file-rename-input';
             input.style.cssText = `
                 flex: 1;
-                height: 18px;
+                height: 24px;
                 box-sizing: border-box;
                 padding: 2px 4px;
                 border: 1px solid #0d6efd;
                 border-radius: 3px;
-                background: var(--bg-color);
-                color: var(--text-color);
+                background: var(--color-bg-secondary);
+                color: var(--color-text);
                 font-size: inherit;
                 font-family: inherit;
                 outline: none;
@@ -17352,6 +17841,10 @@
             if (opts.mdImageBtn !== undefined) mdImageBtn.style.display = opts.mdImageBtn ? 'inline-flex' : 'none';
             if (opts.mdMindmapBtn !== undefined) mdMindmapBtn.style.display = opts.mdMindmapBtn ? 'inline-flex' : 'none';
             if (opts.livePreviewBtn !== undefined) livePreviewBtn.style.display = opts.livePreviewBtn ? 'inline-flex' : 'none';
+            // 「即时编辑」按钮：未显式传值时跟随分屏编辑按钮的可见性（两者都只在 Markdown 文档可编辑态出现）
+            let liveEditVisible = opts.liveEditBtn;
+            if (liveEditVisible === undefined && opts.livePreviewBtn !== undefined) liveEditVisible = opts.livePreviewBtn;
+            if (liveEditVisible !== undefined) liveEditBtn.style.display = liveEditVisible ? 'inline-flex' : 'none';
             if (opts.formatBtn !== undefined) formatBtn.style.display = opts.formatBtn ? 'inline-flex' : 'none';
             if (opts.jmImgBtn !== undefined) jmImgBtn.style.display = opts.jmImgBtn ? 'inline-flex' : 'none';
             if (opts.jmSaveOpmlBtn !== undefined) jmSaveOpmlBtn.style.display = opts.jmSaveOpmlBtn ? 'inline-flex' : 'none';
@@ -17715,6 +18208,11 @@
 
         function disposeEditor(editor) {
             if (!editor) return false;
+            // 退出即时编辑模式：清理控制器（文本已实时同步，无需再提交）
+            try { if (instantEditCtl) { instantEditCtl.dispose(); instantEditCtl = null; } } catch (e) { }
+            try { if (_instantSaveKeyHandler) { document.removeEventListener('keydown', _instantSaveKeyHandler, true); _instantSaveKeyHandler = null; } } catch (e) { }
+            try { if (editor.__mdToolbar && typeof editor.__mdToolbar.dispose === 'function') editor.__mdToolbar.dispose(); } catch (e) { }
+            try { if (editor.__mdImageInsert && typeof editor.__mdImageInsert.dispose === 'function') editor.__mdImageInsert.dispose(); } catch (e) { }
             try {
                 const model = editor.getModel();
                 editor.dispose();
@@ -20655,9 +21153,9 @@
         function getCustomPromptsDisplayList(prompts) {
             return prompts.map(p => `
                     <div class="prompt-popup-row" data-id="${escapeHtml(p.id)}" onclick="runSelectionCustomPrompt(this)">
-                        <span class="row-name" id="prompt-name-${escapeHtml(p.id)}">${escapeHtml(p.name)}</span>
-                        ${p.type === 'system' ? `<span class="row-scope system">系统</span>` : ''}
-                        <span class="row-content" id="prompt-content-${escapeHtml(p.id)}" title="${escapeHtml(p.prompt)}">${escapeHtml(p.prompt)}</span>
+                        <span class="row-name" style="font-size: 12px;" id="prompt-name-${escapeHtml(p.id)}">${escapeHtml(p.name)}</span>
+                        ${p.type === 'system' ? `<span class="row-scope system" style="font-size: 12px;">系统</span>` : ''}
+                        <span class="row-content" style="font-size: 12px;" id="prompt-content-${escapeHtml(p.id)}" title="${escapeHtml(p.prompt)}">${escapeHtml(p.prompt)}</span>
                         ${p.type === 'custom' ? `<div class="row-actions" onclick="event.stopPropagation()">
                             <button class="row-action-btn" title="编辑" onclick="editPromptFromRow(this)">
                                 <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -20957,7 +21455,7 @@
             centerStrength: 0.3,
             chargeStrength: -350,
             linkStrength: 0.5,
-            linkDistance: 80,
+            linkDistance: 150,
             nodeSize: 0.8,
             filterPath: '',
             showTags: true,
@@ -23238,6 +23736,43 @@
             if (window.FileTypeDistribution) {
                 try { window.FileTypeDistribution.destroy(); } catch (e) { /* ignore */ }
             }
+        }
+
+        /**
+         * 资源附件分析：左侧按钮栏「文档库分析 → 资源附件分析」入口。
+         * 重逻辑（扫描、引用解析、统计、哈希、清理/恢复）全部在 Rust 命令中完成；
+         * 这里只负责切换宿主主内容区、隐藏右侧 TOC 并挂载展示模块。
+         */
+        async function openAssetAnalysis() {
+            await switchToView(contentCommonContainer, 'block');
+            const tocEl = document.getElementById('toc-container');
+            if (tocEl) tocEl.style.display = 'none';
+            const tocToggleEl = document.getElementById('toc-toggle-btn');
+            if (tocToggleEl) tocToggleEl.style.display = 'none';
+            contentCommonContainer.innerHTML = '';
+            const host = window.__mdgoHost;
+            if (!host || typeof host.rootPath !== 'function' || !host.rootPath()) {
+                showNotification('请先打开知识库目录', 'warning');
+                return;
+            }
+            if (!window.AssetsManagerApp || typeof window.AssetsManagerApp.mount !== 'function') {
+                showNotification('资源附件分析模块未加载', 'error', 3500);
+                return;
+            }
+            try {
+                await window.AssetsManagerApp.mount(contentCommonContainer);
+            } catch (err) {
+                console.error('[assets] 打开资源附件分析失败:', err);
+                showNotification('打开资源附件分析失败：' + ((err && err.message) || err || '未知错误'), 'error', 4500);
+            }
+        }
+
+        /** 视图切换统一清理：移除模块 DOM 与全局事件监听，避免重复绑定/残留异步结果。 */
+        function destroyAssetsManager() {
+            if (window.AssetsManagerApp && typeof window.AssetsManagerApp.unmount === 'function') {
+                try { window.AssetsManagerApp.unmount(); } catch (e) { console.warn('[assets] 卸载失败:', e); }
+            }
+            if (contentCommonContainer) contentCommonContainer.classList.remove('assets-manager-active');
         }
 
         function shuffle(arr) {
@@ -28531,7 +29066,7 @@
             } else if (role === 'user') {
                 div.classList.add('msg-' + mode);
                 const body = document.createElement('div');
-                body.className = 'chat-message-body';
+                body.className = 'chat-message-body user';
                 body.textContent = content;
                 div._body = body;
                 div.appendChild(body);
@@ -30695,10 +31230,15 @@
             if (!a) return;
             const href = a.getAttribute('href');
             if (!href) return;
+            // 只把「显式写全外部协议」或「缺省协议的绝对地址(//host)」判为外链。
+            // 页内锚点(#...)、相对路径(./、../、foo.md)、以及内部自定义协议（tauri://、
+            // mdgoasset:// 等）都是内链，必须放行给既有逻辑（TOC 目录跳转、bindInternalLinks
+            // 打开本地文件等）。否则用 new URL(href, location.href).protocol 会把 #锚点/相对路径
+            // 继承成页面自身的 http(s) 协议而误判为外链，导致目录跳转被 preventDefault 吞掉。
             let external = false;
             try {
-                const u = new URL(href, window.location.href);
-                external = /^(http|https|mailto|tel)$/i.test(u.protocol.replace(':', ''));
+                const raw = String(href || '').trim();
+                external = /^(?:https?|mailto|tel):/i.test(raw) || raw.startsWith('//');
             } catch (err) { /* 非法 URL 交给默认行为 */ }
             if (!external) return;                                 // 内链放行
             e.preventDefault();
@@ -31794,6 +32334,17 @@
             rootPath: () => {
                 try { return getDirPath(getRootHandle()); } catch (e) { return ''; }
             },
+            /** 资源附件分析的只读环境：当前根目录 + 与主程序文件扫描一致的忽略规则。 */
+            assetsScanConfig: () => {
+                let root = '';
+                try { root = getDirPath(getRootHandle()) || ''; } catch (e) { root = ''; }
+                return {
+                    rootPath: root,
+                    dirBlacklist: Array.isArray(DIR_BLACKLIST) ? DIR_BLACKLIST.slice() : [],
+                    fileBlacklist: Array.isArray(FILE_BLACKLIST) ? FILE_BLACKLIST.slice() : [],
+                    maxDepth: (typeof MAX_DIR_DEPTH === 'number' ? MAX_DIR_DEPTH : 20)
+                };
+            },
             container: () => globalSearchContainer,
             showSearchView: showGlobalSearchView,
             exitSearch: exitGlobalSearch,
@@ -31955,6 +32506,11 @@
     <script src="./css_js/modules/editor/slides.js"></script>
     <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
     <script src="./css_js/modules/editor/inline-suggest.js"></script>
+    <!-- Markdown 编辑器增强：图片插入（粘贴/拖拽/按钮/右键 + 压缩） + 格式工具栏（第二行） -->
+    <script src="./css_js/modules/editor/image-insert.js"></script>
+    <script src="./css_js/modules/editor/md-toolbar.js"></script>
+    <!-- 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑控制器） -->
+    <script src="./css_js/modules/editor/live-edit.js"></script>
     <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
     <script src="./css_js/modules/editor/tree-completion/ports.js"></script>
     <script src="./css_js/modules/editor/tree-completion/context.js"></script>
@@ -31984,6 +32540,7 @@
     <script src="./css_js/modules/email.js"></script>
     <div id="agent-global-task-bar" class="agent-global-task-bar" style="display:none;"></div>
     <script src="./css_js/modules/behavior-analysis.js"></script>
+    <script src="./css_js/modules/assets-manager.js"></script>
     <!-- VPN 原生视图（挂载到 #vpn-container，直接调用 Tauri 命令） -->
     <script src="./css_js/modules/vpn.js"></script>
     <!-- 云同步原生视图（挂载到 #sync-container） -->

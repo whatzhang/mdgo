@@ -1,6 +1,7 @@
 pub mod agent_console;
 pub mod agent_schedule;
 pub mod approval;
+pub mod assets;
 pub mod ai_history;
 pub mod ai_summary;
 pub mod bookmark;

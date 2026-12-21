@@ -103,7 +103,7 @@
     border-radius: 0.5rem;
     background: var(--color-bg-secondary, rgba(0, 0, 0, 0.02));
     padding: 0.25rem 0.5rem;
-    font-size: 0.75rem;
+    font-size: 12px;
 }
 
 .process-timeline summary {
@@ -139,7 +139,7 @@
 .pt-summary-stats {
     margin-left: auto;
     color: var(--t3, #999);
-    font-size: 0.7rem;
+    font-size: 11px;
     white-space: nowrap;
 }
 
@@ -288,13 +288,13 @@
 }
 
 .msg-rag {
-    color: var(--color-warning) !important;
+    color: var(--color-text) !important;
 }
 
 .chat-message .msg-sources {
     padding: 0.25rem 0.25rem;
     border-top: 0.0625rem solid var(--color-border);
-    font-size: 0.75rem;
+    font-size: 12px;
     color: var(--t2);
     margin-left: 1.25rem;
 }
@@ -612,12 +612,12 @@ mark.source-highlight,
 
 /* 网络搜索激活态：整个 SVG 图标显示为淡绿色（启用时） */
 .chat-toolbar-btn.websearch-active {
-    color: #2ecc71;
+    color: var(--color-note);
 }
 
 .chat-toolbar-btn.websearch-active svg {
-    color: #2ecc71;
-    stroke: #2ecc71;
+    color: var(--color-note);
+    stroke: var(--color-note);
 }
 
 /* ── 全局 Agent 任务状态条（Phase 3：任意界面可见，后台任务展示 + 停止入口） ── */
@@ -825,7 +825,7 @@ mark.source-highlight,
     white-space: pre-wrap;
 }
 
-/* �Ự�� Goal ����P0-1�� */
+/* �Ự�� Goal ����P0-1�� */
 .agent-goal-bar {
     display: flex;
     align-items: center;
@@ -943,7 +943,7 @@ mark.source-highlight,
     background: var(--accent, #4a90d9);
 }
 
-/* Workflow ���ӻ������� */
+/* Workflow ���ӻ������� */
 .wf-toolbar {
     display: flex;
     align-items: center;

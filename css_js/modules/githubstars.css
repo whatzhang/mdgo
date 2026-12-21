@@ -85,7 +85,7 @@
     margin-top: 12px; font-size: 11px; color: var(--color-text-secondary, #8b949e);
 }
 .gs-hero-flow span {
-    padding: 4px 10px;
+    padding: 3px 10px;
     border: 1px solid var(--color-border, #d0d7de);
     border-radius: 999px;
     background: var(--color-bg, #fff);
@@ -245,7 +245,7 @@
     border-radius: 999px;
     background: var(--color-bg, #fff);
     color: var(--color-text-secondary, #8b949e);
-    font-size: 12px; font-family: inherit; cursor: pointer;
+    font-size: 11px; font-family: inherit; cursor: pointer;
     transition: background .15s, border-color .15s, color .15s;
 }
 .gs-quick:hover { background: var(--color-hover-subtle, #eef1f5); color: var(--color-text, #1d1d1f); }

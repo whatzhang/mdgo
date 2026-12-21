@@ -730,10 +730,10 @@ mod ignore_matcher_tests {
 
     #[test]
     fn matches_dir_pattern_hits_descendants() {
-        let m = IgnoreMatcher::new(&["docs/".to_string(), "assets".to_string()], &[]);
+        let m = IgnoreMatcher::new(&["docs/".to_string(), "mdgo_assets".to_string()], &[]);
         assert!(m.matches("docs/a.html"), "docs/ 下的文件应命中");
         assert!(m.matches("sub/docs/a.html"), "嵌套目录 docs 应命中");
-        assert!(m.matches("assets/x.html"), "无斜杠目录模式 assets 应命中其下文件");
+        assert!(m.matches("mdgo_assets/x.html"), "无斜杠目录模式 mdgo_assets 应命中其下文件");
         assert!(!m.matches("src/a.html"), "未命中目录不应命中");
         assert!(!m.matches("document.html"), "文件名前缀相似不应误命中");
     }

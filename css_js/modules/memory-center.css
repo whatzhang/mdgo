@@ -6,7 +6,7 @@
 /* 概览：6 个紧凑指标面板 */
 #memory-center-container .mc-metrics {
     grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 6px;
+    gap: 10px;
 }
 #memory-center-container .mc-metrics .sync-metric {
     padding: 9px 9px;

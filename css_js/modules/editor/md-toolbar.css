@@ -1,0 +1,599 @@
+/* ==========================================================================
+ * md-toolbar.css —— Markdown 编辑器格式工具栏（editor-header 下方第二行）
+ * 风格对齐系统：--color-bg / --color-border / --radius-* / --shadow-* / --t*
+ * ========================================================================== */
+
+/* 槽位：固定 38px 占位，未挂载时布局也稳定（避免编辑器区高度跳动） */
+.md-toolbar-slot {
+    height: 38px;
+    flex: 0 0 38px;
+    box-sizing: border-box;
+    background: var(--color-bg-subtle);
+    border-bottom: 1px solid var(--color-border);
+    overflow: hidden;
+    width: 100%;
+    position: relative;
+}
+
+.md-toolbar {
+    height: 38px;
+    width: 100%;
+    background: var(--color-bg-subtle);
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    z-index: 9;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.md-toolbar .md-tb-inner {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 100%;
+    /* 内容宽度自适应并整体居中；内容超宽时受 max-width 约束，仍可横向滚动 */
+    width: auto;
+    max-width: 100%;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+    box-sizing: border-box;
+}
+
+.md-tb-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    flex: 0 0 auto;
+}
+
+.md-tb-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--color-border);
+    margin: 0 5px;
+    flex: 0 0 auto;
+    opacity: .9;
+}
+
+.md-tb-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 24px;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    color: var(--t2);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1;
+    /* flex: 0 0 auto; */
+    transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.md-tb-btn:hover {
+    background: var(--color-hover-subtle);
+    color: var(--t1);
+}
+
+.md-tb-btn:active {
+    background: var(--color-primary-bg);
+}
+
+.md-tb-btn.is-active {
+    background: rgba(22, 91, 250, 0.10);
+    color: var(--color-primary);
+}
+
+.md-tb-btn:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+}
+
+.md-tb-ico {
+    width: 16px;
+    height: 16px;
+    pointer-events: none;
+    flex: 0 0 auto;
+}
+
+.md-tb-glyph {
+    font-weight: 700;
+    font-size: 13px;
+    line-height: 1;
+    pointer-events: none;
+    min-width: 14px;
+    text-align: center;
+}
+
+.md-tb-btn.md-tb-dd {
+    width: auto;
+    min-width: 28px;
+    gap: 1px;
+    padding: 0 3px 0 6px;
+}
+
+.md-tb-btn.md-tb-dd > .md-tb-ico:last-child {
+    width: 11px;
+    height: 11px;
+    opacity: .55;
+    margin-left: 1px;
+}
+
+.md-tb-dd-text {
+    font-size: 12px;
+    font-weight: 500;
+    color: inherit;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.md-tb-swatch {
+    font-weight: 700;
+    font-size: 13px;
+    display: inline-block;
+    line-height: 1;
+}
+
+.md-tb-swatch-bg {
+    color: var(--t1);
+    background: #fde2e1;
+    border-radius: 2px;
+    padding: 1px 3px;
+    font-size: 11px;
+}
+
+/* ----------------------------- 下拉菜单 ----------------------------- */
+
+.md-tb-menu {
+    position: fixed;
+    z-index: 8500;
+    min-width: 180px;
+    max-width: 320px;
+    max-height: 70vh;
+    overflow-y: auto;
+    background: var(--color-bg);
+    color: var(--t1);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sd);
+    padding: 4px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    font-size: 13px;
+}
+
+.md-tb-mi {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    border: none;
+    background: transparent;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-family: inherit;
+    color: var(--t1);
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    box-sizing: border-box;
+    line-height: 1.35;
+}
+
+.md-tb-mi:hover {
+    background: var(--color-hover-subtle);
+}
+
+.md-tb-mi.is-checked {
+    color: var(--color-primary);
+    background: rgba(22, 91, 250, 0.07);
+}
+
+.md-tb-mi-hint {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--t3);
+    min-width: 46px;
+    text-align: left;
+    flex: 0 0 auto;
+}
+
+.md-tb-mi-label {
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.md-tb-menu-sep {
+    height: 1px;
+    background: var(--color-border);
+    margin: 4px 2px;
+    flex: 0 0 auto;
+}
+
+.md-tb-palette-menu {
+    padding: 8px;
+    min-width: 200px;
+}
+
+.md-tb-palette {
+    display: grid;
+    grid-template-columns: repeat(8, 22px);
+    gap: 4px;
+}
+
+.md-tb-color-cell {
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    cursor: pointer;
+    padding: 0;
+    background: transparent;
+    font-weight: 700;
+    font-size: 12px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+}
+
+.md-tb-color-cell:hover {
+    box-shadow: 0 0 0 2px var(--color-primary);
+}
+
+.md-tb-palette-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.md-tb-color-input {
+    width: 24px;
+    height: 22px;
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+}
+
+.md-tb-palette-custom-label {
+    font-size: 12px;
+    color: var(--t2);
+}
+
+.md-tb-mi.md-tb-mi-inline {
+    width: auto;
+    padding: 2px 8px;
+    font-size: 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    background: var(--color-bg);
+}
+
+.md-tb-emoji-menu {
+    padding: 6px;
+}
+
+.md-tb-emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(8, 26px);
+    gap: 2px;
+}
+
+.md-tb-emoji {
+    width: 26px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    font-size: 16px;
+    border-radius: 4px;
+    line-height: 1;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.md-tb-emoji:hover {
+    background: var(--color-hover-subtle);
+}
+
+/* ----------------------------- 对话框 ----------------------------- */
+
+.md-tb-dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.38);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9100;
+}
+
+.md-tb-dialog {
+    background: var(--color-bg);
+    color: var(--t1);
+    border-radius: var(--radius-xl);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
+    min-width: 320px;
+    max-width: 480px;
+    max-height: 80vh;
+    overflow: auto;
+    padding: 16px;
+    font-size: 13px;
+    box-sizing: border-box;
+}
+
+.md-tb-dialog-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 10px;
+    color: var(--color-text);
+}
+
+.md-tb-dialog-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.md-tb-dialog-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.md-tb-dialog-label {
+    font-size: 12px;
+    color: var(--t2);
+}
+
+.md-tb-dialog-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    font-size: 13px;
+    border: 1px solid var(--color-border);
+    border-radius: 6px;
+    outline: none;
+    background: var(--color-bg);
+    color: var(--t1);
+    font-family: inherit;
+}
+
+.md-tb-dialog-input:focus {
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 3px rgba(22, 91, 250, 0.12);
+}
+
+.md-tb-dialog-buttons {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+}
+
+/* 快捷键与用法（参考思维导图快捷键面板：分区标题 + 两列对齐 + kbd 键帽） */
+.md-tb-dialog.md-tb-help {
+    width: min(900px, 95vw);
+    max-width: 900px;
+    max-height: 90vh;
+    padding: 14px 20px 12px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.md-tb-help-x {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    width: 24px;
+    height: 24px;
+    border: none;
+    background: transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 17px;
+    line-height: 1;
+    color: var(--t2);
+}
+
+.md-tb-help-x:hover {
+    background: var(--color-hover-subtle);
+    color: var(--t1);
+}
+
+.md-tb-help-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--color-text);
+    margin-bottom: 8px;
+    padding-right: 30px;
+}
+
+.md-tb-help-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
+    /* 两栏排布 + 紧凑行高：压缩纵向信息密度，常见屏幕高度下无需 Y 轴滚动 */
+    column-count: 2;
+    column-gap: 26px;
+    column-fill: balance;
+}
+
+.md-tb-help-section {
+    margin-bottom: 9px;
+    break-inside: avoid;
+    -webkit-column-break-inside: avoid;
+    page-break-inside: avoid;
+}
+
+.md-tb-help-section:last-child {
+    margin-bottom: 0;
+}
+
+.md-tb-help-section h3 {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--t1);
+    margin: 8px 0 4px;
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--color-border-light, #eee);
+}
+
+.md-tb-help-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 1.5px 0;
+    margin: 3px 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--t1);
+}
+
+.md-tb-help-desc {
+    flex: 1 1 auto;
+}
+
+.md-tb-help-keys {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.md-tb-help-keys kbd {
+    background: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-bottom-width: 1.5px;
+    border-radius: 4px;
+    padding: 0 5px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--t1);
+    white-space: nowrap;
+}
+
+.md-tb-help-or {
+    font-size: 10.5px;
+    color: var(--t3);
+}
+
+@media (max-width: 720px) {
+    .md-tb-help-scroll {
+        column-count: 1;
+    }
+}
+
+/* ----------------------------- 全屏专注 ----------------------------- */
+
+.editor-container.md-tb-fullscreen {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100vh !important;
+    z-index: 6000 !important;
+    background: #1e1e1e;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+}
+
+/* ----------------------------- 拖拽图片蒙层 ----------------------------- */
+
+.md-image-drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(22, 91, 250, 0.06);
+    border: 2px dashed var(--color-primary);
+    border-radius: 6px;
+    box-sizing: border-box;
+    pointer-events: none;
+}
+
+.md-image-drop-overlay.is-active {
+    display: flex;
+}
+
+.md-image-drop-hint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 18px;
+    background: var(--color-bg);
+    border: 1px solid var(--color-border);
+    border-radius: 8px;
+    color: var(--color-primary);
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+}
+
+/* ----------------------------- 选区浮动条 ----------------------------- */
+
+.md-tb-floatbar {
+    position: fixed;
+    z-index: 8600;
+    display: none;
+    align-items: center;
+    gap: 1px;
+    padding: 3px;
+    background: var(--color-bg);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+}
+
+.md-tb-floatbar.is-visible {
+    display: flex;
+}
+
+.md-tb-fb-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--t1);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    font-family: inherit;
+    line-height: 1;
+}
+
+.md-tb-fb-btn:hover {
+    background: var(--color-hover-subtle);
+}

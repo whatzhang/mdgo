@@ -578,7 +578,8 @@
 }
 
 .markdown-body table th {
-    font-weight: 600
+    font-weight: 600;
+    background: #f0f4f8;
 }
 
 .markdown-body table td,
@@ -595,10 +596,10 @@
     background-color: #fff;
     border-top: 1px solid #d1d9e0b3
 }
-
+/* 
 .markdown-body table tr:nth-child(2n) {
     background-color: #f6f8fa
-}
+} */
 
 .markdown-body table img {
     background-color: rgba(0, 0, 0, 0)
