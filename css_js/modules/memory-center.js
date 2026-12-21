@@ -1812,7 +1812,7 @@
     return `
     <div class="gs-view sync-page">
       <div class="sync-overview">
-        <div class="gs-hero" style="margin-bottom:0;padding: 8px 12px;box-shadow: 0 0 8px 2px rgba(0, 0, 0, 0.3);">
+        <div class="gs-hero" style="margin-bottom:0;padding: 8px 12px;box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);">
           <div style="display: flex; align-items: baseline; gap: 12px;">
             <div class="gs-hero-title">记忆中心</div>
           </div>

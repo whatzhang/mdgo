@@ -23,7 +23,10 @@ use super::model::{
     CleanupRecord, CleanupSkip, DeduplicateGroupResult, FixPathMovedResult, RecycleItem,
     RestoreExecuteResult, RestoreRecord,
 };
-use super::parser::resolve_asset_target;
+use super::parser::{
+    has_markdown_code_semantics, markdown_code_ranges, pos_in_ranges, resolve_asset_target,
+    MarkdownHtmlReferenceParser, OutlineReferenceParser, ParsedReference, ReferenceParser,
+};
 use super::repository::{posix_rel, ScanConfig};
 use super::scanner::{bytes_to_mb, scan_root};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -65,6 +68,23 @@ fn classify_candidates(
     // 解析范围不完整时整个清理建议暂停；未知文档可能引用任何未引用附件。
     let block_reason = snapshot.scan.auto_cleanup_block_reason();
 
+    // path_moved_refs（文档里相对路径漂移）与“路径大小写不一致”这类失效引用，仍然
+    // 指向真实存在的附件；只按 ref_docs 判定会把它们误当成“未引用”移走导致断链。
+    let mut path_moved_targets: HashMap<&str, u32> = HashMap::new();
+    for pm in &snapshot.path_moved_refs {
+        *path_moved_targets.entry(pm.actual.as_str()).or_insert(0) += 1;
+    }
+    let mut broken_existing_targets: HashMap<&str, u32> = HashMap::new();
+    for br in &snapshot.broken_refs {
+        if snapshot
+            .files
+            .iter()
+            .any(|f| format!("mdgo_assets/{}", f.path) == br.target)
+        {
+            *broken_existing_targets.entry(br.target.as_str()).or_insert(0) += 1;
+        }
+    }
+
     for raw in paths {
         let raw_name = raw.rsplit(['/', '\\']).next().unwrap_or(raw).to_string();
         let rel = match safe_asset_rel(raw) {
@@ -96,6 +116,28 @@ fn classify_candidates(
             Some(file) => {
                 if let Some(reason) = &block_reason {
                     skipped.push(CleanupSkip { path: rel, name, reason: reason.clone() });
+                    continue;
+                }
+                let root_rel = format!("mdgo_assets/{}", file.path);
+                let moved_refs = path_moved_targets.get(root_rel.as_str()).copied().unwrap_or(0);
+                if moved_refs > 0 {
+                    skipped.push(CleanupSkip {
+                        path: rel,
+                        name,
+                        reason: format!(
+                            "仍有 {} 处“路径变更”引用指向该附件，请先修复路径后再清理",
+                            moved_refs
+                        ),
+                    });
+                    continue;
+                }
+                let broken_refs = broken_existing_targets.get(root_rel.as_str()).copied().unwrap_or(0);
+                if broken_refs > 0 {
+                    skipped.push(CleanupSkip {
+                        path: rel,
+                        name,
+                        reason: format!("仍有 {} 处失效引用指向该附件，请先修复后再清理", broken_refs),
+                    });
                     continue;
                 }
                 candidates.push(Candidate {
@@ -393,6 +435,9 @@ fn move_one_restore(
         original_rel
     };
     let dst = assets_dir.join(&target_rel);
+    if !dst.starts_with(&assets_dir) {
+        return Err("恢复目标越出 mdgo_assets 目录，已拒绝".into());
+    }
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建恢复目标目录失败: {}", e))?;
     }
@@ -435,7 +480,6 @@ pub fn restore_items(
     let mut items = Vec::with_capacity(item_ids.len());
     let mut success = 0u32;
     let mut failed = 0u32;
-    let mut restore_records: Vec<RestoreRecord> = Vec::new();
     let mut moved: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let now = Local::now();
     let day = now.format("%Y%m%d").to_string();
@@ -458,13 +502,16 @@ pub fn restore_items(
             Ok(outcome) => {
                 moved.push((outcome.src.clone(), outcome.dst.clone()));
                 success += 1;
-                restore_records.push(RestoreRecord {
+                let rec = RestoreRecord {
                     id: next_restore_id(&manifest, &day),
                     at: now.format("%Y-%m-%d %H:%M:%S").to_string(),
                     file_name: outcome.file_name.clone(),
                     path: format!("mdgo_assets/{}", outcome.target_rel),
                     task: item.task.clone(),
-                });
+                };
+                // 立即写回 manifest：否则同一批次里 next_restore_id 看不到已生成的记录，
+                // 会为多个恢复项分配重复的 R{day}-001 id。
+                manifest.restores.insert(0, rec);
                 items.push(BatchRestoreItem {
                     bin_id: id.clone(),
                     name: outcome.file_name.clone(),
@@ -503,6 +550,7 @@ pub fn restore_items(
             path_moved_refs: vec![],
             duplicate_groups: vec![], duplicate_summary: super::model::DuplicateSummary::default(),
             bin: vec![], records: vec![], restores: vec![],
+            manifest_warning: None,
         });
         return Ok(BatchRestoreResult {
             success_count: 0,
@@ -511,10 +559,6 @@ pub fn restore_items(
             items,
             snapshot: refreshed,
         });
-    }
-    // 记录倒序插入，最新在前。
-    for rec in restore_records.into_iter().rev() {
-        manifest.restores.insert(0, rec);
     }
     refresh_conflicts(&root, &mut manifest);
     if let Err(save_err) = save_manifest(&root, &manifest) {
@@ -597,6 +641,20 @@ pub fn purge_items(
             continue;
         }
         let file = root.join(&trash_norm);
+        // 幂等自愈：回收站文件已不存在（例如上一次永久删除后清单保存失败、或被外部清理）
+        // → 视作删除成功并移除清单条目，避免该条目永远卡在 failed、无法再清掉。
+        if !file.exists() {
+            success += 1;
+            items.push(BatchPurgeItem {
+                bin_id: it.id.clone(),
+                name: it.name.clone(),
+                path: it.path.clone(),
+                size_mb: it.size_mb,
+                status: "success".into(),
+                reason: Some("回收站文件已不存在，已从回收站清单移除".into()),
+            });
+            continue;
+        }
         if let Err(e) = ensure_regular_asset(&file, &recycle_base) {
             failed += 1;
             items.push(BatchPurgeItem {
@@ -652,7 +710,10 @@ pub fn purge_items(
     }
     refresh_conflicts(&root, &mut manifest);
     if let Err(e) = save_manifest(&root, &manifest) {
-        return Err(format!("保存回收站状态失败: {}", e));
+        return Err(format!(
+            "回收站文件已永久删除，但保存回收站状态失败: {}；请重试「永久删除」以完成清单同步",
+            e
+        ));
     }
     let emptied = manifest.bin.is_empty();
     let refreshed = scan_root(&root, config)
@@ -884,6 +945,11 @@ pub fn deduplicate_group(
 ) -> Result<DeduplicateGroupResult, String> {
     let root = canonical_root(root)?;
     let snapshot = scan_root(&root, config)?;
+    // 与普通清理保持一致的安全闸门：存在无法解析/解析失败的文档时，无法证明冗余
+    // 副本没有被这些文档引用，禁止自动移动任何文件（先交还人工处理/修复解析范围）。
+    if let Some(reason) = snapshot.scan.auto_cleanup_block_reason() {
+        return Err(format!("无法自动处理重复文件：{}", reason));
+    }
     let group = snapshot
         .duplicate_groups
         .iter()
@@ -908,83 +974,278 @@ pub fn deduplicate_group(
             moved_paths: vec![],
             docs_rewritten: 0,
             refs_rewritten: 0,
+            skipped: vec![],
             snapshot,
         });
     }
-    // 按文档去重改写：每个文档只 read/write 一次，避免同一份文件反复 rename。
-    // 收集：doc_rel → (old_asset_rels 引用过的旧附件路径集合)
-    let mut doc_to_olds: HashMap<String, Vec<String>> = HashMap::new();
+
+    // 失效引用（例如路径大小写不一致）也指向旧副本时，无法安全自动改写：中止，
+    // 交还用户在“失效引用”里修复后再处理，避免移走文件后引用彻底断链。
+    for br in &snapshot.broken_refs {
+        if other_paths.iter().any(|p| br.target == format!("mdgo_assets/{}", p)) {
+            let doc_name = snapshot
+                .documents
+                .get(br.doc_index)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "文档".to_string());
+            return Err(format!(
+                "《{}》中存在无法自动改写的失效引用（{}），请先在“失效引用”中修复后再自动处理重复文件。",
+                doc_name, br.original
+            ));
+        }
+    }
+
+    let new_asset_rel = format!("mdgo_assets/{}", keep_path);
+
+    // 按文档去重改写：每个文档只 read/write 一次。
+    // 收集：doc_rel → 指向“将被移走副本”的旧附件路径集合（mdgo_assets/...）。
+    // 同时覆盖普通 refs 与 path_moved_refs（文档写的相对路径漂移，但确实指向该附件）。
+    let mut doc_to_olds: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &snapshot.files {
         if !other_paths.contains(&f.path) {
             continue;
         }
         let old_asset_rel = format!("mdgo_assets/{}", f.path);
         for r in &f.refs {
-            doc_to_olds.entry(r.doc_path.clone()).or_default().push(old_asset_rel.clone());
+            doc_to_olds
+                .entry(r.doc_path.clone())
+                .or_default()
+                .insert(old_asset_rel.clone());
         }
     }
+    for pm in &snapshot.path_moved_refs {
+        if other_paths.iter().any(|p| pm.expected == format!("mdgo_assets/{}", p)) {
+            doc_to_olds
+                .entry(pm.doc_path.clone())
+                .or_default()
+                .insert(pm.expected.clone());
+        }
+    }
+
+    // 先在内存中把所有改写算好并校验（不写盘）：只要有一篇引用没有被真实改写，
+    // 或者改写后仍有指向旧副本的引用 → 直接失败，不动任何文件。
+    let mut planned: Vec<(String, String, String)> = Vec::new(); // (doc_rel, original, rewritten)
     let mut docs_rewritten: u32 = 0;
     let mut refs_rewritten: u32 = 0;
-    let new_asset_rel = format!("mdgo_assets/{}", keep_path);
-    for (doc_rel, old_rels) in &doc_to_olds {
-        let mut content = fs::read_to_string(root.join(doc_rel))
+    for (doc_rel, olds) in &doc_to_olds {
+        let doc_abs = root.join(doc_rel);
+        let original = fs::read_to_string(&doc_abs)
             .map_err(|e| format!("读取文档 {} 失败: {}", doc_rel, e))?;
-        for old in old_rels {
-            replace_uri_in_content(&mut content, doc_rel, old, &new_asset_rel);
-            refs_rewritten += 1;
+        let mut content = original.clone();
+        let mut changed: u32 = 0;
+        for old in olds {
+            changed += rewrite_document_refs(&mut content, doc_rel, old, &new_asset_rel, false);
         }
-        // 原子写
+        if changed == 0 {
+            return Err(format!(
+                "无法安全改写文档 {} 中的冗余副本引用，已中止处理，未移动任何文件",
+                doc_rel
+            ));
+        }
+        // 二次校验：改写后该文档里不应再有任何指向旧副本的引用。
+        let remaining = parse_document_refs(&content, doc_rel)
+            .into_iter()
+            .filter(|r| olds.contains(&r.target))
+            .count();
+        if remaining > 0 {
+            return Err(format!(
+                "文档 {} 仍有 {} 处引用指向冗余副本，已中止处理，未移动任何文件",
+                doc_rel, remaining
+            ));
+        }
+        planned.push((doc_rel.clone(), original, content));
+        docs_rewritten += 1;
+        refs_rewritten += changed;
+    }
+
+    // 原子写入所有改写后的文档；任何一篇写失败都回滚已写的（恢复原文）。
+    let mut written: Vec<(String, String)> = Vec::new(); // (doc_rel, original)
+    for (doc_rel, original, rewritten) in &planned {
         let doc_abs = root.join(doc_rel);
         let tmp = doc_abs.with_file_name(format!(
             ".{}.{}.dedup.tmp",
             doc_abs.file_name().and_then(|s| s.to_str()).unwrap_or("doc"),
             std::process::id()
         ));
-        fs::write(&tmp, &content).map_err(|e| format!("写入临时文件失败: {}", e))?;
-        fs::rename(&tmp, &doc_abs).map_err(|e| format!("保存文档改写失败: {}", e))?;
-        docs_rewritten += 1;
+        let write_result: Result<(), String> = (|| {
+            fs::write(&tmp, rewritten).map_err(|e| format!("写入临时文件失败: {}", e))?;
+            fs::rename(&tmp, &doc_abs).map_err(|e| format!("保存文档改写失败: {}", e))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            for (rel, orig) in written.iter().rev() {
+                let _ = fs::write(root.join(rel), orig);
+            }
+            return Err(e);
+        }
+        written.push((doc_rel.clone(), original.clone()));
     }
-    // 把未保留副本移入回收站。
-    let moved = cleanup_execute(&root, config, &other_paths)?;
-    let refreshed = scan_root(&root, config)?;
+
+    // 把未保留副本移入回收站（cleanup_execute 内部会重新扫描并校验引用）。
+    let moved = match cleanup_execute(&root, config, &other_paths) {
+        Ok(m) => m,
+        Err(e) => {
+            // cleanup_execute 在“保存清单失败”等错误路径会回滚已移动文件；
+            // 只有在所有旧副本仍然存在时才回滚文档改写，避免把引用指回已经移走的文件。
+            let all_still_exist = other_paths
+                .iter()
+                .all(|p| root.join("mdgo_assets").join(p).exists());
+            if all_still_exist {
+                for (rel, orig) in written.iter().rev() {
+                    let _ = fs::write(root.join(rel), orig);
+                }
+            }
+            return Err(format!("自动处理重复文件失败：{}", e));
+        }
+    };
+
+    // moved_paths 只应包含真正移入回收站的副本：从 other_paths 里剔除 skipped / 失败的。
+    let skipped_set: HashSet<&str> = moved.skipped.iter().map(|s| s.path.as_str()).collect();
+    let moved_paths: Vec<String> = other_paths
+        .iter()
+        .filter(|p| !skipped_set.contains(p.as_str()))
+        .cloned()
+        .collect();
+
     Ok(DeduplicateGroupResult {
         kept_path: keep_path,
-        moved_paths: moved
-            .skipped
-            .iter()
-            .map(|s| s.path.clone())
-            .filter(|p| other_paths.contains(p))
-            .collect(),
+        moved_paths,
         docs_rewritten,
         refs_rewritten,
-        snapshot: refreshed,
+        skipped: moved.skipped,
+        snapshot: moved.snapshot,
     })
 }
 
-/// 通用：把文档里所有指向 `old_uri` 的位置改成 `new_uri`。
-/// 覆盖 Markdown 行内引用、HTML 属性、以及 OPML/MM 的 `_local_images` JSON。
-/// 返回是否发生了任何修改。
-fn replace_uri_in_content(content: &mut String, doc_rel: &str, old_asset_rel: &str, new_asset_rel: &str) {
-    let new_rel = relative_between_docs(doc_rel, new_asset_rel);
-    let old_rel_any = old_asset_rel.strip_prefix("mdgo_assets/").unwrap_or(old_asset_rel);
-    // Markdown 行内
-    *content = content.replace(&format!("({})", old_asset_rel), &format!("({})", new_rel));
-    *content = content.replace(&format!("({})", old_rel_any), &format!("({})", new_rel));
-    // HTML 属性
-    for attr in ["src", "href", "poster", "data"] {
-        for quote in ['"', '\''] {
-            *content = content.replace(
-                &format!("{attr}={quote}{old_asset_rel}{quote}"),
-                &format!("{attr}={quote}{new_rel}{quote}"),
-            );
-            *content = content.replace(
-                &format!("{attr}={quote}{old_rel_any}{quote}"),
-                &format!("{attr}={quote}{new_rel}{quote}"),
-            );
+fn is_outline_doc(doc_rel: &str) -> bool {
+    let l = doc_rel.to_ascii_lowercase();
+    l.ends_with(".opml") || l.ends_with(".mm")
+}
+
+/// 与 scanner.parse_doc 相同的解析器选择（.opml / .mm 走大纲解析器）。
+fn parse_document_refs(content: &str, doc_rel: &str) -> Vec<ParsedReference> {
+    if is_outline_doc(doc_rel) {
+        OutlineReferenceParser::new().parse(content, doc_rel)
+    } else {
+        MarkdownHtmlReferenceParser::new().parse(content, doc_rel)
+    }
+}
+
+/// 保留 raw 的 `<...>` 包裹与 `#fragment` / `?query` 后缀，只替换路径主体。
+fn replacement_for_raw(raw: &str, new_rel: &str) -> String {
+    let (open, close) = if raw.len() >= 2 && raw.starts_with('<') && raw.ends_with('>') {
+        ("<", ">")
+    } else {
+        ("", "")
+    };
+    let inner = if open.is_empty() { raw } else { &raw[1..raw.len() - 1] };
+    let tail = inner
+        .find(|c| c == '#' || c == '?')
+        .map(|i| &inner[i..])
+        .unwrap_or("");
+    format!("{}{}{}{}", open, new_rel, tail, close)
+}
+
+/// 用与扫描器相同的解析器拿到「实际写法」的引用 URL，再把指向 old 的引用逐个改写为
+/// new 的相对路径。覆盖 `./` / `../` 相对路径、百分号编码、`<...>` 包裹、HTML 属性、
+/// 引用式链接定义等各种写法。
+///
+/// 旧实现只做 `content.replace("(mdgo_assets/...)", ...)`，对 `./mdgo_assets/...` 和
+/// `../mdgo_assets/...`（图片插入功能写出的正是这种）完全匹配不到，于是「改写成功」的
+/// 计数是假的、旧副本重校验时仍被引用 → 跳过移动 → 重复组永远处理不掉。
+fn rewrite_reference_urls(
+    content: &str,
+    doc_rel: &str,
+    old_asset_rel: &str,
+    new_asset_rel: &str,
+    only_path_moved: bool,
+) -> (String, u32) {
+    let parsed = MarkdownHtmlReferenceParser::new().parse(content, doc_rel);
+    let mut raws: Vec<String> = Vec::new();
+    for r in &parsed {
+        if r.target == old_asset_rel
+            && (!only_path_moved || r.path_moved)
+            && !r.raw.is_empty()
+            && !raws.iter().any(|x| x == &r.raw)
+        {
+            raws.push(r.raw.clone());
         }
     }
-    // OPML/MM JSON
-    rewrite_outline_image_uris(content, old_asset_rel, &new_rel);
+    if raws.is_empty() {
+        return (content.to_string(), 0);
+    }
+    // 长的先替换，避免短串先命中长串内部（如 `mdgo_assets/x` 命中 `../mdgo_assets/x`）。
+    raws.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let new_rel = encode_doc_path(&relative_between_docs(doc_rel, new_asset_rel));
+    let code_ranges = if has_markdown_code_semantics(doc_rel) {
+        markdown_code_ranges(content)
+    } else {
+        Vec::new()
+    };
+    // 只按解析器认为的“真实引用”位置改写：代码块/行内代码里的同名文本不能动
+    // （原来用全文字符串 replace，会把代码示例里的同名路径也改掉）。
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for raw in &raws {
+        let repl = replacement_for_raw(raw, &new_rel);
+        let mut from = 0usize;
+        while let Some(pos) = content[from..].find(raw.as_str()) {
+            let start = from + pos;
+            let end = start + raw.len();
+            from = end.max(start + 1);
+            if pos_in_ranges(start, &code_ranges) {
+                continue;
+            }
+            if edits.iter().any(|(s, e, _)| start < *e && end > *s) {
+                continue;
+            }
+            edits.push((start, end, repl.clone()));
+        }
+    }
+    if edits.is_empty() {
+        return (content.to_string(), 0);
+    }
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(content.len());
+    let mut last = 0usize;
+    for (start, end, repl) in &edits {
+        out.push_str(&content[last..*start]);
+        out.push_str(repl);
+        last = *end;
+    }
+    out.push_str(&content[last..]);
+    (out, edits.len() as u32)
+}
+
+/// 改写一个文档中所有指向 `old_asset_rel` 的引用为 `new_asset_rel`，返回实际改写次数。
+fn rewrite_document_refs(
+    content: &mut String,
+    doc_rel: &str,
+    old_asset_rel: &str,
+    new_asset_rel: &str,
+    only_path_moved: bool,
+) -> u32 {
+    if is_outline_doc(doc_rel) {
+        let before = parse_document_refs(content, doc_rel)
+            .iter()
+            .filter(|r| r.target == old_asset_rel && (!only_path_moved || r.path_moved))
+            .count() as u32;
+        if before == 0 {
+            return 0;
+        }
+        let new_rel = relative_between_docs(doc_rel, new_asset_rel);
+        rewrite_outline_image_uris(content, old_asset_rel, &new_rel);
+        let after = parse_document_refs(content, doc_rel)
+            .iter()
+            .filter(|r| r.target == old_asset_rel && (!only_path_moved || r.path_moved))
+            .count() as u32;
+        before.saturating_sub(after)
+    } else {
+        let (next, n) =
+            rewrite_reference_urls(content, doc_rel, old_asset_rel, new_asset_rel, only_path_moved);
+        *content = next;
+        n
+    }
 }
 
 /// 扫描 `_local_images` / `_mubu_images` / `_images` / `images` 属性，
@@ -1104,8 +1365,8 @@ fn rewrite_json_uris(s: &str, old_asset_rel: &str, new_rel: &str) -> String {
     out
 }
 
-    /// 一键修复所有 pathMovedRefs：把每条 original 写法替换为 expected_rel。
-    /// 传 doc_index 时只修复该文档。
+/// 一键修复所有 pathMovedRefs：把每条 original 写法替换为当前文档目录下的正确相对路径。
+/// 传 doc_index 时只修复该文档。
 pub fn fix_path_moved(
     root: &Path,
     config: &ScanConfig,
@@ -1115,34 +1376,40 @@ pub fn fix_path_moved(
     let snapshot = scan_root(&root, config)?;
     let mut refs_fixed: u32 = 0;
     let mut docs_rewritten: u32 = 0;
-    let mut seen_docs: HashSet<String> = HashSet::new();
+    // 按文档去重，保证同一文档只读/写一次。
+    let mut doc_paths: Vec<String> = Vec::new();
     for pm in &snapshot.path_moved_refs {
         if let Some(idx) = doc_index {
             if pm.doc_index != idx {
                 continue;
             }
         }
-        if seen_docs.contains(&pm.doc_path) {
-            continue;
+        if !doc_paths.contains(&pm.doc_path) {
+            doc_paths.push(pm.doc_path.clone());
         }
-        seen_docs.insert(pm.doc_path.clone());
-        // 这条文档下所有 pathMovedRefs 都一起处理。
+    }
+
+    for doc_path in doc_paths {
         let items: Vec<&crate::core::assets::model::PathMovedReference> = snapshot
             .path_moved_refs
             .iter()
-            .filter(|x| x.doc_path == pm.doc_path)
+            .filter(|x| x.doc_path == doc_path)
+            .filter(|x| doc_index.map(|idx| x.doc_index == idx).unwrap_or(true))
             .collect();
-        let mut content = fs::read_to_string(root.join(&pm.doc_path))
-            .map_err(|e| format!("读取文档 {} 失败: {}", pm.doc_path, e))?;
-        for it in items {
-            // expected = mdgo_assets/...；actual = 实际的 mdgo_assets/...。
-            // 在 fix 场景下 old_uri == expected（当前解析出的目标），new_uri = actual（同一文件的当前根路径）。
-            // 但因为 expected 是 mdgo_assets/<basename> 这种"按字面量归约"出的相对路径，
-            // 我们要按 expected 当作旧 uri、按 actual 当作新 uri 做替换。
-            replace_uri_in_content(&mut content, &pm.doc_path, &it.expected, &it.actual);
-            refs_fixed += 1;
+        let doc_abs = root.join(&doc_path);
+        let original = fs::read_to_string(&doc_abs)
+            .map_err(|e| format!("读取文档 {} 失败: {}", doc_path, e))?;
+        let mut content = original.clone();
+        let mut changed: u32 = 0;
+        for it in &items {
+            // expected = mdgo_assets/...（按字面量归约出的目标），actual = 附件实际所在根路径。
+            // 用解析器拿到文档里的原始写法，按“文档当前位置 → actual”的正确相对路径改写。
+            // 只动 path_moved 的写法（本来正确的引用不要重复改写/计数）。
+            changed += rewrite_document_refs(&mut content, &doc_path, &it.expected, &it.actual, true);
         }
-        let doc_abs = root.join(&pm.doc_path);
+        if changed == 0 {
+            continue;
+        }
         let tmp = doc_abs.with_file_name(format!(
             ".{}.{}.pathfix.tmp",
             doc_abs.file_name().and_then(|s| s.to_str()).unwrap_or("doc"),
@@ -1150,6 +1417,7 @@ pub fn fix_path_moved(
         ));
         fs::write(&tmp, &content).map_err(|e| format!("写入临时文件失败: {}", e))?;
         fs::rename(&tmp, &doc_abs).map_err(|e| format!("保存文档失败: {}", e))?;
+        refs_fixed += changed;
         docs_rewritten += 1;
     }
     let refreshed = scan_root(&root, config)?;
@@ -1300,6 +1568,9 @@ mod tests {
         assert!(root.join("mdgo_assets/b.png").exists());
         assert!(res.snapshot.bin.is_empty());
         assert_eq!(res.snapshot.restores.len(), 2);
+        let restore_ids: std::collections::HashSet<&str> =
+            res.snapshot.restores.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(restore_ids.len(), 2, "同一批次恢复记录 id 不能重复");
     }
 
     #[test]
@@ -1323,5 +1594,192 @@ mod tests {
         assert_eq!(res2.success_count, 1);
         assert!(res2.emptied);
         assert!(scan_root(root, &config).unwrap().bin.is_empty());
+    }
+
+    #[test]
+    fn purge_is_idempotent_when_recycle_file_is_already_missing() {
+        let (tmp, config) = setup();
+        let root = tmp.path();
+        cleanup_execute(root, &config, &["a.png".into()]).unwrap();
+        let bin = scan_root(root, &config).unwrap().bin;
+        let item = &bin[0];
+        let trash_abs = root.join(item.trash_rel.clone().unwrap());
+        fs::remove_file(&trash_abs).unwrap(); // 模拟“文件已删但清单没删”的残留
+        let res = purge_items(root, &config, &[item.id.clone()], false).unwrap();
+        assert_eq!(res.success_count, 1);
+        assert!(scan_root(root, &config).unwrap().bin.is_empty());
+    }
+
+    fn write_file(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn deduplicate_rewrites_relative_markdown_refs_before_moving_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/a.png", b"same-bytes");
+        write_file(root, "mdgo_assets/sub/b.png", b"same-bytes");
+        write_file(root, "docs/one.md", b"![a](../mdgo_assets/a.png)\n");
+        write_file(root, "docs/one2.md", b"![a2](../mdgo_assets/a.png)\n");
+        write_file(
+            root,
+            "docs/two.md",
+            b"# two\n![b](../mdgo_assets/sub/b.png)\n<img src=\"../mdgo_assets/sub/b.png\">\n\n[ref]: ../mdgo_assets/sub/b.png\n\n![ref][ref]\n",
+        );
+        let config = ScanConfig::default();
+        let before = scan_root(root, &config).unwrap();
+        assert_eq!(before.duplicate_groups.len(), 1);
+        assert_eq!(before.duplicate_groups[0].copies.len(), 2);
+        // a.png 被 2 篇文档引用，sub/b.png 被 1 篇 → 保留 a.png，移走 sub/b.png
+        let group_id = before.duplicate_groups[0].id.clone();
+        let res = deduplicate_group(root, &config, &group_id).unwrap();
+        assert_eq!(res.kept_path, "a.png");
+        assert_eq!(res.moved_paths, vec!["sub/b.png".to_string()]);
+        assert!(res.skipped.is_empty());
+        assert_eq!(res.docs_rewritten, 1);
+        assert_eq!(res.refs_rewritten, 3);
+        assert!(res.snapshot.duplicate_groups.is_empty());
+        assert!(root.join("mdgo_assets/a.png").exists());
+        assert!(!root.join("mdgo_assets/sub/b.png").exists());
+        assert_eq!(res.snapshot.bin.len(), 1);
+        let doc = fs::read_to_string(root.join("docs/two.md")).unwrap();
+        assert!(doc.contains("![b](../mdgo_assets/a.png)"), "{doc}");
+        assert!(doc.contains("src=\"../mdgo_assets/a.png\""), "{doc}");
+        assert!(doc.contains("[ref]: ../mdgo_assets/a.png"), "{doc}");
+        assert!(!doc.contains("sub/b.png"), "{doc}");
+        assert!(res.snapshot.broken_refs.is_empty());
+        assert!(res.snapshot.path_moved_refs.is_empty());
+        assert_eq!(res.snapshot.files.len(), 1);
+        assert_eq!(res.snapshot.files[0].ref_docs, 3);
+    }
+
+    #[test]
+    fn deduplicate_rewrites_path_moved_refs_and_moves_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/a.png", b"same-bytes");
+        write_file(root, "mdgo_assets/sub/b.png", b"same-bytes");
+        write_file(root, "docs/one.md", b"![a](../mdgo_assets/a.png)\n");
+        // 文档写的相对路径已漂移（位于 docs/sub/deep/，../mdgo_assets 解析不到），
+        // 但按字面量兜底仍指向 mdgo_assets/sub/b.png。
+        write_file(
+            root,
+            "docs/sub/deep/note.md",
+            b"![b](../mdgo_assets/sub/b.png)\n",
+        );
+        let config = ScanConfig::default();
+        let before = scan_root(root, &config).unwrap();
+        assert_eq!(before.duplicate_groups.len(), 1);
+        assert_eq!(before.path_moved_refs.len(), 1);
+        let group_id = before.duplicate_groups[0].id.clone();
+        let res = deduplicate_group(root, &config, &group_id).unwrap();
+        assert_eq!(res.kept_path, "a.png");
+        assert_eq!(res.moved_paths, vec!["sub/b.png".to_string()]);
+        assert_eq!(res.docs_rewritten, 1);
+        assert!(res.snapshot.duplicate_groups.is_empty());
+        assert!(res.snapshot.path_moved_refs.is_empty());
+        let doc = fs::read_to_string(root.join("docs/sub/deep/note.md")).unwrap();
+        assert!(doc.contains("![b](../../../mdgo_assets/a.png)"), "{doc}");
+        assert_eq!(res.snapshot.broken_refs.len(), 0);
+    }
+
+    #[test]
+    fn deduplicate_refuses_when_scan_scope_is_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/a.png", b"same-bytes");
+        write_file(root, "mdgo_assets/sub/b.png", b"same-bytes");
+        write_file(root, "docs/one.md", b"![a](../mdgo_assets/a.png)\n");
+        write_file(root, "docs/two.md", b"![b](../mdgo_assets/sub/b.png)\n");
+        write_file(root, "spec.pdf", b"unsupported");
+        let config = ScanConfig::default();
+        let before = scan_root(root, &config).unwrap();
+        assert!(before.scan.cleanup_blocked);
+        let group_id = before.duplicate_groups[0].id.clone();
+        let err = deduplicate_group(root, &config, &group_id).unwrap_err();
+        assert!(err.contains("无法自动处理重复文件"), "{err}");
+        assert!(root.join("mdgo_assets/a.png").exists());
+        assert!(root.join("mdgo_assets/sub/b.png").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("docs/two.md")).unwrap(),
+            "![b](../mdgo_assets/sub/b.png)\n"
+        );
+    }
+
+    #[test]
+    fn fix_path_moved_rewrites_relative_reference_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/img/a.png", b"img");
+        write_file(root, "docs/sub/note.md", b"# n\n![a](../mdgo_assets/img/a.png)\n");
+        let config = ScanConfig::default();
+        let before = scan_root(root, &config).unwrap();
+        assert_eq!(before.path_moved_refs.len(), 1);
+        assert_eq!(
+            before.path_moved_refs[0].expected_rel,
+            "../../mdgo_assets/img/a.png"
+        );
+        let res = fix_path_moved(root, &config, None).unwrap();
+        assert_eq!(res.refs_fixed, 1);
+        assert_eq!(res.docs_rewritten, 1);
+        assert!(res.snapshot.path_moved_refs.is_empty());
+        let text = fs::read_to_string(root.join("docs/sub/note.md")).unwrap();
+        assert!(text.contains("![a](../../mdgo_assets/img/a.png)"), "{text}");
+        assert_eq!(res.snapshot.files[0].ref_docs, 1);
+    }
+
+    #[test]
+    fn cleanup_keeps_files_that_are_only_referenced_by_moved_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/img/a.png", b"img");
+        write_file(root, "docs/sub/note.md", b"![a](../mdgo_assets/img/a.png)\n");
+        let config = ScanConfig::default();
+        let snap = scan_root(root, &config).unwrap();
+        assert_eq!(snap.files[0].ref_docs, 0);
+        assert_eq!(snap.path_moved_refs.len(), 1);
+        let preview = cleanup_preview(root, &config, &["img/a.png".into()]).unwrap();
+        assert_eq!(preview.total_count, 0);
+        assert!(preview.skipped[0].reason.contains("路径变更"), "{:?}", preview.skipped);
+        let res = cleanup_execute(root, &config, &["img/a.png".into()]).unwrap();
+        assert_eq!(res.success_count, 0);
+        assert!(root.join("mdgo_assets/img/a.png").exists());
+    }
+
+    #[test]
+    fn deduplicate_does_not_rewrite_references_inside_code_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_file(root, "mdgo_assets/a.png", b"same-bytes");
+        write_file(root, "mdgo_assets/sub/b.png", b"same-bytes");
+        write_file(
+            root,
+            "docs/one.md",
+            b"![a](../mdgo_assets/a.png)\n![a2](../mdgo_assets/a.png)\n",
+        );
+        write_file(
+            root,
+            "docs/two.md",
+            b"![b](../mdgo_assets/sub/b.png)\n\n```md\n![demo](../mdgo_assets/sub/b.png)\n```\n",
+        );
+        let config = ScanConfig::default();
+        let before = scan_root(root, &config).unwrap();
+        assert_eq!(before.duplicate_groups.len(), 1);
+        let group_id = before.duplicate_groups[0].id.clone();
+        let res = deduplicate_group(root, &config, &group_id).unwrap();
+        // 代码块内的示例引用不计入引用数，所以只改写 1 处；代码块内容保持原样
+        assert_eq!(res.refs_rewritten, 1);
+        let doc = fs::read_to_string(root.join("docs/two.md")).unwrap();
+        assert!(doc.contains("![b](../mdgo_assets/a.png)"), "{doc}");
+        assert!(
+            doc.contains("![demo](../mdgo_assets/sub/b.png)"),
+            "代码块不应被改写: {doc}"
+        );
+        assert!(res.snapshot.duplicate_groups.is_empty());
     }
 }

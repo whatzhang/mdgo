@@ -401,9 +401,9 @@
                             <div class="graph-toolbar-slider-item">
                                 <label>连线长度</label>
                                 <span class="graph-toolbar-row-inline">
-                                    <input type="range" id="graph-link-distance" min="10" max="400" step="5" value="80"
+                                    <input type="range" id="graph-link-distance" min="10" max="400" step="5" value="150"
                                         oninput="updateGraphParam('linkDistance')">
-                                    <span class="graph-toolbar-value" id="graph-link-distance-value">80</span>
+                                    <span class="graph-toolbar-value" id="graph-link-distance-value">150</span>
                                 </span>
                             </div>
                             <div class="graph-toolbar-slider-item">
@@ -2437,7 +2437,7 @@
                                     </div>
                                     <div class="chat-toolbar-icon" id="chat-websearch-picker">
                                         <button class="chat-toolbar-btn" id="chat-websearch-trigger"
-                                            title="网络搜索" onclick="toggleWebSearchPicker(event)">
+                                            title="网络搜索：关" onclick="toggleWebSearchPicker(event)">
                                             <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" width="16"
                                                 height="16">
                                                 <circle cx="12" cy="12" r="10"></circle>
@@ -12822,10 +12822,12 @@
                 contentMain.style.width = '100%';
                 tocContainer.style.display = 'none';
                 showTocToggleBtn(false);
+                disposeTocSpy(); // 无目录：释放上一文件的滚动联动
             } else {
                 contentMain.style.width = '';
                 tocContainer.style.display = 'flex';
                 tocElement.innerHTML = buildTOC(headings);
+                bindTocSpy(tocElement, contentMain);
                 // HTML 文件不展示 TOC link
                 tocLinkElement.innerHTML = '';
                 tocLinkElement.style.display = 'none';
@@ -13760,6 +13762,150 @@
             return out;
         }
 
+        // ====== 目录滚动联动======
+        var tocSpy = null;
+        function disposeTocSpy() {
+            if (!tocSpy) return;
+            try { tocSpy.dispose(); } catch (e) { /* 忽略 */ }
+            tocSpy = null;
+        }
+        /**
+         * 绑定「正文滚动 → 目录当前章节高亮」。
+         * @param {Element} tocEl    #toc 容器（其内为 buildTOC 生成的 a[href="#id"]）
+         * @param {Element} scrollEl #content-main（正文滚动容器）
+         */
+        function bindTocSpy(tocEl, scrollEl) {
+            disposeTocSpy();
+            if (!tocEl || !scrollEl) return;
+            const items = [];
+            for (const link of tocEl.querySelectorAll('a[href^="#"]')) {
+                const rawId = (link.getAttribute('href') || '').slice(1);
+                let target = null;
+                try { target = document.getElementById(rawId); } catch (e) { /* 非法 id 字符串 */ }
+                if (!target) {
+                    try { target = document.getElementById(decodeURIComponent(rawId)); } catch (e) { /* 忽略 */ }
+                }
+                if (target) items.push({ link, li: link.closest('li'), el: target });
+            }
+            if (!items.length) return;
+
+            let offsets = [];        // 各标题相对滚动内容顶部的偏移（缓存，滚动时不重测）
+            let activeIndex = -1;
+            let rafId = 0;
+            let measureRafId = 0;
+            let disposed = false;
+            const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+            let observer = null;
+
+            const tocAlive = () => !disposed && tocEl.isConnected && items[0].link.isConnected;
+
+            const setActive = (idx) => {
+                if (idx === activeIndex) return;
+                if (activeIndex >= 0 && items[activeIndex]) {
+                    if (items[activeIndex].li) items[activeIndex].li.classList.remove('active');
+                    items[activeIndex].link.removeAttribute('aria-current');
+                }
+                activeIndex = idx;
+                if (idx < 0 || !items[idx]) return;
+                if (items[idx].li) items[idx].li.classList.add('active');
+                items[idx].link.setAttribute('aria-current', 'location');
+                ensureActiveVisible(items[idx]);
+            };
+
+            // 活动项超出 #toc 可视区时，把目录自身滚到该项（联动的最后一环）
+            const ensureActiveVisible = (item) => {
+                const tocHeight = tocEl.clientHeight;
+                if (!tocHeight || !item.link.isConnected) return; // 目录隐藏时不滚
+                const tocRect = tocEl.getBoundingClientRect();
+                const linkRect = item.link.getBoundingClientRect();
+                if (linkRect.top >= tocRect.top + 4 && linkRect.bottom <= tocRect.bottom - 4) return;
+                const targetTop = Math.max(0, tocEl.scrollTop + (linkRect.top - tocRect.top) - tocHeight / 2 + linkRect.height / 2);
+                try {
+                    if (typeof tocEl.scrollTo === 'function') {
+                        tocEl.scrollTo({ top: targetTop, behavior: reduceMotion ? 'auto' : 'smooth' });
+                    } else {
+                        tocEl.scrollTop = targetTop;
+                    }
+                } catch (e) { tocEl.scrollTop = targetTop; }
+            };
+
+            const measure = () => {
+                measureRafId = 0;
+                if (!tocAlive() || !scrollEl.isConnected) return;
+                const rect = scrollEl.getBoundingClientRect();
+                const base = rect.top - scrollEl.scrollTop; // 视口顶部在滚动内容坐标系中的位置
+                offsets = items.map(item => item.el.getBoundingClientRect().top - base);
+            };
+
+            const update = () => {
+                if (!tocAlive() || !scrollEl.isConnected || !offsets.length) return;
+                // 阅读线取视口顶部附近（视口高的 16%，钳制在 36–96px）
+                const line = scrollEl.scrollTop + Math.min(96, Math.max(36, scrollEl.clientHeight * 0.16));
+                let lo = 0;
+                let hi = offsets.length - 1;
+                let idx = -1;
+                while (lo <= hi) {
+                    const mid = (lo + hi) >> 1;
+                    if (offsets[mid] <= line) { idx = mid; lo = mid + 1; } else { hi = mid - 1; }
+                }
+                if (idx < 0 && scrollEl.scrollTop < 24) idx = 0; // 文章最顶部：高亮首节
+                // 滚到底部：文末可能没有新标题（正文/图片/脚注/底部留白），高亮最后一节
+                if (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <= 2) idx = items.length - 1;
+                setActive(idx);
+            };
+
+            const onScroll = () => {
+                if (disposed || rafId) return;
+                rafId = requestAnimationFrame(() => { rafId = 0; update(); });
+            };
+
+            const scheduleMeasure = () => {
+                if (disposed || measureRafId) return;
+                measureRafId = requestAnimationFrame(() => { measure(); update(); });
+            };
+
+            const onClick = (evt) => {
+                const link = evt.target && evt.target.closest ? evt.target.closest('a[href^="#"]') : null;
+                if (!link || !tocEl.contains(link)) return;
+                const k = items.findIndex(item => item.link === link);
+                if (k >= 0) setActive(k); // 点击后先同步高亮，滚动到位再由 scroll 校正
+            };
+
+            scrollEl.addEventListener('scroll', onScroll, { passive: true });
+            scrollEl.addEventListener('load', scheduleMeasure, true); // 图片加载改变正文高度
+            tocEl.addEventListener('click', onClick);
+            if (typeof ResizeObserver !== 'undefined') {
+                observer = new ResizeObserver(scheduleMeasure);
+                try {
+                    observer.observe(scrollEl);
+                    const article = scrollEl.querySelector('#content-article') || scrollEl.firstElementChild;
+                    if (article && article !== scrollEl) observer.observe(article);
+                } catch (e) { /* 忽略 */ }
+            }
+            if (document.fonts && document.fonts.ready) {
+                document.fonts.ready.then(scheduleMeasure).catch(() => { });
+            }
+            measure(); // 目录刚生成：同步测一次，首屏即有正确高亮
+            update();
+
+            tocSpy = {
+                dispose() {
+                    if (disposed) return;
+                    disposed = true;
+                    if (rafId) cancelAnimationFrame(rafId);
+                    if (measureRafId) cancelAnimationFrame(measureRafId);
+                    scrollEl.removeEventListener('scroll', onScroll);
+                    scrollEl.removeEventListener('load', scheduleMeasure, true);
+                    tocEl.removeEventListener('click', onClick);
+                    if (observer) { try { observer.disconnect(); } catch (e) { /* 忽略 */ } }
+                    for (const item of items) {
+                        if (item.li) item.li.classList.remove('active');
+                        item.link.removeAttribute('aria-current');
+                    }
+                }
+            };
+        }
+
         async function generateTOC(markdownText, type, opmlData) {
             // 消费一次即清空，避免影响下一个文件
             const epubToc = _pendingEpubToc;
@@ -13777,6 +13923,7 @@
                 contentMain.style.width = '100%';
                 tocContainer.style.display = 'none';
                 showTocToggleBtn(false);
+                disposeTocSpy(); // 无目录：释放上一文件的滚动联动
                 return;
             }
             // 有标题时恢复布局
@@ -13789,6 +13936,7 @@
             const tocHTML = buildTOC(epubItems.length ? epubItems : headings);
             tocElement.innerHTML = tocHTML;
             showTocToggleBtn(true);
+            bindTocSpy(tocElement, contentMain);
             // TOC link 三页签只对**用户自己的 Markdown 笔记**有意义；
             // 转换类文档（Office/ODF/RTF/EPUB）整块隐藏，理由见 `_pendingConvertedDoc` 注释。
             if (type === 'md' && !convertedDoc) {
@@ -13962,8 +14110,11 @@
                 element = contentMain.querySelector('#' + CSS.escape(id));
             }
             if (element) {
-                // 使用 block:'center' 避免将最后一个 OPML 节点滚动到顶部时露出底部 300px 留白
-                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                // Markdown 正文：标题停在滚动容器顶部，目录高亮才能与跳转目标保持一致
+                // （scrollToHeading 仅由目录 buildTOC 的链接调用）；
+                // OPML / 其它视图仍用 center，避免将最后一个节点滚到顶部时露出底部 300px 留白。
+                const inArticle = !!(element.closest && element.closest('#content-article'));
+                element.scrollIntoView({ behavior: 'smooth', block: inArticle ? 'start' : 'center' });
                 // 高亮效果：短暂闪烁
                 element.style.transition = 'background-color 0.5s ease';
                 element.style.backgroundColor = 'rgba(255, 235, 59, 0.3)';
@@ -21304,7 +21455,7 @@
             centerStrength: 0.3,
             chargeStrength: -350,
             linkStrength: 0.5,
-            linkDistance: 80,
+            linkDistance: 150,
             nodeSize: 0.8,
             filterPath: '',
             showTags: true,

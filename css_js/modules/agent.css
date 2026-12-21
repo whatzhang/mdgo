@@ -612,12 +612,12 @@ mark.source-highlight,
 
 /* 网络搜索激活态：整个 SVG 图标显示为淡绿色（启用时） */
 .chat-toolbar-btn.websearch-active {
-    color: #2ecc71;
+    color: var(--color-note);
 }
 
 .chat-toolbar-btn.websearch-active svg {
-    color: #2ecc71;
-    stroke: #2ecc71;
+    color: var(--color-note);
+    stroke: var(--color-note);
 }
 
 /* ── 全局 Agent 任务状态条（Phase 3：任意界面可见，后台任务展示 + 停止入口） ── */

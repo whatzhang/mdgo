@@ -27,6 +27,9 @@ pub struct AssetSnapshot {
     pub records: Vec<CleanupRecord>,
     #[serde(default)]
     pub restores: Vec<RestoreRecord>,
+    /// 清理状态清单损坏等非致命问题提示（随快照回传，前端展示警告 banner）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -440,6 +443,9 @@ pub struct DeduplicateGroupResult {
     pub docs_rewritten: u32,
     /// 改写的引用次数。
     pub refs_rewritten: u32,
+    /// 本次未能处理（重校验跳过 / 移动失败）的冗余副本。
+    #[serde(default)]
+    pub skipped: Vec<CleanupSkip>,
     pub snapshot: AssetSnapshot,
 }
 

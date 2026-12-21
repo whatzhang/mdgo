@@ -752,18 +752,6 @@
     }
 }
 
-/* ─────────────────────── 反向链接面板（TOC 第 4 个 tab） ─────────────────────── */
-/* 结构：一行「刷新」按钮 + 与 Links列表 同款的无序链接列表；数量/时间只进控制台 */
-
-/* 4 个 tab 时压缩字号，避免在 280px 宽下换行 */
-#toc-link .toc-tab {
-    font-size: 0.625rem;
-    padding: 0.28rem 0.06rem;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
 .bk-wrap {
     display: flex;
     flex-direction: column;
@@ -804,14 +792,6 @@
     cursor: default;
 }
 
-/* 列表：沿用 #toc-link ul/li/a 的既有样式（与 Links列表 一致），这里只补滚动与间距 */
-#toc-link .bk-list {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 2px;
-}
-
 .bk-empty {
     padding: 18px 10px;
     text-align: center;
@@ -820,10 +800,6 @@
     line-height: 1.7;
 }
 
-/* 面板自身不滚动，交给 .bk-list（避免双滚动条） */
-#toc-link .toc-tab-panel[data-tab="toc-backlinks"].active {
-    overflow: hidden;
-}
 .gs-btn-mini {
     height: 1.25rem;
     padding: 0 0.4rem;

@@ -598,7 +598,7 @@
                         <input class="setting-text" id="vpn-node-search" placeholder="搜索节点" value="${vpnEsc(vpnState.nodeQuery)}">
                     </label>
                     <button class="btn btn-primary btn-sm" data-vpn-act="sort">${vpnState.nodeSort === 'delay' ? '恢复默认' : '按延迟排序'}</button>
-                    <button class="btn btn-primary btn-sm" data-vpn-act="test-group">测速本组</button>
+                    <button class="btn btn-success btn-sm" data-vpn-act="test-group">测速本组</button>
                 </div>
                 <div class="vpn-nodes" id="vpn-node-grid">${nodes.map((n) => vpnNodeCard(n, group)).join('') || '<div class="vpn-muted vpn-small" style="padding:10px">没有匹配的节点</div>'}</div>
                 <div class="vpn-nodes-foot vpn-muted" id="vpn-node-footer">${vpnNodeFooter(group)}</div>
@@ -627,7 +627,7 @@
             ${vpnTag(list.length + ' 个配置')}
             <span class="vpn-hint">自动更新失败会保留旧配置 · 最多保留 3 个版本</span>
             <div class="vpn-spacer"></div>
-            <button class="btn btn-primary" data-vpn-act="update-all">全部更新</button>
+            <button class="btn btn-success" data-vpn-act="update-all">全部更新</button>
             <button class="btn btn-primary" data-vpn-act="import">导入订阅</button>
         </div>
         <div class="vpn-card">
@@ -666,7 +666,7 @@
                     ${active ? '' : `<button class="btn btn-success btn-sm" data-vpn-act="activate" data-vpn-id="${profile.id}">使用</button>`}
                     <button class="btn btn-primary btn-sm" data-vpn-act="update" data-vpn-id="${profile.id}">更新</button>
                     <button class="btn btn-primary btn-sm" data-vpn-act="versions" data-vpn-id="${profile.id}">版本</button>
-                    <button class="btn btn-danger btn-sm" data-vpn-act="remove" data-vpn-id="${profile.id}">${vpnIcon('M4 7h16 M9 7V4h6v3 M6 7l1 14h10l1-14 M10 11v6 M14 11v6', 12)}删除</button>
+                    <button class="btn btn-danger btn-sm" data-vpn-act="remove" data-vpn-id="${profile.id}">删除</button>
                 </div>
             </div>`;
         }).join('')}

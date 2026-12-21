@@ -17,7 +17,7 @@ use std::time::Instant;
 use chrono::{Local, TimeZone};
 use rayon::prelude::*;
 
-use super::manifest::{load_manifest, refresh_conflicts};
+use super::manifest::{load_manifest_checked, refresh_conflicts};
 use super::model::*;
 use super::parser::{MarkdownHtmlReferenceParser, OutlineReferenceParser, ParsedReference, ReferenceParser};
 use super::repository::{
@@ -65,7 +65,7 @@ impl<R: AssetRepository, P: ReferenceParser> AssetScanner<R, P> {
             return Err("扫描已取消".into());
         }
         let started = Instant::now();
-        let mut manifest = load_manifest(self.repo.root());
+        let (mut manifest, manifest_warning) = load_manifest_checked(self.repo.root());
         refresh_conflicts(self.repo.root(), &mut manifest);
 
         if !self.repo.assets_exist() {
@@ -96,6 +96,7 @@ impl<R: AssetRepository, P: ReferenceParser> AssetScanner<R, P> {
                 bin: manifest.bin,
                 records: manifest.records,
                 restores: manifest.restores,
+                manifest_warning: manifest_warning.clone(),
             });
         }
 
@@ -201,6 +202,7 @@ impl<R: AssetRepository, P: ReferenceParser> AssetScanner<R, P> {
         let mut broken_refs: Vec<BrokenReference> = Vec::new();
 
         struct RefGroup {
+            target: String,
             count: u32,
             line: u32,
             ref_type: String,
@@ -209,23 +211,50 @@ impl<R: AssetRepository, P: ReferenceParser> AssetScanner<R, P> {
         }
 
         for (entry, refs, doc_index) in parsed_inputs {
+            // 关键：普通引用与「路径漂移」引用必须分开聚合。
+            // 二者可能解析到同一个 target（例如文档同时写了正确路径 ../mdgo_assets/x.png
+            // 和错误路径 ../../mdgo_assets/x.png / mdgo_assets/x.png）。若只按 target 合并，
+            // 整组只取第一条引用的 path_moved 标志：正确引用排在前面时，错误写法会被当成
+            // 正常引用一起吞掉（既不计入失效引用，也不计入路径变更）。
             let mut per_target: HashMap<String, RefGroup> = HashMap::new();
+            let mut per_moved: HashMap<(String, String), RefGroup> = HashMap::new();
             for reference in refs {
-                let group = per_target.entry(reference.target).or_insert_with(|| RefGroup {
-                    count: 0,
-                    line: reference.line,
-                    ref_type: reference.ref_type.clone(),
-                    raw: reference.raw.clone(),
-                    path_moved: reference.path_moved,
-                });
-                group.count = group.count.saturating_add(1);
+                if reference.path_moved {
+                    let key = (reference.target.clone(), reference.raw.clone());
+                    let group = per_moved.entry(key).or_insert_with(|| RefGroup {
+                        target: reference.target.clone(),
+                        count: 0,
+                        line: reference.line,
+                        ref_type: reference.ref_type.clone(),
+                        raw: reference.raw.clone(),
+                        path_moved: true,
+                    });
+                    group.count = group.count.saturating_add(1);
+                } else {
+                    let group = per_target.entry(reference.target.clone()).or_insert_with(|| RefGroup {
+                        target: reference.target.clone(),
+                        count: 0,
+                        line: reference.line,
+                        ref_type: reference.ref_type.clone(),
+                        raw: reference.raw.clone(),
+                        path_moved: false,
+                    });
+                    group.count = group.count.saturating_add(1);
+                }
             }
+            // 普通引用按 target 聚合；路径漂移引用按 (target, 原始写法) 各留一条，便于 UI 逐条展示。
+            let mut groups: Vec<RefGroup> =
+                per_target.into_values().chain(per_moved.into_values()).collect();
+            groups.sort_by(|a, b| {
+                (a.line, &a.raw, a.path_moved).cmp(&(b.line, &b.raw, b.path_moved))
+            });
 
             let doc_name = docs[doc_index].name.clone();
             let doc_path = docs[doc_index].path.clone();
             let doc_type = docs[doc_index].doc_type.clone();
             let mut added_refs: u32 = 0;
-            for (target, group) in per_target {
+            for group in groups {
+                let target = group.target.clone();
                 added_refs = added_refs.saturating_add(group.count);
                 let asset_rel = target
                     .strip_prefix("mdgo_assets/")
@@ -388,6 +417,7 @@ impl<R: AssetRepository, P: ReferenceParser> AssetScanner<R, P> {
             bin: manifest.bin,
             records: manifest.records,
             restores: manifest.restores,
+            manifest_warning,
         })
     }
 }
@@ -621,7 +651,8 @@ fn aggregate_duplicates(files: &[AssetFile]) -> (Vec<DuplicateGroup>, DuplicateS
         release_bytes += first.size_bytes.saturating_mul(extra);
         occupied_bytes += first.size_bytes.saturating_mul(copies.len() as u64);
         groups.push(DuplicateGroup {
-            id: format!("dup:{}", &hash[..hash.len().min(16)]),
+            // 用完整 SHA-256 做 id（原先只取前 16 位 hex，存在理论碰撞导致两组共享 id 的隐患）。
+            id: format!("dup:{}", hash),
             name: first.name.clone(),
             ext: first.ext.clone(),
             size_mb: first.size_mb,
@@ -792,6 +823,50 @@ mod tests {
         let scanner = AssetScanner::new(repo, MarkdownHtmlReferenceParser::new()).with_cancel(flag);
         let error = scanner.scan().unwrap_err();
         assert!(error.contains("取消"), "{error}");
+    }
+
+    #[test]
+    fn mixed_valid_and_invalid_refs_to_same_asset_are_not_swallowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "mdgo_assets/md/pic.png", b"png");
+        write(
+            root,
+            "日记/2026-12-21.md",
+            b"![ok](../mdgo_assets/md/pic.png)\n![bad1](../../mdgo_assets/md/pic.png)\n![bad2](mdgo_assets/md/pic.png)\n",
+        );
+        let snapshot = scan_root(root, &ScanConfig::default()).unwrap();
+        // 正确引用仍然计入正常引用
+        let asset = snapshot.files.iter().find(|f| f.path == "md/pic.png").unwrap();
+        assert_eq!(asset.ref_docs, 1);
+        assert_eq!(asset.ref_count, 1);
+        // 两条错误写法都要被扫出来（不能因为与正确引用 target 相同而被吞掉）
+        assert_eq!(snapshot.path_moved_refs.len(), 2, "{:?}", snapshot.path_moved_refs);
+        let originals: Vec<&str> = snapshot
+            .path_moved_refs
+            .iter()
+            .map(|m| m.original.as_str())
+            .collect();
+        assert!(originals.contains(&"../../mdgo_assets/md/pic.png"));
+        assert!(originals.contains(&"mdgo_assets/md/pic.png"));
+        let doc = snapshot
+            .documents
+            .iter()
+            .find(|d| d.path.ends_with("2026-12-21.md"))
+            .unwrap();
+        assert_eq!(doc.refs, 3);
+
+        // 再验证顺序反过来（错误写法在前）时，正确引用也不能被误判成路径变更。
+        write(
+            root,
+            "日记/2026-12-22.md",
+            b"![bad1](../../mdgo_assets/md/pic.png)\n![ok](../mdgo_assets/md/pic.png)\n",
+        );
+        let snapshot2 = scan_root(root, &ScanConfig::default()).unwrap();
+        let asset2 = snapshot2.files.iter().find(|f| f.path == "md/pic.png").unwrap();
+        assert_eq!(asset2.ref_docs, 2); // 两篇文档各自的正确引用
+        assert_eq!(asset2.ref_count, 2);
+        assert_eq!(snapshot2.path_moved_refs.len(), 3);
     }
 
 }

@@ -21,7 +21,7 @@
 /* 白纸阅读区（复用 .markdown-body 排版；覆盖它的 overflow / padding） */
 .markdown-body.md-instant-body {
     overflow: visible;
-    max-width: 860px;
+    max-width: 80%;
     margin: 0 auto;
     padding: 18px 26px 8px;
     min-height: 40vh;
@@ -32,7 +32,6 @@
 
 /* 块：可点击进入编辑（hover 给出淡淡的高亮轮廓） */
 .md-instant-body .md-instant-block {
-    border-radius: 4px;
     transition: outline-color 0.12s ease, background-color 0.12s ease;
     outline: 1px dashed transparent;
     outline-offset: 2px;

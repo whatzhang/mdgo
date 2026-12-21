@@ -39,7 +39,7 @@ body.dark .ba-page {
 }
 
 .ba-title {
-    font-size: var(--ba-fs-title);
+    font-size: 18px;
     font-weight: 600;
     color: var(--color-text, #1f2329);
 }
@@ -145,7 +145,7 @@ body.dark .ba-page {
 
 .ba-kpi-value {
     margin-top: 0.4375rem;
-    font-size: var(--ba-fs-kpi);
+    font-size: 20px;
     font-weight: 600;
     color: var(--color-text, #1f2329);
     letter-spacing: -0.01em;

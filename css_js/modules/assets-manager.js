@@ -74,9 +74,7 @@ const PAGE_SHELL = `
 
     /* ────────────────────────────── 图标 ────────────────────────────── */
     const ICONS = {
-        menu: '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>',
         grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
-        pie: '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
         link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
         book: '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
         trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>',
@@ -91,7 +89,7 @@ const PAGE_SHELL = `
         shieldAlert: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="13"/><line x1="12" y1="16.5" x2="12.01" y2="16.5"/>',
         arrowRight: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
         chevronRight: '<polyline points="9 18 15 12 9 6"/>',
-        chevronDown: '<polyline points="6 9 12 15 18 9"/>',
+        chevronLeft: '<polyline points="15 18 9 12 15 6"/>',
         arrowUp: '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/>',
         arrowDown: '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="18 13 12 19 6 13"/>',
         search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
@@ -103,10 +101,8 @@ const PAGE_SHELL = `
         eye: '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>',
         x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
         rotateCcw: '<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>',
-        externalLink: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
         filePlus: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/>',
         stack: '<polygon points="12 2 22 7 12 12 2 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>',
-        help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 2.4-3 4"/><line x1="12" y1="17.5" x2="12.01" y2="17.5"/>',
         compare: '<rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><line x1="10" y1="9" x2="14" y2="9"/><line x1="10" y1="15" x2="14" y2="15"/>'
     };
     function icon(name, size = 18, className = '') {
@@ -185,6 +181,7 @@ const PAGE_SHELL = `
         loading: true,
         assetsMissing: false,
         loadError: '',
+        manifestWarning: '',
         fileView: {
             mode: 'count', extSort: 'count', extDir: 'desc',
             ext: 'all', refFilter: 'all', search: '',
@@ -195,6 +192,7 @@ const PAGE_SHELL = `
         docView: { metric: 'refs', rank: 'refs' },
         cleanup: { sub: 'orphans', search: '', ext: 'all', sortBy: 'size', sortDir: 'desc', page: 1, pageSize: 12 },
         recordView: 'cleanup',
+        recordPages: { cleanup: 1, restore: 1 },
         binSelected: new Set(),
         drawer: null,
         modal: null,
@@ -373,18 +371,15 @@ const PAGE_SHELL = `
         { key: 'files', label: '文件分析', icon: '' },
         { key: 'refs', label: '引用分析', icon: '' },
         { key: 'docs', label: '文档分析', icon: '' },
-        { key: 'cleanup', label: '清理与回收', icon: '' }
+        { key: 'cleanup', label: '清理与回收', icon: '' },
+        { key: 'duplicates', label: '重复文件', icon: '' },
+        { key: 'moved', label: '路径变更', icon: '' }
     ];
 
     function primaryTabsHtml() {
-        const broken = state.brokenRefs.length;
         return PRIMARY_TAB_DEFS.map((tab) => {
             const active = state.tab === tab.key;
-            const alert = tab.key === 'refs' && broken > 0
-                ? `<span class="am-tab-alert"><i></i>${broken}</span>`
-                : '';
-            const ariaLabel = alert ? `${tab.label}，${broken} 处失效引用` : tab.label;
-            return `<button type="button" class="gs-page-tab${active ? ' active' : ''}" id="amtab-${tab.key}" role="tab" aria-selected="${active}" aria-controls="pageContent" aria-label="${esc(ariaLabel)}" tabindex="${active ? 0 : -1}" data-action="goto" data-tab="${tab.key}" title="${esc(tab.label)}">${icon(tab.icon, 15)}<span>${esc(tab.label)}</span>${alert}</button>`;
+            return `<button type="button" class="gs-page-tab${active ? ' active' : ''}" id="amtab-${tab.key}" role="tab" aria-selected="${active}" aria-controls="pageContent" aria-label="${esc(tab.label)}" tabindex="${active ? 0 : -1}" data-action="goto" data-tab="${tab.key}" title="${esc(tab.label)}">${icon(tab.icon, 15)}<span>${esc(tab.label)}</span></button>`;
         }).join('');
     }
 
@@ -473,6 +468,9 @@ const PAGE_SHELL = `
         const dup = duplicateSummary();
         const bigFiles = state.files.filter((f) => f.sizeMB > 50);
         const bigMB = bigFiles.reduce((s, f) => s + f.sizeMB, 0);
+        const movedRefs = state.pathMovedRefs || [];
+        const movedDocs = new Set(movedRefs.map((m) => m.docIndex)).size;
+        const attentionCount = broken + failedCount + dup.redundant + movedRefs.length;
         const countRate = a.rate;
         const sizeRate = a.totalMB ? a.refMB / a.totalMB * 100 : 0;
         const unrefRate = 100 - countRate;
@@ -482,35 +480,10 @@ const PAGE_SHELL = `
         const totalPart = sizeParts(a.totalMB);
         const typeCount = a.exts.filter((e) => e.count > 0).length;
         const covPct = last.docs ? last.parsed / last.docs * 100 : 0;
-        const hasAttention = broken > 0 || failedCount > 0;
         const reclaimLabel = state.cleanupBlocked ? '未引用附件空间' : '潜在可释放空间';
         const reclaimFoot = state.cleanupBlocked
             ? `${fmtInt(a.unrefFiles)} 个未引用附件 · 自动清理已暂停`
             : `${fmtInt(a.unrefFiles)} 个未引用附件 · 可恢复`;
-
-        let banner = '';
-        if (hasAttention) {
-            banner = `
-                <div class="am-banner warning">
-                    <span class="am-banner-icon">${icon('shieldAlert', 18)}</span>
-                    <div class="am-banner-copy">
-                        <strong>${broken ? `${broken} 处失效引用，涉及 ${brokenDocs} 篇文档` : '扫描范围尚不完整'}${failedCount ? `；另有 ${last.failed} 篇解析失败、${last.unsupported} 篇不支持解析` : ''}</strong>
-                        <p>${state.cleanupBlocked ? esc(state.cleanupBlockReason || '扫描范围不完整，自动清理已暂停。') : '清理前会重新校验引用关系；任何未确认的范围都不会进入自动清理。'}</p>
-                    </div>
-                    <div class="am-banner-actions">
-                        <button type="button" class="am-link-btn" data-action="goto" data-tab="refs" data-ref-kind="broken">查看失效引用 ${icon('arrowRight', 12)}</button>
-                        <button type="button" class="am-link-btn" data-action="open-scan-drawer">扫描范围</button>
-                    </div>
-                </div>
-            `;
-        } else {
-            banner = `
-                <div class="am-banner success">
-                    <span class="am-banner-icon">${icon('checkCircle', 18)}</span>
-                    <div class="am-banner-copy"><strong>引用完整性检查通过</strong><p>本次扫描未发现失效引用；已解析文档范围内可安全识别未引用附件。</p></div>
-                </div>
-            `;
-        }
 
         const distBlock = (label, totalLabel, refLabel, refPct, unrefLabel, unrefPct) => `
             <div class="am-dist-block">
@@ -533,14 +506,18 @@ const PAGE_SHELL = `
                     <span class="am-issue-body"><span class="am-issue-title">失效引用 <b>${broken}</b> 处</span><span class="am-issue-sub">涉及 ${brokenDocs} 篇文档 · 待定位</span></span>
                     ${icon('chevronRight', 15, 'am-issue-arrow')}
                 </button>
-                <button type="button" class="am-issue" data-action="open-scan-drawer">
+                <div class="am-issue am-issue-static">
                     <span class="am-issue-icon amber">${icon('alertTriangle', 16)}</span>
                     <span class="am-issue-body"><span class="am-issue-title">解析失败文档 <b>${last.failed}</b> 篇</span><span class="am-issue-sub">另有 ${last.unsupported} 篇格式不支持 · 不自动判定</span></span>
-                    ${icon('chevronRight', 15, 'am-issue-arrow')}
-                </button>
-                <button type="button" class="am-issue" data-action="goto" data-tab="cleanup" data-sub="duplicates">
+                </div>
+                <button type="button" class="am-issue" data-action="goto" data-tab="duplicates">
                     <span class="am-issue-icon purple">${icon('copy', 16)}</span>
                     <span class="am-issue-body"><span class="am-issue-title">重复冗余副本 <b>${dup.redundant}</b> 个</span><span class="am-issue-sub">${dup.groups} 组 · 理论可释放 ${fmtBig(dup.releaseMB)}</span></span>
+                    ${icon('chevronRight', 15, 'am-issue-arrow')}
+                </button>
+                <button type="button" class="am-issue" data-action="goto" data-tab="moved">
+                    <span class="am-issue-icon amber">${icon('compare', 16)}</span>
+                    <span class="am-issue-body"><span class="am-issue-title">路径变更 <b>${movedRefs.length}</b> 处</span><span class="am-issue-sub">${movedDocs} 篇文档 · 附件仍在，仅引用路径漂移</span></span>
                     ${icon('chevronRight', 15, 'am-issue-arrow')}
                 </button>
                 <button type="button" class="am-issue" data-action="goto" data-tab="files" data-big="1">
@@ -548,6 +525,60 @@ const PAGE_SHELL = `
                     <span class="am-issue-body"><span class="am-issue-title">大文件 <b>${bigFiles.length}</b> 个</span><span class="am-issue-sub">超过 50 MB · 合计 ${fmtBig(bigMB)}</span></span>
                     ${icon('chevronRight', 15, 'am-issue-arrow')}
                 </button>
+            </div>
+        `;
+
+        // 重复文件 / 路径变更 总览双卡（独立治理维度，不再塞在清理与回收里）
+        const dupPreviewRows = state.duplicates.slice(0, 3).map((g) => `
+            <div class="am-ov-row">
+                <span class="am-ov-row-main" title="${esc(g.name)}">${esc(g.name)}</span>
+                <span class="am-ov-row-meta">${g.copies.length} 份 · ${fmtFileSize(g.sizeMB)}</span>
+            </div>`).join('');
+        const movedPreviewRows = movedRefs.slice(0, 3).map((m) => `
+            <div class="am-ov-row am-ov-row-moved">
+                <span class="am-ov-row-main" title="${esc(m.doc)}">${esc(m.doc)}</span>
+                <span class="am-ov-row-meta am-ov-path" title="原写法：${esc(m.original)} → 应为：${esc(m.expectedRel || m.expected)}">
+                    <code>${esc(m.original)}</code>${icon('arrowRight', 11)}<code>${esc(m.expectedRel || m.expected)}</code>
+                </span>
+            </div>`).join('');
+        const governance = `
+            <div class="am-two am-governance">
+                <section class="ftd-card am-card am-govern-card" aria-label="重复文件概览">
+                    <div class="ftd-card-head">
+                        <div>
+                            <div class="ftd-card-title">重复文件</div>
+                            <div class="ftd-card-sub">内容哈希一致的冗余副本；处理前先合并引用路径</div>
+                        </div>
+                        <span class="am-chip ${dup.groups ? 'purple' : 'green'}">${dup.groups ? fmtInt(dup.groups) + ' 组' : '未发现'}</span>
+                    </div>
+                    <div class="am-govern-figure">${fmtInt(dup.redundant)}<small>个冗余副本</small></div>
+                    <div class="am-govern-meta">理论可释放 <b>${fmtBig(dup.releaseMB)}</b><span>·</span>总占用 <b>${fmtBig(dup.occupiedMB)}</b><span>·</span>${fmtInt(dup.groups)} 组</div>
+                    ${state.duplicates.length
+                        ? `<div class="am-ov-list">${dupPreviewRows}</div>${state.duplicates.length > 3 ? `<div class="am-ov-more">另有 ${state.duplicates.length - 3} 组</div>` : ''}`
+                        : `<div class="am-ov-empty">${icon('checkCircle', 16)}<span>没有内容重复的附件</span></div>`}
+                    <div class="am-govern-foot">
+                        <span class="am-muted">${dup.redundant ? '按引用情况自动挑出保留副本' : '当前无需处理'}</span>
+                        <button type="button" class="btn btn-primary btn-sm" data-action="goto" data-tab="duplicates">查看重复文件</button>
+                    </div>
+                </section>
+                <section class="ftd-card am-card am-govern-card am-govern-card-moved" aria-label="路径变更概览">
+                    <div class="ftd-card-head">
+                        <div>
+                            <div class="ftd-card-title">路径变更</div>
+                            <div class="ftd-card-sub">文档移动后相对路径漂移；附件仍在，仅需修正引用写法</div>
+                        </div>
+                        <span class="am-chip ${movedRefs.length ? 'amber' : 'green'}">${movedRefs.length ? fmtInt(movedRefs.length) + ' 处' : '未发现'}</span>
+                    </div>
+                    <div class="am-govern-figure">${fmtInt(movedRefs.length)}<small>处路径漂移</small></div>
+                    <div class="am-govern-meta">涉及 <b>${fmtInt(movedDocs)}</b> 篇文档<span>·</span>${movedRefs.length ? '可一键改写为正确相对路径' : '引用路径与文档位置匹配'}</div>
+                    ${movedRefs.length
+                        ? `<div class="am-ov-list">${movedPreviewRows}</div>${movedRefs.length > 3 ? `<div class="am-ov-more">另有 ${movedRefs.length - 3} 处</div>` : ''}`
+                        : `<div class="am-ov-empty">${icon('checkCircle', 16)}<span>没有路径漂移的引用</span></div>`}
+                    <div class="am-govern-foot">
+                        <span class="am-muted">${movedRefs.length ? '只改文档引用，不移动附件' : '当前无需处理'}</span>
+                        <button type="button" class="btn btn-primary btn-sm" data-action="goto" data-tab="moved">查看路径变更</button>
+                    </div>
+                </section>
             </div>
         `;
 
@@ -562,8 +593,6 @@ const PAGE_SHELL = `
                     ${kpiHtml('reclaim', 'stack', '#c4671d', '#fff0e3', reclaimLabel, `${unrefPart.num}<small>${unrefPart.unit}</small>`, reclaimFoot)}
                     ${kpiHtml('rate', 'target', '#5b5bd6', '#eff0ff', '资源引用率', `${countRate.toFixed(1)}<small>%</small>`, `已引用 ${fmtInt(a.refFiles)} / 共 ${fmtInt(a.totalFiles)} 个`)}
                 </section>
-
-                ${banner}
 
                 <div class="am-two wide-left">
                     <section class="ftd-card am-card" aria-label="资源引用分布">
@@ -610,6 +639,8 @@ const PAGE_SHELL = `
                     </section>
                 </div>
 
+                ${governance}
+
                 <div class="am-two">
                     <section class="ftd-card am-card" aria-label="需要关注">
                         <div class="ftd-card-head">
@@ -617,7 +648,7 @@ const PAGE_SHELL = `
                                 <div class="ftd-card-title">需要关注</div>
                                 <div class="ftd-card-sub">异常项不会自动处理，确认后再执行</div>
                             </div>
-                            <span class="am-chip ${hasAttention ? 'amber' : 'green'}">${hasAttention ? '有 ' + (broken + failedCount) + ' 项待确认' : '未发现异常'}</span>
+                            <span class="am-chip ${attentionCount ? 'amber' : 'green'}">${attentionCount ? '有 ' + attentionCount + ' 项待确认' : '未发现异常'}</span>
                         </div>
                         ${issues}
                     </section>
@@ -644,9 +675,6 @@ const PAGE_SHELL = `
                             <div class="am-scan-stat"><span>引用异常</span><b>${fmtInt(last.invalidRefs)} 处</b></div>
                         </div>
                         <div class="am-scan-foot">
-                            <div class="am-scan-foot-links">
-                                <button type="button" class="am-link-btn" data-action="open-scan-drawer">扫描详情 ${icon('arrowRight', 12)}</button>
-                            </div>
                             <span class="am-mono am-soft">${esc(last.id)}</span>
                         </div>
                     </section>
@@ -700,7 +728,7 @@ const PAGE_SHELL = `
         return `<div class="am-pager">
             <span>显示第 <b>${q.start + 1}–${q.end}</b> 条，共 <b>${fmtInt(q.total)}</b> 条</span>
             <div class="am-pager-controls">
-                <button type="button" class="gs-btn" data-action="${prefix}-page" data-page="${q.page - 1}" ${q.page <= 1 ? 'disabled' : ''}>${icon('chevronRight', 12)} 上一页</button>
+                <button type="button" class="gs-btn" data-action="${prefix}-page" data-page="${q.page - 1}" ${q.page <= 1 ? 'disabled' : ''}>${icon('chevronLeft', 12)} 上一页</button>
                 <span class="am-pager-page">${q.page} / ${q.pages}</span>
                 <button type="button" class="gs-btn" data-action="${prefix}-page" data-page="${q.page + 1}" ${q.page >= q.pages ? 'disabled' : ''}>下一页 ${icon('chevronRight', 12)}</button>
             </div>
@@ -943,7 +971,7 @@ const PAGE_SHELL = `
                     <span class="am-chip ${tone}">${esc(b.reason)}</span>
                     <span class="am-status-text">${esc(b.type)} · ${esc(loc)}</span>
                     <div class="am-broken-actions">
-                        <button type="button" class="gs-btn" data-action="locate-broken" data-id="${b.id}">${icon('eye', 12)}定位引用</button>
+                        <button type="button" class="gs-btn" data-action="locate-broken" data-id="${b.id}">定位引用</button>
                         <button type="button" class="gs-btn" data-action="repair-broken" data-id="${b.id}">修复引用</button>
                         <button type="button" class="am-icon-btn" data-action="copy" data-copy="${esc(b.original)}" title="复制失效路径" aria-label="复制失效路径">${icon('copy', 14)}</button>
                     </div>
@@ -986,7 +1014,7 @@ const PAGE_SHELL = `
                         </div>
                         <div class="am-card-head-side">
                             <span class="am-chip red">${broken.length} 处 · ${brokenDocs} 篇文档</span>
-                            <button type="button" class="gs-btn" data-action="broken-recheck" ${state.brokenChecking ? 'disabled' : ''}>${icon('refresh', 13, state.brokenChecking ? 'am-spin' : '')}${state.brokenChecking ? '检查中…' : '重新检查'}</button>
+                            <button type="button" class="btn btn-success btn-sm" data-action="broken-recheck" ${state.brokenChecking ? 'disabled' : ''}>${state.brokenChecking ? '检查中…' : '重新检查'}</button>
                         </div>
                     </div>
                     ${broken.length ? `<div class="am-broken-list">${list}</div>` : list}
@@ -1005,7 +1033,6 @@ const PAGE_SHELL = `
                 <div class="am-banner warning">
                     <span class="am-banner-icon">${icon('shieldAlert', 18)}</span>
                     <div class="am-banner-copy"><strong>未引用不等于无用</strong><p>${state.cleanupBlocked ? esc(state.cleanupBlockReason || '扫描范围不完整，自动清理已暂停。') : `本次只有 ${state.lastScan.parsed} / ${state.lastScan.docs} 篇文档成功解析；解析失败或不支持解析的文档可能引用的附件，不会进入可清理建议。`}</p></div>
-                    <div class="am-banner-actions"><button type="button" class="am-link-btn" data-action="open-scan-drawer">查看判定范围 ${icon('arrowRight', 12)}</button></div>
                 </div>` : '';
             const table = q.total
                 ? fileTableHtml(q, 'ref', { selectable: isUnref, showRefCols: !isUnref, view: v }) + pagerHtml(q, 'ref')
@@ -1119,7 +1146,7 @@ const PAGE_SHELL = `
                 <section class="ftd-card am-card" aria-label="文档分析概览">
                     <div class="am-inline-stats">
                         <div class="am-inline-stat"><span>已解析文档</span><b>${fmtInt(sums.docs)}<small>篇</small></b><em>成功解析范围，纳入本次引用判定</em></div>
-                        <div class="am-inline-stat"><span>文档类型</span><b>${DOC_TYPES.length}<small>种</small></b><em>Markdown / HTML / 文本 / 大纲笔记 / 思维导图</em></div>
+                        <div class="am-inline-stat"><span>文档类型</span><b>${DOC_TYPES.length}<small>种</small></b><em>Markdown/HTML/文本/大纲笔记/思维导图</em></div>
                         <div class="am-inline-stat"><span>引用附件数（按类型累计）</span><b>${fmtInt(sums.assets)}<small>个</small></b><em>同一附件可在多类型中分别计入</em></div>
                         <div class="am-inline-stat"><span>附件引用总次数</span><b>${fmtInt(sums.refs)}<small>次</small></b><em>同一文档内重复引用累加次数</em></div>
                     </div>
@@ -1242,7 +1269,6 @@ const PAGE_SHELL = `
                 <strong>${blocked ? '扫描范围不完整，自动清理已暂停' : '未引用不等于无用，清理前会重新校验'}</strong>
                 <p>${esc(detail)}</p>
             </div>
-            <div class="am-banner-actions"><button type="button" class="am-link-btn" data-action="open-scan-drawer">查看扫描范围 ${icon('arrowRight', 12)}</button></div>
         </div>`;
     }
 
@@ -1420,7 +1446,7 @@ const PAGE_SHELL = `
                 byDoc.get(m.docIndex).rows.push(m);
             }
             const cards = Array.from(byDoc.values()).map(({ doc, rows }) => `
-                <article class="ftd-card am-card">
+                <article class="ftd-card am-card" style="border: 1px solid #edf0f4;box-shadow:none;">
                     <div class="ftd-card-head">
                         <div>
                             <div class="ftd-card-title">${esc(doc.doc)}</div>
@@ -1473,12 +1499,21 @@ const PAGE_SHELL = `
 
     function cleanupRecordsHtml() {
         const view = state.recordView;
+        const list = view === 'restore' ? state.restores : state.records;
+        const total = list.length;
+        const pageSize = 12;
+        const pages = Math.max(1, Math.ceil(total / pageSize));
+        const page = clamp(Number(state.recordPages[view]) || 1, 1, pages);
+        state.recordPages[view] = page;
+        const start = (page - 1) * pageSize;
+        const items = list.slice(start, start + pageSize);
+        const q = { total, pages, page, pageSize, start, end: Math.min(total, start + pageSize) };
         let content;
         if (view === 'restore') {
-            if (!state.restores.length) {
+            if (!total) {
                 content = `<div class="gs-state-box"><div class="am-empty-icon">${icon('rotateCcw', 28)}</div><b>暂无恢复记录</b><span>从回收站恢复附件后，恢复记录会出现在这里。</span></div>`;
             } else {
-                const rows = state.restores.map((r) => `
+                const rows = items.map((r) => `
                     <tr>
                         <td><span class="am-record-id">${esc(r.id)}</span></td>
                         <td>${esc(r.at)}</td>
@@ -1493,10 +1528,10 @@ const PAGE_SHELL = `
                 </table></div>`;
             }
         } else {
-            if (!state.records.length) {
+            if (!total) {
                 content = `<div class="gs-state-box"><div class="am-empty-icon">${icon('clock', 28)}</div><b>暂无清理记录</b><span>完成一次清理后，任务记录会出现在这里。</span></div>`;
             } else {
-                const rows = state.records.map((r) => `
+                const rows = items.map((r) => `
                     <tr>
                         <td><span class="am-record-id">${esc(r.id)}</span></td>
                         <td>${esc(r.at.slice(0, 16))}</td>
@@ -1519,7 +1554,7 @@ const PAGE_SHELL = `
                         <div class="ftd-card-title">${view === 'restore' ? '恢复记录' : '清理任务记录'}</div>
                         <div class="ftd-card-sub">${view === 'restore' ? '每次从回收站恢复附件都会留痕，便于追踪资源去向' : '每次资源清理都会生成任务 ID，可追溯移入回收站的文件与失败原因'}</div>
                     </div>
-                    <span class="am-chip outline">${icon('clock', 12)} ${fmtInt(view === 'restore' ? state.restores.length : state.records.length)} 条记录</span>
+                    <span class="am-chip outline">${icon('clock', 12)} ${fmtInt(total)} 条记录</span>
                 </div>
                 <div class="am-records-toggle">
                     <div class="gs-seg am-seg-text" role="group" aria-label="记录类型">
@@ -1529,42 +1564,48 @@ const PAGE_SHELL = `
                     <span class="am-muted">清理任务会保留成功、失败与跳过信息</span>
                 </div>
                 ${content}
+                ${pagerHtml(q, 'record')}
             </section>
         `;
     }
 
     function renderCleanup() {
         const a = aggregateFiles();
+        const allowedSubs = ['orphans', 'bin', 'records'];
+        if (!allowedSubs.includes(state.cleanup.sub)) state.cleanup.sub = 'orphans';
         const sub = state.cleanup.sub;
-        const moved = state.pathMovedRefs || [];
         const countMap = {
             orphans: a.unrefFiles,
-            duplicates: state.duplicates.length,
-            moved: moved.length,
             bin: state.bin.length,
             records: state.records.length,
         };
         const subDefs = [
             ['orphans', state.cleanupBlocked ? '未引用附件' : '可清理附件'],
-            ['duplicates', '重复文件'],
-            ['moved', '路径变更'],
             ['bin', '回收站'],
             ['records', '清理记录'],
         ];
         const subnav = `<div class="am-subtabs" role="tablist" aria-label="清理与回收视图">
             ${subDefs.map(([key, label]) => `<button type="button" role="tab" aria-selected="${sub === key}" class="am-subtab ${sub === key ? 'active' : ''}" data-action="cleanup-sub" data-sub="${key}">${label}<span class="am-subtab-count">${fmtInt(countMap[key])}</span></button>`).join('')}
         </div>`;
-        const body = sub === 'duplicates' ? cleanupDuplicatesHtml()
-            : sub === 'moved' ? cleanupMovedHtml()
-            : sub === 'bin' ? cleanupBinHtml()
-                : sub === 'records' ? cleanupRecordsHtml()
-                    : cleanupOrphansHtml();
+        const body = sub === 'bin' ? cleanupBinHtml()
+            : sub === 'records' ? cleanupRecordsHtml()
+                : cleanupOrphansHtml();
         return `
             <div class="am-main-inner">
                 ${subnav}
                 ${body}
             </div>
         `;
+    }
+
+    /** 重复文件：独立一级页签 */
+    function renderDuplicates() {
+        return `<div class="am-main-inner">${cleanupDuplicatesHtml()}</div>`;
+    }
+
+    /** 路径变更：独立一级页签 */
+    function renderMoved() {
+        return `<div class="am-main-inner">${cleanupMovedHtml()}</div>`;
     }
 
     /* ────────────────────────────── 后端快照与页面状态 ────────────────────────────── */
@@ -1653,6 +1694,7 @@ const PAGE_SHELL = `
         state.assetsMissing = !!sc.assetsMissing;
         state.cleanupBlocked = !!sc.cleanupBlocked;
         state.cleanupBlockReason = sc.cleanupBlockReason || '';
+        state.manifestWarning = s.manifestWarning || '';
         state.loading = false;
         state.loadError = '';
 
@@ -1699,6 +1741,7 @@ const PAGE_SHELL = `
             if (!isMounted || seq !== mountSeq) return null;
             state.loading = false;
             state.loadError = String((err && err.message) || err || '扫描失败');
+            state.manifestWarning = '';
             state.files = [];
             state.aggregate = emptyAggregate();
             state.lastScan = { id: '', at: '', duration: '0.0', files: 0, docs: 0, parsed: 0, failed: 0, unsupported: 0, invalidRefs: 0 };
@@ -1731,7 +1774,7 @@ const PAGE_SHELL = `
             return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon">${icon('folderOpen', 28)}</div>
                 <h2>${emptyDir ? 'mdgo_assets 目录里还没有附件' : '还没有可以分析的附件'}</h2>
-                <p class="am-foot-hint">扫描只读取当前知识库；支持 Markdown / HTML / 文本 / 大纲笔记 / 思维导图引用解析，其余格式会列入“不支持解析”。</p>
+                <p class="am-foot-hint">扫描只读取当前知识库；支持 .md / .markdown、HTML、文本、.opml、.mm 引用解析；.mdx 及其它格式会列入“不支持解析”。</p>
             </div></div>`;
         }
         return '';
@@ -1744,7 +1787,15 @@ const PAGE_SHELL = `
         if (!main || !content) return;
         const top = options.resetScroll ? 0 : main.scrollTop;
         let html = '';
-        if (state.loading || state.loadError || state.assetsMissing || state.files.length === 0) {
+        // 附件事体为空但仍有失效引用/路径变更/清理记录时，也要允许进入各页（否则失效引用永远看不到）。
+        const hasScanData = state.files.length > 0
+            || state.brokenRefs.length > 0
+            || state.pathMovedRefs.length > 0
+            || state.duplicates.length > 0
+            || state.bin.length > 0
+            || state.records.length > 0
+            || state.restores.length > 0;
+        if (state.loading || state.loadError || state.assetsMissing || !hasScanData) {
             html = renderStatusView();
         } else {
             switch (state.tab) {
@@ -1752,9 +1803,14 @@ const PAGE_SHELL = `
                 case 'refs': html = renderRefs(); break;
                 case 'docs': html = renderDocs(); break;
                 case 'cleanup': html = renderCleanup(); break;
+                case 'duplicates': html = renderDuplicates(); break;
+                case 'moved': html = renderMoved(); break;
                 case 'overview':
                 default: html = renderOverview();
             }
+        }
+        if (state.manifestWarning) {
+            html = `<div class="am-banner warning" role="status"><span class="am-banner-icon">${icon('shieldAlert', 18)}</span><div class="am-banner-copy"><strong>清理状态已重置</strong><p>${esc(state.manifestWarning)}</p></div></div>` + html;
         }
         content.innerHTML = html;
         main.scrollTop = top;
@@ -1775,10 +1831,12 @@ const PAGE_SHELL = `
     }
 
     function goToTab(tab, options = {}) {
-        if (!['overview', 'files', 'refs', 'docs', 'cleanup'].includes(tab)) return;
+        if (!['overview', 'files', 'refs', 'docs', 'cleanup', 'duplicates', 'moved'].includes(tab)) return;
         if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
         if (tab === 'refs' && options.refKind) setRefKind(options.refKind);
-        if (tab === 'cleanup' && options.sub) state.cleanup.sub = options.sub;
+        if (tab === 'cleanup' && options.sub) {
+            state.cleanup.sub = ['orphans', 'bin', 'records'].includes(options.sub) ? options.sub : 'orphans';
+        }
         state.tab = tab;
         renderChrome();
         renderMain({ resetScroll: true });
@@ -1878,74 +1936,30 @@ const PAGE_SHELL = `
         });
     }
 
-    function scanDrawerHtml() {
-        const l = state.lastScan;
-        const pct = l.docs ? l.parsed / l.docs * 100 : 0;
-        const body = `
-            <div class="am-result-grid">
-                <div class="am-result-cell"><span>扫描附件</span><b>${fmtInt(l.files)} 个</b></div>
-                <div class="am-result-cell"><span>扫描文档</span><b>${fmtInt(l.docs)} 篇</b></div>
-                <div class="am-result-cell"><span>扫描耗时</span><b>${esc(l.duration)} 秒</b></div>
-            </div>
-            <div class="gs-d-section">
-                <div class="gs-d-title">解析覆盖 <span class="gs-d-hint">${l.parsed} / ${l.docs} 篇成功解析</span></div>
-                <div class="am-scan-scope">
-                    <div class="am-scan-scope-head"><b>文档解析覆盖率</b><strong>${fmtPct(pct)}</strong></div>
-                    <div class="am-track"><span class="am-fill green" style="width:${clamp(pct, 0, 100).toFixed(2)}%"></span></div>
-                    <div class="am-scan-pills">
-                        <span class="am-chip green">成功解析 ${l.parsed}</span>
-                        <span class="am-chip red">解析失败 ${l.failed}</span>
-                        <span class="am-chip">不支持 ${l.unsupported}</span>
-                    </div>
-                </div>
-                <div class="am-banner warning" style="margin-top:11px">
-                    <span class="am-banner-icon">${icon('alertTriangle', 17)}</span>
-                    <div class="am-banner-copy"><strong>${l.cleanupBlocked ? '扫描范围不完整，自动清理已暂停' : '已发现的文档均已纳入引用判定'}</strong><p>${(l.failed + l.unsupported) > 0
-                        ? `${l.failed} 篇解析失败、${l.unsupported} 篇不支持解析。存在未解析文档时自动清理整体暂停，避免误删仍可能被它们引用的附件。`
-                        : 'Markdown / HTML / 文本 / 大纲笔记 / 思维导图引用均已解析；插件、脚本等非标准引用仍无法完全覆盖，清理前仍会重新校验。'}</p></div>
-                </div>
-            </div>
-            <div class="gs-d-section">
-                <div class="gs-d-title">扫描范围与排除规则</div>
-                <div class="am-scan-steps">
-                    <div class="am-scan-step done"><span class="am-step-dot">${icon('check', 11)}</span><span>递归扫描当前 mdgo_assets/ 根目录下的有效普通文件</span></div>
-                    <div class="am-scan-step done"><span class="am-step-dot">${icon('check', 11)}</span><span>排除 MDGO 管理的回收站、临时文件与无法安全访问的路径</span></div>
-                    <div class="am-scan-step done"><span class="am-step-dot">${icon('check', 11)}</span><span>不跟随指向 mdgo_assets/ 外部的符号链接，拒绝路径穿越</span></div>
-                    <div class="am-scan-step done"><span class="am-step-dot">${icon('check', 11)}</span><span>引用分析解析 Markdown、HTML、文本、大纲笔记（.opml）、思维导图（.mm）的实际内容；PDF、Word、PowerPoint 等当前计入“不支持解析”</span></div>
-                </div>
-            </div>
-            <div class="gs-d-section">
-                <div class="gs-d-title">快照信息</div>
-                <div class="am-info-grid">
-                    <div class="am-info-item"><span class="am-info-k">扫描任务</span><span class="am-info-v am-mono">${esc(l.id)}</span></div>
-                    <div class="am-info-item"><span class="am-info-k">完成时间</span><span class="am-info-v">${esc(l.at)}</span></div>
-                    <div class="am-info-item"><span class="am-info-k">扫描状态</span><span class="am-info-v"><span class="am-chip ${l.cleanupBlocked ? 'amber' : 'green'}">${l.cleanupBlocked ? '部分解析' : '完整完成'}</span></span></div>
-                    <div class="am-info-item"><span class="am-info-k">失效引用</span><span class="am-info-v">${fmtInt(l.invalidRefs)} 处</span></div>
-                </div>
-            </div>
-        `;
-        return drawerShell({
-            label: '扫描详情',
-            leading: `<span class="am-modal-icon">${icon('refresh', 17)}</span>`,
-            title: '扫描详情',
-            sub: `${esc(l.at)} · ${esc(l.id)}`,
-            body,
-            footer: `<span class="am-foot-hint">扫描结果带有任务标识，不会混合不同批次的数据</span>
-                <button type="button" class="btn btn-sm no-shadow" data-action="close-drawer">关闭</button>
-                <button type="button" class="btn btn-primary btn-sm" data-action="drawer-rescan">重新扫描</button>`
-        });
-    }
-
     function recordDrawerHtml(rec) {
         const released = recordReleased(rec);
-        const rows = rec.files.map((f) => `<div class="am-wizard-row">
-            ${thumbHtml(f.ext || 'none', f.previewUrl || '', f.name)}
-            <div class="am-wizard-name"><b>${esc(f.name)}</b><span>mdgo_assets/${esc(f.path)}</span></div>
-            <span class="am-wizard-size">${fmtFileSize(f.sizeMB)}</span>
-            ${f.status === 'failed'
-                ? `<span class="am-chip red" title="${esc(f.reason || '清理失败')}">已跳过</span>`
-                : `<span class="am-chip green">已移入回收站</span>`}
-        </div>${f.status === 'failed' ? `<div class="am-foot-hint" style="padding:0 10px 8px 44px;color:#a26013">失败原因：${esc(f.reason || '清理前校验未通过')}。文件已保留在原位置。</div>` : ''}`).join('');
+        const rows = rec.files.map((f) => {
+            const failed = f.status === 'failed';
+            const skipped = f.status === 'skipped';
+            const chip = failed
+                ? `<span class="am-chip red" title="${esc(f.reason || '清理失败')}">失败</span>`
+                : skipped
+                    ? `<span class="am-chip amber" title="${esc(f.reason || '重新校验后跳过')}">已跳过</span>`
+                    : `<span class="am-chip green">已移入回收站</span>`;
+            // 注意：清理记录里的 files 同时包含 failed 与 skipped。旧实现只区分 failed，
+            // 导致 skipped（重新校验发现仍被引用/已不存在等）被误显示成“已移入回收站”。
+            const reason = failed
+                ? `失败原因：${esc(f.reason || '清理前校验未通过')}。文件已保留在原位置。`
+                : skipped
+                    ? `跳过原因：${esc(f.reason || '重新校验后不再满足清理条件')}。文件已保留在原位置。`
+                    : '';
+            return `<div class="am-wizard-row">
+                ${thumbHtml(f.ext || 'none', f.previewUrl || '', f.name)}
+                <div class="am-wizard-name"><b>${esc(f.name)}</b><span>mdgo_assets/${esc(f.path)}</span></div>
+                <span class="am-wizard-size">${fmtFileSize(f.sizeMB)}</span>
+                ${chip}
+            </div>${reason ? `<div class="am-foot-hint" style="padding:0 10px 8px 44px;color:#a26013">${reason}</div>` : ''}`;
+        }).join('');
         const hiddenCount = rec.fileCount - rec.files.length;
         const body = `
             <div class="am-result-grid">
@@ -1977,9 +1991,8 @@ const PAGE_SHELL = `
             title: '清理任务详情',
             sub: `${esc(rec.id)} · ${esc(rec.at)}`,
             body,
-            footer: `<span class="am-foot-hint">清理记录支持追踪成功、失败与恢复</span>
-                <button type="button" class="btn btn-primary btn-sm" data-action="copy" data-copy="${esc(rec.id)}">复制任务 ID</button>
-                <button type="button" class="btn btn-primary btn-sm" data-action="close-drawer">完成</button>`
+            footer: `<span class="am-foot-hint"></span>
+                <button type="button" class="btn btn-primary btn-sm" data-action="close-drawer">关闭</button>`
         });
     }
 
@@ -1991,8 +2004,6 @@ const PAGE_SHELL = `
             const f = state.files.find((x) => x.id === state.drawer.id);
             if (!f) { state.drawer = null; root.innerHTML = ''; return; }
             html = fileDrawerHtml(f);
-        } else if (state.drawer.type === 'scan') {
-            html = scanDrawerHtml();
         } else if (state.drawer.type === 'record') {
             const rec = state.records.find((x) => x.id === state.drawer.id);
             if (!rec) { state.drawer = null; root.innerHTML = ''; return; }
@@ -2070,20 +2081,19 @@ const PAGE_SHELL = `
     function scanBodyDoneHtml() {
         const l = state.lastScan;
         return `
-            <div class="am-result-hero">
-                <div class="am-result-icon">${icon('checkCircle', 27)}</div>
-                <div class="am-result-copy"><h3>扫描完成，快照已更新</h3><p>${esc(l.at)} · 耗时 ${esc(l.duration)} 秒 · ${esc(l.id)}</p></div>
-            </div>
-            <div class="am-result-grid">
+            <span>${esc(l.at)} · 耗时 ${esc(l.duration)} 秒 · ${esc(l.id)}</span>
+            <div class="am-result-grid am-result-grid-5">
                 <div class="am-result-cell"><span>扫描附件</span><b>${fmtInt(l.files)} 个</b></div>
                 <div class="am-result-cell"><span>扫描文档</span><b>${fmtInt(l.docs)} 篇</b></div>
                 <div class="am-result-cell"><span>失效引用</span><b>${fmtInt(l.invalidRefs)} 处</b></div>
+                <div class="am-result-cell"><span>重复文件数</span><b>${fmtInt((state.duplicateSummary && state.duplicateSummary.redundant) || 0)} 个</b></div>
+                <div class="am-result-cell"><span>路径变更数</span><b>${fmtInt((state.pathMovedRefs || []).length)} 处</b></div>
             </div>
             <div class="am-banner info">
                 <span class="am-banner-icon">${icon('info', 17)}</span>
                 <div class="am-banner-copy"><strong>解析覆盖 ${l.parsed} / ${l.docs} 篇，扫描已完成</strong><p>${l.cleanupBlocked
-                    ? '仍存在解析失败或不支持的文档，自动清理已暂停。可在「查看扫描详情」中核对范围与排除规则。'
-                    : '已发现的文档均已纳入引用判定。可在「查看扫描详情」中核对范围与排除规则。'}</p></div>
+                    ? '仍存在解析失败或不支持的文档，自动清理已暂停。'
+                    : '已发现的文档均已纳入引用判定。'}</p></div>
             </div>
         `;
     }
@@ -2109,8 +2119,7 @@ const PAGE_SHELL = `
             title: '扫描完成',
             sub: '已生成新的资源统计与引用关系快照',
             body: scanBodyDoneHtml(),
-            foot: `<span class="am-foot-left">新的快照已应用于资源管理中心</span>
-                <button type="button" class="btn btn-primary btn-sm" data-action="scan-open-details">查看扫描详情</button>
+            foot: `<span class="am-foot-left"></span>
                 <button type="button" class="btn btn-primary btn-sm" data-action="close-modal">完成</button>`
         });
     }
@@ -2665,10 +2674,19 @@ const PAGE_SHELL = `
             state.modal = null;
             renderChrome();
             renderMain({ resetScroll: false });
-            const msg = `已保留：mdgo_assets/${res.keptPath}\n改写引用：${res.docsRewritten} 篇文档 / ${res.refsRewritten} 处\n移入回收站：${res.movedPaths.length} 个冗余副本`;
-            toast(msg, 'success', 5000);
+            const skipped = Array.isArray(res.skipped) ? res.skipped : [];
+            const movedCount = Array.isArray(res.movedPaths) ? res.movedPaths.length : 0;
+            const msg = `已保留：mdgo_assets/${res.keptPath}\n改写引用：${res.docsRewritten} 篇文档 / ${res.refsRewritten} 处\n移入回收站：${movedCount} 个冗余副本`;
+            if (skipped.length) {
+                const reason = skipped[0].reason || '重新校验未通过';
+                toast(`${msg}\n仍有 ${skipped.length} 个冗余副本未处理：${reason}`, 'warning', 6500);
+            } else {
+                toast(msg, 'success', 5000);
+            }
         } catch (err) {
             toast('处理重复文件失败：' + ((err && err.message) || err || '请稍后重试'), 'error', 5000);
+            // 失败时后端可能已经改写了部分文档（如后续移动失败），刷新快照让界面与磁盘对齐。
+            try { await loadSnapshot({ showLoading: false }); } catch (e) { /* 忽略 */ }
         } finally {
             state.restoreBusy = false;
         }
@@ -2922,15 +2940,6 @@ const PAGE_SHELL = `
             case 'dup-process': void handleDupProcess(d.id); break;
             case 'fix-path-all': void handleFixPathAll(); break;
             case 'fix-path-doc': void handleFixPathDoc(d.docIndex); break;
-            case 'scan-open-details':
-                closeModal(true);
-                openDrawer({ type: 'scan' });
-                break;
-            case 'open-scan-drawer': openDrawer({ type: 'scan' }); break;
-            case 'drawer-rescan':
-                closeDrawer();
-                startScan();
-                break;
             case 'cleanup-preview-all':
                 openCleanupWizard(state.files.filter((f) => f.refDocs === 0).map((f) => f.id));
                 break;
@@ -2979,6 +2988,10 @@ const PAGE_SHELL = `
                 state.cleanup.page = Number(d.page) || 1;
                 renderMain({ resetScroll: false });
                 break;
+            case 'record-page':
+                state.recordPages[state.recordView] = Number(d.page) || 1;
+                renderMain({ resetScroll: false });
+                break;
             case 'reset-file-filters':
                 state.fileView.ext = 'all'; state.fileView.refFilter = 'all'; state.fileView.search = '';
                 state.fileView.bigOnly = false; state.fileView.page = 1;
@@ -2998,17 +3011,20 @@ const PAGE_SHELL = `
                 break;
             case 'broken-recheck': {
                 if (state.brokenChecking) break;
+                const reqMountSeq = mountSeq;
                 state.brokenChecking = true;
                 hostEnv = hostEnv || readHostEnv();
                 renderChrome();
                 renderMain({ resetScroll: false });
                 invokeCommand('assets_scan', { ...scanArgs(), requestId: null }).then((snapshot) => {
+                    if (!isMounted || reqMountSeq !== mountSeq) return;
                     applySnapshot(snapshot);
                     state.brokenChecking = false;
                     renderChrome();
                     renderMain({ resetScroll: false });
                     toast(`重新检查完成：仍有 ${state.brokenRefs.length} 处失效引用`, state.brokenRefs.length ? 'warning' : 'success', 2800);
                 }).catch((err) => {
+                    if (!isMounted || reqMountSeq !== mountSeq) return;
                     state.brokenChecking = false;
                     renderChrome();
                     renderMain({ resetScroll: false });
@@ -3058,11 +3074,6 @@ const PAGE_SHELL = `
             case 'open-record':
                 openDrawer({ type: 'record', id: d.id });
                 break;
-            case 'dup-process': {
-                const group = state.duplicates.find((g) => g.id === d.id);
-                if (!group) break;
-                break;
-            }
             case 'restore-bin': {
                 const item = findBinItem(d.id);
                 if (!item) break;
@@ -3312,6 +3323,7 @@ const PAGE_SHELL = `
         state.loading = true;
         state.assetsMissing = false;
         state.loadError = '';
+        state.manifestWarning = '';
         state.cleanupBlocked = false;
         state.cleanupBlockReason = '';
         state.fileView = {
@@ -3324,6 +3336,7 @@ const PAGE_SHELL = `
         state.docView = { metric: 'refs', rank: 'refs' };
         state.cleanup = { sub: 'orphans', search: '', ext: 'all', sortBy: 'size', sortDir: 'desc', page: 1, pageSize: 12 };
         state.recordView = 'cleanup';
+        state.recordPages = { cleanup: 1, restore: 1 };
         state.binSelected = new Set();
         state.drawer = null;
         state.modal = null;

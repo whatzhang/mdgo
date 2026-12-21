@@ -103,6 +103,55 @@
         return s;
     }
 
+    /** 从 text/html 剪贴板内容中提取 <img> 的 src / data-src（复制网页图片时剪贴板常只有 HTML 片段） */
+    function extractImageSrcs(html) {
+        var srcs = [];
+        if (!html) return srcs;
+        var tagRe = /<img\b[^>]*>/gi;
+        var m;
+        while ((m = tagRe.exec(html)) !== null) {
+            var sm = /(?:src|data-src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`>]+))/i.exec(m[0]);
+            if (sm) {
+                var src = (sm[1] || sm[2] || sm[3] || '').trim();
+                if (src && srcs.indexOf(src) < 0) srcs.push(src);
+            }
+        }
+        return srcs;
+    }
+
+    /** data:image/... URI → File（base64 为主，非 base64 尽力按 URL 解码；零第三方依赖） */
+    function dataUriToFile(uri) {
+        uri = String(uri || '').trim();
+        if (!uri || uri.slice(0, 5).toLowerCase() !== 'data:') return null;
+        var comma = uri.indexOf(',');
+        if (comma < 0) return null;
+        var meta = uri.slice(5, comma).toLowerCase();
+        var payload = uri.slice(comma + 1);
+        var mimeMatch = /^image\/[a-z0-9.+-]+/.exec(meta);
+        if (!mimeMatch) return null;
+        var mime = mimeMatch[0];
+        var ext = MIME_TO_EXT[mime] || 'png';
+        var bin = null;
+        if (/;base64/i.test(meta)) {
+            try { bin = atob(payload.replace(/\s+/g, '')); } catch (e) { bin = null; }
+        } else {
+            try { bin = decodeURIComponent(payload); } catch (e) { bin = null; }
+        }
+        if (!bin) return null;
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        var name = '粘贴图片.' + (ext === 'jpeg' ? 'jpg' : ext);
+        try {
+            return new File([bytes], name, { type: mime });
+        } catch (e) {
+            try {
+                var blob = new Blob([bytes], { type: mime });
+                try { blob.name = name; } catch (e2) { /* ignore */ }
+                return blob;
+            } catch (e3) { return null; }
+        }
+    }
+
     /* ------------------------------- 压缩 ---------------------------------- */
 
     function decodeImage(file) {
@@ -214,7 +263,24 @@
         var disposed = false;
         var disposables = [];
         var dom = null;
-        try { dom = editor.getDomNode ? editor.getDomNode() : null; } catch (e) { dom = null; }
+        var domSource = 'none';
+        try { dom = editor.getDomNode ? editor.getDomNode() : null; if (dom) domSource = 'getDomNode'; } catch (e) { dom = null; }
+        if (!dom) {
+            try { dom = editor.getContainerDomNode ? editor.getContainerDomNode() : null; if (dom) domSource = 'getContainerDomNode'; } catch (e) { dom = null; }
+        }
+        if (!dom) {
+            try {
+                var _cnode = editor.getContainerDomNode ? editor.getContainerDomNode() : null;
+                dom = (_cnode && _cnode.parentElement) || null;
+                if (dom) domSource = 'containerParent';
+            } catch (e) { dom = null; }
+        }
+        console.log('[md-image-insert] attach: dom=' + (dom ? (dom.tagName || dom.nodeName || 'node') : 'null') +
+            ' id=' + (dom && dom.id ? dom.id : '') +
+            ' class=' + (dom && dom.className && typeof dom.className === 'string' ? dom.className : '') +
+            ' source=' + domSource +
+            ' hasGetDomNode=' + (editor ? typeof editor.getDomNode : 'null') +
+            ' hasGetContainerDomNode=' + (editor ? typeof editor.getContainerDomNode : 'null'));
         var overlay = null;
         var dragDepth = 0;
 
@@ -227,6 +293,14 @@
 
         function getContext() {
             try { return typeof ctx.getContext === 'function' ? ctx.getContext() : null; } catch (e) { return null; }
+        }
+
+        /** 事件 target 是否落在当前编辑器 DOM 内（window 级监听需自过滤，避免误拦侧栏/其它区域的粘贴与拖拽） */
+        function isTargetInEditor(e) {
+            try {
+                var t = e && e.target;
+                return !!(dom && t && (t === dom || dom.contains(t)));
+            } catch (err) { return false; }
         }
 
         function collectImageFilesFromClipboard(cd) {
@@ -248,6 +322,20 @@
                     if (isImageFile(cd.files[j])) out.push(cd.files[j]);
                 }
             }
+            if (!out.length) {
+                var htmlText = null;
+                try { if (typeof cd.getData === 'function') htmlText = cd.getData('text/html'); } catch (e) { htmlText = null; }
+                if (htmlText) {
+                    var srcs = extractImageSrcs(htmlText);
+                    for (var s = 0; s < srcs.length; s++) {
+                        var f2 = dataUriToFile(srcs[s]);
+                        if (f2) {
+                            console.log('[md-image-insert] 从 text/html 解析出剪贴板图片 data URI: ' + String(srcs[s]).slice(0, 40) + '…');
+                            out.push(f2);
+                        }
+                    }
+                }
+            }
             return out;
         }
 
@@ -266,6 +354,7 @@
 
             var c = getContext();
             if (!c || !c.rootPath) {
+                console.warn('[md-image-insert] 图片插入被拒：上下文无效（' + (c ? 'rootPath 为空' : 'getContext() 返回 null') + '）；请确认已打开工作区且文件已保存');
                 notify('请先打开工作区并保存当前文件，再插入图片', 'warning', 3500);
                 return;
             }
@@ -373,12 +462,23 @@
 
         function onPaste(e) {
             if (disposed) return;
+            if (!isTargetInEditor(e)) return;
+            if (e.__mdgoImagePasteHandled) return;
             var cd = e.clipboardData || global.clipboardData;
-            if (!cd) return;
+            if (!cd) {
+                console.warn('[md-image-insert] onPaste: 无 clipboardData');
+                return;
+            }
             var images = collectImageFilesFromClipboard(cd);
+            console.log('[md-image-insert] onPaste: items=' + (cd.items ? cd.items.length : 0) +
+                ' files=' + (cd.files ? cd.files.length : 0) +
+                ' images=' + images.length);
             if (!images.length) return; // 纯文本粘贴 → 交给 Monaco 默认处理
+            // 关键：window 捕获阶段先于 Monaco 容器级 paste 监听（它会 stopImmediatePropagation）
+            e.__mdgoImagePasteHandled = true;
             e.preventDefault();
             e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
             insertFiles(images, { source: 'paste' });
         }
 
@@ -429,14 +529,21 @@
         function onDragEnter(e) {
             if (disposed) return;
             if (!hasFiles(e.dataTransfer)) return;
+            if (!isTargetInEditor(e)) return;
             dragDepth++;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
             showOverlay();
         }
 
         function onDragOver(e) {
             if (disposed) return;
             if (!hasFiles(e.dataTransfer)) return;
+            if (!isTargetInEditor(e)) return;
             e.preventDefault(); // 允许 drop
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
             try { e.dataTransfer.dropEffect = 'copy'; } catch (err) { }
             showOverlay();
         }
@@ -444,12 +551,15 @@
         function onDragLeave(e) {
             if (disposed) return;
             if (!dragDepth) return;
+            if (!isTargetInEditor(e)) return;
             dragDepth--;
             if (dragDepth <= 0) hideOverlay();
         }
 
         function onDrop(e) {
             if (disposed) return;
+            if (e.__mdgoImageDropHandled) return;
+            if (!isTargetInEditor(e)) return;
             var dt = e.dataTransfer;
             if (!dt) return;
             var files = [];
@@ -458,9 +568,13 @@
                     for (var i = 0; i < dt.files.length; i++) files.push(dt.files[i]);
                 }
             } catch (err) { }
+            console.log('[md-image-insert] onDrop: files=' + files.length +
+                ' types=' + (dt.types ? dt.types.join(',') : ''));
             if (!files.length && !hasFiles(dt)) return; // 不是文件拖拽（如文本拖拽）→ 放行
+            e.__mdgoImageDropHandled = true;
             e.preventDefault();
             e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
             hideOverlay();
             var images = files.filter(isImageFile);
             if (!images.length) {
@@ -470,19 +584,26 @@
             insertFiles(images, { source: 'drop' });
         }
 
-        if (dom && dom.addEventListener) {
-            dom.addEventListener('paste', onPaste, true);
-            dom.addEventListener('dragenter', onDragEnter, true);
-            dom.addEventListener('dragover', onDragOver, true);
-            dom.addEventListener('dragleave', onDragLeave, true);
-            dom.addEventListener('drop', onDrop, true);
+        // 监听统一挂在 window 的捕获阶段：
+        //   - Monaco 在编辑器容器（getContainerDomNode，dom 的父节点）上注册了 paste 捕获监听，
+        //     命中时同步 stopImmediatePropagation()，挂在 .monaco-editor 上的监听收不到事件；
+        //   - 窗口级捕获先于 document/容器/listener 执行，能抢在 Monaco 之前处理图片粘贴与拖放。
+        if (global && typeof global.addEventListener === 'function') {
+            global.addEventListener('paste', onPaste, true);
+            global.addEventListener('dragenter', onDragEnter, true);
+            global.addEventListener('dragover', onDragOver, true);
+            global.addEventListener('dragleave', onDragLeave, true);
+            global.addEventListener('drop', onDrop, true);
             disposables.push(function () {
-                try { dom.removeEventListener('paste', onPaste, true); } catch (e) { }
-                try { dom.removeEventListener('dragenter', onDragEnter, true); } catch (e) { }
-                try { dom.removeEventListener('dragover', onDragOver, true); } catch (e) { }
-                try { dom.removeEventListener('dragleave', onDragLeave, true); } catch (e) { }
-                try { dom.removeEventListener('drop', onDrop, true); } catch (e) { }
+                try { global.removeEventListener('paste', onPaste, true); } catch (e) { }
+                try { global.removeEventListener('dragenter', onDragEnter, true); } catch (e) { }
+                try { global.removeEventListener('dragover', onDragOver, true); } catch (e) { }
+                try { global.removeEventListener('dragleave', onDragLeave, true); } catch (e) { }
+                try { global.removeEventListener('drop', onDrop, true); } catch (e) { }
             });
+            console.log('[md-image-insert] 已在 window 捕获阶段挂载 paste/drop 监听（早于 Monaco 容器监听）');
+        } else {
+            console.warn('[md-image-insert] 未能挂载 paste/drop 监听：window 缺少 addEventListener');
         }
 
         /* --------------------------- 文件选择 / 右键 --------------------------- */
@@ -547,6 +668,26 @@
         return handle;
     }
 
+    // Tauri 关闭原生拖放拦截（dragDropEnabled:false）后，文件拖到编辑区以外时 WebView
+    // 默认会导航/打开该文件；这里在非编辑区阻止文件拖放的默认行为（编辑区内由 attach 的
+    // window 捕获监听处理，同样会 preventDefault）。
+    (function installGlobalFileDropGuard() {
+        if (typeof global.addEventListener !== 'function') return;
+        var guard = function (e) {
+            var dt = e && e.dataTransfer;
+            if (!dt) return;
+            var types = dt.types, has = false;
+            if (types) {
+                for (var i = 0; i < types.length; i++) {
+                    if (types[i] === 'Files') { has = true; break; }
+                }
+            }
+            if (has) e.preventDefault();
+        };
+        global.addEventListener('dragover', guard, false);
+        global.addEventListener('drop', guard, false);
+    })();
+
     var api = {
         attach: attach,
         _pure: {
@@ -556,7 +697,9 @@
             fmtSize: fmtSize,
             toBase64: toBase64,
             sanitizeExt: sanitizeExt,
-            newUuid: newUuid
+            newUuid: newUuid,
+            extractImageSrcs: extractImageSrcs,
+            dataUriToFile: dataUriToFile
         }
     };
 

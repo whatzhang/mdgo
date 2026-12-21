@@ -196,7 +196,13 @@ impl MarkdownHtmlReferenceParser {
         }
     }
 
-    fn parse_markdown_like(&self, content: &str, doc_rel_path: &str, out: &mut Vec<ParsedReference>) {
+    fn parse_markdown_like(
+        &self,
+        content: &str,
+        doc_rel_path: &str,
+        code_ranges: &[(usize, usize)],
+        out: &mut Vec<ParsedReference>,
+    ) {
         let index = LineIndex::new(content);
 
         // 先收集引用式链接定义，但不把定义行本身当作一次引用。
@@ -204,6 +210,9 @@ impl MarkdownHtmlReferenceParser {
         let mut definitions: HashMap<String, (String, u32)> = HashMap::new();
         for cap in self.md_ref_def.captures_iter(content) {
             let Some(full) = cap.get(0) else { continue };
+            if pos_in_ranges(full.start(), code_ranges) {
+                continue;
+            }
             let Some(label) = cap.get(1) else { continue };
             let Some(target) = cap.get(2) else { continue };
             definitions
@@ -213,6 +222,9 @@ impl MarkdownHtmlReferenceParser {
 
         for cap in self.md_inline.captures_iter(content) {
             let Some(full) = cap.get(0) else { continue };
+            if pos_in_ranges(full.start(), code_ranges) {
+                continue;
+            }
             let Some(url) = cap.get(2) else { continue };
             let is_image = cap.get(1).map(|m| m.as_str() == "!").unwrap_or(false);
             if let Some((target, moved)) = resolve_asset_target_ex(url.as_str(), doc_rel_path) {
@@ -227,6 +239,10 @@ impl MarkdownHtmlReferenceParser {
         }
 
         for cap in self.md_ref_use.captures_iter(content) {
+            let Some(full) = cap.get(0) else { continue };
+            if pos_in_ranges(full.start(), code_ranges) {
+                continue;
+            }
             let Some(label) = cap.get(2) else { continue };
             let Some((raw, definition_line)) = definitions.get(&label.as_str().trim().to_ascii_lowercase()) else {
                 continue;
@@ -244,10 +260,19 @@ impl MarkdownHtmlReferenceParser {
         }
     }
 
-    fn parse_html(&self, content: &str, doc_rel_path: &str, out: &mut Vec<ParsedReference>) {
+    fn parse_html(
+        &self,
+        content: &str,
+        doc_rel_path: &str,
+        code_ranges: &[(usize, usize)],
+        out: &mut Vec<ParsedReference>,
+    ) {
         let index = LineIndex::new(content);
         for cap in self.html_ref.captures_iter(content) {
             let Some(full) = cap.get(0) else { continue };
+            if pos_in_ranges(full.start(), code_ranges) {
+                continue;
+            }
             let tag = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
             let raw = cap
                 .get(3)
@@ -274,18 +299,145 @@ impl MarkdownHtmlReferenceParser {
     }
 }
 
+/* ------------------- Markdown 代码区域（避免把示例当真实引用） ------------------- */
+
+/// 只有 Markdown 系文档才有「围栏代码块 / 行内代码」语法。
+pub(crate) fn has_markdown_code_semantics(doc_rel: &str) -> bool {
+    let l = doc_rel.to_ascii_lowercase();
+    l.ends_with(".md") || l.ends_with(".markdown") || l.ends_with(".mdown") || l.ends_with(".mdx")
+}
+
+pub(crate) fn pos_in_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+fn byte_run(bytes: &[u8], start: usize, ch: u8) -> usize {
+    let mut n = 0;
+    while start + n < bytes.len() && bytes[start + n] == ch {
+        n += 1;
+    }
+    n
+}
+
+/// 行首最多 3 个空格后是 >=3 个 ` 或 ~ → (围栏字符, 长度, 围栏后起始字节)
+fn fence_prefix(line: &str) -> Option<(u8, usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' && i < 3 {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let ch = bytes[i];
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = byte_run(bytes, i, ch);
+    if len < 3 {
+        return None;
+    }
+    Some((ch, len, i + len))
+}
+
+fn fence_open_at(line: &str) -> Option<(u8, usize)> {
+    let (ch, len, after) = fence_prefix(line)?;
+    // CommonMark：反引号围栏的 info string 不能含有反引号
+    if ch == b'`' && line[after..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let Some((c, len, after)) = fence_prefix(line) else { return false; };
+    if c != ch || len < min_len {
+        return false;
+    }
+    line[after..].chars().all(|c| c == ' ' || c == '\t')
+}
+
+/// 计算 Markdown 的代码区域字节范围：围栏代码块 + 行内代码 span。
+/// 这些区域里的 `![alt](...)` 只是示例文本，不应计入真实引用（也避免误报失效引用/路径变更）。
+pub(crate) fn markdown_code_ranges(content: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let bytes = content.as_bytes();
+    // 1) 围栏代码块（未闭合的围栏按 CommonMark 延伸到文末）
+    let mut pos = 0usize;
+    let mut fence_open: Option<(u8, usize, usize)> = None;
+    while pos < bytes.len() {
+        let line_start = pos;
+        let line_end = content[pos..].find('\n').map(|p| pos + p).unwrap_or(bytes.len());
+        let raw_line = &content[line_start..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((ch, len, start)) = fence_open {
+            if is_fence_close(line, ch, len) {
+                ranges.push((start, line_end));
+                fence_open = None;
+            }
+        } else if let Some((ch, len)) = fence_open_at(line) {
+            fence_open = Some((ch, len, line_start));
+        }
+        pos = if line_end < bytes.len() { line_end + 1 } else { bytes.len() };
+    }
+    if let Some((_, _, start)) = fence_open {
+        ranges.push((start, content.len()));
+    }
+    // 2) 行内代码 span：n 个反引号与后续恰好 n 个反引号配对（只在围栏之外）
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(&(_, end)) = ranges.iter().find(|&&(s, e)| i >= s && i < e) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let run = byte_run(bytes, i, b'`');
+            let mut j = i + run;
+            let mut closed: Option<usize> = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let n = byte_run(bytes, j, b'`');
+                    if n == run {
+                        closed = Some(j);
+                        break;
+                    }
+                    j += n;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(close) = closed {
+                ranges.push((i, close + run));
+                i = close + run;
+                continue;
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    ranges.sort_by_key(|r| r.0);
+    ranges
+}
+
 impl ReferenceParser for MarkdownHtmlReferenceParser {
     fn parse(&self, content: &str, doc_rel_path: &str) -> Vec<ParsedReference> {
         let mut out = Vec::new();
         let lower = doc_rel_path.to_ascii_lowercase();
+        let no_code: &[(usize, usize)] = &[];
         if lower.ends_with(".html") || lower.ends_with(".htm") {
-            self.parse_html(content, doc_rel_path, &mut out);
+            self.parse_html(content, doc_rel_path, no_code, &mut out);
         } else {
-            self.parse_markdown_like(content, doc_rel_path, &mut out);
+            let code_ranges: Vec<(usize, usize)> = if has_markdown_code_semantics(&lower) {
+                markdown_code_ranges(content)
+            } else {
+                Vec::new()
+            };
+            self.parse_markdown_like(content, doc_rel_path, &code_ranges, &mut out);
             // Markdown 正文中允许直接写 HTML（常见于 <img> / <video>）；同样纳入引用分析，
             // 避免只解析 Markdown 语法造成漏判。
             if lower.ends_with(".md") || lower.ends_with(".markdown") {
-                self.parse_html(content, doc_rel_path, &mut out);
+                self.parse_html(content, doc_rel_path, &code_ranges, &mut out);
             }
         }
         out
@@ -326,18 +478,16 @@ pub fn resolve_asset_target_ex(raw_url: &str, doc_rel_path: &str) -> Option<(Str
     let decoded = decode_url(&without_fragment)?;
     let normalized_raw = decoded.replace('\\', "/");
 
-    // 约定：以 mdgo_assets/ 开头视为知识库根路径；否则相对当前文档目录解析。
-    let stripped = normalized_raw.trim_start_matches('/');
-    let joined = if stripped.starts_with(ASSETS_PREFIX) {
-        stripped.to_string()
-    } else if let Some(rest) = stripped.strip_prefix("./") {
-        if rest.starts_with(ASSETS_PREFIX) {
-            rest.to_string()
-        } else {
-            join_relative(doc_rel_path, rest)
-        }
+    // 与渲染端 buildLocalImgSrc 的解析保持一致：
+    //   - 以 `/` 开头 → 相对知识库根目录；
+    //   - 其余（包括 `mdgo_assets/...`、`./mdgo_assets/...`、`../mdgo_assets/...`）
+    //     一律相对当前文档所在目录解析。
+    // 旧逻辑把 `mdgo_assets/...` 与 `./mdgo_assets/...` 当成知识库根路径，结果子目录
+    // 文档里这类实际渲染不出来的写法会被误判为有效引用（扫描结果与预览不一致）。
+    let joined = if normalized_raw.starts_with('/') {
+        normalized_raw.trim_start_matches('/').to_string()
     } else {
-        join_relative(doc_rel_path, stripped)
+        join_relative(doc_rel_path, normalized_raw.as_str())
     };
 
     let resolved = normalize_relative(&joined);
@@ -448,6 +598,9 @@ mod tests {
         assert_eq!(refs[0].line, 3);
         assert_eq!(refs[1].target, "mdgo_assets/report.pdf");
         assert_eq!(refs[1].ref_type, "Markdown 链接");
+        // 子目录文档里直接写 `mdgo_assets/...` 并不是知识库根路径（渲染端按文档目录解析），
+        // 这里应被标记为“路径漂移”候选，而不是普通有效引用。
+        assert!(refs[1].path_moved);
         assert_eq!(refs[2].target, "mdgo_assets/图 片.png");
         assert_eq!(refs[2].line, 6);
     }
@@ -544,5 +697,43 @@ mod tests {
         assert_eq!(refs[0].ref_type, "大纲图片");
         assert_eq!(refs[0].target, "mdgo_assets/media/eedec226-2e8b-4712-a135-e0a9e877ea46-9645325.jpg");
         assert!(refs[0].path_moved, "4 层 ../ 从 notes/ops/ 指向 mdgo_assets/ 应判为路径漂移");
+    }
+
+    #[test]
+    fn mdgo_assets_prefix_follows_document_directory_like_renderer() {
+        let parser = MarkdownHtmlReferenceParser::new();
+        // 子目录文档中 `mdgo_assets/...`、`./mdgo_assets/...` 与渲染端 buildLocalImgSrc 一致：
+        // 按当前文档目录解析 → 指向 <docdir>/mdgo_assets/... → 归为路径漂移候选。
+        let refs = parser.parse(
+            "![x](mdgo_assets/a.png)\n![y](./mdgo_assets/a.png)\n",
+            "日记/2026-12-21.md",
+        );
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r.target == "mdgo_assets/a.png"));
+        assert!(refs.iter().all(|r| r.path_moved));
+        // 根目录文档写 `mdgo_assets/...` 则是正确路径
+        let root_refs = parser.parse("![x](mdgo_assets/a.png)\n", "note.md");
+        assert_eq!(root_refs.len(), 1);
+        assert_eq!(root_refs[0].target, "mdgo_assets/a.png");
+        assert!(!root_refs[0].path_moved);
+    }
+
+    #[test]
+    fn fenced_and_inline_code_blocks_are_not_counted_as_references() {
+        let parser = MarkdownHtmlReferenceParser::new();
+        let content = "![real](../mdgo_assets/a.png)\n\n```md\n![demo](../mdgo_assets/b.png)\n<img src=\"../mdgo_assets/c.png\">\n```\n\nInline `![x](../mdgo_assets/d.png)` text\n\n~~~\n![t](../mdgo_assets/e.png)\n~~~\n";
+        let refs = parser.parse(content, "docs/guide.md");
+        assert_eq!(refs.len(), 1, "{:?}", refs);
+        assert_eq!(refs[0].target, "mdgo_assets/a.png");
+        // 未闭合围栏按 CommonMark 延伸到文末 → 后面的也不能再算引用
+        let unclosed = parser.parse(
+            "![ok](../mdgo_assets/a.png)\n\n```\n![no](../mdgo_assets/b.png)\n",
+            "docs/g.md",
+        );
+        assert_eq!(unclosed.len(), 1, "{:?}", unclosed);
+        assert_eq!(unclosed[0].target, "mdgo_assets/a.png");
+        // 多反引号行内代码同样跳过
+        let multi = parser.parse("``![x](../mdgo_assets/a.png)``\n", "docs/g.md");
+        assert!(multi.is_empty(), "{:?}", multi);
     }
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 use crate::core::assets::cleanup;
 use crate::core::assets::model::{
@@ -19,8 +19,11 @@ use crate::core::assets::model::{
 use crate::core::assets::repository::ScanConfig;
 use crate::core::assets::scanner::{scan_root, scan_root_with_cancel};
 
-/// 写操作串行闸门；保证“重新校验 → 移动 → 写清单”不会与其他写请求交错。
-static MUTATION_LOCK: Mutex<()> = Mutex::const_new(());
+/// 读写闸门：
+/// - 写操作（清理/恢复/去重/修复）取写锁，保证“重新校验 → 移动 → 写清单”不交错；
+/// - 只读扫描/预览取读锁，避免并发写操作期间读到“移动了一半”的中间态，
+///   同时多个只读扫描之间仍可并行（读锁共享）。
+static MUTATION_LOCK: RwLock<()> = RwLock::const_new(());
 
 /// 运行中的可取消扫描：request_id → 取消令牌。只保存轻量标志，不保留扫描数据。
 fn scan_registry() -> &'static StdMutex<HashMap<String, Arc<AtomicBool>>> {
@@ -71,6 +74,7 @@ pub async fn assets_scan(
             }
             flag
         });
+    let _guard = MUTATION_LOCK.read().await;
     let result = blocking(move || {
         if cancel.is_some() {
             scan_root_with_cancel(Path::new(&root), &config, cancel)
@@ -113,6 +117,7 @@ pub async fn assets_cleanup_preview(
 ) -> Result<CleanupPreview, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
+    let _guard = MUTATION_LOCK.read().await;
     blocking(move || cleanup::cleanup_preview(Path::new(&root), &config, &paths)).await
 }
 
@@ -127,7 +132,7 @@ pub async fn assets_cleanup_execute(
 ) -> Result<CleanupExecuteResult, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::cleanup_execute(Path::new(&root), &config, &paths)).await
 }
 
@@ -142,7 +147,7 @@ pub async fn assets_cleanup_restore(
 ) -> Result<RestoreExecuteResult, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::restore_item(Path::new(&root), &config, &item_id)).await
 }
 
@@ -157,7 +162,7 @@ pub async fn assets_cleanup_restore_many(
 ) -> Result<BatchRestoreResult, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::restore_items(Path::new(&root), &config, &item_ids)).await
 }
 
@@ -174,7 +179,7 @@ pub async fn assets_cleanup_purge_many(
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
     let empty_all = empty_all.unwrap_or(false);
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::purge_items(Path::new(&root), &config, &item_ids, empty_all)).await
 }
 
@@ -189,7 +194,7 @@ pub async fn assets_deduplicate_group(
 ) -> Result<DeduplicateGroupResult, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::deduplicate_group(Path::new(&root), &config, &group_id)).await
 }
 
@@ -204,7 +209,7 @@ pub async fn assets_fix_path_moved(
 ) -> Result<FixPathMovedResult, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || cleanup::fix_path_moved(Path::new(&root), &config, doc_index)).await
 }
 
@@ -222,7 +227,7 @@ pub async fn assets_repair_reference(
 ) -> Result<AssetSnapshot, String> {
     let config = config_from(dir_blacklist, file_blacklist, max_depth);
     let root = root_dir.clone();
-    let _guard = MUTATION_LOCK.lock().await;
+    let _guard = MUTATION_LOCK.write().await;
     blocking(move || {
         cleanup::repair_reference(
             Path::new(&root),

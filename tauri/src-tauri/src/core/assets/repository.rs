@@ -248,6 +248,8 @@ pub fn classify_document(ext: &str) -> Option<DocumentKind> {
         "mm" => Some(DocumentKind::MindMapMm),
         // 这些文档是 PRD 认可的知识库文档，但当前版本不做正文引用解析，
         // 只记入“不支持解析”，绝不据此给出可清理结论。
+        // 注意：.mdx 按产品口径归为“不支持解析”（即使主编辑器可把它当 Markdown 打开），
+        // 扫描统计 / 清理阻断 / 前端文案统一按“不支持”处理。
         "pdf" | "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" | "rtf" | "odt" | "ods"
         | "odp" | "epub" | "mdx" => Some(DocumentKind::Unsupported),
         _ => None,

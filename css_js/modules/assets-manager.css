@@ -668,7 +668,7 @@
 .am-track {
     display: flex;
     width: 100%;
-    height: 7px;
+    height: 6px;
     border-radius: 999px;
     background: #f0f2f6;
     overflow: hidden;
@@ -923,6 +923,153 @@
     font-size: 11px;
 }
 
+/* ── 总览：重复文件 / 路径变更 双卡 ── */
+.am-governance .am-govern-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.am-govern-card .ftd-card-head {
+    margin-bottom: 4px;
+}
+
+.am-govern-figure {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 24px;
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -.8px;
+    color: #2f3d52;
+    font-variant-numeric: tabular-nums;
+}
+
+.am-govern-card-moved .am-govern-figure {
+    color: #8a5a15;
+}
+
+.am-govern-figure small {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: #7c8a9b;
+}
+
+.am-govern-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 12px;
+    color: #5e6d82;
+}
+
+.am-govern-meta b {
+    color: #34445c;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.am-govern-meta span {
+    color: #b3bdca;
+}
+
+.am-ov-list {
+    margin-top: 11px;
+    padding: 2px 11px;
+    border: 1px solid #edf0f5;
+    border-radius: 10px;
+    background: #fafbfd;
+}
+
+.am-ov-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    padding: 7px 0;
+    border-bottom: 1px dashed #edf0f4;
+    font-size: 12px;
+}
+
+.am-ov-row:last-child {
+    border-bottom: 0;
+}
+
+.am-ov-row-main {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #3a475a;
+    font-weight: 500;
+}
+
+.am-ov-row-meta {
+    flex: none;
+    max-width: 55%;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #7f8c9e;
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.am-ov-path code {
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #6b7a8e;
+}
+
+.am-ov-path .am-icon {
+    flex: none;
+    color: #9aa7b8;
+}
+
+.am-ov-empty {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 11px;
+    padding: 11px 12px;
+    border-radius: 10px;
+    background: #f5faf6;
+    color: #3d8b5a;
+    font-size: 12px;
+}
+
+.am-ov-more {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #8c97a6;
+    text-align: right;
+}
+
+.am-govern-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    padding-top: 11px;
+    border-top: 1px dashed #edf0f4;
+}
+
+.am-govern-foot .am-muted {
+    font-size: 11px;
+}
+
 .am-issue-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -949,6 +1096,16 @@
     border-color: #cfdcf9;
     background: #f8fbff;
     box-shadow: 0 2px 8px rgba(22, 91, 250, .05);
+}
+
+.am-issue.am-issue-static {
+    cursor: default;
+}
+
+.am-issue.am-issue-static:hover {
+    border-color: #edf0f4;
+    background: #fbfcfd;
+    box-shadow: none;
 }
 
 .am-issue-icon {
@@ -1923,7 +2080,7 @@
 }
 
 .am-ext-track {
-    height: 7px;
+    height: 6px;
     margin-top: 0;
 }
 
@@ -1991,7 +2148,7 @@ button.am-ext {
 .am-inline-stat {
     flex: 1 1 150px;
     min-width: 0;
-    padding: 2px 18px;
+    padding: 2px 14px 2px 18px;
     border-left: 1px solid #edf0f4;
 }
 
@@ -2064,6 +2221,7 @@ button.am-ext {
     flex-direction: column;
     min-width: 0;
     line-height: 1.25;
+    gap: 3px;
 }
 
 .am-doc-bar-label b {
@@ -2082,7 +2240,7 @@ button.am-ext {
 }
 
 .am-doc-bar-track {
-    height: 9px;
+    height: 6px;
     border-radius: 999px;
     background: #f0f3f7;
     overflow: hidden;
@@ -2142,7 +2300,7 @@ button.am-ext {
 }
 
 .am-compare-track {
-    height: 9px;
+    height: 6px;
     border-radius: 99px;
     background: #f0f3f7;
     overflow: hidden;
@@ -3486,6 +3644,10 @@ button.am-ext {
     gap: 8px;
 }
 
+.am-result-grid.am-result-grid-5 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
 .am-result-cell {
     padding: 10px 11px;
     border: 1px solid #e9edf3;
@@ -3533,7 +3695,7 @@ button.am-ext {
 }
 
 .am-progress-track {
-    height: 8px;
+    height: 6px;
     border-radius: 99px;
     background: #eaf0f8;
     overflow: hidden;
@@ -3781,10 +3943,7 @@ button.am-ext {
 
 /* ── 文档预览 ── */
 .am-doc-view {
-    padding: 17px 20px 19px;
-    border: 1px solid #e9edf3;
-    border-radius: 10px;
-    background: #fbfcfe;
+    padding: 0;
     max-height: 320px;
     overflow-y: auto;
     color: #3f4c5f;
