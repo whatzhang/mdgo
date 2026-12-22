@@ -2074,7 +2074,7 @@
           </div>
         </div>
         <div class="setting-modal-footer">
-          <button type="button" class="btn btn-sm no-shadow" data-close="1">取消</button>
+          <button type="button" class="btn btn-sm" data-close="1">取消</button>
           <button type="submit" class="btn btn-primary btn-sm" id="mc-save-btn">保存记忆</button>
         </div>
       </form>
@@ -2094,7 +2094,7 @@
           <div id="mc-review-body"></div>
         </div>
         <div class="setting-modal-footer">
-          <button type="button" class="btn btn-sm no-shadow" data-close="1">关闭</button>
+          <button type="button" class="btn btn-sm" data-close="1">关闭</button>
         </div>
       </div>
     </div>
@@ -2111,7 +2111,7 @@
           <div class="hint" style="margin-top: 0.25rem;">Agent 之后不会再在回答中引用它。删除不会修改已经生成的回答，也不会影响其他记忆。<b>此操作无法撤回。</b></div>
         </div>
         <div class="todo-modal-footer">
-          <button type="button" class="btn btn-sm no-shadow" data-close="1">取消</button>
+          <button type="button" class="btn btn-sm" data-close="1">取消</button>
           <button type="button" class="btn btn-danger btn-sm" id="mc-confirm-delete-btn">确认忘掉</button>
         </div>
       </div>

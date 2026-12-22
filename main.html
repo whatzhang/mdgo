@@ -7169,13 +7169,13 @@
                      <div class="confirm-modal-title">${escapeHtml(title)}</div>
                      <div class="confirm-modal-message" ${opts.modelBodyStyle ? `style="${opts.modelBodyStyle}"` : ''}>${escapeHtml(message)}</div>
                      <div class="confirm-modal-buttons">
-                         <button class="confirm-modal-btn confirm-modal-btn-cancel">取消</button>
-                         <button class="confirm-modal-btn confirm-modal-btn-confirm">确认</button>
+                         <button class="btn btn-sm" id="confirm-modal-btn-cancel">取消</button>
+                         <button class="btn btn-primary btn-sm" id="confirm-modal-btn-confirm">确认</button>
                      </div>
                  </div>`;
             document.body.appendChild(overlay);
-            const cancelBtn = overlay.querySelector('.confirm-modal-btn-cancel');
-            const confirmBtn = overlay.querySelector('.confirm-modal-btn-confirm');
+            const cancelBtn = overlay.querySelector('#confirm-modal-btn-cancel');
+            const confirmBtn = overlay.querySelector('#confirm-modal-btn-confirm');
             let closed = false;
             function close() {
                 if (closed) return;
@@ -31275,8 +31275,8 @@
                         </div>
                     </div>
                     <div class="setting-modal-footer">
-                        <button class="confirm-modal-btn confirm-modal-btn-cancel" id="mpp-cancel">取消</button>
-                        <button class="confirm-modal-btn confirm-modal-btn-confirm" id="mpp-save">保存</button>
+                        <button class="btn btn-sm" id="mpp-cancel">取消</button>
+                        <button class="btn btn-primary btn-sm" id="mpp-save">保存</button>
                     </div>
                 </div>`;
             document.body.appendChild(overlay);

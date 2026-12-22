@@ -64,6 +64,7 @@
             const switchClass = settingSwitchClass;
             const overlay = document.createElement('div');
             overlay.className = 'setting-modal-overlay';
+            overlay.classList.add('settings-modal-overlay');
             const inputId = settingInputId;
             overlay.innerHTML = `
                 <div class="setting-modal">
@@ -365,8 +366,8 @@
                         </div>
                     </div>
                      <div class="setting-modal-footer">
-                         <button class="confirm-modal-btn confirm-modal-btn-cancel" id="${inputId('cancel')}">取消</button>
-                         <button class="confirm-modal-btn confirm-modal-btn-confirm" id="${inputId('save')}">确认</button>
+                         <button class="btn btn-sm" id="${inputId('cancel')}">取消</button>
+                         <button class="btn btn-primary btn-sm" id="${inputId('save')}">确认</button>
                      </div>
                 </div>
             `;

@@ -22,6 +22,10 @@
   background: var(--color-bg);
   border-bottom: 1px solid var(--color-border-light);
 }
+/* Tauri macOS 的标题栏按钮（红黄绿）叠加在页面左上角：邮件页顶部留出按钮区。 */
+.mail-app.is-macos .mail-top {
+  padding-left: 70px;
+}
 .mail-brand { font-size: 15px; font-weight: 700; white-space: nowrap; }
 
 .mail-top .btn {

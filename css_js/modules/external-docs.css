@@ -221,8 +221,7 @@
     font-weight: 650;
 }
 
-.mdgo-assoc-desc,
-.mdgo-assoc-settings-desc {
+.mdgo-assoc-desc{
     margin-top: 7px;
     color: var(--color-text-secondary);
     font-size: 13px;
@@ -230,16 +229,14 @@
 }
 
 .mdgo-assoc-overall {
-    margin-top: 12px;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 0.75rem;
+    font-weight: 500;
 }
 
 .mdgo-assoc-rows {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    margin: 10px 0;
 }
 
 .mdgo-assoc-row {
@@ -247,11 +244,11 @@
     grid-template-columns: 92px 100px minmax(0, 1fr);
     align-items: center;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 4px 6px;
     border: 1px solid var(--color-border-light);
-    border-left: 3px solid var(--color-text-tertiary);
+    border-left: 2px solid var(--color-text-tertiary);
     border-radius: 6px;
-    font-size: 12px;
+    font-size: 0.75rem;
 }
 
 .mdgo-assoc-row.is-ok {
@@ -264,7 +261,7 @@
 
 .mdgo-assoc-ext {
     font-family: var(--font-mono);
-    font-weight: 600;
+    font-weight: 500;
 }
 
 .mdgo-assoc-label {
@@ -286,7 +283,7 @@
 .mdgo-assoc-hint {
     min-height: 0;
     color: var(--color-text-secondary);
-    font-size: 12px;
+    font-size: 0.75rem;
     line-height: 1.55;
 }
 
@@ -295,9 +292,9 @@
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 14px;
+    margin-top: 10px;
 }
 
 .mdgo-assoc-settings-section .mdgo-assoc-actions {
-    margin-top: 10px;
+    margin-top: 0;
 }

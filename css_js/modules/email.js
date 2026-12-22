@@ -278,6 +278,12 @@
     const app = document.createElement('div');
     app.id = 'mail-app';
     app.className = 'mail-app';
+    // macOS 使用透明叠加标题栏：给左上角红黄绿系统按钮让出位置，避免遮挡返回按钮。
+    // 仅桌面端 Mac 需要，Windows / 浏览器页面维持原布局。
+    app.classList.toggle(
+      'is-macos',
+      /Mac/i.test(navigator.userAgent || '') && !!(window.__TAURI__ && window.__TAURI__.window)
+    );
     app.innerHTML = `
       <header class="mail-top">
         <button class="btn btn-primary btn-sm" id="mail-back" title="返回">返回</button>

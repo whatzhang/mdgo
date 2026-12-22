@@ -139,6 +139,7 @@
     }
 
     async function mountSettingsSection(overlay) {
+        if (!overlay || !overlay.classList.contains('settings-modal-overlay')) return;
         const body = overlay.querySelector('.setting-modal-body');
         if (!body || body.querySelector('#mdgo-assoc-settings-section')) return;
         const section = document.createElement('div');
@@ -146,7 +147,6 @@
         section.className = 'setting-section mdgo-assoc-settings-section';
         section.innerHTML = `<div class="setting-section-title">默认打开程序</div>
             <div class="setting-section-body">
-                <div class="mdgo-assoc-settings-desc">让 mdgo 接管 .md / .mm / .opml / .mmd / .excalidraw 的双击打开。状态来自系统实际生效值。</div>
                 <div class="mdgo-assoc-overall"></div>
                 <div class="mdgo-assoc-rows"></div>
                 <div class="mdgo-assoc-hint"></div>
@@ -176,7 +176,7 @@
     function watchSettingsModal() {
         if (observer) return;
         observer = new MutationObserver(() => {
-            const overlay = document.querySelector('.setting-modal-overlay');
+            const overlay = document.querySelector('.settings-modal-overlay');
             if (overlay && !overlay.querySelector('#mdgo-assoc-settings-section')) {
                 mountSettingsSection(overlay).catch(e => console.warn('[associations] 设置页加载失败:', e));
             }
@@ -186,7 +186,7 @@
     function init() {
         if (!tauriAvailable()) return;
         watchSettingsModal();
-        const overlay = document.querySelector('.setting-modal-overlay');
+        const overlay = document.querySelector('.settings-modal-overlay');
         if (overlay) mountSettingsSection(overlay).catch(() => { });
         window.addEventListener('focus', async () => {
             const panel = document.querySelector('#mdgo-assoc-onboarding .mdgo-assoc-modal') ||
