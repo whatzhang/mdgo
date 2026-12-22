@@ -3,6 +3,7 @@ name = "mdgo"
 version = "1.2.0"
 description = "mdgo"
 authors = ["whatzhang"]
+license = "MIT"
 edition = "2024"
 default-run = "mdgo" 
 
