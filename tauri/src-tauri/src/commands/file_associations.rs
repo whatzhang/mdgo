@@ -23,6 +23,7 @@ pub struct AssociationStatus {
     pub error: Option<String>,
 }
 
+#[cfg(target_os = "windows")]
 fn current_exe_string() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())

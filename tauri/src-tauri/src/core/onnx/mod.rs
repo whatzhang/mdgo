@@ -73,6 +73,7 @@ pub(crate) struct SessionSpec<'a> {
     pub label: &'a str,
     pub ep: EpPolicy,
     /// 显存闸门：可用显存低于该值时不使用 GPU（0 = 不检查）
+    #[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
     pub min_free_vram_mb: u64,
 }
 
