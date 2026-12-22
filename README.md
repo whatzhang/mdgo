@@ -20,6 +20,10 @@
     - Windows: `tauri/build.bat build`  
    安装包输出路径：`tauri/src-tauri/target/release/bundle`
 
+> macOS Intel（x86_64）版本使用纯 CPU 的微软官方 ONNX Runtime 1.23.2 动态库。
+> 在 Intel Mac 上执行 `build.sh` 会自动下载并校验该动态库，且只把它嵌入 Intel 安装包；
+> Windows 与 macOS Apple Silicon 安装包不包含该动态库。
+
 ### 功能与工具
 
 - Mermaid 图表：支持流程图、时序图、类图、状态图、甘特图、ER 图、用户旅程图、Git 图、思维导图、饼图、时间线、看板、四象限图、桑基图、XY 图表、块状图、架构图、数据包图等

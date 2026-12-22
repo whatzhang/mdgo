@@ -1,10 +1,10 @@
-﻿//! ONNX Runtime 共享层：Environment / Session 构建 / 显存闸门 / 可恢复降级。
+//! ONNX Runtime 共享层：Environment / Session 构建 / 显存闸门 / 可恢复降级。
 //!
 //! # 为什么单独一层
 //!
 //! embedding 与 reranker 原先各自维护一份：
 //! - ORT `Environment`（进程内只允许一个，被两处重复实现）；
-//! - `DirectML` 优先 + 提交失败回落 CPU；
+//! - `DirectML` 优先 + 提交失败回落 CPU（Intel macOS 固定使用 CPU）；
 //! - 降级状态（embedding 有"下次恢复"，reranker 没有 → 一次失败永久慢）。
 //!
 //! 本模块把这四件事收敛为单一实现，语义如下：
@@ -16,6 +16,13 @@
 //! 4. **可恢复降级**：[`DowngradeGuard`] 记录"本次会话已降级"，下一次调用前允许重试 GPU，
 //!    且带冷却时间，避免每批都重建 session。
 //!
+//! # 平台
+//!
+//! - Windows：DirectML GPU，失败回落 CPU；
+//! - macOS Apple Silicon：现有 `ort` 后端；
+//! - macOS Intel：仅 CPU，动态加载随 Intel 安装包分发的官方 ORT 1.23.2
+//!   x86_64 动态库（`load-dynamic` + API 23，不走 ort-sys 的预编译下载）。
+//!
 //! # 可见性
 //!
 //! 仅 crate 内使用（`pub(crate)`）：不属于对外 API 面。
@@ -23,6 +30,8 @@
 pub(crate) mod feed;
 pub(crate) mod idle;
 
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+use std::path::PathBuf;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -37,7 +46,7 @@ use ort::session::Session;
 pub(crate) enum EpPolicy {
     /// 优先 GPU；可用显存不足或 GPU 提交失败 → CPU（推荐默认）
     Auto,
-    /// 强制 GPU（提交失败即报错，不降级）
+    /// 强制 GPU（提交失败即报错，不降级）；Intel macOS 固定降级为 CPU
     Gpu,
     /// 强制 CPU（评测/无 GPU 环境）
     Cpu,
@@ -67,6 +76,17 @@ pub(crate) struct SessionSpec<'a> {
     pub min_free_vram_mb: u64,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static ORT_DYLIB_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// 登记 Intel macOS 随包分发的 ONNX Runtime CPU 动态库路径。
+///
+/// 由 Tauri `setup` 在首次推理前调用；必须在 [`environment`] 的首次初始化前设置。
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub(crate) fn set_dylib_path(path: PathBuf) {
+    let _ = ORT_DYLIB_PATH.set(path);
+}
+
 /// 进程级 ORT Environment（每个进程只允许一个）。
 pub(crate) fn environment() -> Result<&'static Environment, String> {
     static ENV: OnceLock<Environment> = OnceLock::new();
@@ -76,6 +96,40 @@ pub(crate) fn environment() -> Result<&'static Environment, String> {
     static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if ENV.get().is_none() {
+        // Intel macOS：官方 x86_64 包只提供 dylib，使用 ort 的动态加载模式，
+        // 并锁定到其最后支持的 ORT API 23（ONNX Runtime 1.23.2）的纯 CPU 构建。
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        let env = {
+            let path = ORT_DYLIB_PATH
+                .get()
+                .cloned()
+                .or_else(|| {
+                    std::env::var_os("ORT_DYLIB_PATH")
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                })
+                .ok_or_else(|| {
+                    "Intel macOS 未找到 ONNX Runtime CPU 动态库（libonnxruntime.dylib）：\
+                     请安装完整应用包、执行 scripts/fetch-ort-intel-macos.sh，或设置 ORT_DYLIB_PATH"
+                        .to_string()
+                })?;
+            if !path.is_file() {
+                return Err(format!(
+                    "Intel macOS 的 ONNX Runtime CPU 动态库不存在: {}（请设置 ORT_DYLIB_PATH 或重新安装完整应用）",
+                    path.display()
+                ));
+            }
+            ort::init_from(&path)
+                .map_err(|e| {
+                    format!(
+                        "加载 Intel macOS ONNX Runtime CPU 动态库失败（{}）: {e}",
+                        path.display()
+                    )
+                })?
+                .build()
+                .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
         let env = ort::init()
             .build()
             .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
@@ -89,6 +143,7 @@ pub(crate) fn environment() -> Result<&'static Environment, String> {
 ///
 /// 用 `nvidia-smi` 而非 DXGI：无需额外依赖，跨 Windows/macOS（macOS 无该命令 → None）。
 /// 只在建 Session 时调用（低频），超时 2s 避免拖住启动。
+#[allow(dead_code)]
 pub(crate) fn free_vram_mb() -> Option<u64> {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
@@ -120,32 +175,49 @@ pub(crate) fn free_vram_mb() -> Option<u64> {
 
 /// 构建 Session：按 [`EpPolicy`] 选择执行提供者，`Auto` 下带显存闸门与 CPU 回落。
 pub(crate) fn build_session(spec: &SessionSpec<'_>) -> Result<Session, String> {
-    match spec.ep {
-        EpPolicy::Cpu => cpu_session(spec.model_path, spec.label),
-        EpPolicy::Gpu => gpu_session(spec.model_path, spec.label),
-        EpPolicy::Auto => {
-            if spec.min_free_vram_mb > 0 {
-                if let Some(free) = free_vram_mb() {
-                    if free < spec.min_free_vram_mb {
-                        log::warn!(
-                            "[onnx] {} 可用显存 {} MiB < 门槛 {} MiB，本次使用 CPU EP",
-                            spec.label,
-                            free,
-                            spec.min_free_vram_mb
-                        );
-                        return cpu_session(spec.model_path, spec.label);
+    // Intel macOS 只有官方 CPU 版 ORT 动态库；无论调用方请求 Auto 还是 Gpu，
+    // 都直接走 CPU，不尝试加载/注册任何 GPU 执行提供者。
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        if spec.ep != EpPolicy::Cpu {
+            log::info!(
+                "[onnx] {} Intel macOS 仅支持 CPU EP，忽略请求的 {:?}",
+                spec.label,
+                spec.ep
+            );
+        }
+        return cpu_session(spec.model_path, spec.label);
+    }
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    {
+        match spec.ep {
+            EpPolicy::Cpu => cpu_session(spec.model_path, spec.label),
+            EpPolicy::Gpu => gpu_session(spec.model_path, spec.label),
+            EpPolicy::Auto => {
+                if spec.min_free_vram_mb > 0 {
+                    if let Some(free) = free_vram_mb() {
+                        if free < spec.min_free_vram_mb {
+                            log::warn!(
+                                "[onnx] {} 可用显存 {} MiB < 门槛 {} MiB，本次使用 CPU EP",
+                                spec.label,
+                                free,
+                                spec.min_free_vram_mb
+                            );
+                            return cpu_session(spec.model_path, spec.label);
+                        }
                     }
                 }
-            }
-            match gpu_session(spec.model_path, spec.label) {
-                Ok(s) => Ok(s),
-                Err(e) => {
-                    log::warn!(
-                        "[onnx] {} GPU EP 初始化失败，回落 CPU: {}",
-                        spec.label,
-                        e
-                    );
-                    cpu_session(spec.model_path, spec.label)
+                match gpu_session(spec.model_path, spec.label) {
+                    Ok(s) => Ok(s),
+                    Err(e) => {
+                        log::warn!(
+                            "[onnx] {} GPU EP 初始化失败，回落 CPU: {}",
+                            spec.label,
+                            e
+                        );
+                        cpu_session(spec.model_path, spec.label)
+                    }
                 }
             }
         }
@@ -163,11 +235,12 @@ pub(crate) fn cpu_session(model_path: &Path, label: &str) -> Result<Session, Str
 }
 
 /// 强制 DirectML 的 Session（Windows）；不支持的平台回落到 CPU。
+#[allow(dead_code)]
 fn gpu_session(model_path: &Path, label: &str) -> Result<Session, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        // 非 Windows：本 crate 只支持 macOS Apple Silicon，走 CoreML 分支在调用方
-        // 另行处理；这里保守回落 CPU，避免静默用错 EP。
+        // 非 Windows：目前没有可用的 GPU EP 分支，保守回落 CPU。
+        // Intel macOS 在 build_session 中已直接固定为 CPU，不会走到这里。
         let _ = label;
         return cpu_session(model_path, label);
     }

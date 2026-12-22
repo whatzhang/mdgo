@@ -1,9 +1,12 @@
-// ─── 平台收敛：仅支持 Windows 与 macOS Apple Silicon ───
-// Intel Mac / Linux 的 tract-onnx 后端已删除；在不支持的平台上构建时
+// ─── 支持平台：Windows 与 macOS（Apple Silicon / Intel x86_64）───
+// Intel Mac 使用随包分发的 ORT 1.23.2 CPU 动态库；其他平台（如 Linux）
 // 直接给出明确报错，而不是满屏 unresolved import。
-#[cfg(not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(not(any(
+    target_os = "windows",
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+)))]
 compile_error!(
-    "mdgo 仅支持 Windows 与 macOS Apple Silicon（Intel Mac / Linux 的 tract-onnx 后端已移除）"
+    "mdgo 仅支持 Windows 与 macOS（Apple Silicon / Intel x86_64）；Linux 不受支持"
 );
 
 mod commands;
@@ -571,6 +574,34 @@ pub fn run() {
         .manage(SystemMonitorState::new())
         .manage(TaskRegistry::new())
         .setup(move |app| {
+            // Intel macOS：ORT 的 x86_64 官方运行时是独立动态库，只随 Intel DMG 打包。
+            // Tauri 把它放进 Contents/Frameworks（签名时可一并签名，避免资源目录内
+            // 未签名 dylib 被 Hardened Runtime 拒绝）。
+            // 必须在任何 embedding / reranker 推理前登记路径；未设置时 onnx 层会回退到
+            // ORT_DYLIB_PATH。开发模式额外探测源码目录，便于 `tauri dev` / 单元测试运行。
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            {
+                let framework = std::env::current_exe().ok().and_then(|exe| {
+                    let contents = exe.parent()?.parent()?;
+                    Some(contents.join("Frameworks/libonnxruntime.dylib"))
+                });
+                let dev_resource = cfg!(debug_assertions).then(|| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("resources/onnxruntime/libonnxruntime.dylib")
+                });
+                if let Some(path) = framework
+                    .into_iter()
+                    .chain(dev_resource)
+                    .find(|path| path.is_file())
+                {
+                    log::info!("[onnx] Intel macOS CPU 运行时: {}", path.display());
+                    crate::core::onnx::set_dylib_path(path);
+                } else {
+                    log::warn!(
+                        "[onnx] 未找到随包 ORT CPU 运行时；请执行 scripts/fetch-ort-intel-macos.sh 或设置 ORT_DYLIB_PATH"
+                    );
+                }
+            }
             // P1-10：trace 事件追加落盘（JSONL），便于崩溃后回看；失败不影响启动。
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);

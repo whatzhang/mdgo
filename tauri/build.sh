@@ -88,6 +88,18 @@ ensure_node_deps() {
   return 0
 }
 
+# Intel macOS (x86_64) 的官方 ORT 运行时是单独分发的 dylib。
+# 仅本机为 Intel Mac 时准备；Windows / Apple Silicon 构建不会下载或打包它。
+is_intel_macos() {
+  [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "x86_64" ]
+}
+
+prepare_intel_ort() {
+  if is_intel_macos; then
+    bash "$SCRIPT_DIR/scripts/fetch-ort-intel-macos.sh"
+  fi
+}
+
 # ------------------------------------------------------------------------------
 # 前端构建检查（Vite）
 # ------------------------------------------------------------------------------
@@ -118,6 +130,7 @@ check_rust() {
 # ------------------------------------------------------------------------------
 run_tests() {
   info "运行 Rust 测试..."
+  prepare_intel_ort || return 1
   cd "$TAURI_SRC"
   cargo test 2>&1 || warn "没有找到 Rust 测试用例"
   ok "Rust 测试完成"
@@ -130,6 +143,7 @@ run_dev() {
   info "启动 Tauri 开发模式..."
   cd "$TAURI_DIR"
   ensure_node_deps || return 1
+  prepare_intel_ort || return 1
   npx tauri dev
 }
 
@@ -140,7 +154,13 @@ run_build() {
   info "构建 Tauri 桌面应用..."
   check_frontend
   cd "$TAURI_DIR"
-  npx tauri build 2>&1
+  if is_intel_macos; then
+    prepare_intel_ort || return 1
+    # 只让 Intel 本机构建使用追加资源；不生成 universal 包，也不在 ARM 包中放 Intel dylib。
+    npx tauri build --config "$TAURI_DIR/tauri.intel-macos.conf.json" 2>&1
+  else
+    npx tauri build 2>&1
+  fi
   ok "Tauri 应用构建完成！"
 }
 

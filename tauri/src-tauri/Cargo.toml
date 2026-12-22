@@ -149,7 +149,14 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Performance", "Win
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 ort = { version = "2.0.0-rc.14", features = ["ndarray", "coreml"] }
 
-# 平台收敛（仅支持 Windows + macOS Apple Silicon） 
+# macOS Intel（x86_64）：仅 CPU。
+# ort-sys 从 2.0.0-rc.11 起不再提供 x86_64-apple-darwin 预编译库；微软官方
+# Intel macOS 运行时止于 ONNX Runtime 1.23.2（ORT API 23）。因此 Intel 目标
+# 不启用 download-binaries / coreml / directml，而是用 ort 的高层 API 动态加载
+# 随 Intel DMG 单独打包的 libonnxruntime.dylib（CPU EP，默认执行提供者）。
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+ort = { version = "2.0.0-rc.14", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-23"] }
+
 [patch.crates-io]
 lopdf = { git = "https://github.com/J-F-Liu/lopdf", rev = "a15329d093319162fd5863b1e47ce5c384f45a3a" }
 
