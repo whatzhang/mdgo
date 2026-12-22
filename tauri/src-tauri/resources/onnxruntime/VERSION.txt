@@ -1,0 +1,2 @@
+ONNX Runtime 1.23.2 (osx-x86_64, CPU, ORT API 23)
+Source: https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-x86_64-1.23.2.tgz
