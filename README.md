@@ -1,7 +1,6 @@
 <div align="center">
-<img src="tauri/src-tauri/icons/icon.png" width="96" alt="mdgo 应用图标" />
 
-**一个文件夹，一座会思考的本地知识库。**
+### 一个文件夹，一座会思考的本地知识库
 
 <img src="css_js/snipaste.png" alt="mdgo 预览" width="90%" />
 </div>
