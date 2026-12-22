@@ -12,16 +12,25 @@ struct Rule {
 }
 
 impl IgnoreMatcher {
+    /// 通用过滤器：保留 `.mdgo-trash/`、`.mdgo/` 两条内置排除规则。
+    #[allow(dead_code)] // 保留通用入口供其他场景使用；云同步走 from_task_config。
     pub fn new(dir_patterns: &[String], file_patterns: &[String]) -> Self {
+        Self::build(dir_patterns, file_patterns, &[".mdgo-trash/", ".mdgo/"])
+    }
+
+    /// 云同步任务专用：只使用任务配置的目录/文件规则，不附加任何内置排除项。
+    pub fn from_task_config(dir_patterns: &[String], file_patterns: &[String]) -> Self {
+        Self::build(dir_patterns, file_patterns, &[])
+    }
+
+    fn build(dir_patterns: &[String], file_patterns: &[String], builtin_dirs: &[&str]) -> Self {
         let mut rules = Vec::new();
-        // `.mdgo/` 是应用内部数据目录（知识库数据库/索引/同步元数据），
-        // 属于硬边界：即使用户清空忽略规则也不能同步到云端或从云端覆盖。
-        for raw in [".mdgo-trash/", ".mdgo/"]
+        for raw in builtin_dirs
             .iter()
-            .map(|s| s.to_string())
-            .chain(dir_patterns.iter().cloned())
+            .copied()
+            .chain(dir_patterns.iter().map(String::as_str))
         {
-            if let Some(rule) = compile(&raw, true) {
+            if let Some(rule) = compile(raw, true) {
                 rules.push(rule);
             }
         }
@@ -147,5 +156,17 @@ mod tests {
         assert!(m.is_ignored("notes/.mdgo/mdgo.db", false));
         assert!(m.is_ignored(".mdgo-trash/x.md", false));
         assert!(!m.is_ignored("notes/a.md", false));
+    }
+
+    #[test]
+    fn task_config_matcher_does_not_inject_internal_dirs() {
+        let m = IgnoreMatcher::from_task_config(&[], &[]);
+        assert!(!m.is_ignored(".mdgo/mdgo.db", false));
+        assert!(!m.is_ignored("notes/.mdgo/mdgo.db", false));
+        assert!(!m.is_ignored(".mdgo-trash/x.md", false));
+
+        let m = IgnoreMatcher::from_task_config(&[".mdgo/".into(), ".mdgo-trash/".into()], &[]);
+        assert!(m.is_ignored(".mdgo/mdgo.db", false));
+        assert!(m.is_ignored(".mdgo-trash/x.md", false));
     }
 }

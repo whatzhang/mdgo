@@ -5,7 +5,7 @@
  *   - Ctrl+V 粘贴剪贴板图片（含 Windows 截图工具）→ 保存到 mdgo_assets/md/<uuid>.<ext>
  *   - 拖入图片文件（可多张）→ 同上
  *   - 工具栏 / 右键菜单调用 pick() / insertFiles()
- *   - >5MB 图片自动压缩（Canvas + WebP 自适应质量/尺寸阶梯，无第三方依赖）
+ *   - >10MB 图片自动压缩（Canvas + WebP 自适应质量/尺寸阶梯，无第三方依赖）
  *   - 以标准 Markdown ![alt](相对路径) 插入到当前光标处（一次 Ctrl+Z 可撤销）
  *   - 右下角 Notify 提示（保存位置 / 压缩前后大小 / Ctrl+S 保存提醒）
  *
@@ -19,10 +19,10 @@
 (function (global) {
     'use strict';
 
-    var MAX_BYTES_FREE = 5 * 1024 * 1024;   // > 5MB 才压缩
+    var MAX_BYTES_FREE = 10 * 1024 * 1024;   // > 10MB 才压缩
     var MAX_FILE_BYTES = 64 * 1024 * 1024;  // 单文件硬上限
     var MAX_EDGE = 4096;                    // 压缩时最大长边
-    var MAX_OUTPUT = 2 * 1024 * 1024;       // 压缩目标上限
+    var MAX_OUTPUT = 5 * 1024 * 1024;       // 压缩目标上限
     var ASSET_DIR = 'mdgo_assets/md/';
 
     var MIME_TO_EXT = {
@@ -200,7 +200,7 @@
     }
 
     /**
-     * >5MB 压缩主流程：
+     * >10MB 压缩主流程：
      *   质量阶梯 [0.9, 0.7, 0.5]（先试高质量，命中目标即停）
      *   质量下限仍超标 → 长宽 ×0.8 再来一轮（最多 3 轮）
      *   全部不达标 → 取尝试中最小结果；若仍大于原文件 → 回退原文件
@@ -214,7 +214,7 @@
         var baseScale = Math.min(1, MAX_EDGE / Math.max(w0, h0));
         var w = Math.max(1, Math.round(w0 * baseScale));
         var h = Math.max(1, Math.round(h0 * baseScale));
-        // 目标：尽量压到原大小一半且不超过 2MB；但至少要比原图小才叫“压缩”
+        // 目标：尽量压到原大小一半且不超过 5MB；但至少要比原图小才叫“压缩”
         var target = Math.min(MAX_OUTPUT, Math.max(256 * 1024, Math.round(file.size * 0.5)));
         var qualities = [0.9, 0.7, 0.5];
         var best = null; // { blob, w, h, q }
@@ -340,6 +340,10 @@
         }
 
         async function insertFiles(files, opts) {
+            if (typeof currentExternalDoc !== 'undefined' && currentExternalDoc) {
+                notify('库外文档不支持把图片写入当前文档库资产目录', 'info', 2800);
+                return;
+            }
             opts = opts || {};
             if (disposed) return;
             var list = [];
@@ -590,16 +594,23 @@
         //   - 窗口级捕获先于 document/容器/listener 执行，能抢在 Monaco 之前处理图片粘贴与拖放。
         if (global && typeof global.addEventListener === 'function') {
             global.addEventListener('paste', onPaste, true);
-            global.addEventListener('dragenter', onDragEnter, true);
-            global.addEventListener('dragover', onDragOver, true);
-            global.addEventListener('dragleave', onDragLeave, true);
-            global.addEventListener('drop', onDrop, true);
+            // Tauri 桌面端由 external-docs.js 的统一原生文件投放路由接管文件拖放；
+            // 这里不再并行挂网页 drop，避免 Windows/macOS 上同一次拖入被处理两次。
+            var useNativeDrop = !!(global.__TAURI__ && global.__TAURI__.core);
+            if (!useNativeDrop) {
+                global.addEventListener('dragenter', onDragEnter, true);
+                global.addEventListener('dragover', onDragOver, true);
+                global.addEventListener('dragleave', onDragLeave, true);
+                global.addEventListener('drop', onDrop, true);
+            }
             disposables.push(function () {
                 try { global.removeEventListener('paste', onPaste, true); } catch (e) { }
-                try { global.removeEventListener('dragenter', onDragEnter, true); } catch (e) { }
-                try { global.removeEventListener('dragover', onDragOver, true); } catch (e) { }
-                try { global.removeEventListener('dragleave', onDragLeave, true); } catch (e) { }
-                try { global.removeEventListener('drop', onDrop, true); } catch (e) { }
+                if (!useNativeDrop) {
+                    try { global.removeEventListener('dragenter', onDragEnter, true); } catch (e) { }
+                    try { global.removeEventListener('dragover', onDragOver, true); } catch (e) { }
+                    try { global.removeEventListener('dragleave', onDragLeave, true); } catch (e) { }
+                    try { global.removeEventListener('drop', onDrop, true); } catch (e) { }
+                }
             });
             console.log('[md-image-insert] 已在 window 捕获阶段挂载 paste/drop 监听（早于 Monaco 容器监听）');
         } else {

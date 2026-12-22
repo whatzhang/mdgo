@@ -5,11 +5,11 @@ use std::sync::{Mutex, OnceLock};
 use ndarray::{Array2, s};
 use rayon::prelude::*;
 
-// ─── 推理后端（仅支持平台：Windows / macOS Apple Silicon）───
+// ─── 推理后端（Windows / macOS Apple Silicon / macOS Intel）───
 //
-// 支持平台统一使用 ort crate，通过原生 ONNX Runtime + GPU 加速
-// （Windows: DirectML / macOS ARM: CoreML）。
-// Intel Mac 与 Linux 的 tract-onnx 后端已移除（平台收敛，见
+// 支持平台统一使用 ort crate：Windows 走 DirectML，macOS Apple Silicon 沿用
+// 现有 ort 配置，Intel macOS 固定使用官方 ORT 1.23.2 CPU 动态库。
+// Linux 不受支持（见
 // docs/Embedding Pipeline V2-Qwen3原生重构设计.md）。
 
 type SessionType = ort::session::Session;
@@ -767,11 +767,11 @@ pub fn recommended_chunk_overlap() -> usize {
 /// # 算法
 /// 1. 分词所有文本 → 获取实际 token 长度
 /// 2. 按长度降序排序 → 每 BATCH_SIZE 条分一组
-/// 3. 各组依次推理（原生 ONNX Runtime：Windows DirectML / macOS CoreML）
+/// 3. 各组依次推理（原生 ONNX Runtime：Windows DirectML / Intel macOS CPU）
 /// 4. 恢复原始输入顺序返回
 ///
 /// # 性能
-/// - Windows / Apple Silicon 使用 GPU 加速（DirectML / CoreML）
+/// - Windows 使用 DirectML；Intel macOS 固定使用 CPU
 /// - 分组降低 padding 浪费
 /// - 动态形状免除每批重编译的开销
 ///

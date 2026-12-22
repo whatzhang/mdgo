@@ -533,7 +533,7 @@
     align-items: center;
     justify-content: center;
     background: rgba(22, 91, 250, 0.06);
-    border: 2px dashed var(--color-primary);
+    border: 1px dashed var(--color-primary);
     border-radius: 6px;
     box-sizing: border-box;
     pointer-events: none;

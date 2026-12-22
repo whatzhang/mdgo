@@ -1596,8 +1596,8 @@
 }
 
 .am-check {
-    width: 13px;
-    height: 13px;
+    width: 12px;
+    height: 12px;
     margin: 0;
     accent-color: var(--color-primary, #165bfa);
     cursor: pointer;

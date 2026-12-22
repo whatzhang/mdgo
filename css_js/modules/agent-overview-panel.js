@@ -285,7 +285,7 @@
         return ''
             + '<div class="aop-head">'
             + '<div class="aop-head-title">' + ICONS.bot + '<span>Agent 总览</span>'
-            + '<span class="aop-head-hint" title="' + esc(hint) + '">' + esc(hint) + '</span></div>'
+            + '</div>'
             + '<button type="button" class="aop-link" data-action="open-agent" title="打开 Agent 对话页">Agent 页</button>'
             + '</div>';
     }
@@ -365,7 +365,7 @@
 
         return '<div class="aop-kpi-grid">' + items.map((it) => ''
             + '<div class="aop-kpi" data-kpi="' + esc(it.key) + '" title="' + esc(it.title) + '">'
-            + '<div class="aop-kpi-label"><span class="aop-kpi-dot ' + it.dot + '"></span>' + it.icon
+            + '<div class="aop-kpi-label"><span class="aop-kpi-dot ' + it.dot + '"></span>'
             + '<span class="aop-kpi-name">' + esc(it.label) + '</span></div>'
             + '<div class="aop-kpi-value">' + esc(it.value) + '</div>'
             + '<div class="aop-kpi-sub">' + esc(it.sub) + '</div>'

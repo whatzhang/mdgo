@@ -20,6 +20,7 @@ pub mod validation;
 pub mod schedule;
 pub mod agent_schedule;
 pub mod assets;
+pub mod external_import;
 pub mod knowledge;
 pub mod git;
 pub mod vpn;

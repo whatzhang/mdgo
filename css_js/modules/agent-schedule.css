@@ -3,9 +3,9 @@
 
 :root {
   --agent-schedule-color: #0d9488;
-  --agent-schedule-soft: #ccfbf1;
+  --agent-schedule-soft: #e9f8f5;
   --agent-schedule-border: #5eead4;
-  --agent-schedule-text: #115e59;
+  --agent-schedule-text: #115e41;
   --shadow-sm-l: 0 2px 8px rgba(0, 0, 0, 0.05);
 }
 
@@ -78,7 +78,7 @@
     font-size: 13px;
 }
 .todo-form-group .todo-form-label{
-    font-size: 12px;font-weight: 600;
+    font-size: 13px;font-weight: 600;
 }
 .as-form-body textarea.todo-form-input,
 .as-task-modal textarea.todo-form-input {
@@ -91,7 +91,7 @@
 }
 
 .as-form-note {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--t3);
   padding: 4px 0;
 }
@@ -396,7 +396,7 @@
   border: 1px solid var(--color-border-light);
   border-radius: var(--radius-sm);
   padding: 2px 6px;
-  font-size: 11px;
+  font-size: 0.8125rem;
   color: var(--t2);
   background: var(--color-bg);
 }
@@ -407,7 +407,7 @@
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 0.75rem;
   font-weight: 600;
   flex-shrink: 0;
   white-space: nowrap;
@@ -455,7 +455,7 @@
   display: block;
   background: transparent;
   padding: 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
   color: var(--t2);
   white-space: normal;
@@ -528,7 +528,7 @@
 
 .as-task-modal .todo-modal-body,
 .as-detail-modal .todo-modal-body {
-  padding: 8px 16px 8px;
+  padding: 8px 16px 16px;
   overflow-y: auto;
   min-height: 0;
 }
@@ -704,7 +704,6 @@
 
 .todo-event-item.todo-agent-task {
   color: var(--agent-schedule-text) !important;
-  background: var(--agent-schedule-soft) !important;
   border-left: 3px double var(--agent-schedule-color) !important;
 }
 
@@ -712,7 +711,7 @@
   color: var(--agent-schedule-text) !important;
   background-color: var(--agent-schedule-soft) !important;
   background-image: repeating-linear-gradient(135deg, rgba(13, 148, 136, .18) 0 2px, transparent 2px 7px) !important;
-  border: 1px dashed var(--agent-schedule-color) !important;
+  border-left: 3px double var(--agent-schedule-color) !important;
   box-shadow: inset 0 0 0 1px rgba(13, 148, 136, .08);
   font-weight: 650;
 }
@@ -747,7 +746,7 @@
   color: var(--t2);
   border-radius: var(--radius-sm);
   padding: 3px 10px;
-  font-size: 12px;
+  font-size: 0.75rem;
   cursor: pointer;
 }
 
@@ -759,16 +758,15 @@
   font-weight: 600;
 }
 .todo-agent-run-item {
-  border: 1px solid var(--color-border-light);
-  border-left: 3px solid var(--agent-schedule-color);
+  border-left: 3px double var(--agent-schedule-color);
   border-radius: var(--radius-md);
   padding: 7px 8px;
   margin-bottom: 6px;
   cursor: pointer;
-  background: var(--color-bg);
+  background: var(--todo-bg);
 }
 
-.todo-agent-run-item:hover { border-color: var(--agent-schedule-color); }
+.todo-agent-run-item:hover { background: var(--am-blue-soft); }
 
 .todo-agent-run-head {
   display: flex;
@@ -778,7 +776,7 @@
 }
 
 .todo-agent-run-title {
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--t1);
   overflow-wrap: anywhere;
@@ -786,13 +784,13 @@
 
 .todo-agent-run-time {
   margin-top: 2px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--t3);
 }
 
 .todo-agent-run-summary {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--t2);
   line-height: 1.45;
   overflow: hidden;

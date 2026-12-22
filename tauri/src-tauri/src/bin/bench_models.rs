@@ -453,11 +453,18 @@ fn ort_env() -> Result<&'static ort::environment::Environment, String> {
 
 fn build_session(model: &Path, ep: &str) -> Result<Session, String> {
     let env = ort_env()?;
-    let mut builder = Session::builder(env).map_err(|e| format!("创建 session builder 失败: {e}"))?;
+    #[allow(unused_mut)]
+    let mut builder =
+        Session::builder(env).map_err(|e| format!("创建 session builder 失败: {e}"))?;
     if ep == "gpu" {
-        builder = builder
-            .with_execution_providers([ort::ep::DirectML::default().build()])
-            .map_err(|e| format!("设置 DirectML 失败: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder
+                .with_execution_providers([ort::ep::DirectML::default().build()])
+                .map_err(|e| format!("设置 DirectML 失败: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        log::warn!("bench_models: 当前平台没有 DirectML，忽略 --ep gpu，使用 CPU");
     }
     builder
         .commit_from_file(model)

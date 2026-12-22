@@ -12,6 +12,8 @@ pub mod config;
 pub mod dashboard;
 pub mod doc;
 pub mod email;
+pub mod external_docs;
+pub mod file_associations;
 pub mod fs;
 pub mod fs_watcher;
 pub mod git;

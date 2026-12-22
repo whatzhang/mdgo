@@ -54,6 +54,9 @@
 
         /** 分析扫描：启动（或继续）书签 Enrichment Worker（已在运行则无操作） */
         bookmarkWorkerStart: () => invoke('bookmark_worker_start'),
+
+        /** 单条重新分析：只重置并分析指定书签（不触发全量扫描 / 其它 pending 书签） */
+        bookmarkReanalyze: (dirPath, id) => invoke('bookmark_reanalyze', { dirPath, id }),
     };
 
     window.__mdgoBookmark = bookmarkApi;
