@@ -2544,7 +2544,18 @@
                 </div>
             </div>
             <div id="knowledge-container" style="display: none;">
-                <div class="knowledge-panel">
+                <div class="am-main-inner" id="knowledge-container-loading" style="justify-content: center;">
+                    <div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
+                        <div class="am-blank-icon">
+                            <svg class="am-icon am-spin" xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
+                                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+                            </svg>
+                        </div>
+                        <p>正在读取知识库数据...</p>
+                    </div>
+                </div>
+                <div class="knowledge-panel" id="knowledge-main" style="display: none;">
                     <div class="knowledge-panel-header">
                         <div class="kb-current-dir" id="kb-current-dir">
                             <div class="kb-dir-status" id="kb-dir-status">

@@ -104,6 +104,7 @@
     --jm-accent: var(--color-note);
 
     --shadow-sm-qp: 0 2px 6px rgba(0, 0, 0, 0.1);
+    --am-blue-soft: #edf3ff;
 }
 
 html {
@@ -8533,7 +8534,7 @@ table.wikitable {
     background: transparent;
     border: none;
     cursor: pointer;
-    font-size: 0.813rem;
+    font-size: 12px;
     font-weight: 600;
     color: #6b7280;
     position: relative;
