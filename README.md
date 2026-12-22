@@ -1,11 +1,9 @@
 <div align="center">
+<img src="tauri/src-tauri/icons/icon.png" width="96" alt="mdgo 应用图标" />
 
-# mdgo
+**一个文件夹，一座会思考的本地知识库。**
 
-**一个文件夹，一座会思考的知识库。**
-
-本地优先的桌面知识库与 Agent 工作台
-<img src="css_js/snipaste.png" alt="mdgo 预览" width="80%" />
+<img src="css_js/snipaste.png" alt="mdgo 预览" width="90%" />
 </div>
 
 ---
