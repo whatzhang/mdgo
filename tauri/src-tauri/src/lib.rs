@@ -486,6 +486,13 @@ pub fn run() {
 
     log::info!("[startup] 启动 mdgo...");
 
+    // 文件关联/拖到图标启动时，系统把本地文件路径作为启动参数传入。
+    // 先放入独立于知识库的内存队列；前端完成库恢复后再拉取并打开。
+    let initial_open_files = commands::external_docs::file_args_from(std::env::args(), true);
+    if !initial_open_files.is_empty() {
+        commands::external_docs::enqueue_open_paths(initial_open_files);
+    }
+
     // 初始化共享服务
     let config_store = Arc::new(ConfigStore::new(IndexerConfig::default()));
     let indexer = Arc::new(Indexer::new(config_store.clone()));
@@ -541,6 +548,23 @@ pub fn run() {
     let tray_ok_for_close = tray_ok.clone();
 
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            // 已运行实例收到第二次启动：文件参数转交唯一主实例，不能启动第二个窗口。
+            let files: Vec<std::path::PathBuf> = argv
+                .into_iter()
+                .skip(1)
+                .map(|a| {
+                    let p = std::path::PathBuf::from(&a);
+                    if p.is_absolute() { p } else { std::path::Path::new(&cwd).join(p) }
+                })
+                .filter(|p| p.is_file())
+                .collect();
+            if !files.is_empty() {
+                commands::external_docs::enqueue_open_paths(files);
+            }
+            crate::tray::show_main_window(app);
+            commands::external_docs::notify_open_available(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -796,6 +820,16 @@ pub fn run() {
             commands::fs::create_dir,
             commands::fs::exists,
             commands::fs::get_file_meta,
+            commands::external_docs::external_docs_take_pending,
+            commands::external_docs::external_docs_register,
+            commands::external_docs::external_docs_begin_edit,
+            commands::external_docs::external_docs_write,
+            commands::external_docs::external_docs_import_to_library,
+            commands::external_docs::external_docs_release,
+            core::external_import::external_cleanup_imported_assets,
+            commands::file_associations::external_associations_status,
+            commands::file_associations::external_associations_apply_defaults,
+            commands::file_associations::external_associations_open_settings,
             commands::assets::assets_scan,
             commands::assets::assets_cancel_scan,
             commands::assets::assets_cleanup_preview,
@@ -868,6 +902,7 @@ pub fn run() {
             commands::bookmark::bookmark_get,
             commands::bookmark::bookmark_tree,
             commands::bookmark::bookmark_worker_start,
+            commands::bookmark::bookmark_reanalyze,
             // Agent 记忆中心命令（UI 入口：列表/搜索/详情/增删改/设置）
             commands::memory::memory_list,
             commands::memory::memory_search,
@@ -1150,6 +1185,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app_handle, _event| {
+            // macOS：Finder 双击 / 拖到 Dock 通过 Apple Event 打开本地文件。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &_event {
+                let files: Vec<std::path::PathBuf> = urls
+                    .iter()
+                    .filter_map(|u| u.to_file_path().ok())
+                    .collect();
+                if !files.is_empty() {
+                    commands::external_docs::enqueue_open_paths(files);
+                    crate::tray::show_main_window(_app_handle);
+                    commands::external_docs::notify_open_available(_app_handle);
+                }
+            }
             // 退出前收尾：恢复系统代理 + 停止 mihomo 内核（有界等待，避免退出卡死）
             if let tauri::RunEvent::ExitRequested { .. } = _event {
                 if let Some(state) = _app_handle

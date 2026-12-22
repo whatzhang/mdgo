@@ -116,3 +116,16 @@ pub async fn bookmark_worker_start(app: AppHandle) -> Result<(), String> {
     worker.ensure_running();
     Ok(())
 }
+
+/// 详情页「重新分析」按钮：只重置并分析指定这一条书签，
+/// 不会启动全量扫描，也不会认领其它 pending 书签。
+#[tauri::command]
+pub async fn bookmark_reanalyze(
+    app: AppHandle,
+    dir_path: String,
+    id: String,
+) -> Result<(), String> {
+    let s = store(&app, &dir_path)?;
+    let worker = app.state::<AppState>().bookmark_worker.clone();
+    worker.reanalyze_one(s, id)
+}

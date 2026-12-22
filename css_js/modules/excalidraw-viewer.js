@@ -326,6 +326,20 @@
             }
         }
 
+        /** 当前白板的最新完整序列化内容；用于库外文档“另存入文档库”的当前缓冲快照。 */
+        function getSerializedScene() {
+            if (!excalidrawAPI || !window.ExcalidrawLib) return null;
+            try {
+                const elements = excalidrawAPI.getSceneElements();
+                const appState = excalidrawAPI.getAppState();
+                const files = excalidrawAPI.getFiles();
+                return window.ExcalidrawLib.serializeAsJSON(elements, appState, files, "local");
+            } catch (e) {
+                console.warn('[excalidraw] 序列化当前白板失败:', e);
+                return null;
+            }
+        }
+
         async function destroyExcalidraw() {
             if (rootExcalidraw) {
                 await rootExcalidraw.unmount();
@@ -353,5 +367,5 @@
     window.saveWhiteboardNoChoosePath = saveWhiteboardNoChoosePath;
     window.destroyExcalidraw = destroyExcalidraw;
 
-    window.MdExcalidrawViewer = { open: openWhiteboard, destroy: destroyExcalidraw };
+    window.MdExcalidrawViewer = { open: openWhiteboard, destroy: destroyExcalidraw, getSerializedScene: getSerializedScene };
 })();

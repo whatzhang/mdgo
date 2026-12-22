@@ -65,7 +65,11 @@
             // Tauri 模式：使用 asset:// 协议直接流式加载，避免 IPC 完整传输大文件
             if (isTauriVisit() && relativePath) {
                 try {
-                    const absPath = joinPath(getRootHandle().path, normalizePath(relativePath));
+                    const extInfo = window.__mdgoExternalDocs && window.__mdgoExternalDocs.getActiveInfo
+                        ? window.__mdgoExternalDocs.getActiveInfo() : null;
+                    const absPath = extInfo && extInfo.path
+                        ? normalizePath(extInfo.path)
+                        : joinPath(getRootHandle().path, normalizePath(relativePath));
                     url = window.__TAURI__.core.convertFileSrc(absPath);
                 } catch (e) {
                     console.warn('convertFileSrc 失败，回退到 Blob URL', e);
@@ -80,7 +84,9 @@
                 url = URL.createObjectURL(file);
                 currentVideoObjectUrl = url;
             }
-            videoAddHistory(fileName, isTauriVisit() && url ? url : '', '', ext, relativePath);
+            if (!currentExternalDoc) {
+                videoAddHistory(fileName, isTauriVisit() && url ? url : '', '', ext, relativePath);
+            }
             videoPlayUrl(fileName, url, '', ext);
         }
 

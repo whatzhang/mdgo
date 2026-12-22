@@ -7,6 +7,9 @@ use super::{Bookmark, BookmarkStore};
 /// 书签树节点。目录节点 `url=None` 且有 children；叶子节点 `url=Some` 且无 children。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BookmarkTreeNode {
+    /// 书签 id（仅叶子节点有；供前端按 id 拉取详情 / 重新分析）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// 目录名或书签标题
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -41,6 +44,7 @@ impl BookmarkTreeNode {
 
     fn leaf(b: &Bookmark) -> Self {
         BookmarkTreeNode {
+            id: Some(b.id.clone()),
             title: b.title.clone(),
             url: Some(b.url.clone()),
             added_at: b.added_at,
@@ -157,6 +161,17 @@ mod tests {
         collect_urls(&t, &mut urls);
         assert!(urls.contains(&"https://a.com".to_string()));
         assert!(urls.contains(&"https://c.com".to_string()));
+        // 叶子必须带 id（前端详情抽屉按 id 拉 bookmark_get / 重新分析），目录节点不带
+        fn leaf_ids(node: &BookmarkTreeNode) -> usize {
+            let own = usize::from(node.url.is_some() && node.id.is_some());
+            own + node.children.iter().map(leaf_ids).sum::<usize>()
+        }
+        assert_eq!(leaf_ids(&t), 3, "所有书签叶子都应带 id");
+        fn dir_has_id(node: &BookmarkTreeNode) -> bool {
+            (node.url.is_none() && node.id.is_some())
+                || node.children.iter().any(dir_has_id)
+        }
+        assert!(!dir_has_id(&t), "目录节点不应带 id");
 
         // 叶子携带 status/dead
         let mut dead_count = 0;
