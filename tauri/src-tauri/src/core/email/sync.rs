@@ -859,16 +859,7 @@ pub async fn sync_delta(
             "delta",
         )? as u32;
     }
-    log::debug!(
-        "[email] delta {} uidvalidity={} server_uidnext={} stored_uidnext={} start={} found_max={:?} enqueued={}",
-        folder.path,
-        state.uid_validity,
-        status.uid_next,
-        state.uid_next,
-        start,
-        found_max,
-        out.queued
-    );
+   
     let next_watermark = status
         .uid_next
         .max(found_max.map(|uid| uid.saturating_add(1)).unwrap_or(0));

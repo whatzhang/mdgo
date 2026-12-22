@@ -172,6 +172,10 @@
                 function rawShowError(title, desc) {
                     showNotification(title + ': ' + desc, 'error');
                 }
+                // 原生文件投放接管后，由统一的拖放路由把 RAW 文件交给同一个处理函数。
+                if (!file) {
+                    window.__mdgoRawAcceptFile = function (incoming) { rawHandleFile(incoming, false); };
+                }
 
                 const dropzone = document.getElementById('raw-dropzone');
                 const fileInput = document.getElementById('raw-fileInput');
@@ -179,21 +183,25 @@
                 if (file) {
                     rawHandleFile(file, false);
                 } else {
-                    dropzone.addEventListener('dragover', (e) => {
-                        e.preventDefault();
-                        dropzone.classList.add('raw-dragover');
-                    });
-                    dropzone.addEventListener('dragleave', () => {
-                        dropzone.classList.remove('raw-dragover');
-                    });
-                    dropzone.addEventListener('drop', (e) => {
-                        e.preventDefault();
-                        dropzone.classList.remove('raw-dragover');
-                        const files = e.dataTransfer.files;
-                        if (files.length > 0) {
-                            rawHandleFile(files[0]);
-                        }
-                    });
+                    // Tauri 桌面端文件投放由 external-docs.js 的统一原生路由识别本区域，
+                    // 再调用上方暴露的 __mdgoRawAcceptFile；浏览器回退保留原网页 drop。
+                    if (!(window.__TAURI__ && window.__TAURI__.core)) {
+                        dropzone.addEventListener('dragover', (e) => {
+                            e.preventDefault();
+                            dropzone.classList.add('raw-dragover');
+                        });
+                        dropzone.addEventListener('dragleave', () => {
+                            dropzone.classList.remove('raw-dragover');
+                        });
+                        dropzone.addEventListener('drop', (e) => {
+                            e.preventDefault();
+                            dropzone.classList.remove('raw-dragover');
+                            const files = e.dataTransfer.files;
+                            if (files.length > 0) {
+                                rawHandleFile(files[0]);
+                            }
+                        });
+                    }
                     fileInput.addEventListener('change', (e) => {
                         const files = e.target.files;
                         if (files.length > 0) {
@@ -204,6 +212,7 @@
                 bindImagePreview(document.getElementById('raw-main'));
                 function rawDestroy() {
                     // 清理 URL 对象，防止内存泄漏
+                    try { delete window.__mdgoRawAcceptFile; } catch (_) { window.__mdgoRawAcceptFile = null; }
                     const previewImg = document.getElementById('raw-preview-img');
                     if (previewImg && previewImg.src && previewImg.src.startsWith('blob:')) {
                         URL.revokeObjectURL(previewImg.src);

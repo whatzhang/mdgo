@@ -117,6 +117,7 @@
     <link rel="stylesheet" href="./css_js/modules/assets-manager.css" />
     <link rel="stylesheet" href="./css_js/modules/dashboard-quick-panel.css" />
     <link rel="stylesheet" href="./css_js/modules/agent-overview-panel.css" />
+    <link rel="stylesheet" href="./css_js/modules/external-docs.css" />
 </head>
 
 <body>
@@ -2543,7 +2544,18 @@
                 </div>
             </div>
             <div id="knowledge-container" style="display: none;">
-                <div class="knowledge-panel">
+                <div class="am-main-inner" id="knowledge-container-loading" style="justify-content: center;">
+                    <div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
+                        <div class="am-blank-icon">
+                            <svg class="am-icon am-spin" xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
+                                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+                            </svg>
+                        </div>
+                        <p>正在读取知识库数据...</p>
+                    </div>
+                </div>
+                <div class="knowledge-panel" id="knowledge-main" style="display: none;">
                     <div class="knowledge-panel-header">
                         <div class="kb-current-dir" id="kb-current-dir">
                             <div class="kb-dir-status" id="kb-dir-status">
@@ -3846,6 +3858,9 @@
         }
         // ====== 文件树状态 ======
         let currentRootPath = ''; // 当前目录的完整路径(用于生成唯一标识)
+        // 非空表示当前主视图是库外文件；不改变 currentRootPath / 文件树 / 库内历史键。
+        // 文档关闭或切到库内文件后清空。
+        let currentExternalDoc = null;
         let rootDirectoryHandle = null;     // 根目录句柄
         const getRootHandle = () => rootDirectoryHandle;  // 获取根目录句柄的函数
         window.getRootHandle = getRootHandle; // 供 Tauri 适配器获取根句柄
@@ -4353,9 +4368,17 @@
             }
             await updateTimeAll();
             await updateTimeHeader();
+            window.__mdgoAppReady = true;
+            window.dispatchEvent(new CustomEvent('mdgo:app-ready'));
         });
 
         window.addEventListener('beforeunload', function (e) {
+            if (window.__mdgoExternalDocs && typeof window.__mdgoExternalDocs.hasUnsavedExternalChanges === 'function' &&
+                window.__mdgoExternalDocs.hasUnsavedExternalChanges()) {
+                e.preventDefault();
+                e.returnValue = '';
+                return;
+            }
             flushOperationRecords();
             _stopBrowsingTimer();
             wsDisconnect();
@@ -4469,12 +4492,23 @@
 
             // 思维导图/大纲：离开前按 Markdown 同样的语义确认未保存修改
             if (await _confirmTreeUnsaved()) return false;
+            if (await window.__mdgoExternalDocs?.guardUnsavedBeforeLeave?.() === false) return false;
 
             if (await destroyEditor(destroyForce, diffSave)) {
                 // 编辑器销毁被取消（如未保存内容用户中止切换）→ 视为切换失败
                 return false;
             }
+            if (currentExternalDoc) {
+                if (window.__mdgoExternalDocs && typeof window.__mdgoExternalDocs.deactivateContext === 'function') {
+                    window.__mdgoExternalDocs.deactivateContext(type);
+                } else {
+                    currentExternalDoc = null;
+                }
+            }
             currentArtPlayer?.pause();
+            // 文件树点击先拿到“下一个文件句柄”但不立刻覆盖 currentFileHandle：
+            // 未保存保护/保存必须写回原文档，不能在确认保存前把目标换成新文件。
+            if (data && data.nextFileHandle) currentFileHandle = data.nextFileHandle;
             setAllTypeFlag(type);
             if (type === 'newFile') {
                 newFile(data.newFileName);
@@ -4622,7 +4656,7 @@
         }
 
         async function renderFile(relativePath = '', fileSpan) {
-            window.__mdgoCurrentRelativePath = relativePath;
+            window.__mdgoCurrentRelativePath = currentExternalDoc ? '' : relativePath;
             // 打开任意文件都清除上一文档的树视图缓存/未保存标记，避免脏标记串文件
             _clearViewCache();
             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
@@ -4631,8 +4665,8 @@
             // 小助手面板跟随文件切换：所有文件类型统一在此触发一次。
             // 原先只有 md/html 的渲染分支触发，切到代码/opml/图片等文件时
             // 面板左上角路径停留在旧文件（本 bug 的成因）。
-            if (typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 0);
-            safeLocalStorageSet(LAST_FILE_KEY, relativePath);
+            if (!currentExternalDoc && typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 0);
+            if (!currentExternalDoc) safeLocalStorageSet(LAST_FILE_KEY, relativePath);
             await switchToView(contentMain);
             // 打开新文件：先清掉上一个文件遗留的"待用真目录 / 转换类文档"标记。
             // 正常情况下 `generateTOC` 会消费并清空它们，但存在**提前返回、走不到 generateTOC**
@@ -4654,8 +4688,10 @@
                 cleanupCommonIframe();
                 topRightBtnDisplay(fileName);
                 openVideoFile(ext, fileName, relativePath);
-                recordView(relativePath, fileName);
-                _startBrowsingTimer(relativePath);
+                if (!currentExternalDoc) {
+                    recordView(relativePath, fileName);
+                    _startBrowsingTimer(relativePath);
+                }
                 return;
             }
             // PPT 渲染预览：只传相对路径；字节由 `pptx-preview.mjs` 走 asset 协议自己取，
@@ -4668,8 +4704,10 @@
                 previewFileText = '';
                 originalContent = '';
                 await renderPptxFile(relativePath);
-                recordView(relativePath, pptName);
-                _startBrowsingTimer(relativePath);
+                if (!currentExternalDoc) {
+                    recordView(relativePath, pptName);
+                    _startBrowsingTimer(relativePath);
+                }
                 return;
             }
             // 缺口 G5：**转换类**文件（Office/ODF/RTF/EPUB）只需路径就够——后端
@@ -4688,8 +4726,10 @@
                 previewFileText = '';
                 originalContent = '';
                 await renderConvertedDocFile(relativePath);
-                recordView(relativePath, convertedName);
-                _startBrowsingTimer(relativePath);
+                if (!currentExternalDoc) {
+                    recordView(relativePath, convertedName);
+                    _startBrowsingTimer(relativePath);
+                }
                 return;
             }
             const file = await getFile(currentFileHandle);
@@ -4750,9 +4790,82 @@
                     await renderTextFile(await getFileText());
                 }
             }
-            recordView(relativePath, fileName);
-            _startBrowsingTimer(relativePath);
+            if (!currentExternalDoc) {
+                recordView(relativePath, fileName);
+                _startBrowsingTimer(relativePath);
+            }
         }
+
+        /**
+         * 库外文档当前内存缓冲的完整文本快照；只读/二进制格式返回 null，由后端复制原字节。
+         * 它是“另存入文档库”落盘时重新取的快照，不是点击按钮时的缓存。
+         */
+        function getExternalDocumentSnapshot() {
+            if (!currentExternalDoc) return null;
+            const ext = String(currentExternalDoc.extension || getExt(currentExternalDoc.name) || '').toLowerCase();
+            try {
+                if (currentEditor) return currentEditor.getValue();
+                if (ext === 'mm' || ext === 'opml') {
+                    if (mmModel === 'mm' && typeof jsMindHandle !== 'undefined' && jsMindHandle && jsMindHandle.jm) {
+                        const data = jsMindHandle.jm.get_data('node_tree');
+                        return ext === 'mm' ? exportToFreeMind(data) : exportFreeMindToOpml(data);
+                    }
+                    if (mmModel === 'opml' && typeof opmlHandle !== 'undefined' && opmlHandle) {
+                        return ext === 'mm' ? opmlHandle._toFreeMind() : opmlHandle._serializeTree();
+                    }
+                }
+                if (ext === 'mmd' && typeof monacoEditorMermaid !== 'undefined' && monacoEditorMermaid) {
+                    return monacoEditorMermaid.getValue();
+                }
+                if (ext === 'excalidraw' && window.MdExcalidrawViewer && typeof window.MdExcalidrawViewer.getSerializedScene === 'function') {
+                    return window.MdExcalidrawViewer.getSerializedScene();
+                }
+                if (ext === 'canvas' && typeof _canvasObject !== 'undefined' && _canvasObject && _canvasObject.canvasData) {
+                    return JSON.stringify(_canvasObject.canvasData);
+                }
+            } catch (e) {
+                console.warn('[external] 获取当前文档快照失败:', e);
+            }
+            return null;
+        }
+
+        /**
+         * 打开已登记的库外文档作为主视图。不写库内最近文件/打开历史/统计；
+         * 当前库根目录与文件树句柄保持不变，外部路径只通过 currentExternalDoc 表达。
+         */
+        async function openExternalDocument(info) {
+            if (!info || !info.docId || !info.path) return false;
+            _stopBrowsingTimer();
+            if (await _confirmTreeUnsaved()) return false;
+            if (await window.__mdgoExternalDocs?.guardUnsavedBeforeLeave?.() === false) return false;
+            const diffSave = lastToggle === 'renderFile' || lastToggle === 'randomOpen';
+            if (await destroyEditor(false, diffSave)) return false;
+            currentArtPlayer?.pause();
+            try { setAllTypeFlag('renderFile'); } catch (_) { }
+            if (currentActiveItem) {
+                try { currentActiveItem.classList.remove('active-file'); } catch (_) { }
+            }
+            const synthetic = document.createElement('div');
+            synthetic.className = 'file-item external-active-anchor';
+            synthetic.dataset.filePath = info.name || basename(info.path || '');
+            currentActiveItem = synthetic;
+            currentFileName = info.name || basename(info.path || '');
+            currentExternalDoc = info;
+            try {
+                currentFileHandle = new window.__tauriFs.TauriFileHandle(info.path);
+                currentFileHandle.__mdgoExternalDocId = info.docId;
+            } catch (e) {
+                console.error('[external] 创建文件句柄失败:', e);
+                currentFileHandle = null;
+            }
+            await renderFile(currentFileName, synthetic);
+            lastToggle = 'renderFile';
+            currentToggle = 'renderFile';
+            try { window.__mdgoExternalDocs?.afterExternalOpened?.(info); } catch (_) { }
+            return true;
+        }
+        window.openExternalDocument = openExternalDocument;
+        window.getExternalDocumentSnapshot = getExternalDocumentSnapshot;
 
         async function previewFile() {
             if (await _confirmTreeUnsaved()) return;
@@ -4859,7 +4972,9 @@
             });
 
             const rootPath = normalizePath(currentRootPath || '');
-            const absPath = relativePath ? joinPath(rootPath, relativePath) : '';
+            const absPath = currentExternalDoc && currentExternalDoc.path
+                ? normalizePath(currentExternalDoc.path)
+                : (relativePath ? joinPath(rootPath, relativePath) : '');
             // module 脚本是 deferred：若应用启动时立刻恢复了一个 PPT（早于模块执行），
             // 这里短暂等模块注册，避免误判为「渲染器不可用」而直接降级。
             if (!window.MdPptxPreview) await waitForPptxModule();
@@ -4898,7 +5013,9 @@
             // 后端 `document_preview` 收的是**绝对路径**（它用 dir_path 做 strip_prefix 折算相对路径），
             // 这里沿用仓库既有惯例：normalizePath(currentRootPath) + joinPath（见 buildTauriImg）。
             const rootPath = normalizePath(currentRootPath || '');
-            const absPath = relativePath ? joinPath(rootPath, relativePath) : '';
+            const absPath = currentExternalDoc && currentExternalDoc.path
+                ? normalizePath(currentExternalDoc.path)
+                : (relativePath ? joinPath(rootPath, relativePath) : '');
             if (!absPath) {
                 contentMain.innerHTML = `<div style="${noticeStyle}color:#b00020">预览失败：无法解析文件路径</div>`;
                 return;
@@ -4907,7 +5024,8 @@
             try {
                 // `invoke` 在本文件里没有模块级绑定，必须从 window.__TAURI__.core 取
                 const { invoke } = window.__TAURI__.core;
-                res = await invoke('document_preview', { path: absPath, dirPath: rootPath });
+                // 库外文档不提供库目录：不写入当前知识库的转换缓存，按文件自身目录转换。
+                res = await invoke('document_preview', { path: absPath, dirPath: currentExternalDoc ? null : rootPath });
             } catch (e) {
                 contentMain.innerHTML = `<div style="${noticeStyle}color:#b00020">预览失败：${escapeHtml(String(e))}</div>`;
                 return;
@@ -5434,12 +5552,12 @@
                     const { filePath: fp, fileSpan: fs } = _pendingFileSwitch;
                     _pendingFileSwitch = null;
                     try {
-                        currentFileHandle = await getFileHandleByPath(fp);
-                        if (!currentFileHandle) {
+                        const nextFileHandle = await getFileHandleByPath(fp);
+                        if (!nextFileHandle) {
                             showNotification(`✗ 无法找到文件: ${fp}`, 'error');
                             return;
                         }
-                        await toggleFile('renderFile', { relativePath: fp, fileSpan: fs });
+                        await toggleFile('renderFile', { relativePath: fp, fileSpan: fs, nextFileHandle });
                     } catch (e) {
                         console.error('文件切换失败:', e);
                     }
@@ -7051,13 +7169,13 @@
                      <div class="confirm-modal-title">${escapeHtml(title)}</div>
                      <div class="confirm-modal-message" ${opts.modelBodyStyle ? `style="${opts.modelBodyStyle}"` : ''}>${escapeHtml(message)}</div>
                      <div class="confirm-modal-buttons">
-                         <button class="confirm-modal-btn confirm-modal-btn-cancel">取消</button>
-                         <button class="confirm-modal-btn confirm-modal-btn-confirm">确认</button>
+                         <button class="btn btn-sm" id="confirm-modal-btn-cancel">取消</button>
+                         <button class="btn btn-primary btn-sm" id="confirm-modal-btn-confirm">确认</button>
                      </div>
                  </div>`;
             document.body.appendChild(overlay);
-            const cancelBtn = overlay.querySelector('.confirm-modal-btn-cancel');
-            const confirmBtn = overlay.querySelector('.confirm-modal-btn-confirm');
+            const cancelBtn = overlay.querySelector('#confirm-modal-btn-cancel');
+            const confirmBtn = overlay.querySelector('#confirm-modal-btn-confirm');
             let closed = false;
             function close() {
                 if (closed) return;
@@ -7234,12 +7352,12 @@
                         //临时创建一个文件span，模拟点击打开文件
                         const fileSpan = await createFileItem(node.name, node.path, node.depth, 'doc');
                         if (fileSpan) {
-                            currentFileHandle = await getFileHandleByPath(node.path);
-                            if (!currentFileHandle) {
+                            const nextFileHandle = await getFileHandleByPath(node.path);
+                            if (!nextFileHandle) {
                                 showNotification(`✗ 无法找到文件: ${node.path}`, 'error');
                                 return;
                             }
-                            await toggleFile('renderFile', { relativePath: node.path, fileSpan: fileSpan });
+                            await toggleFile('renderFile', { relativePath: node.path, fileSpan: fileSpan, nextFileHandle });
                             showNotification(`🎲 随机打开: ${escapeHtml(node.path)}`, 'success', 2000);
                             return;
                         }
@@ -8241,11 +8359,17 @@
                     const normalizedRootPath = normalizePath(currentRootPath);
                     for (let i = 0; i < imgList.length; i++) {
                         const uri = imgList[i].uri;
-                        let localPath = dealWithAbsolutePath(uri, normalizedRootPath);
-                        if (localPath === uri) {
-                            localPath = buildLocalImgSrc(uri, normalizedRootPath, '');
+                        let localPath = '';
+                        let absPath = '';
+                        if (currentExternalDoc && window.__mdgoExternalDocs) {
+                            absPath = window.__mdgoExternalDocs.resolveAssetPath(uri, currentExternalDoc.path) || uri;
+                        } else {
+                            localPath = dealWithAbsolutePath(uri, normalizedRootPath);
+                            if (localPath === uri) {
+                                localPath = buildLocalImgSrc(uri, normalizedRootPath, '');
+                            }
+                            absPath = joinPath(normalizedRootPath, localPath);
                         }
-                        const absPath = joinPath(normalizedRootPath, localPath);
                         const imgId = `${imgList[i].id || 'img'}${nodeId}-${Math.random().toString(36).slice(2)}`;
                         const styleAttr = style ? 'style="width: auto;height: auto;max-height: 150px; max-width: 100%; cursor: pointer;"' : '';
                         // Tauri 模式：零 I/O asset URL
@@ -9935,6 +10059,10 @@
 
         // 显示图片选择模态框（改造 showCanvasFileSelectModal，复用 UI 样式）
         JsMindHandle.prototype._showImageSelectModal = function (node) {
+            if (currentExternalDoc) {
+                showNotification('库外文档暂不支持插入到文档库资产目录的图片节点', 'info', 3000);
+                return;
+            }
             TreeUIUtils.showImageSelectModal({
                 onSelect: async (fp) => {
                     const imgRelativePath = joinPath(currentRootPath, fp);
@@ -10718,6 +10846,10 @@
             _showImageSelectModal() {
                 const node = this._getSelected();
                 if (!node) return;
+                if (currentExternalDoc) {
+                    showNotification('库外文档暂不支持插入到文档库资产目录的图片节点', 'info', 3000);
+                    return;
+                }
                 TreeUIUtils.showImageSelectModal({
                     onSelect: async (fp) => {
                         const imgPath = joinPath(currentRootPath, fp);
@@ -12017,7 +12149,7 @@
                 const fileName = currentFileName;
                 const relativePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
                 const saved = await saveCurrentEditContent(currentContent, fileHandle);
-                if (saved) recordOperation(fileName, relativePath, OPERATION_TYPES.SAVE);
+                if (saved && !currentExternalDoc) recordOperation(fileName, relativePath, OPERATION_TYPES.SAVE);
             } else {
                 showNotification('内容无变化', 'warning');
             }
@@ -12031,8 +12163,10 @@
 
         /** 将 .mm / .opml 内容中的 _local_images 绝对路径转为相对路径 */
         function convertMmOpmlContentToRelative(content, fileFullPath) {
-            if (!content || typeof content !== 'string' || !currentRootPath || !fileFullPath) return content;
-            const normalizedRoot = normalizePath(currentRootPath);
+            if (!content || typeof content !== 'string' || !fileFullPath || (!currentRootPath && !currentExternalDoc)) return content;
+            const normalizedRoot = currentExternalDoc
+                ? normalizePath(dirname(currentExternalDoc.path))
+                : normalizePath(currentRootPath);
             return content.replace(/_local_images="([^"]*?)"/g, (match, raw) => {
                 let path;
                 try { path = decodeURIComponent(raw); } catch { path = raw; }
@@ -12046,6 +12180,7 @@
 
         /** 获取当前文件的完整绝对路径 */
         function _getCurrentFileFullPath() {
+            if (currentExternalDoc && currentExternalDoc.path) return normalizePath(currentExternalDoc.path);
             if (!currentRootPath) return '';
             const relativePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
             return relativePath ? joinPath(currentRootPath, relativePath) : '';
@@ -12084,7 +12219,7 @@
                 // 反向链接索引：md 保存后增量更新该文件的出链（静默失败，不影响保存主流程）
                 try {
                     const nm = String(targetHandle.name || '');
-                    if (/\.(md|markdown)$/i.test(nm) && window.mdgoBacklinks) {
+                if (!currentExternalDoc && /\.(md|markdown)$/i.test(nm) && window.mdgoBacklinks) {
                         const rel = (targetHandle === currentFileHandle && currentActiveItem)
                             ? currentActiveItem.dataset.filePath : '';
                         if (rel) window.mdgoBacklinks.onFileSaved(rel);
@@ -12094,7 +12229,12 @@
                 return true;
             } catch (error) {
                 console.error('保存文件失败:', error);
-                if (notify) showNotification('✗ 保存文件失败: ' + error.message, 'error');
+                if (error && error.__mdgoConflictReload) {
+                    setTimeout(() => window.__mdgoExternalDocs?.reloadActiveDocumentAfterConflict?.(), 0);
+                    return false;
+                }
+                if (error && error.__mdgoSaveCancelled) return false;
+                if (notify) showNotification('✗ 保存文件失败: ' + (error && error.message ? error.message : error), 'error');
                 return false;
             }
         }
@@ -12574,6 +12714,27 @@
         }
 
         async function renderHTMLFile(text, relativePath) {
+            if (currentExternalDoc) {
+                // 库外 HTML 不受文档库信任：脚本、表单、弹窗和顶层导航全部隔离。
+                // 不在这里做 replaceMediaUrl（那会把任意本地引用读进主页面）。
+                setControlsState({
+                    topControls: true, editBtn: false, previewBtn: false, saveBtn: false,
+                    copyBtn: false, livePreviewBtn: false, liveEditBtn: false, formatBtn: false,
+                    mdImageBtn: false, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: false,
+                    opmlBtns: false, commonToolControls: false, demoBtn: false, demoPPTBtn: false,
+                });
+                contentMain.textContent = '';
+                const iframe = document.createElement('iframe');
+                iframe.id = 'temp-html-frame';
+                iframe.setAttribute('sandbox', '');
+                iframe.setAttribute('referrerpolicy', 'no-referrer');
+                iframe.style.width = '100%';
+                iframe.style.height = 'calc(100vh - 16px)';
+                iframe.style.border = 'none';
+                iframe.srcdoc = '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: https: http:; style-src \'unsafe-inline\'; font-src data:;"><style>html,body{margin:0;color:#222;background:#fff;font-family:system-ui,sans-serif;} body{padding:16px;}</style>' + text;
+                contentMain.appendChild(iframe);
+                return;
+            }
             // HTML 文件不展示 TOC link
             tocLinkElement.innerHTML = '';
             tocLinkElement.style.display = 'none';
@@ -12752,6 +12913,16 @@
         }
         // Tauri 模式：将 HTML/Markdown/OPML 中的图片相对路径转为 base64
         async function buildTauriImg(text, isFullText = false, photoDirPath = '') {
+            if (currentExternalDoc && window.__mdgoExternalDocs) {
+                return await _replaceImgWithBase64(text, isFullText, async (src) => {
+                    if (typeof window.mdgoIsAssetSrc === 'function' && window.mdgoIsAssetSrc(src)) {
+                        const epubAbs = window.mdgoResolveAssetSrc(src);
+                        return epubAbs ? await readTauriFileAsBase64(epubAbs) : null;
+                    }
+                    const abs = window.__mdgoExternalDocs.resolveAssetPath(src, currentExternalDoc.path);
+                    return abs ? await readTauriFileAsBase64(abs) : null;
+                });
+            }
             const normalizedRootPath = normalizePath(currentRootPath);
             const resolveSrc = async (src) => {
                 const localSrc = buildLocalImgSrc(src, normalizedRootPath, photoDirPath);
@@ -16430,6 +16601,21 @@
 
         let _bookmarkImportPromise = null; // 书签导入 Promise，避免重复导入
         let _bookmarkDestroyed = false; // 书签页面是否销毁，避免重复销毁
+        // 书签详情抽屉状态（单击条目 → 右侧抽屉；双击 → 打开浏览器）
+        const _bookmarkDetail = {
+            open: false,
+            id: null,
+            url: '',
+            preview: null,
+            data: null,
+            loading: false,
+            analyzing: false,
+            seq: 0,
+        };
+        // 最近一次书签条目单击（用于识别“双击”）。首击后遮罩已经出现，
+        // 第二击的 target 可能是遮罩/抽屉，所以在 document 捕获阶段按「同位置 + 时间窗」识别，
+        // 不依赖元素上的原生 dblclick。
+        let _bookmarkLastClick = null;
 
         // 分析扫描：启动（或继续）书签 AI 分析 Worker（已在运行则无操作，空闲超时退出后经此重启）。
         async function startBookmarkWorker() {
@@ -16446,6 +16632,7 @@
         }
 
         async function toggleDashboardBookmarkView() {
+            resetBookmarkDetailState();
             await switchToView(contentCommonContainer);
             _bookmarkDestroyed = false;
             const data = await loadBookmarkFromMdgo();
@@ -16469,6 +16656,7 @@
         }
 
         function destroyBookmarkPage() {
+            resetBookmarkDetailState();
             _bookmarkDestroyed = true;
             _bookmarkImportPromise = null;
             contentCommonContainer.innerHTML = '';
@@ -16486,6 +16674,7 @@
         }
 
         async function renderBookmarkFromFileTree(html) {
+            resetBookmarkDetailState();
             await switchToView(contentCommonContainer);
             _bookmarkDestroyed = false;
             const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -16594,56 +16783,71 @@
                 <div class="bookmark-tree" id="bookmark-tree">`;
             html += renderBookmarkNode(rootNode, 0, deadLinks);
             html += '</div>';
-            return html;
+            return html + renderBookmarkDrawerShell();
         }
 
-        function renderBookmarkNode(node, depth, deadLinks) {
+        // 单个书签叶子 HTML（列表渲染与重新分析完成后的局部刷新共用）。
+        // 单击查看详情（右侧抽屉）；双击打开浏览器在 document 捕获阶段识别
+        // （首击打开抽屉后遮罩已出现，第二击的 target 会变成遮罩/抽屉）。
+        function renderBookmarkItem(child, isDead, folderPath) {
+            const faviconUrl = getFaviconUrl(child.url);
+            // DB 直读书签才带 status/category/summary；预览节点无则忽略
+            const status = child.status ? bookmarkStatusLabel(child.status) : '';
+            const statusBadge = child.status
+                ? '<span class="bookmark-lifecycle-lbl" data-status="' + escapeHtml(child.status) + '" title="状态：' + escapeHtml(status) + '">' + escapeHtml(status) + '</span>'
+                : '';
+            const deadBadge = child.dead
+                ? '<span class="bookmark-dead-badge" title="死链（抓取失败）">死链</span>'
+                : '';
+            const cat = child.category
+                ? '<span class="bookmark-cat-lbl" title="分类：' + escapeHtml(child.category) + '">' + escapeHtml(child.category) + '</span>'
+                : '';
+            let tagsHtml = '';
+            if (child.tags) {
+                try {
+                    const arr = JSON.parse(child.tags);
+                    if (Array.isArray(arr)) {
+                        tagsHtml = arr.map(t => '<span class="bookmark-tag-lbl">#' + escapeHtml(String(t)) + '</span>').join('');
+                    }
+                } catch (e) { /* 忽略非 JSON tags */ }
+            }
+            // URL / 标题等经 data 属性承载（escapeHtml 转义），onclick 只读属性并二次协议校验，
+            // 杜绝 JS 字符串拼接注入
+            const idAttr = child.id ? ' data-bookmark-id="' + escapeHtml(String(child.id)) + '"' : '';
+            const addedAttr = (child.added_at !== undefined && child.added_at !== null && child.added_at !== '')
+                ? ' data-bookmark-added-at="' + escapeHtml(String(child.added_at)) + '"' : '';
+            return '<div class="bookmark-item' + (isDead || child.dead ? ' bookmark-dead-link' : '') + '"' +
+                idAttr + addedAttr +
+                ' data-bookmark-folder="' + escapeHtml(String(folderPath || '')) + '"' +
+                ' data-bookmark-url="' + escapeHtml(child.url) + '"' +
+                ' onclick="openBookmarkDetail(this, event)" title="单击查看详情，双击打开浏览器">' +
+                '<img class="bookmark-item-favicon" src="' + escapeHtml(faviconUrl[0] || '') + '" data-favicons="' + escapeHtml(JSON.stringify(faviconUrl)) + '" onerror="faviconFallback(this)" alt="">' +
+                '<span class="bookmark-item-title">' + escapeHtml(child.title || child.url) + '</span>' +
+                '<span class="bookmark-item-url' + (isDead || child.dead ? ' bookmark-url-dead' : '') + '">' + escapeHtml(shortenUrl(child.url)) + '</span>' +
+                (statusBadge || deadBadge || cat || tagsHtml ? '<span class="bookmark-meta">' + statusBadge + deadBadge + cat + tagsHtml + '</span>' : '') +
+                (child.summary ? '<span class="bookmark-summary-lbl" title="' + escapeHtml(child.summary) + '">' + escapeHtml(child.summary) + '</span>' : '') +
+                '</div>';
+        }
+
+        function renderBookmarkNode(node, depth, deadLinks, folderPath = '') {
             if (!node.children) return '';
             let html = '';
             for (const child of node.children) {
                 if (child.url) {
-                    const isDead = deadLinks && deadLinks.has(child.url);
-                    const faviconUrl = getFaviconUrl(child.url);
-                    // DB 直读书签才带 status/category/summary；预览节点无则忽略
-                    const status = child.status ? bookmarkStatusLabel(child.status) : '';
-                    const statusBadge = child.status
-                        ? '<span class="bookmark-lifecycle-lbl" data-status="' + escapeHtml(child.status) + '" title="状态：' + escapeHtml(status) + '">' + escapeHtml(status) + '</span>'
-                        : '';
-                    const deadBadge = child.dead
-                        ? '<span class="bookmark-dead-badge" title="死链（抓取失败）">死链</span>'
-                        : '';
-                    const cat = child.category
-                        ? '<span class="bookmark-cat-lbl" title="分类：' + escapeHtml(child.category) + '">' + escapeHtml(child.category) + '</span>'
-                        : '';
-                    let tagsHtml = '';
-                    if (child.tags) {
-                        try {
-                            const arr = JSON.parse(child.tags);
-                            if (Array.isArray(arr)) {
-                                tagsHtml = arr.map(t => '<span class="bookmark-tag-lbl">#' + escapeHtml(String(t)) + '</span>').join('');
-                            }
-                        } catch (e) { /* 忽略非 JSON tags */ }
-                    }
-                    // URL 经 data-bookmark-url 属性承载（escapeHtml 转义），
-                    // onclick 仅读属性并二次协议校验，杜绝 JS 字符串拼接注入
-                    html += '<div class="bookmark-item' + (isDead || child.dead ? ' bookmark-dead-link' : '') + '" data-bookmark-url="' + escapeHtml(child.url) + '" onclick="openBookmarkUrl(this)">' +
-                        '<img class="bookmark-item-favicon" src="' + escapeHtml(faviconUrl[0] || '') + '" data-favicons="' + escapeHtml(JSON.stringify(faviconUrl)) + '" onerror="faviconFallback(this)" alt="">' +
-                        '<span class="bookmark-item-title">' + escapeHtml(child.title || child.url) + '</span>' +
-                        '<span class="bookmark-item-url' + (isDead || child.dead ? ' bookmark-url-dead' : '') + '">' + escapeHtml(shortenUrl(child.url)) + '</span>' +
-                        (statusBadge || deadBadge || cat || tagsHtml ? '<span class="bookmark-meta">' + statusBadge + deadBadge + cat + tagsHtml + '</span>' : '') +
-                        (child.summary ? '<span class="bookmark-summary-lbl" title="' + escapeHtml(child.summary) + '">' + escapeHtml(child.summary) + '</span>' : '') +
-                        '</div>';
+                    html += renderBookmarkItem(child, deadLinks && deadLinks.has(child.url), folderPath);
                 } else if (child.children) {
                     const count = countBookmarks(child);
+                    const folderName = child.title || '未命名目录';
+                    const nextFolder = folderPath ? folderPath + '/' + folderName : folderName;
                     html += '<div class="bookmark-folder" data-depth="' + depth + '">' +
                         '<div class="bookmark-folder-header" onclick="toggleBookmarkFolder(this)">' +
                         '<span class="bookmark-folder-icon"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M7 10l5 5 5-5z"/></svg></span>' +
                         '<svg viewBox="0 0 24 24" width="16" height="16" fill="#e8a735"><path d="M20 6h-8l-2-2H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2z"/></svg>' +
-                        '<span class="bookmark-folder-name">' + escapeHtml(child.title || '未命名目录') + '</span>' +
+                        '<span class="bookmark-folder-name">' + escapeHtml(folderName) + '</span>' +
                         '<span class="bookmark-folder-count">' + count + '</span>' +
                         '</div>' +
                         '<div class="bookmark-folder-children">';
-                    html += renderBookmarkNode(child, depth + 1, deadLinks);
+                    html += renderBookmarkNode(child, depth + 1, deadLinks, nextFolder);
                     html += '</div></div>';
                 }
             }
@@ -16707,9 +16911,8 @@
             return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"');
         }
 
-        // 打开书签：从 data-bookmark-url 属性读取（防注入），协议白名单 http/https
-        function openBookmarkUrl(el) {
-            const url = (el && el.getAttribute && el.getAttribute('data-bookmark-url')) || '';
+        // 打开书签链接：协议白名单 http/https（供原入口与详情抽屉复用）
+        function openBookmarkUrlValue(url) {
             try {
                 const u = new URL(url);
                 if (u.protocol === 'http:' || u.protocol === 'https:') {
@@ -16719,6 +16922,385 @@
             } catch (e) { /* 非法 URL，忽略 */ }
             showNotification('✗ 不支持的链接协议', 'warning');
         }
+
+        // 原入口：从 data-bookmark-url 属性读取（防注入）
+        function openBookmarkUrl(el) {
+            const url = (el && el.getAttribute && el.getAttribute('data-bookmark-url')) || '';
+            openBookmarkUrlValue(url);
+        }
+
+        // ─── 书签详情抽屉（单击条目打开；双击打开浏览器） ───
+        function bookmarkDirPath() {
+            return currentRootPath || getRootHandle().name;
+        }
+
+        function renderBookmarkDrawerShell() {
+            return `<div class="bookmark-drawer-overlay" id="bookmark-drawer-overlay" onclick="closeBookmarkDrawer()"></div>
+                <aside class="bookmark-drawer" id="bookmark-drawer" role="dialog" aria-modal="true" aria-label="书签详情">
+                    <div class="bookmark-drawer-head">
+                        <div class="bookmark-drawer-id">
+                            <img class="bookmark-drawer-favicon" id="bookmark-drawer-favicon" src="" alt="" onerror="faviconFallback(this)">
+                            <div class="bookmark-drawer-name-box">
+                                <h2 id="bookmark-drawer-title">—</h2>
+                                <div class="bookmark-drawer-sub" id="bookmark-drawer-sub">—</div>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-ss bookmark-drawer-close" onclick="closeBookmarkDrawer()" title="关闭">✕</button>
+                    </div>
+                    <div class="bookmark-drawer-body" id="bookmark-drawer-body"></div>
+                </aside>`;
+        }
+
+        function resetBookmarkDetailState() {
+            _bookmarkDetail.seq++;              // 使在途的详情加载/重新分析轮询失效
+            _bookmarkDetail.open = false;
+            _bookmarkDetail.id = null;
+            _bookmarkDetail.url = '';
+            _bookmarkDetail.preview = null;
+            _bookmarkDetail.data = null;
+            _bookmarkDetail.loading = false;
+            _bookmarkDetail.analyzing = false;
+            _bookmarkLastClick = null;
+        }
+
+        function closeBookmarkDrawer() {
+            _bookmarkDetail.seq++;              // 关闭后不再回写抽屉
+            _bookmarkDetail.open = false;
+            _bookmarkDetail.analyzing = false;
+            _bookmarkLastClick = null;
+            const drawer = document.getElementById('bookmark-drawer');
+            const overlay = document.getElementById('bookmark-drawer-overlay');
+            if (drawer) drawer.classList.remove('open');
+            if (overlay) overlay.classList.remove('open');
+        }
+
+        function openBookmarkDetail(el, ev) {
+            if (!el) return;
+            const url = el.getAttribute('data-bookmark-url') || '';
+            const id = el.getAttribute('data-bookmark-id') || '';
+            if (ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
+                // 记录首击位置/时间；下一次同位置点击（即使落在遮罩/抽屉上）即视为双击
+                _bookmarkLastClick = { url: url, x: ev.clientX, y: ev.clientY, t: Date.now() };
+            }
+            const titleEl = el.querySelector('.bookmark-item-title');
+            const preview = {
+                title: (titleEl && titleEl.textContent) || url || '书签详情',
+                url: url,
+                added_at: el.getAttribute('data-bookmark-added-at'),
+                browser_folder: el.getAttribute('data-bookmark-folder') || '',
+            };
+            const d = _bookmarkDetail;
+            const sameId = d.open && d.id === (id || null);
+            const token = ++d.seq;
+            d.open = true;
+            d.id = id || null;
+            d.url = url;
+            d.preview = preview;
+            if (!sameId) d.analyzing = false;
+
+            const drawer = document.getElementById('bookmark-drawer');
+            const overlay = document.getElementById('bookmark-drawer-overlay');
+            if (!drawer || !overlay) return;
+            overlay.classList.add('open');
+            drawer.classList.add('open');
+
+            const api = window.__mdgoBookmark;
+            if (!id || !api || typeof api.bookmarkGet !== 'function') {
+                // 本地书签 HTML 预览 / 非 Tauri 环境：用条目已有信息渲染，不可重新分析
+                d.loading = false;
+                if (!sameId) d.data = null;
+                renderBookmarkDrawer();
+                return;
+            }
+            if (!sameId) d.data = null;
+            d.loading = !d.data;
+            renderBookmarkDrawer();
+
+            api.bookmarkGet(bookmarkDirPath(), id).then((b) => {
+                if (token !== d.seq) return;
+                d.loading = false;
+                if (!b) {
+                    d.data = null;
+                    d.preview = Object.assign({}, preview, { missing: true });
+                } else {
+                    d.data = b;
+                    d.url = b.url || url;
+                }
+                renderBookmarkDrawer();
+            }).catch((e) => {
+                if (token !== d.seq) return;
+                d.loading = false;
+                d.preview = Object.assign({}, preview, { loadError: String((e && (e.message || e)) || e) });
+                renderBookmarkDrawer();
+            });
+        }
+
+        function renderBookmarkDrawer() {
+            const d = _bookmarkDetail;
+            const body = document.getElementById('bookmark-drawer-body');
+            if (!body) return;
+            const b = d.data;
+            const p = d.preview || {};
+            const url = (b && b.url) || d.url || p.url || '';
+            const title = (b && b.title) || p.title || url || '书签详情';
+            const titleEl = document.getElementById('bookmark-drawer-title');
+            if (titleEl) { titleEl.textContent = title; titleEl.title = title; }
+            const subEl = document.getElementById('bookmark-drawer-sub');
+            if (subEl) {
+                let sub = '';
+                try { sub = new URL(url).hostname; } catch (e) { sub = ''; }
+                const folder = (b && b.browser_folder) || p.browser_folder || '';
+                if (folder) sub = sub ? sub + ' · ' + folder : folder;
+                subEl.textContent = sub || '—';
+                subEl.title = sub || '';
+            }
+            const fav = document.getElementById('bookmark-drawer-favicon');
+            if (fav) {
+                const icons = getFaviconUrl(url);
+                fav.setAttribute('data-favicons', JSON.stringify(icons));
+                fav.style.display = icons.length ? '' : 'none';
+                if (icons.length) fav.src = icons[0];
+            }
+            if (b) {
+                body.innerHTML = bookmarkDetailBody(b);
+            } else if (d.loading) {
+                body.innerHTML = '<div class="bookmark-drawer-loading">加载中…</div>';
+            } else {
+                body.innerHTML = bookmarkPreviewDetailBody(p);
+            }
+        }
+
+        function bookmarkFormatTime(ms) {
+            if (ms === null || ms === undefined || ms === '' || !isFinite(Number(ms))) return '—';
+            try { return formatDateTime(new Date(Number(ms))); } catch (e) { return '—'; }
+        }
+
+        function bookmarkDetailMetaRow(k, v) {
+            const sv = String(v === null || v === undefined || v === '' ? '—' : v);
+            return '<div class="bookmark-drawer-kv"><span class="bookmark-drawer-k">' +
+                escapeHtml(k) + '</span><span class="bookmark-drawer-v" title="' +
+                escapeHtml(sv) + '">' + escapeHtml(sv) + '</span></div>';
+        }
+
+        function bookmarkDetailBody(b) {
+            const status = b.status || 'pending';
+            const busy = !!_bookmarkDetail.analyzing;
+            let tags = [];
+            if (b.tags) {
+                try {
+                    const arr = JSON.parse(b.tags);
+                    if (Array.isArray(arr)) tags = arr;
+                } catch (e) { /* 忽略非 JSON tags */ }
+            }
+            const summary = b.summary || (status === 'pending' ? '（待分析）' : '（暂无摘要）');
+            const tagChips = tags.length
+                ? tags.map(t => '<span class="bookmark-tag-lbl">#' + escapeHtml(String(t)) + '</span>').join('')
+                : '<span class="bookmark-drawer-empty">无标签</span>';
+            return `
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-actions">
+                        <button type="button" class="btn btn-success btn-sm" onclick="openBookmarkDetailUrl()">打开链接</button>
+                        <button type="button" class="btn btn-success btn-sm" onclick="copyBookmarkDetailUrl()">复制链接</button>
+                        <button type="button" class="btn btn-primary btn-sm" id="bookmark-reanalyze-btn" onclick="reanalyzeBookmarkDetail()"${busy ? ' disabled' : ''}>${busy ? '分析中…' : '重新分析'}</button>
+                    </div>
+                    <div class="bookmark-drawer-url">${escapeHtml(b.url || '')}</div>
+                    ${busy ? '<div class="bookmark-drawer-hint" style="margin-top:8px;">正在重新分析该书签（仅此条），完成后详情会自动更新…</div>' : ''}
+                </div>
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">分析状态</div>
+                    <div class="bookmark-drawer-status-line">
+                        <span class="bookmark-lifecycle-lbl" data-status="${escapeHtml(status)}">${escapeHtml(bookmarkStatusLabel(status))}</span>
+                        ${b.dead ? '<span class="bookmark-dead-badge">死链</span>' : ''}
+                    </div>
+                    ${b.last_error ? '<div class="bookmark-drawer-box bookmark-drawer-error" style="margin-top:8px;">' + escapeHtml(b.last_error) + '</div>' : ''}
+                </div>
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">AI 摘要</div>
+                    <div class="bookmark-drawer-box">${escapeHtml(summary)}</div>
+                </div>
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">分类与标签</div>
+                    <div class="bookmark-drawer-chips">
+                        ${b.category ? '<span class="bookmark-cat-lbl">' + escapeHtml(b.category) + '</span>' : '<span class="bookmark-drawer-empty">未分类</span>'}
+                        ${tagChips}
+                    </div>
+                </div>
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">元数据</div>
+                    <div class="bookmark-drawer-meta">
+                        ${bookmarkDetailMetaRow('文件夹', b.browser_folder || '—')}
+                        ${bookmarkDetailMetaRow('添加时间', bookmarkFormatTime(b.added_at))}
+                        ${bookmarkDetailMetaRow('入库时间', bookmarkFormatTime(b.created_at))}
+                        ${bookmarkDetailMetaRow('最近更新', bookmarkFormatTime(b.updated_at))}
+                        ${bookmarkDetailMetaRow('来源文件', b.source_file || '—')}
+                        ${bookmarkDetailMetaRow('修订版本', 'r' + (b.revision === null || b.revision === undefined ? '—' : b.revision))}
+                    </div>
+                </div>
+                ${b.raw_content ? `<div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">抓取正文 <span class="bookmark-drawer-hint">用于 AI 分析（可能截断）</span></div>
+                    <div class="bookmark-drawer-box">${escapeHtml(b.raw_content)}</div>
+                </div>` : ''}
+            `;
+        }
+
+        function bookmarkPreviewDetailBody(p) {
+            const note = p.loadError
+                ? '<div class="bookmark-drawer-box bookmark-drawer-error">' + escapeHtml(p.loadError) + '</div>'
+                : '<div class="bookmark-drawer-hint">' + (p.missing
+                    ? '书签库中没有找到这条记录。'
+                    : '该条目来自本地书签 HTML 预览，尚未导入知识库；导入并分析后可在此查看 AI 摘要、分类与标签，并支持「重新分析」。') + '</div>';
+            return `
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-actions">
+                        <button type="button" class="btn btn-success btn-sm" onclick="openBookmarkDetailUrl()">打开链接</button>
+                        <button type="button" class="btn btn-success btn-sm" onclick="copyBookmarkDetailUrl()">复制链接</button>
+                        <button type="button" class="btn btn-primary btn-sm" disabled title="仅已导入知识库的书签可重新分析">重新分析</button>
+                    </div>
+                    <div class="bookmark-drawer-url">${escapeHtml(p.url || '')}</div>
+                </div>
+                <div class="bookmark-drawer-section">${note}</div>
+                <div class="bookmark-drawer-section">
+                    <div class="bookmark-drawer-title">元数据</div>
+                    <div class="bookmark-drawer-meta">
+                        ${bookmarkDetailMetaRow('文件夹', p.browser_folder || '—')}
+                        ${bookmarkDetailMetaRow('添加时间', bookmarkFormatTime(p.added_at))}
+                    </div>
+                </div>`;
+        }
+
+        function openBookmarkDetailUrl() {
+            const url = (_bookmarkDetail.data && _bookmarkDetail.data.url) || _bookmarkDetail.url || '';
+            openBookmarkUrlValue(url);
+        }
+
+        async function copyBookmarkDetailUrl() {
+            const url = (_bookmarkDetail.data && _bookmarkDetail.data.url) || _bookmarkDetail.url || '';
+            if (!url) return;
+            try {
+                await copyTextToClipboard(url);
+                showNotification('✓ 已复制书签链接', 'success');
+            } catch (e) {
+                showNotification('✗ 复制失败：' + ((e && e.message) || e), 'error');
+            }
+        }
+
+        async function reanalyzeBookmarkDetail() {
+            const d = _bookmarkDetail;
+            const id = d.id;
+            if (!d.open || !id || d.analyzing) return;
+            const api = window.__mdgoBookmark;
+            if (!api || typeof api.bookmarkReanalyze !== 'function') {
+                showNotification('✗ 当前环境不支持重新分析', 'warning');
+                return;
+            }
+            const token = d.seq;
+            d.analyzing = true;
+            renderBookmarkDrawer();
+            try {
+                await api.bookmarkReanalyze(bookmarkDirPath(), id);
+            } catch (e) {
+                if (token === d.seq) {
+                    d.analyzing = false;
+                    renderBookmarkDrawer();
+                }
+                showNotification('✗ 启动重新分析失败：' + ((e && (e.message || e)) || e), 'error');
+                return;
+            }
+            if (token !== d.seq || !d.open || d.id !== id) return;
+            showNotification('✓ 已开始重新分析该书签', 'success');
+            // 命令内已将该条重置为 pending；立即刷新一次状态，随后轮询至 ready/failed
+            try {
+                const b = await api.bookmarkGet(bookmarkDirPath(), id);
+                if (token === d.seq && d.open && d.id === id && b) {
+                    d.data = b;
+                    updateBookmarkItemInList(b);
+                    renderBookmarkDrawer();
+                }
+            } catch (e) { /* 轮询兜底 */ }
+            pollBookmarkReanalysis(id, token);
+        }
+
+        async function pollBookmarkReanalysis(id, token) {
+            const INTERVAL_MS = 1500;
+            const MAX_TICKS = 160; // 约 4 分钟；仍未完成则提示稍后重新打开查看（后台任务继续）
+            const api = window.__mdgoBookmark;
+            if (!api || typeof api.bookmarkGet !== 'function') return;
+            for (let i = 0; i < MAX_TICKS; i++) {
+                await new Promise(resolve => setTimeout(resolve, INTERVAL_MS));
+                const d = _bookmarkDetail;
+                if (token !== d.seq || !d.open || d.id !== id) return; // 抽屉已关闭/切换
+                let b;
+                try { b = await api.bookmarkGet(bookmarkDirPath(), id); } catch (e) { continue; }
+                if (token !== d.seq || !d.open || d.id !== id) return;
+                if (!b) continue;
+                d.data = b;
+                updateBookmarkItemInList(b);
+                if (b.status === 'pending') {
+                    renderBookmarkDrawer();
+                    continue;
+                }
+                d.analyzing = false;
+                renderBookmarkDrawer();
+                if (b.status === 'ready') {
+                    showNotification('✓ 书签重新分析完成', 'success');
+                } else if (b.status === 'failed') {
+                    showNotification('✗ 重新分析失败：' + (b.last_error || '未知错误'), 'error');
+                }
+                return;
+            }
+            const d = _bookmarkDetail;
+            if (token === d.seq && d.open && d.id === id) {
+                d.analyzing = false;
+                renderBookmarkDrawer();
+                showNotification('分析仍在后台进行，稍后重新打开详情查看结果', 'info');
+            }
+        }
+
+        // 重新分析完成：用最新详情局部替换列表中对应的书签条目（不重置折叠/滚动/抽屉状态）
+        function updateBookmarkItemInList(b) {
+            const tree = document.getElementById('bookmark-tree');
+            if (!tree || !b || !b.id) return;
+            let el = null;
+            tree.querySelectorAll('.bookmark-item[data-bookmark-id]').forEach((it) => {
+                if (!el && it.getAttribute('data-bookmark-id') === String(b.id)) el = it;
+            });
+            if (!el) return;
+            const folder = b.browser_folder || el.getAttribute('data-bookmark-folder') || '';
+            const tmp = document.createElement('div');
+            tmp.innerHTML = renderBookmarkItem(b, !!b.dead, folder);
+            const next = tmp.firstElementChild;
+            if (!next) return;
+            next.style.display = el.style.display; // 保留搜索过滤的显隐状态
+            el.replaceWith(next);
+            const searchInput = document.getElementById('bookmark-search-input');
+            if (searchInput && searchInput.value) filterBookmarks(searchInput.value);
+        }
+
+        // 双击打开浏览器：首击已打开抽屉/遮罩，第二击的 target 通常是遮罩或抽屉，
+        // 因此在 document 捕获阶段按「同位置 + 时间窗」识别双击；命中时吞掉这次 click，
+        // 避免遮罩的 onclick 把刚打开的抽屉关掉，并打开该书签链接。
+        (function bindBookmarkDoubleClick() {
+            document.addEventListener('click', function (e) {
+                const last = _bookmarkLastClick;
+                if (!last || e.button !== 0) return;
+                const dt = Date.now() - last.t;
+                const sameSpot = Math.abs(e.clientX - last.x) <= 8 && Math.abs(e.clientY - last.y) <= 8;
+                if (dt < 0 || dt > 700 || !sameSpot) {
+                    _bookmarkLastClick = null;
+                    return;
+                }
+                const t = e.target;
+                if (t && t.closest && t.closest('button, a, input, select, textarea, label')) {
+                    // 第二击落在抽屉里的可交互控件上：按普通点击处理
+                    _bookmarkLastClick = null;
+                    return;
+                }
+                _bookmarkLastClick = null;
+                e.preventDefault();
+                e.stopPropagation();
+                openBookmarkUrlValue(last.url);
+            }, true);
+        })();
 
         function toggleBookmarkFolder(header) {
             const children = header.nextElementSibling;
@@ -17053,6 +17635,7 @@
         /** 文件编辑器保存成功后补记 SAVE；fileHandle 通常为 currentFileHandle。 */
         function recordFileSaveOperation(fileHandle, relativePathOverride = '', skipUsage = false) {
             if (!fileHandle) return;
+            if (fileHandle.__mdgoExternalDocId) return; // 库外文档不写库内操作/浏览统计
             try {
                 const relativePath = relativePathOverride ||
                     ((fileHandle === currentFileHandle && currentActiveItem)
@@ -17852,6 +18435,10 @@
             if (opts.commonToolControls !== undefined) commonToolControls.style.display = opts.commonToolControls ? 'flex' : 'none';
             if (opts.demoBtn !== undefined) demoBtn.style.display = opts.demoBtn ? 'inline-flex' : 'none';
             if (opts.demoPPTBtn !== undefined) demoPPTBtn.style.display = opts.demoPPTBtn ? 'inline-flex' : 'none';
+            // 库外文档的“另存入文档库”独立于查看器自身的按钮状态，外部入口会在这里兜底显示它。
+            if (window.__mdgoExternalDocs && typeof window.__mdgoExternalDocs.syncControls === 'function') {
+                window.__mdgoExternalDocs.syncControls();
+            }
         }
 
         async function showAIResultModal(action, titles, content, fileName, filePath) {
@@ -18177,7 +18764,13 @@
                                 if (confirmed) {
                                     previewFileText = '';
                                     const saved = await saveCurrentEditContent(currentContent, fileHandle);
-                                    if (saved) recordFileSaveOperation(fileHandle, '', true);
+                                    if (saved) {
+                                        recordFileSaveOperation(fileHandle, '', true);
+                                        disposeEditor(currentEditor);
+                                        currentEditor = null;
+                                        return false;
+                                    }
+                                    return true;
                                 } else {
                                     previewFileText = currentContent;
                                     disposeEditor(currentEditor);
@@ -18867,6 +19460,8 @@
                     if (window.__tauriStorageFlush) await window.__tauriStorageFlush();
                     await idbPut(DIRECTORY_STORE_NAME, 'handles', 'default', { __tauriDirHandle: true, path: dirHandle.path });
                     await initAll();
+                    try { window.__mdgoExternalDocs?.onLibraryReady?.(); } catch (_) { }
+                    window.dispatchEvent(new CustomEvent('mdgo:library-ready'));
                 } catch (e) {
                     console.error('初始化目录失败', e);
                     showNotification('✗ 扫描目录失败: ' + e.message, 'error');
@@ -18889,6 +19484,10 @@
 
         async function clearOldData() {
             await destroyEverything();
+            currentExternalDoc = null;
+            currentActiveItem = null;
+            currentFileHandle = null;
+            try { window.__mdgoExternalDocs?.syncControls?.(); } catch (_) { }
             cleanupLazyImageBlobUrls();
             // 清理本地存储数据
             safeLocalStorageRemove(LAST_FILE_KEY);
@@ -19378,6 +19977,13 @@
         }
         // 写入已打开的文件句柄，自动进入该文件的保存队列
         async function writeFileHandle(fileHandle, content) {
+            if (fileHandle && fileHandle.__mdgoExternalDocId) {
+                if (!window.__mdgoExternalDocs || typeof window.__mdgoExternalDocs.saveHandle !== 'function') {
+                    throw new Error('库外文档保存入口未就绪');
+                }
+                await window.__mdgoExternalDocs.saveHandle(fileHandle, content);
+                return;
+            }
             await enqueueFileWrite(fileHandle, async () => {
                 await _writeToFileHandle(fileHandle, content);
             });
@@ -25954,6 +26560,16 @@
         }
         // Tauri 模式：零 I/O，同步，使用 convertFileSrc
         function buildLazyTauriImg(text, isFullText = false, photoDirPath = '') {
+            if (currentExternalDoc && window.__mdgoExternalDocs) {
+                return _replaceImgWithDataSrc(text, isFullText, (src) => {
+                    if (typeof window.mdgoIsAssetSrc === 'function' && window.mdgoIsAssetSrc(src)) {
+                        const epubAbs = window.mdgoResolveAssetSrc(src);
+                        return epubAbs ? getAssetUrl(epubAbs) : null;
+                    }
+                    const abs = window.__mdgoExternalDocs.resolveAssetPath(src, currentExternalDoc.path);
+                    return abs ? getAssetUrl(abs) : null;
+                });
+            }
             const normalizedRootPath = normalizePath(currentRootPath);
             return _replaceImgWithDataSrc(text, isFullText, (src) => {
                 // 缺口 G1：后端导出的 EPUB 内嵌图片（mdgoasset://local/<base64url>）。
@@ -30659,8 +31275,8 @@
                         </div>
                     </div>
                     <div class="setting-modal-footer">
-                        <button class="confirm-modal-btn confirm-modal-btn-cancel" id="mpp-cancel">取消</button>
-                        <button class="confirm-modal-btn confirm-modal-btn-confirm" id="mpp-save">保存</button>
+                        <button class="btn btn-sm" id="mpp-cancel">取消</button>
+                        <button class="btn btn-primary btn-sm" id="mpp-save">保存</button>
                     </div>
                 </div>`;
             document.body.appendChild(overlay);
@@ -31990,7 +32606,7 @@
             deleteItemByPrefix(dirPrefix) {
                 if (!dirPrefix) return;
                 if (!isEmpty(this.openHistory)) {
-                    const ids = this.openHistory.filter(item => item.filePath.startsWith(dirPrefix)).map(item => item.id);
+                    const ids = this.openHistory.filter(item => item.kind !== 'external' && item.filePath && item.filePath.startsWith(dirPrefix)).map(item => item.id);
                     if (!isEmpty(ids)) {
                         for (let id of ids) {
                             const element = document.getElementById(`open-history-${id}`);
@@ -32003,7 +32619,7 @@
             deleteItem(filePath) {
                 if (!filePath) return;
                 if (!isEmpty(this.openHistory)) {
-                    const ids = this.openHistory.filter(item => item.filePath === filePath).map(item => item.id);
+                    const ids = this.openHistory.filter(item => item.kind !== 'external' && item.filePath === filePath).map(item => item.id);
                     if (!isEmpty(ids)) {
                         for (let id of ids) {
                             const element = document.getElementById(`open-history-${id}`);
@@ -32018,6 +32634,7 @@
                 if (isEmpty(this.openHistory)) return;
                 let changed = false;
                 for (let item of this.openHistory) {
+                    if (item.kind === 'external') continue;
                     if (item.filePath === oldPath) {
                         item.filePath = newPath;
                         // 点击处理器读取 item.params.relativePath，需同步否则会打开旧路径
@@ -32569,6 +33186,8 @@
     <script src="./css_js/modules/excalidraw-viewer.js"></script>
     <script src="./css_js/modules/settings-view.js"></script>
     <script src="./css_js/modules/knowledge-dashboard.js"></script>
+    <script src="./css_js/modules/external-docs.js"></script>
+    <script src="./css_js/modules/file-associations.js"></script>
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/pptx-preview.mjs"></script>
 </body>

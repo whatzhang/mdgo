@@ -2323,7 +2323,7 @@ const PAGE_SHELL = `
             sub: '先确认范围与风险，再将文件移入回收站',
             body: wizardPreviewHtml(),
             foot: `<span class="am-foot-left">${files.length ? '移入回收站后仍可恢复，不会永久删除' : '请选择至少一个文件'}</span>
-                <button type="button" class="btn btn-sm no-shadow" data-action="close-modal">取消</button>
+                <button type="button" class="btn btn-sm" data-action="close-modal">取消</button>
                 <button type="button" class="btn btn-primary btn-sm" data-action="wizard-execute" ${files.length ? '' : 'disabled'}>移入回收站（${files.length}）</button>`
         });
     }
@@ -2451,7 +2451,7 @@ const PAGE_SHELL = `
             title: '修复引用', sub: `${esc(doc.name)} · ${esc(b.type)} · ${esc(loc)}`,
             body,
             foot: `<span class="am-foot-left">保存后立即重新校验这条引用</span>
-                <button type="button" class="btn btn-sm no-shadow" data-action="close-modal">取消</button>
+                <button type="button" class="btn btn-sm" data-action="close-modal">取消</button>
                 <button type="button" class="btn btn-primary btn-sm" data-action="repair-save" data-id="${b.id}">保存并重新校验</button>`
         });
     }
@@ -2516,7 +2516,7 @@ const PAGE_SHELL = `
                 <button type="button" class="btn btn-primary btn-sm" data-action="repair-broken" data-id="${b.id}">修复引用</button>`
             : `<span class="am-foot-left">${esc(doc.path)}</span>
                 <button type="button" class="btn btn-primary btn-sm" data-action="copy" data-copy="${esc(doc.path)}">复制路径</button>
-                <button type="button" class="btn btn-sm no-shadow" data-action="close-modal">关闭</button>`;
+                <button type="button" class="btn btn-sm" data-action="close-modal">关闭</button>`;
         return modalShell({
             label: b ? '定位引用' : '文档预览',
             iconHtml: `<span class="am-modal-icon">${icon('book', 17)}</span>`,
@@ -2552,7 +2552,7 @@ const PAGE_SHELL = `
             iconHtml: `<span class="am-modal-icon amber">${icon('alertTriangle', 17)}</span>`,
             title: '恢复路径冲突', sub: '不会覆盖同名文件',
             body,
-            foot: `<button type="button" class="btn btn-sm no-shadow" data-action="close-modal">取消</button>
+            foot: `<button type="button" class="btn btn-sm" data-action="close-modal">取消</button>
                 <button type="button" class="btn btn-primary btn-sm" data-action="restore-conflict-confirm" data-id="${item.id}">以新名称恢复</button>`
         });
     }
@@ -2763,7 +2763,7 @@ const PAGE_SHELL = `
                 body: state.modal._body
                     ? `<div class="am-confirm-body">${state.modal._body}</div>`
                     : '',
-                foot: `<button type="button" class="btn btn-sm no-shadow" data-action="confirm-cancel">取消</button>
+                foot: `<button type="button" class="btn btn-sm" data-action="confirm-cancel">取消</button>
                        <button type="button" class="btn btn-sm ${danger ? 'btn-danger' : 'btn-primary'}" data-action="confirm-ok">${esc(state.modal._confirmText || '确认执行')}</button>`,
             });
         }

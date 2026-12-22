@@ -24,7 +24,7 @@
 //! - embedding 文本：Tags/Category 置前 + Summary 截断——BGE 模型 512 token 上限，
 //!   旧实现 Title+Summary+Tags 顺序在长摘要时会把末尾的 tags 截掉，导致向量缺 tags。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,6 +85,10 @@ pub struct EnrichmentWorker {
     /// 运行标志：true = 后台循环正在运行。空闲超时退出后置 false，
     /// 供 `ensure_running` 判断是否需要在「分析扫描」按钮触发时重启。
     running: Arc<AtomicBool>,
+    /// 正在分析中的书签（key = `dir_path\0bookmark_id`）。
+    /// 单条「重新分析」与全量扫描共用：既防同一条书签重复并发分析，
+    /// 也让全量 `claim_pending` 跳过正在定向分析的条目。
+    inflight: std::sync::Mutex<HashSet<String>>,
 }
 
 impl EnrichmentWorker {
@@ -99,7 +103,13 @@ impl EnrichmentWorker {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        Self { stores, client, summarizer, running: Arc::new(AtomicBool::new(false)) }
+        Self {
+            stores,
+            client,
+            summarizer,
+            running: Arc::new(AtomicBool::new(false)),
+            inflight: std::sync::Mutex::new(HashSet::new()),
+        }
     }
 
     /// 启动后台循环（**仅由「分析扫描」按钮 `bookmark_worker_start` 触发**；
@@ -152,6 +162,76 @@ impl EnrichmentWorker {
         }
     }
 
+    /// 书签分析去重 key（目录 + 书签 id，避免多知识库之间 id 碰撞）。
+    fn inflight_key(dir_path: &str, bookmark_id: &str) -> String {
+        format!("{}\u{0}{}", dir_path, bookmark_id)
+    }
+
+    /// 详情页「重新分析」：只重置并分析指定这一条书签，
+    /// **不会认领/触发其它 pending 书签**（区别于全量「分析扫描」）。
+    ///
+    /// - 该书签已在分析中（全量扫描或先前的定向任务）：幂等返回 Ok，
+    ///   前端继续轮询 `bookmark_get` 等结果即可，不重复消耗抓取/LLM；
+    /// - 重置状态后以独立异步任务跑完整流水线（抓取 → LLM 总结 → embedding → ready），
+    ///   复用 `process_jobs`，不经过 `claim_pending`。
+    pub fn reanalyze_one(
+        self: &Arc<Self>,
+        store: Arc<std::sync::Mutex<BookmarkStore>>,
+        id: String,
+    ) -> Result<(), String> {
+        let dir_path = {
+            let s = store.lock().map_err(|e| e.to_string())?;
+            s.dir_path().to_string()
+        };
+        let key = Self::inflight_key(&dir_path, &id);
+        {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return Ok(());
+            }
+        }
+        // 只重置这一条（清空上次错误/死链标记）；不存在则回滚去重占位并报错
+        let reset = {
+            let s = store.lock().map_err(|e| e.to_string())?;
+            s.reset_pending(&id)
+        };
+        if let Err(e) = reset {
+            self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            return Err(e);
+        }
+        let worker = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let result = worker.run_single_job(store.clone(), id.clone()).await;
+            if let Err(e) = result {
+                log::error!("[bookmark] 单条重新分析失败（{}）: {}", id, e);
+                if let Ok(s) = store.lock() {
+                    let _ = s.mark_failed(&id, &format!("重新分析失败：{}", e), false);
+                }
+            }
+            worker.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+        Ok(())
+    }
+
+    /// 定向分析单条：从库里按 id 取最新记录 → 复用完整流水线。
+    /// 只处理这一条；任务结束（成功/失败均由流水线置状态）后返回。
+    async fn run_single_job(
+        &self,
+        store: Arc<std::sync::Mutex<BookmarkStore>>,
+        id: String,
+    ) -> Result<(), String> {
+        let b = {
+            let s = store.lock().map_err(|e| e.to_string())?;
+            s.get(&id)?
+        };
+        let Some(b) = b else { return Ok(()); };
+        // 状态在入队后被其它任务改过（例如已完成/被再次重置前）则不重复处理
+        if b.status != super::STATUS_PENDING {
+            return Ok(());
+        }
+        self.process_jobs(store, vec![b]).await.map(|_| ())
+    }
+
     /// 单轮：遍历所有 store，逐库处理一批 pending 书签。
     /// 返回是否至少处理了 ≥1 条（供调用方决定是否空转等待）。
     async fn tick(&self) -> Result<bool, String> {
@@ -178,14 +258,47 @@ impl EnrichmentWorker {
     ///
     /// 返回是否实际处理了 ≥1 条（false = 本库无 pending，调用方可据此空转等待）。
     async fn process_store(&self, store: Arc<std::sync::Mutex<BookmarkStore>>) -> Result<bool, String> {
+        let dir_path = {
+            let s = store.lock().map_err(|e| e.to_string())?;
+            s.dir_path().to_string()
+        };
         // 1. 认领一批 pending（单 Worker 串行，无需 RUNNING 标记）
-        let jobs = {
+        let claimed = {
             let s = store.lock().map_err(|e| e.to_string())?;
             s.claim_pending(FETCH_BATCH)?
+        };
+        // 跳过正在「重新分析」的条目（由定向任务处理），避免重复抓取/LLM
+        let jobs: Vec<super::Bookmark> = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            claimed
+                .into_iter()
+                .filter(|b| inflight.insert(Self::inflight_key(&dir_path, &b.id)))
+                .collect()
         };
         if jobs.is_empty() {
             return Ok(false);
         }
+        let keys: Vec<String> = jobs
+            .iter()
+            .map(|b| Self::inflight_key(&dir_path, &b.id))
+            .collect();
+        let result = self.process_jobs(store, jobs).await;
+        {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            for key in keys {
+                inflight.remove(&key);
+            }
+        }
+        result
+    }
+
+    /// 批量处理已认领/指定的书签：抓取（死链识别）→ LLM 总结 → embedding → ready。
+    /// `process_store`（全量扫描）与 `run_single_job`（单条重新分析）共用同一流水线。
+    async fn process_jobs(
+        &self,
+        store: Arc<std::sync::Mutex<BookmarkStore>>,
+        jobs: Vec<super::Bookmark>,
+    ) -> Result<bool, String> {
         log::info!("[bookmark] 处理批 {} 条", jobs.len());
 
         // ─── 阶段A：并发抓取 + 死链识别 ───

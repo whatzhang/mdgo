@@ -73,7 +73,7 @@ jobs:
           fi
 
   # ──────────────────────────────────────────────────────────
-  # 子任务：构建应用（Windows x64 + macOS Apple Silicon）
+  # 子任务：构建应用（Windows x64 + macOS Apple Silicon + macOS Intel x64）
   # 构建阶段只上传 Actions Artifact，不直接写 GitHub Release；
   # 由下面的 publish job 在全部平台成功后统一发布，避免残缺 Release。
   # ──────────────────────────────────────────────────────────
@@ -86,7 +86,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.4"
     strategy:
-      # 让两个平台独立构建，避免任一平台失败时取消其他平台
+      # 三个目标独立构建（各自安装包只含自身架构与运行时），任一失败不取消其他目标
       fail-fast: false
       matrix:
         include:
@@ -105,11 +105,14 @@ jobs:
             bundle_glob: tauri/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
           # ── macOS Intel（.dmg）──
-          # 注意：macos-13 是 GitHub 最后一个 Intel macOS runner
-          # 若 GitHub 废弃此 runner，需迁移到其他方案或仅保留 ARM64 构建
-          # - os: macos-13
-          #   target: x86_64-apple-darwin
-          #   bundle_name: mdgo-macos-intel
+          # 在 Apple Silicon runner 上单独交叉编译 x86_64 目标，不依赖已下线的 macos-13。
+          # 该目标动态加载官方 ORT 1.23.2 CPU dylib；dylib 只通过 Intel 专用配置
+          # 打进本目标的 DMG，不进入 Windows 或 Apple Silicon 安装包，也不构建 universal 包。
+          - os: macos-15
+            target: x86_64-apple-darwin
+            bundle_name: mdgo-macos-intel
+            bundle_glob: tauri/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            extra_config: --config tauri.intel-macos.conf.json
 
     runs-on: ${{ matrix.os }}
 
@@ -167,14 +170,20 @@ jobs:
         run: npm ci --no-audit --no-fund
         working-directory: tauri
 
-      # ── 8. 校验 Cargo.lock 与 Cargo.toml 一致 ──
+      # ── 8. 仅 Intel macOS：下载官方 ORT 1.23.2 CPU 动态库（校验 SHA256）──
+      - name: 准备 Intel macOS ORT CPU 运行时
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: bash tauri/scripts/fetch-ort-intel-macos.sh
+
+      # ── 9. 校验 Cargo.lock 与 Cargo.toml 一致 ──
       #    在 tauri-action 之前显式校验，避免 Tauri CLI 内部调用 cargo 时先更新锁文件
       - name: 校验 Cargo.lock
         shell: bash
         run: cargo metadata --locked --no-deps --format-version 1 >/dev/null
         working-directory: tauri/src-tauri
 
-      # ── 9. 构建 Tauri 桌面应用 ──
+      # ── 10. 构建 Tauri 桌面应用 ──
       #    此步骤会自动：先执行 vite build（前端），再执行 cargo build --release（后端）
       #    `-- --locked` 把 --locked 传给 cargo，强制使用仓库里的 Cargo.lock，
       #    避免 CI 静默更新依赖（Cargo.lock 与 Cargo.toml 不一致时直接失败）。
@@ -187,10 +196,38 @@ jobs:
         with:
           # 指定 Tauri 项目目录（包含 tauri.conf.json 的目录）
           projectPath: tauri
-          # 构建参数：指定目标架构、注入 tag 版本，并用 --locked 锁定 Cargo 依赖
-          args: --target ${{ matrix.target }} --config tauri.release.conf.json -- --locked
+          # 构建参数：指定单一目标架构、注入 tag 版本；Intel 额外带专用资源配置，
+          # 并用 --locked 锁定 Cargo 依赖。不要传 universal-apple-darwin。
+          args: --target ${{ matrix.target }} --config tauri.release.conf.json ${{ matrix.extra_config }} -- --locked
 
-      # ── 10. 上传构建产物作为 Actions Artifact ──
+      # ── 11. 校验 macOS 产物：单架构，且 Intel CPU dylib 只出现在 Intel 包内 ──
+      - name: 校验 macOS 包架构与 ORT 隔离
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          app="tauri/src-tauri/target/${TARGET}/release/bundle/macos/mdgo.app"
+          test -d "$app" || { echo "::error::未找到 .app 产物: $app"; exit 1; }
+          archs="$(lipo -archs "$app/Contents/MacOS/mdgo")"
+          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+            [[ "$archs" == "arm64" ]] || { echo "::error::Apple Silicon 包架构异常: $archs"; exit 1; }
+            if find "$app" -type f -name 'libonnxruntime*.dylib' -print -quit | grep -q .; then
+              echo "::error::Apple Silicon 包不应包含 Intel ORT 动态库"; exit 1
+            fi
+            echo "OK: arm64 单架构包，未捆绑 Intel ORT 动态库"
+          elif [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
+            [[ "$archs" == "x86_64" ]] || { echo "::error::Intel 包架构异常: $archs"; exit 1; }
+            test -f "$app/Contents/Frameworks/libonnxruntime.dylib" || { echo "::error::Intel 包缺少 Frameworks/libonnxruntime.dylib"; exit 1; }
+            ort_dylibs="$(find "$app" -type f -name 'libonnxruntime*.dylib' -print)"
+            test "$(printf '%s\n' "$ort_dylibs" | grep -c .)" -eq 1 || { echo "::error::Intel 包应且仅应包含一个 libonnxruntime.dylib"; exit 1; }
+            ort_archs="$(lipo -archs "$ort_dylibs")"
+            [[ "$ort_archs" == "x86_64" ]] || { echo "::error::Intel ORT 动态库架构异常: $ort_archs"; exit 1; }
+            echo "OK: x86_64 单架构包，仅在 Frameworks 内嵌 x86_64 官方 CPU ORT 动态库"
+          fi
+
+      # ── 12. 上传构建产物作为 Actions Artifact ──
       #    注意：使用 --target 构建时，产物在 target/<target>/release/bundle/ 下
       - name: 上传构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -245,40 +282,3 @@ jobs:
             fi
             gh release create "$TAG" "${args[@]}" dist/*
           fi
-
-  # ──────────────────────────────────────────────────────────
-  # 子任务：打包 AI 模型（bge-small-zh-v1.5）供用户下载（已停用）
-  # 保留历史方案；重新启用时需同时更新 action 版本并改为下载当前 Artifact 后上传
-  # ──────────────────────────────────────────────────────────
-  # package-model:
-  #   # 仅在正式发布时运行（网页发布 Release 或推送 v* 标签）
-  #   if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
-  #   # 等待所有应用构建完成后执行
-  #   needs: [build]
-  #   runs-on: ubuntu-latest
-
-  #   steps:
-  #     - name: 拉取代码
-  #       uses: actions/checkout@v4
-
-  #     - name: 打包模型文件
-  #       run: |
-  #         # 进入模型目录
-  #         cd tauri/src-tauri/models
-  #         # 将 bge-small-zh-v1.5 压缩为 zip
-  #         zip -r bge-small-zh-v1.5.zip bge-small-zh-v1.5/
-  #         # 计算 SHA256 校验值
-  #         sha256sum bge-small-zh-v1.5.zip > bge-small-zh-v1.5.zip.sha256
-  #         # 输出校验值到日志，方便查看
-  #         echo "===== SHA256 Checksum ====="
-  #         cat bge-small-zh-v1.5.zip.sha256
-
-  #     - name: 上传模型包到 Release
-  #       uses: softprops/action-gh-release@v2
-  #       with:
-  #         # 上传到与安装包相同的 Release（tag 名）
-  #         tag_name: ${{ github.ref_name }}
-  #         # 要附加到 Release 的文件列表
-  #         files: |
-  #           tauri/src-tauri/models/bge-small-zh-v1.5.zip
-  #           tauri/src-tauri/models/bge-small-zh-v1.5.zip.sha256

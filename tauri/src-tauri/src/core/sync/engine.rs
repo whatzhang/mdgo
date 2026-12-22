@@ -79,7 +79,11 @@ pub async fn run(
         !full_hash
     );
 
-    let matcher = Arc::new(IgnoreMatcher::new(&task.ignore_dirs, &task.ignore_files));
+    // 云同步只使用任务自身配置，不附加 `.mdgo/`、`.mdgo-trash/` 等内置排除规则。
+    let matcher = Arc::new(IgnoreMatcher::from_task_config(
+        &task.ignore_dirs,
+        &task.ignore_files,
+    ));
     progress(&SyncProgress {
         phase: "scan_local".into(),
         total: 0,
@@ -856,6 +860,37 @@ mod tests {
 
         let entries = scan_local(&tmp, &matcher, &index, true).unwrap();
         assert_eq!(entries[0].hash, hash_file(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn empty_ignore_config_syncs_mdgo_and_trash_directories() {
+        let tmp = std::env::temp_dir().join(format!("mdgo-sync-internal-test-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("kb");
+        let base = tmp.join("data");
+        std::fs::create_dir_all(root.join(".mdgo")).unwrap();
+        std::fs::create_dir_all(root.join(".mdgo-trash")).unwrap();
+        std::fs::write(root.join(".mdgo/mdgo.db"), "local-db").unwrap();
+        std::fs::write(root.join(".mdgo-trash/old.md"), "local-trash").unwrap();
+        std::fs::write(root.join("note.md"), "local-note").unwrap();
+        let remote = FakeRemote { files: std::sync::Mutex::new(BTreeMap::new()) };
+        let task = SyncTask {
+            id: "t".into(), root_path: root.to_string_lossy().to_string(), name: "t".into(),
+            provider: "webdav".into(), account: String::new(), remote_root: "mdgo".into(),
+            webdav_url: String::new(), webdav_username: String::new(),
+            google_client_id: String::new(), ignore_dirs: vec![], ignore_files: vec![],
+            mode: "local".into(), paused: false, created_at: 0,
+        };
+        let mut index = SyncIndex::default();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+
+        let result = run(&task, &remote, &mut index, &base, cancel, |_| {}).await.unwrap();
+        assert_eq!(result.uploaded, 3);
+        let files = remote.files.lock().unwrap();
+        assert!(files.contains_key(".mdgo/mdgo.db"));
+        assert!(files.contains_key(".mdgo-trash/old.md"));
+        assert!(files.contains_key("note.md"));
+        drop(files);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

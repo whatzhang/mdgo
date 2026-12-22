@@ -153,6 +153,23 @@ impl BookmarkStore {
         Ok(())
     }
 
+    /// 单条重置为 pending（详情页「重新分析」用）。
+    /// 只改这一条：清空上次错误与死链标记，保留旧摘要/标签直到新分析覆盖。
+    /// 按 id 精确更新，不会触碰其它书签的状态（区别于全量 `分析扫描`）。
+    pub fn reset_pending(&self, id: &str) -> Result<(), String> {
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE bookmarks SET status=?2, dead=0, last_error=NULL, updated_at=?3 WHERE id=?1",
+                params![id, super::STATUS_PENDING, Self::now_ms()],
+            )
+            .map_err(|e| format!("重置书签状态失败: {}", e))?;
+        if affected == 0 {
+            return Err("书签不存在".to_string());
+        }
+        Ok(())
+    }
+
     /// 列表（可选过滤；无默认排除——failed/dead 也展示，由前端按 status/dead 渲染）
     #[allow(clippy::too_many_arguments)]
     pub fn list(
@@ -243,5 +260,80 @@ impl BookmarkStore {
             })
             .map_err(|e| e.to_string())?;
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::knowledge::bookmark::{Bookmark, STATUS_FAILED, STATUS_PENDING, STATUS_READY};
+
+    fn open_temp() -> (tempfile::TempDir, BookmarkStore) {
+        let dir = tempfile::tempdir().expect("创建临时目录失败");
+        let store = BookmarkStore::open_for_dir(
+            dir.path().to_str().unwrap(),
+            dir.path().join("test.db"),
+        )
+        .expect("打开测试库失败");
+        (dir, store)
+    }
+
+    fn seed(store: &BookmarkStore, id: &str) {
+        let now = BookmarkStore::now_ms();
+        let b = Bookmark {
+            id: id.into(),
+            url: format!("https://{}.com", id),
+            canonical_url: Some(format!("https://{}.com", id)),
+            title: Some("示例".into()),
+            browser_folder: Some("AI".into()),
+            added_at: Some(now),
+            source_file: None,
+            category: None,
+            summary: None,
+            tags: None,
+            raw_content: None,
+            embedding_text: None,
+            status: STATUS_PENDING.into(),
+            dead: false,
+            last_error: None,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert(&b).unwrap();
+    }
+
+    #[test]
+    fn reset_pending_only_affects_target_and_clears_dead_error() {
+        let (_dir, store) = open_temp();
+        seed(&store, "bm_a");
+        seed(&store, "bm_b");
+        store.mark_failed("bm_a", "抓取失败 HTTP 404", true).unwrap();
+        store.mark_ready("bm_b").unwrap();
+        store.mark_failed("bm_b", "LLM 摘要失败", false).unwrap();
+        // bm_b 先回到 ready，制造与目标不同的状态用于确认不被改动
+        store.mark_ready("bm_b").unwrap();
+
+        store.reset_pending("bm_a").unwrap();
+
+        let a = store.get("bm_a").unwrap().unwrap();
+        assert_eq!(a.status, STATUS_PENDING);
+        assert!(!a.dead, "重新分析应清除死链标记");
+        assert!(a.last_error.is_none(), "重新分析应清除上次错误");
+
+        let b = store.get("bm_b").unwrap().unwrap();
+        assert_eq!(b.status, STATUS_READY, "其它书签状态不应被改动");
+        assert!(!b.dead);
+    }
+
+    #[test]
+    fn reset_pending_rejects_missing_id() {
+        let (_dir, store) = open_temp();
+        seed(&store, "bm_x");
+        store.mark_failed("bm_x", "LLM 失败", false).unwrap();
+        assert!(store.reset_pending("bm_missing").is_err());
+        // 不存在的 id 不应影响既有记录
+        let x = store.get("bm_x").unwrap().unwrap();
+        assert_eq!(x.status, STATUS_FAILED);
     }
 }

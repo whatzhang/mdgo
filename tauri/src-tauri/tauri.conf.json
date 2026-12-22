@@ -23,7 +23,7 @@
         "decorations": true,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": true
       }
     ],
     "security": {
@@ -39,6 +39,13 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "dmg"],
+    "fileAssociations": [
+      { "ext": ["md"], "name": "Markdown Document", "description": "Markdown 文档", "role": "Editor", "contentTypes": ["net.daringfireball.markdown"] },
+      { "ext": ["mm"], "name": "FreeMind Mind Map", "description": "思维导图", "role": "Editor", "contentTypes": ["com.mdgo.mm"], "exportedType": { "identifier": "com.mdgo.mm", "conformsTo": ["public.xml", "public.data"] } },
+      { "ext": ["opml"], "name": "OPML Outline", "description": "大纲笔记", "role": "Editor", "contentTypes": ["com.mdgo.opml"], "exportedType": { "identifier": "com.mdgo.opml", "conformsTo": ["public.xml", "public.data"] } },
+      { "ext": ["mmd"], "name": "Mermaid Diagram", "description": "Mermaid 图表", "role": "Editor", "contentTypes": ["com.mdgo.mmd"], "exportedType": { "identifier": "com.mdgo.mmd", "conformsTo": ["public.plain-text", "public.data"] } },
+      { "ext": ["excalidraw"], "name": "Excalidraw Whiteboard", "description": "Excalidraw 白板", "role": "Editor", "contentTypes": ["com.mdgo.excalidraw"], "exportedType": { "identifier": "com.mdgo.excalidraw", "conformsTo": ["public.json", "public.data"] } }
+    ],
     "macOS": {
       "minimumSystemVersion": "13.4"
     },

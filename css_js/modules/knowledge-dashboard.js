@@ -7,7 +7,16 @@
 
         async function openKnowledgeBase() {
             await switchToView(knowledgeContainer, 'flex');
-            refreshKnowledgeStatus();
+            const loading = document.getElementById('knowledge-container-loading');
+            const main = document.getElementById('knowledge-main');
+            loading.style.display = 'flex';
+            main.style.display = 'none';
+            try{
+                refreshKnowledgeStatus();
+            }finally{
+                loading.style.display = 'none';
+                main.style.display = 'flex';
+            }
         }
 
         async function refreshKnowledgeStatus() {
