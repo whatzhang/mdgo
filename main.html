@@ -3730,7 +3730,6 @@
         //数据文件
         const INDEX_HISTORY_FILE = 'index_ai_history.json';
         const INDEX_DELETED_FILE = 'index_deleted.json';
-        const INDEX_FILE_SCAN_DATA_FILE = 'index_file_scan_data.json';
         const INDEX_MARKERS_FILE = 'index_file_markers.json';
         const INDEX_OPER_FILE = 'index_operation.json';
         const INDEX_SCHEDULE_FILE = 'index_schedule.json';
@@ -3866,8 +3865,7 @@
         window.getRootHandle = getRootHandle; // 供 Tauri 适配器获取根句柄
         const setRootHandle = (handler) => rootDirectoryHandle = handler;  // 设置根目录句柄的函数
         const isRootHandleAvailable = () => !!getRootHandle(); // 检查根目录句柄是否可用的函数
-        let _scanData = null; // 完整扫描数据缓存 { folderTree, files, stats }，供懒加载文件树按目录查询
-        let _scanFileList = []; // 扫描文件列表缓存，依赖 _scanData
+        // 扫描数据只归 Rust 后端维护；前端仅在单次查询/渲染的局部变量中持有 DTO。
         const LAZY_LOAD_DEPTH = 2; // 文件树懒加载初始渲染深度
         let currentActiveItem = null;        // 当前激活的文件项
         let currentFileHandle = null;        // 当前文件句柄
@@ -3919,9 +3917,6 @@
         let _treeLoadDuration = null;       // 文件树加载耗时(ms)
         let _dashboardLoadDuration = null;       // 仪表盘加载耗时(ms)
         let _fileScanDuration = null;       // 文件扫描耗时(ms)
-        let _dashStatsGeneration = 0;       // 扫描数据版本号，递增时 stats 缓存失效
-        let _dashCachedStats = null;        // renderDashStats 缓存结果
-        let _dashCachedGeneration = -1;     // 缓存的版本号
         let _currentDirTotalBytes = 1;      // 当前目录总大小(bytes)，用于 diskNote 计算
         let _snakePaused = false;           // 贪吃蛇动画暂停状态
         let _snakeAutoPauseTimer = null;    // 贪吃蛇自动暂停定时器
@@ -4388,7 +4383,88 @@
             cleanupLazyImageBlobUrls();
         });
 
+        let _scanChangeRefreshTimer = null;
+        let _treeSearchActive = false;
+        let _treeSearchSeq = 0;
+        let _treeViewEpoch = 0;
+        let _scanPendingExternalPaths = new Set();
+        let _scanPendingFullFallback = false;
+        async function initScanChangeListener() {
+            if (window.__scanChangeListenerReady || !window.__TAURI__ || !window.__TAURI__.event) return;
+            window.__scanChangeListenerReady = true;
+            try {
+                await window.__TAURI__.event.listen('scan://changed', (event) => {
+                    const payload = (event && event.payload) || {};
+                    const normRoot = (p) => {
+                        let s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+                        if (s.startsWith('//?/')) s = s.slice(4); // Windows canonicalize \\?\ prefix
+                        return s.toLowerCase();
+                    };
+                    const cur = normRoot(getScanRootPath());
+                    const changed = normRoot(payload.rootPath);
+                    if (cur && changed && cur !== changed) return;
+                    const changedPaths = Array.isArray(payload.changedPaths) ? payload.changedPaths : [];
+                    const externalPaths = changedPaths.filter((p) => !_isInternalScanMutation(p));
+                    if (payload.fullResync) {
+                        // A named rename may still be an in-app operation that
+                        // the DOM patch already handled. Empty paths means an
+                        // overflow/watcher error, which must always refresh.
+                        if (changedPaths.length > 0 && externalPaths.length === 0) return;
+                    } else if (externalPaths.length === 0) {
+                        // Content-only changes do not emit this event at all;
+                        // structural events for in-app operations are filtered here.
+                        return;
+                    }
+                    // Any local/query response may advance a generation without
+                    // the visible tree being reconciled; never use a global
+                    // high-water mark to drop a real scan change event.
+                    if (_treeSearchActive) return; // 搜索结果显示期间不自动重排，清空搜索后重新挂载
+                    if (payload.fullResync && changedPaths.length === 0) {
+                        _scanPendingFullFallback = true;
+                    } else {
+                        for (const p of externalPaths) _scanPendingExternalPaths.add(p);
+                    }
+                    if (_scanChangeRefreshTimer) clearTimeout(_scanChangeRefreshTimer);
+                    _scanChangeRefreshTimer = setTimeout(async () => {
+                        _scanChangeRefreshTimer = null;
+                        try {
+                            const pendingPaths = Array.from(_scanPendingExternalPaths);
+                            const fullFallback = _scanPendingFullFallback;
+                            _scanPendingExternalPaths.clear();
+                            _scanPendingFullFallback = false;
+                            if (treeElement) {
+                                const activePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
+                                if (fullFallback) {
+                                    await renderDirectory(getRootHandle(), null, false);
+                                } else if (pendingPaths.length > 0) {
+                                    await TreeView.reconcileFromPaths(pendingPaths);
+                                }
+                                const activeStillSame = currentActiveItem
+                                    && _normalizeScanRelPath(currentActiveItem.dataset.filePath) === _normalizeScanRelPath(activePath);
+                                if (activePath && activeStillSame) {
+                                    const sp = _findTreeFileItem(activePath);
+                                    if (sp) {
+                                        sp.classList.add('active-file');
+                                        currentActiveItem = sp;
+                                    }
+                                }
+                            }
+                            if (dashboardContainer && dashboardContainer.style.display !== 'none') {
+                                await toggleDashboardView(false);
+                            }
+                        } catch (e) {
+                            console.warn('[scan] 文件变更后刷新视图失败:', e);
+                        }
+                    }, 180);
+                });
+            } catch (e) {
+                window.__scanChangeListenerReady = false;
+                console.warn('[scan] 注册快照变更监听失败:', e);
+            }
+        }
+
         async function initAll() {
+            await initScanChangeListener();
             if (!await initTreeBrowser()) return; // 初始化文件树
             await Promise.all([
                 Promise.resolve().then(() => (typeof startBridgeTauri === 'function' ? startBridgeTauri() : null)), // 初始化桥（FrontendBridge 定义于 css_js/modules/frontend-bridge.js）
@@ -4416,27 +4492,229 @@
             ]);
         }
 
-        async function renderDirectory(dirHandle, data, isRefresh = false) {
-            if (treeElement) {
-                treeElement.innerHTML = '';
+        /**
+         * 左侧文件树的增量视图控制器。
+         * 后端快照只负责数据；UI 的新增/删除/重命名/局部对账都走这里，不再整树重建。
+         */
+        function _treeDirNameCompare(a, b) {
+            const la = String(a || '').toLowerCase();
+            const lb = String(b || '').toLowerCase();
+            let i = 0, j = 0;
+            const isDigit = (s, k) => k < s.length && s.charCodeAt(k) >= 48 && s.charCodeAt(k) <= 57;
+            while (i < la.length && j < lb.length) {
+                if (isDigit(la, i) && isDigit(lb, j)) {
+                    let i2 = i, j2 = j;
+                    while (isDigit(la, i2)) i2++;
+                    while (isDigit(lb, j2)) j2++;
+                    const da = la.slice(i, i2).replace(/^0+(?=\d)/, '');
+                    const db = lb.slice(j, j2).replace(/^0+(?=\d)/, '');
+                    if (da.length !== db.length) return da.length - db.length;
+                    if (da !== db) return da < db ? -1 : 1;
+                    i = i2; j = j2;
+                    continue;
+                }
+                const ca = la.charCodeAt(i), cb = lb.charCodeAt(j);
+                if (ca !== cb) return ca - cb;
+                i++; j++;
             }
+            if (la.length - i !== lb.length - j) return (la.length - i) - (lb.length - j);
+            return a === b ? 0 : (a < b ? -1 : 1);
+        }
+        const TreeView = {
+            _directChildren(container) {
+                return Array.from(container.children).filter((el) =>
+                    el.matches && el.matches('details[data-dir-key], .file-item'));
+            },
+            _dirName(el) {
+                return String(el.dataset.dirKey || '').split('/').pop() || '';
+            },
+            _fileName(el) {
+                return String(el.dataset.filePath || '').split('/').pop() || '';
+            },
+            /** 按当前排序规则把单个新节点插入父容器：目录按名称自然升序，文件（新建/复制默认最新）在最前。 */
+            insertElement(container, el) {
+                if (!container || !el) return;
+                if (_treeSearchActive) return;
+                const kids = this._directChildren(container).filter((k) => k !== el);
+                if (el.matches('details[data-dir-key]')) {
+                    const name = this._dirName(el);
+                    let ref = null;
+                    for (const k of kids) {
+                        if (k.matches('details[data-dir-key]')) {
+                            if (_treeDirNameCompare(name, this._dirName(k)) < 0) {
+                                ref = k;
+                                break;
+                            }
+                        } else {
+                            ref = k;
+                            break;
+                        }
+                    }
+                    container.insertBefore(el, ref || null);
+                } else {
+                    const firstFile = kids.find((k) => k.matches('.file-item'));
+                    container.insertBefore(el, firstFile || null);
+                }
+            },
+            removePath(relPath) {
+                if (_treeSearchActive) return;
+                const p = _normalizeScanRelPath(relPath);
+                if (!p || !treeElement) return;
+                const file = _findTreeFileItem(p);
+                if (file) {
+                    file.remove();
+                    return;
+                }
+                const dir = treeElement.querySelector(`details[data-dir-key="${CSS.escape(p)}"]`);
+                if (dir) dir.remove();
+            },
+            renamePath(oldPath, newPath, newName) {
+                if (_treeSearchActive) return;
+                const oldP = _normalizeScanRelPath(oldPath);
+                const newP = _normalizeScanRelPath(newPath);
+                if (!oldP || !treeElement) return;
+                const item = _findTreeFileItem(oldP);
+                if (!item) return;
+                item.dataset.filePath = newP;
+                const nameEl = item.querySelector('.file-name');
+                if (nameEl) {
+                    nameEl.textContent = newName;
+                    nameEl.title = newName;
+                    nameEl.dataset.title = newName;
+                }
+            },
+            /** 只对账一个已渲染且已加载子节点的目录；未展开/懒加载目录留到展开时从后端读取。 */
+            async reconcileDirectory(dirPath = '') {
+                if (_treeSearchActive) return;
+                const normalized = _normalizeScanRelPath(dirPath);
+                if (!treeElement) return;
+                let container = treeElement;
+                let depth = 0;
+                if (normalized) {
+                    container = treeElement.querySelector(`details[data-dir-key="${CSS.escape(normalized)}"]`);
+                    if (!container) return;
+                    if (container.dataset.lazy === 'true' && container.dataset.lazyLoaded === 'loading') {
+                        // 目录首次展开的旧请求可能此刻才完成；等到它落定后再用最新快照对账，
+                        // 避免这期间到达的外部事件被“目录尚未加载”吞掉。
+                        for (let waited = 0; waited < 5000 && container.dataset.lazyLoaded === 'loading'; waited += 100) {
+                            await new Promise((resolve) => setTimeout(resolve, 100));
+                        }
+                    }
+                    if (container.dataset.lazy === 'true' && container.dataset.lazyLoaded !== '1') return;
+                    depth = (parseInt(container.dataset.depth) || 0) + 1;
+                }
+                const token = (container.__treeReconcileToken || 0) + 1;
+                container.__treeReconcileToken = token;
+                const viewEpoch = _treeViewEpoch;
+                const activePath = currentActiveItem ? currentActiveItem.dataset.filePath : '';
+                const items = await scanTreeChildrenAll(getScanRootPath(), normalized);
+                if (container.__treeReconcileToken !== token || viewEpoch !== _treeViewEpoch) return;
+                const nodes = items.map((item) => item.kind === 'directory'
+                    ? {
+                        kind: 'directory', name: item.name, path: item.path,
+                        depth, open: !!getDirExpandedState(item.path), lazy: true, children: [],
+                    }
+                    : {
+                        kind: 'file', name: item.name, path: item.path,
+                        depth, iconType: item.iconType || '',
+                    });
+                const scrollParent = treeElement.parentElement;
+                const scrollTop = scrollParent ? scrollParent.scrollTop : 0;
+                for (const child of this._directChildren(container)) child.remove();
+                await renderTreeFromData(nodes, container);
+                await _hydrateOpenLazyDirs(container);
+                if (scrollParent) scrollParent.scrollTop = scrollTop;
+                const stillOnCaptured = currentActiveItem
+                    && _normalizeScanRelPath(currentActiveItem.dataset.filePath) === _normalizeScanRelPath(activePath);
+                if (activePath && stillOnCaptured) {
+                    const restored = _findTreeFileItem(activePath);
+                    if (restored) {
+                        restored.classList.add('active-file');
+                        currentActiveItem = restored;
+                    } else if (currentActiveItem && !currentActiveItem.isConnected) {
+                        currentActiveItem = null;
+                    }
+                }
+            },
+            async reconcileFromPaths(paths) {
+                const dirs = new Set();
+                for (const path of paths) {
+                    const p = _normalizeScanRelPath(path);
+                    if (!p) continue;
+                    const idx = p.lastIndexOf('/');
+                    dirs.add(idx < 0 ? '' : p.slice(0, idx));
+                }
+                for (const dirPath of dirs) await this.reconcileDirectory(dirPath);
+            },
+        };
+        window.TreeView = TreeView;
+        window.__exitTreeSearchIfActive = async () => {
+            if (!_treeSearchActive) return false;
+            try {
+                await clearTreeSearchValue();
+                return true;
+            } catch (e) {
+                console.warn('[TreeView] 退出搜索恢复文件树失败:', e);
+                return false;
+            }
+        };
+        async function refreshAffectedDirs(...dirs) {
+            // Watcher 负责更新快照；这里只对账当前已渲染目录，不把常规操作
+            // 变成整库强制重扫的入口。
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            try { await scanEnsureRoot(false); } catch (e) { console.warn('[TreeView] 刷新后端快照失败:', e); }
+            if (await window.__exitTreeSearchIfActive()) return;
+            const unique = new Set(Array.from(dirs).map((d) => _normalizeScanRelPath(d)));
+            for (const dirPath of unique) {
+                try { await TreeView.reconcileDirectory(dirPath); } catch (e) {
+                    console.warn('[TreeView] 局部目录对账失败，等待 Watcher 或手动刷新兜底:', dirPath, e);
+                }
+            }
+            // Watcher 的 120ms 事件批可能晚于上面的第一次对账；延迟再对账一次
+            // 只影响同一视图 epoch 内的可见目录，不会重建整棵树。
+            const retryRoot = getScanRootPath();
+            const retryEpoch = _treeViewEpoch;
+            setTimeout(async () => {
+                if (retryRoot !== getScanRootPath() || retryEpoch !== _treeViewEpoch) return;
+                try {
+                    await scanEnsureRoot(false);
+                    for (const dirPath of unique) {
+                        try { await TreeView.reconcileDirectory(dirPath); } catch (e) { /* 已由首次或 Watcher 兜底 */ }
+                    }
+                } catch (e) { /* 下一次 Watcher 事件或手动刷新兜底 */ }
+            }, 700);
+        }
+
+        async function renderDirectory(dirHandle, data = null, isRefresh = false) {
+            const viewEpoch = ++_treeViewEpoch;
+            _treeSearchSeq++;
+            _treeSearchActive = false;
+            try {
+                if (typeof fileSearchInput !== 'undefined' && fileSearchInput) fileSearchInput.value = '';
+                if (typeof clearSearchBtn !== 'undefined' && clearSearchBtn) clearSearchBtn.style.display = 'none';
+            } catch (e) { /* 文件树重建后输入框应与全树视图一致 */ }
+            _scanPendingExternalPaths.clear();
+            _scanPendingFullFallback = false;
             if (treeElement) {
                 const _treeStart = performance.now();
-                _scanData = data; // 完整扫描数据（files 为对象格式，folderTree 为目录树）
-                _scanFileList = []; // 初始化扫描文件列表缓存
-                _buildFolderNodeMap(data.folderTree); // 预建路径→节点索引，O(1) 查找
                 _markersMap = null; // 清空 markers 缓存，首次 readMarkers 时加载
                 _cachedLastFile = safeLocalStorageGet(LAST_FILE_KEY);
                 _loadExpandedStateCache(); // 加载目录展开状态缓存
                 await readMarkers();
-                let treeData = await buildTreeDataFromScan(data.folderTree, data.files);
+                const rootPath = getScanRootPath();
+                const treeData = await fetchScanTreeData(rootPath, '', 0);
+                if (viewEpoch !== _treeViewEpoch) return;
+                // Fetch first, then commit in one pass. If the query fails the
+                // previous tree remains visible instead of becoming blank.
+                treeElement.innerHTML = '';
                 await renderTreeFromData(treeData, treeElement);
+                await _hydrateOpenLazyDirs(treeElement);
                 // 恢复上次文件在树中的选中状态（高亮），仅在查看文件页面时才自动打开内容
                 const lastFilePath = _pendingAutoClickFile || (isRefresh && _cachedLastFile ? _cachedLastFile : null);
                 _pendingAutoClickFile = null;
                 if (lastFilePath) {
-                    let fileSpan = treeElement.querySelector(`.file-item[data-file-path="${CSS.escape(lastFilePath)}"]`);
-                    if (!fileSpan && _scanData) {
+                    let fileSpan = _findTreeFileItem(lastFilePath);
+                    if (!fileSpan) {
                         fileSpan = await expandPathToFile(lastFilePath);
                     }
                     if (fileSpan) {
@@ -6443,10 +6721,8 @@
             await cleanupChatState();
         }
 
-        function cleanupDashboardData() {
-            _dashCachedStats = null;
-            _dashCachedGeneration = -1;
-            TimerManager.clear('dashboardTime');
+function cleanupDashboardData() {
+    TimerManager.clear('dashboardTime');
             if (window.DashboardQuickPanel && typeof window.DashboardQuickPanel.destroy === 'function') {
                 window.DashboardQuickPanel.destroy();
             }
@@ -6546,15 +6822,7 @@
                         if (parentDom) {
                             const depth = +parentDom.dataset.depth || 0;
                             const dirEntry = createDirectoryEntry(handle.name, depth + 1, newRelativePath, true);
-                            // 插入到最后一个子目录后面，保持目录按顺序排列
-                            const lastDir = parentDom.querySelector(':scope > details:last-of-type');
-                            if (lastDir && lastDir.nextSibling) {
-                                lastDir.parentNode.insertBefore(dirEntry.details, lastDir.nextSibling);
-                            } else if (parentDom.querySelector('summary')) {
-                                parentDom.querySelector('summary').after(dirEntry.details);
-                            } else {
-                                parentDom.appendChild(dirEntry.details);
-                            }
+                            TreeView.insertElement(parentDom, dirEntry.details);
                             // 展开父目录   
                             if (!parentDom.open) {
                                 parentDom.open = true;
@@ -6599,7 +6867,7 @@
                             const iconType = ext ? getFileTypeByExt(ext) : '';
                             fileItem = await createFileItem(fileName, newRelativePath, depth + 1, iconType);
                             if (fileItem) {
-                                parentDom.appendChild(fileItem);
+                                TreeView.insertElement(parentDom, fileItem);
                                 handleFileCreated(newRelativePath);
                                 // 展开父目录
                                 if (!parentDom.open) {
@@ -6612,7 +6880,7 @@
                             const ext = getExt(fileName);
                             const iconType = ext ? getFileTypeByExt(ext) : '';
                             fileItem = await createFileItem(fileName, fileName, 0, iconType);
-                            if (fileItem) { tree.appendChild(fileItem); handleFileCreated(fileName); }
+                            if (fileItem) { TreeView.insertElement(tree, fileItem); handleFileCreated(fileName); }
                         }
                         if (fileItem) {
                             if (currentActiveItem) currentActiveItem.classList.remove('active-file');
@@ -6702,9 +6970,9 @@
                                 const ext = getExt(fileName);
                                 const iconType = ext ? getFileTypeByExt(ext) : '';
                                 const fileItem = await createFileItem(fileName, newRelativePath, +dom.dataset.depth + 1, iconType);
-                                if (fileItem) { dom.appendChild(fileItem); handleFileCreated(newRelativePath); }
+                                if (fileItem) { TreeView.insertElement(dom, fileItem); handleFileCreated(newRelativePath); }
                             }
-                            const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+                            const fileSpan = _findTreeFileItem(newRelativePath);
                             if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
                         }
                     } else {
@@ -6713,10 +6981,10 @@
                             const ext = getExt(fileName);
                             const iconType = ext ? getFileTypeByExt(ext) : '';
                             const fileItem = await createFileItem(fileName, fileName, 0, iconType);
-                            if (fileItem) { tree.appendChild(fileItem); handleFileCreated(fileName); }
+                            if (fileItem) { TreeView.insertElement(tree, fileItem); handleFileCreated(fileName); }
                         }
                     }
-                    const fileSpan = document.querySelector('.file-item[data-file-path="' + fileName + '"]');
+                    const fileSpan = _findTreeFileItem(fileName);
                     if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
                     recordOperation(fileName, newRelativePath, !isCreate ? OPERATION_TYPES.SAVE : OPERATION_TYPES.CREATE);
                     // 可选回调：仅供树形编辑器在确认保存后清理未保存标记（其他调用方不传）
@@ -6924,23 +7192,6 @@
             let allDirectoryTree = [];
             let debounceTimer = null;
 
-            // 从 _scanData.folderTree 缓存构建目录树（避免实时调用 File System API）
-            function buildTreeFromFolderTree(folderNode, parentPath = '', isRoot = true) {
-                const currentPath = isRoot ? '' : joinPath(parentPath, folderNode.name);
-                const node = {
-                    name: folderNode.name,
-                    handle: null, // 延迟获取，仅保存时按 path 解析
-                    path: currentPath,
-                    children: []
-                };
-                if (folderNode.children && folderNode.children.length > 0) {
-                    for (const child of folderNode.children) {
-                        node.children.push(buildTreeFromFolderTree(child, currentPath, false));
-                    }
-                }
-                return node;
-            }
-
             function renderTreeNode(node, depth = 1) {
                 const hasChildren = node.children.length > 0;
                 const details = document.createElement('details');
@@ -7128,11 +7379,19 @@
             }
 
             try {
-                if (!_scanData || !_scanData.folderTree) {
+                const rootPath = getScanRootPath();
+                if (!rootPath) {
                     container.innerHTML = '<div class="mermaid-directory-item" style="color: #e53935; cursor: default; padding-left: 16px;">扫描数据不可用，请先刷新文件扫描</div>';
                     return;
                 }
-                allDirectoryTree = buildTreeFromFolderTree(_scanData.folderTree);
+                const dirTree = await window.__TAURI__.core.invoke('scan_directory_tree', { rootPath });
+                const toTreeNode = (d) => ({
+                    name: d.name,
+                    handle: null,
+                    path: d.path,
+                    children: (d.children || []).map(toTreeNode),
+                });
+                allDirectoryTree = toTreeNode(dirTree);
                 renderFilteredTree('');
             } catch (e) {
                 console.error('获取文件目录树异常', e);
@@ -7337,40 +7596,30 @@
         async function randomOpen() {
             hideAllViewContainers();
             await destroyEverything();
-            let flg = true;
-            const list = getScanFileList();
-            if (!list || list.length === 0) {
-                showNotification('⚠️ 没有符合条件的文件', 'error');
-                return;
-            }
-            let i = 0;
-            while (true) {
-                try {
-                    const randomIndex = (Math.random() * list.length) | 0;
-                    const node = list[randomIndex];
-                    if (isRandomDir(node.path, getExt(node.name))) {
-                        //临时创建一个文件span，模拟点击打开文件
-                        const fileSpan = await createFileItem(node.name, node.path, node.depth, 'doc');
-                        if (fileSpan) {
-                            const nextFileHandle = await getFileHandleByPath(node.path);
-                            if (!nextFileHandle) {
-                                showNotification(`✗ 无法找到文件: ${node.path}`, 'error');
-                                return;
-                            }
-                            await toggleFile('renderFile', { relativePath: node.path, fileSpan: fileSpan, nextFileHandle });
-                            showNotification(`🎲 随机打开: ${escapeHtml(node.path)}`, 'success', 2000);
-                            return;
-                        }
-                    }
-                    i++;
-                    if (i > 50) {
-                        showNotification('⚠️ 没有符合条件的文件', 'error');
-                        return;
-                    }
-                } catch (e) {
-                    console.error('扫描文件失败:', e);
+            try {
+                const node = await scanPickRandomFile({
+                    extensions: [...DOC_EXT_SET, ..._PIC_IMAGE_EXT_SET],
+                    excludeDirs: RANDOM_DIR_BLACKLIST.map(prefix => prefix.replace(/\/+$/, '')),
+                });
+                if (!node) {
+                    showNotification('⚠️ 没有符合条件的文件', 'error');
                     return;
                 }
+                const fileSpan = await createFileItem(node.name, node.path, 0, node.iconType || 'doc');
+                if (!fileSpan) {
+                    showNotification(`✗ 无法打开文件: ${node.path}`, 'error');
+                    return;
+                }
+                const nextFileHandle = await getFileHandleByPath(node.path);
+                if (!nextFileHandle) {
+                    showNotification(`✗ 无法找到文件: ${node.path}`, 'error');
+                    return;
+                }
+                await toggleFile('renderFile', { relativePath: node.path, fileSpan, nextFileHandle });
+                showNotification(`🎲 随机打开: ${escapeHtml(node.path)}`, 'success', 2000);
+            } catch (e) {
+                console.error('随机打开失败:', e);
+                showNotification('✗ 随机打开失败: ' + e.message, 'error');
             }
         }
 
@@ -7472,8 +7721,11 @@
             applyImageTransform(img);
         }
         async function clearTreeSearchValue() {
+            const seq = ++_treeSearchSeq;
+            _treeSearchActive = false;
             const handle = await getRootHandle();
-            const data = await scanDashboardData(true);
+            const data = await scanDashboardData(false);
+            if (seq !== _treeSearchSeq) return;
             await renderDirectory(handle, data, false);
         }
 
@@ -7506,7 +7758,6 @@
 
         async function refreshTree(showNoti = true) {
             await updateTimeAll();
-            _statsData = null;
             try {
                 refreshTreeBtn.disabled = true;
                 await initTreeBrowser(true);
@@ -7519,6 +7770,7 @@
                 }
             } catch (error) {
                 console.error('刷新树失败:', error);
+                if (showNoti) showNotification('✗ 刷新文件树失败: ' + (error && error.message ? error.message : error), 'error');
             } finally {
                 refreshTreeBtn.disabled = false;
                 // 原生模块视图（GitHub Star 等）各自缓存数据：refreshTree 只重扫文件树，
@@ -7601,9 +7853,17 @@
         }
 
         async function executeSearch(keyword) {
-            let list = getScanFileList();
-            list = list.filter(node => node.name.toLowerCase().includes(keyword))
-                .sort((a, b) => a.name.localeCompare(b.name));
+            const seq = ++_treeSearchSeq;
+            _treeSearchActive = true;
+            let list;
+            try {
+                list = await scanQueryFilesAll({ keyword, sortBy: 'nameAsc' });
+            } catch (e) {
+                if (seq === _treeSearchSeq) _treeSearchActive = false;
+                console.error('文件树搜索失败:', e);
+                return;
+            }
+            if (seq !== _treeSearchSeq) return;
 
             treeElement.innerHTML = '';
             if (list.length === 0) {
@@ -7628,6 +7888,7 @@
             }
             const fragment = document.createDocumentFragment();
             await _renderSearchTree(dirTree, '', 0, fragment);
+            if (seq !== _treeSearchSeq) return;
             treeElement.appendChild(fragment);
         }
 
@@ -7648,7 +7909,7 @@
             const files = dirNode.__files;
             if (files.length > 0) {
                 const fileItems = await _batchProcess(files, (node) => {
-                    return createFileItem(node.name, node.path, depth, node.sub_type);
+                    return createFileItem(node.name, node.path, depth, node.iconType || '');
                 });
                 const tempFrag = document.createDocumentFragment();
                 for (let i = 0; i < fileItems.length; i++) {
@@ -7742,7 +8003,7 @@
 
         // 懒加载目录中创建文件/目录时，确保父目录已加载，避免后续展开覆盖
         async function _ensureLazyDirLoaded(dirPath) {
-            const parentDom = treeElement.querySelector(`[data-dir-key="${CSS.escape(dirPath)}"]`);
+            const parentDom = _findTreeDirItem(dirPath);
             if (!parentDom) return null;
             if (parentDom.dataset.lazy === 'true' && parentDom.dataset.lazyLoaded !== '1' && parentDom.dataset.lazyLoaded !== 'loading') {
                 const depth = parseInt(parentDom.dataset.depth) || 0;
@@ -7751,26 +8012,16 @@
             return parentDom;
         }
 
-        // 懒加载目录子节点：从 _scanData 中按目录路径查找并渲染子目录和文件
+        // 懒加载目录子节点：按目录路径向后端查询当前有序子项
         async function loadDirChildrenLazy(dirPath, depth, detailsElement) {
-            if (!_scanData) return;
             // 原子守卫：同步设置 'loading' 防止并发重复加载
             if (detailsElement.dataset.lazyLoaded === '1' || detailsElement.dataset.lazyLoaded === 'loading') return;
             detailsElement.dataset.lazyLoaded = 'loading';
             try {
-                const folderNode = _findFolderNode(_scanData.folderTree, dirPath);
-                if (!folderNode) {
-                    // 目录节点未找到：可能是索引不一致，标记为可重试（不设 '1'）
-                    console.warn('懒加载：目录节点未找到，路径:', dirPath);
-                    detailsElement.dataset.lazyLoaded = 'error';
-                    return;
-                }
-                // 复用 buildTreeDataFromScan 构建子节点数据（消除重复逻辑）
-                const childTreeData = await buildTreeDataFromScan(
-                    folderNode, _scanData.files, depth + 1, dirPath, MAX_DIR_DEPTH, LAZY_LOAD_DEPTH
-                );
+                const childTreeData = await fetchScanTreeData(getScanRootPath(), dirPath, depth + 1);
                 // 渲染子节点到 details 元素
                 await renderTreeFromData(childTreeData, detailsElement);
+                await _hydrateOpenLazyDirs(detailsElement);
                 detailsElement.dataset.lazyLoaded = '1';
                 detailsElement.dataset.lazy = 'false';
             } catch (e) {
@@ -12041,12 +12292,12 @@
                 safeLocalStorageSet(LAST_FILE_KEY, newRelativePath);
 
                 const dirDom = parentRelativePath
-                    ? document.querySelector(`[data-dir-key="${parentRelativePath}"]`)
+                    ? _findTreeDirItem(parentRelativePath)
                     : document.getElementById('tree');
 
                 if (dirDom) {
-                    const existingItem = dirDom.querySelector(`.file-item[data-file-path="${newRelativePath}"]`);
-                    if (existingItem) existingItem.remove();
+                    const existingItem = _findTreeFileItem(newRelativePath);
+                    TreeView.removePath(newRelativePath);
 
                     const depth = parentRelativePath
                         ? (parseInt(dirDom.dataset.depth) || 0) + 1 : 0;
@@ -12056,9 +12307,9 @@
                             dirDom.open = true;
                             saveDirExpandedState(dirDom.dataset.dirKey, true);
                         }
-                        dirDom.appendChild(fileItem);
+                        TreeView.insertElement(dirDom, fileItem);
                         handleFileCreated(newRelativePath);
-                        const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+                        const fileSpan = _findTreeFileItem(newRelativePath);
                         if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
                     }
                 }
@@ -15311,11 +15562,11 @@
                 safeLocalStorageSet(LAST_FILE_KEY, newRelativePath);
                 // 找到父目录的DOM元素
                 const dirDom = newRelativeParentPath
-                    ? document.querySelector(`[data-dir-key="${newRelativeParentPath}"]`)
+                    ? _findTreeDirItem(newRelativeParentPath)
                     : document.getElementById('tree');
                 if (dirDom) {
-                    const existingItem = dirDom.querySelector(`.file-item[data-file-path="${newRelativePath}"]`);
-                    if (existingItem) existingItem.remove();
+                    const existingItem = _findTreeFileItem(newRelativePath);
+                    TreeView.removePath(newRelativePath);
                     const depth = newRelativeParentPath ?
                         (parseInt(dirDom.dataset.depth) || 0) + 1 : 0;
                     const ext = getExt(newFileName);
@@ -15326,9 +15577,9 @@
                             dirDom.open = true;
                             saveDirExpandedState(dirDom.dataset.dirKey, true);
                         }
-                        dirDom.appendChild(fileItem);
+                        TreeView.insertElement(dirDom, fileItem);
                         handleFileCreated(newRelativePath);
-                        const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+                        const fileSpan = _findTreeFileItem(newRelativePath);
                         if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
                     }
                 }
@@ -15355,11 +15606,12 @@
                 const entryName = getFileName(entry);
                 showConfirmModal('确认删除', `确定要永久删除文件 "${entryName}" 吗?`, async (confirmed) => {
                     if (confirmed) {
+                        handleFileDel(relativePath);
                         await deleteFile(entry);
                         clearMarker(relativePath, false);
                         removeFromDeletedIndex(entryName);
                         recordOperation(entryName, relativePath, OPERATION_TYPES.DELETE_PERMANENT);
-                        if (fileSpan) fileSpan.remove();
+                        TreeView.removePath(relativePath);
                         await deletedEmpty(relativePath, `✓ 文件 "${entryName}" 已永久删除`);
                         if (isCurrentViewFile) toggleDashboardView(false)
                         if (openHistory) openHistory.deleteItem(relativePath);
@@ -15371,16 +15623,21 @@
                 const entryName = getFileName(entry);
                 showConfirmModal('确认删除', `确定要将文件 "${entryName}" 移动到垃圾箱吗?`, async (confirmed) => {
                     if (confirmed) {
+                        markInternalScanMutation(relativePath);
                         const target = await doDeleteFile(entry, relativePath)
                         if (target && target.targetFileHandle && target.deletedRelativePath) {
-                            if (fileSpan) fileSpan.remove();
+                            TreeView.removePath(relativePath);
+                            handleFileDel(relativePath);
                             clearMarker(relativePath, false);
+                            if (!_findTreeDirItem(DELETED_DIR_NAME)) {
+                                await refreshAffectedDirs('', DELETED_DIR_NAME);
+                            }
                             await _ensureLazyDirLoaded(DELETED_DIR_NAME);
-                            const deletedDirDom = document.querySelector('[data-dir-key="' + DELETED_DIR_NAME + '"]');
-                            if (deletedDirDom) {
+                            const deletedDirDom = _findTreeDirItem(DELETED_DIR_NAME);
+                            if (deletedDirDom && !_findTreeFileItem(target.deletedRelativePath)) {
                                 const deletedFileName = target.targetFileHandle.name || entryName;
                                 const fileItem = await createFileItem(deletedFileName, target.deletedRelativePath, +deletedDirDom.dataset.depth + 1);
-                                if (fileItem) { deletedDirDom.appendChild(fileItem); handleFileCreated(target.deletedRelativePath); handleFileDel(relativePath); }
+                                if (fileItem) { TreeView.insertElement(deletedDirDom, fileItem); handleFileCreated(target.deletedRelativePath); handleFileDel(relativePath); }
                             }
                             if (isCurrentViewFile) toggleDashboardView(false)
                             if (openHistory) openHistory.deleteItem(relativePath);
@@ -15495,6 +15752,8 @@
                         showNotification('✗ 找不到原始路径信息', 'error');
                         return;
                     }
+                    handleFileDel(relativePath);
+                    markInternalScanMutation(originalPath, DELETED_DIR_NAME);
                     const pathParts = normalizePath(originalPath).split(SLASH).filter(p => p);
                     const fileName = pathParts.pop();
                     let currentDir = getRootHandle();
@@ -15515,17 +15774,17 @@
                         });
                         await deleteFile(entry);
                         await removeFromDeletedIndex(entry.name);
-                        if (fileSpan) fileSpan.remove();
+                        TreeView.removePath(relativePath);
                         const newRelativeParentPath = pathParts.length > 0 ? pathParts.join(SLASH) : '';
                         // 确保目标目录已加载（父目录可能在懒加载状态下未展开）
                         if (newRelativeParentPath) await _ensureLazyDirLoaded(newRelativeParentPath);
-                        const deletedDirDom = document.querySelector('[data-dir-key="' + newRelativeParentPath + '"]');
+                        const deletedDirDom = _findTreeDirItem(newRelativeParentPath);
                         if (deletedDirDom) {
                             if (!fileExists) {
                                 const fileItem = await createFileItem(fileName, originalPath, +deletedDirDom.dataset.depth + 1);
-                                if (fileItem) { deletedDirDom.appendChild(fileItem); handleFileCreated(originalPath); }
+                                if (fileItem) { TreeView.insertElement(deletedDirDom, fileItem); handleFileCreated(originalPath); }
                             }
-                            const fileSpan = document.querySelector('.file-item[data-file-path="' + originalPath + '"]');
+                            const fileSpan = _findTreeFileItem(originalPath);
                             if (fileSpan) clickFileSpan(originalPath, fileSpan);
                         }
                         recordOperation(fileName, originalPath, OPERATION_TYPES.RESTORE);
@@ -15565,7 +15824,7 @@
                     if (activePath && (activePath === np || activePath.startsWith(np + SLASH))) {
                         toggleDashboardView(false);
                     }
-                    await refreshTree(false);
+            await refreshAffectedDirs(dirname(np), '', DELETED_DIR_NAME);
                     showNotification(`✓ 目录已移动到 ${DELETED_DIR_NAME} 目录`, 'success');
                 } catch (err) {
                     console.error('移动目录到垃圾箱失败:', err);
@@ -15585,7 +15844,7 @@
                     const originalPath = await window.__TAURI__.core.invoke('restore_dir_from_trash', { path: np });
                     await clearMarker(np, true);
                     recordOperation(basename(originalPath), originalPath, OPERATION_TYPES.RESTORE);
-                    await refreshTree(false);
+            await refreshAffectedDirs(dirname(np), dirname(originalPath), '');
                     showNotification(`✓ 目录已还原: ${originalPath}`, 'success');
                 } catch (err) {
                     console.error('还原目录失败:', err);
@@ -15616,7 +15875,7 @@
                     if (activePath && (activePath === np || activePath.startsWith(np + SLASH))) {
                         toggleDashboardView(false);
                     }
-                    await refreshTree(false);
+                    await refreshAffectedDirs(dirname(np));
                     showNotification(`✓ 目录 "${dirName}" 已永久删除`, 'success');
                 } catch (err) {
                     console.error('永久删除目录失败:', err);
@@ -15758,11 +16017,11 @@
             const np = normalizePath(relativePath);
             if (dealWithTreeItemMark) {
                 let markerDiv = null;
-                const dirDom = document.querySelector(`[data-dir-key="${CSS.escape(np)}"]`);
+                const dirDom = _findTreeDirItem(np);
                 if (dirDom) {
                     markerDiv = dirDom.querySelector('.file-item-marker');
                 } else {
-                    const fileDom = document.querySelector(`.file-item[data-file-path="${CSS.escape(np)}"]`);
+                    const fileDom = _findTreeFileItem(np);
                     if (fileDom) {
                         markerDiv = fileDom.querySelector('.file-item-marker');
                     }
@@ -15996,6 +16255,8 @@
         }
 
         async function renameFile(entry, relativePath, originalName, newName, fileSpan) {
+            const wasCurrent = currentActiveItem === fileSpan
+                || (currentActiveItem && currentActiveItem.dataset.filePath === relativePath);
             const pathResult = await getFileParentHandleByFilePath(relativePath);
             if (!pathResult) {
                 showNotification('✗ 重命名失败: 找不到文件路径', 'error');
@@ -16009,6 +16270,7 @@
             const dst = joinPath(rootPath, newRelativePath);
             try {
                 await window.__TAURI__.core.invoke('rename', { src, dst });
+                handleFileRename(newRelativePath, relativePath);
             } catch (error) {
                 showNotification('✗ 重命名失败: ' + error, 'error');
                 return;
@@ -16026,19 +16288,27 @@
                 showNotification('✗ 重命名成功但索引更新失败，请刷新目录', 'error');
             }
 
-            // 更新 UI
-            fileSpan.dataset.filePath = newRelativePath;
-            const span = fileSpan.querySelector('.file-name');
-            span.textContent = newName;
-            span.setAttribute('title', newName);
-            span.dataset.title = newName;
+            // 更新 UI（增量 TreeView，不重建整树）
+            TreeView.renamePath(relativePath, newRelativePath, newName);
+            if (wasCurrent) {
+                try {
+                    const renamedHandle = await getFileHandleByPath(newRelativePath);
+                    const activeNow = currentActiveItem ? _normalizeScanRelPath(currentActiveItem.dataset.filePath) : '';
+                    const stillSameCurrent = currentActiveItem
+                        && (currentActiveItem === fileSpan || activeNow === _normalizeScanRelPath(newRelativePath));
+                    if (renamedHandle && wasCurrent && stillSameCurrent) {
+                        currentFileHandle = renamedHandle;
+                        currentFileName = newName;
+                    }
+                } catch (e) {
+                    console.warn('[rename] 更新当前文件句柄失败，后续保存可能仍指向旧路径:', e);
+                }
+            }
             safeLocalStorageSet(LAST_FILE_KEY, newRelativePath);
             recordOperation(newName, newRelativePath, OPERATION_TYPES.RENAME);
             // 更新打开历史记录（更新到新路径，而非删除，避免重命名后条目消失）
             if (openHistory) openHistory.updateItemPath(relativePath, newRelativePath, newName);
             showNotification(`✓ 已重命名为 ${newName}` + (hasFailed ? '（部分索引未更新）' : ''), hasFailed ? 'warning' : 'success');
-            // 异步刷新扫描数据（不阻塞重命名流程，失败不提示）
-            scanDashboardData(true);
         }
 
 
@@ -16077,285 +16347,229 @@
             });
         }
 
-        async function scanDashboardData(force = false) {
-            const _tStart = performance.now();
-            let data;
-            try {
-                if (force) {
-                    data = await scanDirToIndexByLocal();
-                } else {
-                    data = (await getAssetsData(INDEX_FILE_SCAN_DATA_FILE)).data;
-                }
-            } catch (e) {
-                console.error('✗ 获取数据失败', e)
-                try {
-                    data = (await getAssetsData(INDEX_FILE_SCAN_DATA_FILE)).data;
-                } catch (e) {
-                    data = {
-                        "stats": {
-                            "total_files": 0,
-                            "total_folders": 0,
-                            "total_size_bytes": 0,
-                            "total_size_str": ""
-                        },
-                        "files": [],
-                        "folderTree": {}
-                    };
-                }
-            }
-            if (force) {
-                _scanData = data;
-                _scanFileList = [];
-                _dashStatsGeneration++; // 扫描数据更新，stats 缓存失效
-            }
-            _fileScanDuration = Math.round(performance.now() - _tStart);
-            console.log(`[文件扫描] 总耗时: ${_fileScanDuration}ms`);
-            return data;
-        }
-
-        function getScanFileList() {
-            if (!isEmpty(_scanFileList)) return _scanFileList;
-            if (_scanData && _scanData.files) {
-                _scanFileList = Object.values(_scanData.files).flatMap(list => list);
-                return _scanFileList;
-            }
-            return [];
-        }
-
-        // 模块级快速时间格式化（扫描专用，避免每次创建闭包）
-        function _formatTimeFast(ts) {
-            const d = new Date(ts * 1000);
-            const pad = (n) => String(n).padStart(2, '0');
-            return d.getFullYear() + '-' +
-                pad(d.getMonth() + 1) + '-' +
-                pad(d.getDate()) + ' ' +
-                pad(d.getHours()) + ':' +
-                pad(d.getMinutes()) + ':' +
-                pad(d.getSeconds());
-        }
-
-        async function scanDirToIndexByLocal() {
-            const rootHandle = getRootHandle();
-            if (!rootHandle) {
-                throw new Error('根目录句柄不可用，请先选择目录');
-            }
-            const now = new Date();
-            const nowSec = Math.floor(now.getTime() / 1000);
-            const nowMs = now.getTime();
-
-            // ====== 阶段1+2：收集文件列表与元数据 ======
-            // Tauri 模式：后端单次 IPC 全量扫描（walkdir + 忽略规则），消除每目录 read_dir / 每文件 get_file_meta 的 IPC 洪水
-            // 浏览器模式：DFS 遍历 + Worker 池并发读取元数据
-            let fileList;
-            let allDirPaths;
-            let totalFolders = 0;
-            let totalFiles = 0;
-            let totalSize = 0;
-            const _fileTypeFn = (ext) => _EXT_TYPE_MAP[ext] || '其他';
-            // 优化：格式化结果缓存 — 相同时间戳的文件共享格式字符串
-            const _timeStrCache = new Map();
-            const _fmtTimeFast = (ts) => {
-                let s = _timeStrCache.get(ts);
-                if (s !== undefined) return s;
-                const d = new Date(ts * 1000);
-                const pad = (n) => String(n).padStart(2, '0');
-                s = d.getFullYear() + '-' +
-                    pad(d.getMonth() + 1) + '-' +
-                    pad(d.getDate()) + ' ' +
-                    pad(d.getHours()) + ':' +
-                    pad(d.getMinutes()) + ':' +
-                    pad(d.getSeconds());
-                _timeStrCache.set(ts, s);
-                return s;
-            };
-            // 优化：用整数比较链替代 Math.log/Math.pow，2万次调用可省 ~30ms
-            const _fmtSize = (bytes) => {
-                if (bytes <= 0) return '0 B';
-                if (bytes < 1024) return bytes + ' B';
-                if (bytes < 1048576) return (bytes / 1024).toFixed(2) + ' KB';
-                if (bytes < 1073741824) return (bytes / 1048576).toFixed(2) + ' MB';
-                if (bytes < 1099511627776) return (bytes / 1073741824).toFixed(2) + ' GB';
-                return (bytes / 1099511627776).toFixed(2) + ' TB';
-            };
-
-            const scanResult = await window.__TAURI__.core.invoke('scan_dir_full', {
-                path: rootHandle.path,
-                ignoreDirs: DIR_BLACKLIST,
-                ignoreFiles: FILE_BLACKLIST,
-                maxDepth: MAX_DIR_DEPTH,
-            });
-            allDirPaths = new Set();
-            // 后端已按黑名单过滤，全部为有效条目；预分配数组避免 push 扩容
-            fileList = new Array(scanResult.length);
-            let wpos = 0;
-            for (let si = 0; si < scanResult.length; si++) {
-                const e = scanResult[si];
-                if (e.kind === 'directory') {
-                    if (e.path) { allDirPaths.add(e.path); totalFolders++; }
+        // ====== 后端文件树快照查询适配（前端不缓存任何扫描数据）======
+        let _scanRefreshSuppressedUntil = 0;
+        let _graphRefreshDepth = 0;
+        const _internalScanMutations = new Map(); // relPath -> expiry timestamp
+        function _normalizeScanRelPath(p) {
+            const parts = [];
+            for (const part of String(p || '').replace(/\\/g, '/').split('/')) {
+                if (!part || part === '.') continue;
+                if (part === '..') {
+                    if (parts.length) parts.pop();
                     continue;
                 }
-                const name = e.name;
-                const ext = getExt(name);
-                const extLower = ext.toLowerCase();
-                const mtimeSec = (e.modified && e.modified > 0) ? e.modified : nowSec;
-                const timeStr = _fmtTimeFast(mtimeSec);
-                fileList[wpos++] = {
-                    "name": name, "ext": extLower,
-                    "file_type": _fileTypeFn(extLower), "sub_type": getFileTypeByExt(extLower),
-                    "size": e.size, "size_str": _fmtSize(e.size),
-                    "ctime": mtimeSec, "mtime": mtimeSec,
-                    "ctime_str": timeStr, "mtime_str": timeStr,
-                    "ctime_date_str": timeStr.slice(0, 10),
-                    "mtime_date_str": timeStr.slice(0, 10),
-                    "path": e.path,
-                };
-                totalFiles++;
-                totalSize += e.size;
+                parts.push(part);
             }
-            fileList.length = wpos;
-
-            // ====== 阶段3：构建 fileListMap 和 folderTree（单次遍历，减少字符串操作） ======
-            const fileListMap = {};
-            const dirMap = { '': { name: rootHandle.name || currentRootPath || 'root', children: [], size: 0, ctime: Infinity, mtime: 0, fileNum: 0 } };
-            const childSetMap = { '': new Set() };
-
-            for (let fi = 0; fi < fileList.length; fi++) {
-                const f = fileList[fi];
-                const fpath = f.path;
-
-                // 构建 fileListMap（用 lastIndexOf 替代 dirname + split）
-                const lastSlash = fpath.lastIndexOf(SLASH);
-                const fdir = lastSlash >= 0 ? fpath.slice(0, lastSlash) : '';
-                const bucket = fileListMap[fdir];
-                if (bucket) {
-                    bucket.push(f);
-                } else {
-                    fileListMap[fdir] = [f];
-                }
-
-                // 优化：手动 indexOf 迭代构建 dirMap，避免 split() 分配临时数组（2万+文件可省大量 GC）
-                let parentPath = '';
-                let start = 0;
-                const dirEnd = lastSlash >= 0 ? lastSlash : 0;
-
-                while (start < dirEnd) {
-                    const nextSlash = fpath.indexOf(SLASH, start);
-                    const end = (nextSlash === -1 || nextSlash >= dirEnd) ? dirEnd : nextSlash;
-                    const part = fpath.slice(start, end);
-                    const currentPath = parentPath ? parentPath + SLASH + part : part;
-
-                    let dirNode = dirMap[currentPath];
-                    if (!dirNode) {
-                        dirNode = dirMap[currentPath] = { name: part, children: [], size: 0, ctime: Infinity, mtime: 0, fileNum: 0 };
-                        let parentSet = childSetMap[parentPath];
-                        if (!parentSet) {
-                            parentSet = childSetMap[parentPath] = new Set();
-                        }
-                        if (!parentSet.has(part)) {
-                            parentSet.add(part);
-                            dirMap[parentPath].children.push(dirNode);
-                        }
-                    }
-                    dirNode.size += f.size;
-                    if (f.ctime < dirNode.ctime) dirNode.ctime = f.ctime;
-                    if (f.mtime > dirNode.mtime) dirNode.mtime = f.mtime;
-                    parentPath = currentPath;
-                    start = end + 1;
-                }
-
-                // 文件计数
-                if (dirMap[fdir]) {
-                    dirMap[fdir].fileNum += 1;
-                }
-                dirMap[''].fileNum += 1;
-
-                if ((fi + 1) % 5000 === 0) {
-                    await yieldToMain();
+            return parts.join('/');
+        }
+        function _findTreeDirItem(relPath, root = null) {
+            const scope = root || (typeof treeElement !== 'undefined' ? treeElement : document);
+            if (!scope) return null;
+            return scope.querySelector(`[data-dir-key="${CSS.escape(_normalizeScanRelPath(relPath))}"]`);
+        }
+        function _findTreeFileItem(relPath, root = null) {
+            const scope = root || (typeof treeElement !== 'undefined' ? treeElement : document);
+            if (!scope) return null;
+            return scope.querySelector(`.file-item[data-file-path="${CSS.escape(_normalizeScanRelPath(relPath))}"]`);
+        }
+        function markInternalScanMutation(...paths) {
+            const expiry = Date.now() + 4000;
+            for (const path of paths) {
+                const key = _normalizeScanRelPath(path);
+                if (key) _internalScanMutations.set(key, expiry);
+            }
+            if (_internalScanMutations.size > 400) {
+                const now = Date.now();
+                for (const [key, exp] of _internalScanMutations) {
+                    if (exp < now) _internalScanMutations.delete(key);
                 }
             }
-
-            // 补充空目录到 dirMap
-            for (const dirPath of allDirPaths) {
-                if (dirMap[dirPath]) continue;
-                let parentPath = '';
-                let start = 0;
-                const len = dirPath.length;
-                while (start < len) {
-                    const nextSlash = dirPath.indexOf(SLASH, start);
-                    const end = nextSlash === -1 ? len : nextSlash;
-                    const part = dirPath.slice(start, end);
-                    const currentPath = parentPath ? parentPath + SLASH + part : part;
-                    if (!dirMap[currentPath]) {
-                        dirMap[currentPath] = { name: part, children: [], size: 0, ctime: 0, mtime: 0, fileNum: 0 };
-                        if (!childSetMap[parentPath]) {
-                            childSetMap[parentPath] = new Set();
-                        }
-                        if (!childSetMap[parentPath].has(part)) {
-                            childSetMap[parentPath].add(part);
-                            dirMap[parentPath].children.push(dirMap[currentPath]);
-                        }
-                    }
-                    parentPath = currentPath;
-                    start = end + 1;
+        }
+        function _isInternalScanMutation(path) {
+            const key = _normalizeScanRelPath(path);
+            if (!key) return false;
+            const now = Date.now();
+            let matched = false;
+            for (const [base, expiry] of _internalScanMutations) {
+                if (expiry < now) {
+                    _internalScanMutations.delete(base);
+                    continue;
+                }
+                if (key === base || key.startsWith(base + '/')) {
+                    matched = true;
                 }
             }
-
-            // 对每个目录下的文件列表排序（分桶排序 O(Σ nᵢ log nᵢ)，优于全量排序 O(n log n)）
-            for (const bucket of Object.values(fileListMap)) {
-                if (bucket.length > 1) bucket.sort(_naturalCompare);
-            }
-
-            // 构建 folderTree：纯目录树（不包含文件），子节点聚合 file_num 向上累加
-            // 在构建时对子目录排序，确保全局数据有序（tree、treemap、folderSize 等均受益）
-            function _buildNode(dirNode) {
-                const result = {
-                    name: dirNode.name,
-                    size: dirNode.size,
-                    size_str: formatSize(dirNode.size),
-                    ctime: dirNode.ctime === Infinity ? 0 : dirNode.ctime,
-                    mtime: dirNode.mtime,
-                    file_num: dirNode.fileNum,
-                };
-                const childDirs = dirNode.children;
-                if (childDirs && childDirs.length > 0) {
-                    // 对子目录副本排序，避免污染 dirMap 原始数据
-                    const sorted = [...childDirs].sort(_naturalCompare);
-                    result.children = sorted.map(_buildNode);
-                    for (let ci = 0; ci < result.children.length; ci++) {
-                        result.file_num += result.children[ci].file_num || 0;
-                    }
-                } else {
-                    // 叶子目录：不包含子目录，仅保留聚合信息
-                    result.value = dirNode.size;
-                }
-                return result;
-            }
-
-            const folderTree = _buildNode(dirMap['']);
-
-            // ====== 阶段4：组装结果并异步保存 ======
-            const result = {
-                "scan_time": _formatTimeFast(nowSec),
-                "base_dir": currentRootPath || rootHandle.name,
-                "stats": {
-                    "total_files": totalFiles,
-                    "total_folders": totalFolders,
-                    "total_size_bytes": totalSize,
-                    "total_size_str": formatSize(totalSize),
-                },
-                "files": fileListMap,
-                "folderTree": folderTree,
-            };
-            writeFileByDirHandle(await getDataDir(), INDEX_FILE_SCAN_DATA_FILE, JSON.stringify(result)).catch(error => {
-                console.error('保存本地扫描目录结构数据失败:', error)
-                showNotification('保存本地扫描目录结构数据失败: ' + error.message, 'error');
+            return matched;
+        }
+        function getScanRootPath() {
+            try {
+                const handle = getRootHandle();
+                if (handle && handle.path) return handle.path;
+            } catch (e) { }
+            return currentRootPath || '';
+        }
+        let _scanVisibilitySignature = '';
+        async function _syncScanVisibilityRules(rootPath) {
+            const dirs = Array.isArray(DIR_BLACKLIST) ? DIR_BLACKLIST.slice() : [];
+            const files = Array.isArray(FILE_BLACKLIST) ? FILE_BLACKLIST.slice() : [];
+            const signature = JSON.stringify([rootPath, dirs, files]);
+            if (signature === _scanVisibilitySignature) return;
+            await window.__TAURI__.core.invoke('scan_set_visibility_rules', {
+                rootPath, dirBlacklist: dirs, fileBlacklist: files,
             });
-            return result;
+            _scanVisibilitySignature = signature;
+        }
+        async function scanEnsureRoot(force = false) {
+            const rootPath = getScanRootPath();
+            if (!rootPath) throw new Error('根目录句柄不可用，请先选择目录');
+            await _syncScanVisibilityRules(rootPath);
+            return await window.__TAURI__.core.invoke('scan_ensure_root', { rootPath, force: !!force });
+        }
+        async function scanDashboardData(force = false) {
+            const t0 = performance.now();
+            const status = await scanEnsureRoot(force);
+            _fileScanDuration = Math.round(performance.now() - t0);
+            return status;
+        }
+        async function scanTreeChildren(rootPath, dirPath = '', offset = 0, limit = 200) {
+            const page = await window.__TAURI__.core.invoke('scan_tree_children', {
+                rootPath, dirPath: dirPath || '', offset, limit,
+            });
+            return page;
+        }
+        async function scanTreeChildrenAll(rootPath, dirPath = '') {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const items = [];
+                let offset = 0;
+                const limit = 1000;
+                let generation = null;
+                let retry = false;
+                while (true) {
+                    const page = await scanTreeChildren(rootPath, dirPath, offset, limit);
+                    if (generation == null) generation = page.generation;
+                    else if (page.generation !== generation) {
+                        retry = true;
+                        break;
+                    }
+                    items.push(...(page.items || []));
+                    if (page.nextOffset == null) return items;
+                    offset = page.nextOffset;
+                }
+                if (!retry) return items;
+            }
+            const fallback = await scanTreeChildren(rootPath, dirPath, 0, 1000);
+            return fallback.items || [];
+        }
+        function _mapScanBranchToTreeData(branch, depth, lazyDepth) {
+            if (branch.kind === 'directory') {
+                const wasExpanded = !!getDirExpandedState(branch.path);
+                const isLazy = depth >= lazyDepth;
+                const node = {
+                    kind: 'directory', name: branch.name, path: branch.path,
+                    depth, open: wasExpanded, lazy: isLazy, children: [],
+                };
+                if (!isLazy) {
+                    node.children = (branch.children || [])
+                        .map(child => _mapScanBranchToTreeData(child, depth + 1, lazyDepth));
+                }
+                return node;
+            }
+            return {
+                kind: 'file', name: branch.name, path: branch.path,
+                depth, iconType: branch.iconType || '',
+            };
+        }
+        async function fetchScanTreeData(rootPath, dirPath = '', depth = 0) {
+            const lazyDepth = LAZY_LOAD_DEPTH;
+            const maxDepth = depth < lazyDepth ? (lazyDepth - depth) : 0;
+            const res = await window.__TAURI__.core.invoke('scan_tree_subtree', {
+                rootPath, dirPath: dirPath || '', maxDepth,
+            });
+            return (res.items || []).map(branch => _mapScanBranchToTreeData(branch, depth, lazyDepth));
+        }
+        async function _hydrateOpenLazyDirs(container) {
+            const nodes = Array.from(container.querySelectorAll('details[data-lazy="true"][open]'));
+            for (const node of nodes) {
+                if (node.dataset.lazyLoaded === '1' || node.dataset.lazyLoaded === 'loading') continue;
+                const dirPath = node.dataset.dirKey;
+                const depth = parseInt(node.dataset.depth) || 0;
+                await loadDirChildrenLazy(dirPath, depth, node);
+            }
+        }
+        async function scanQueryFiles(query = {}) {
+            const page = await window.__TAURI__.core.invoke('scan_query_files', {
+                rootPath: getScanRootPath(), query,
+            });
+            return page;
+        }
+        async function scanQueryFilesAll(query = {}) {
+            const cap = query.limit != null && Number.isFinite(Number(query.limit)) ? Math.max(0, Number(query.limit)) : Infinity;
+            if (cap === 0) return [];
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const items = [];
+                let offset = Math.max(0, Number(query.offset) || 0);
+                let generation = null;
+                let retry = false;
+                while (items.length < cap) {
+                    const pageLimit = Math.min(1000, cap - items.length);
+                    const page = await scanQueryFiles({ ...query, offset, limit: pageLimit });
+                    if (generation == null) generation = page.generation;
+                    else if (page.generation !== generation) {
+                        retry = true; // snapshot changed between pages; restart from page 1
+                        break;
+                    }
+                    items.push(...(page.items || []));
+                    if (page.nextOffset == null || items.length >= cap) return items;
+                    offset = page.nextOffset;
+                }
+                if (!retry) return items;
+            }
+            return await scanQueryFiles({ ...query, offset: Math.max(0, Number(query.offset) || 0), limit: Math.min(1000, cap) }).then(p => p.items || []);
+        }
+        // 纯展示适配：把后端 DTO 转成 UI 使用的时间/大小字符串与图标类型，不缓存。
+        function scanFileView(dto) {
+            const mtimeMs = Number(dto.mtimeMs) || 0;
+            const ctimeMs = dto.ctimeMs != null ? Number(dto.ctimeMs) : mtimeMs;
+            const mt = new Date(mtimeMs);
+            const ct = new Date(ctimeMs);
+            const mtimeStr = formatDateTime(mt);
+            const ctimeStr = formatDateTime(ct);
+            return {
+                ...dto,
+                mtime: mtimeMs / 1000,
+                ctime: ctimeMs / 1000,
+                size: dto.size || 0,
+                size_str: formatSize(dto.size || 0),
+                mtime_str: mtimeStr,
+                ctime_str: ctimeStr,
+                mtime_date_str: mtimeStr.slice(0, 10),
+                ctime_date_str: ctimeStr.slice(0, 10),
+                file_type: dto.category || '其他',
+                sub_type: dto.iconType || 'other',
+                ext: dto.ext || '',
+            };
+        }
+        async function scanQueryFileViews(query = {}) {
+            const items = await scanQueryFilesAll(query);
+            return items.map(scanFileView);
         }
 
-
-
-
+        async function scanDashboardStats() {
+            const stats = await window.__TAURI__.core.invoke('scan_dashboard_stats', {
+                rootPath: getScanRootPath(),
+            });
+            return stats;
+        }
+        async function scanPickRandomFile(opts = {}) {
+            return await window.__TAURI__.core.invoke('scan_pick_random_file', {
+                rootPath: getScanRootPath(),
+                dirPath: opts.dirPath || null,
+                extensions: opts.extensions || null,
+                excludeDirs: opts.excludeDirs || null,
+                seed: opts.seed != null ? opts.seed : null,
+            });
+        }
 
         // 秒数 → 可读时长
 
@@ -16538,7 +16752,7 @@
         async function openDirSpace() {
             await switchToView(dirSpaceContainer);
             const stats = await renderDashStats();
-            await renderDashCharts(stats, _scanData);
+            await renderDashCharts(stats, null);
             if (!dirSpaceChartsBound) {
                 window.addEventListener('resize', resizeDirSpaceCharts);
                 dirSpaceChartsBound = true;
@@ -17819,7 +18033,7 @@
         async function openFileFromPath(filePath) {
             if (!filePath) return false;
             const normalizedPath = normalizePath(filePath);
-            let targetItem = treeElement.querySelector(`.file-item[data-file-path="${normalizedPath}"]`);
+            let targetItem = _findTreeFileItem(normalizedPath);
             if (!targetItem) {
                 targetItem = await expandPathToFile(normalizedPath);
                 if (targetItem) {
@@ -17843,7 +18057,7 @@
         async function navigateToFile(filePath) {
             if (!filePath) return;
             const normalizedPath = normalizePath(filePath);
-            let targetItem = treeElement.querySelector(`.file-item[data-file-path="${normalizedPath}"]`);
+            let targetItem = _findTreeFileItem(normalizedPath);
             if (!targetItem) {
                 targetItem = await expandPathToFile(normalizedPath);
                 if (!targetItem) return;
@@ -17855,179 +18069,27 @@
             targetItem.style.background = '#ffe0a0';
             setTimeout(() => { targetItem.style.removeProperty('background'); }, 2500);
         }
-        async function handleFileCreated(relPath) {
-            const now = new Date();
-            const normalizedPath = normalizePath(relPath);
-            const parentPath = dirname(normalizedPath);
-            const fileName = basename(normalizedPath);
-            if (!fileName) return;
-            // 调用 get_file_meta 接口获取单个文件信息（size/mtime）
-            let size = 0;
-            let mtimeSec = Math.floor(now.getTime() / 1000);
-            try {
-                const rootHandle = getRootHandle();
-                if (rootHandle && rootHandle.path) {
-                    const fullPath = joinPath(rootHandle.path, relPath);
-                    const meta = await window.__TAURI__.core.invoke('get_file_meta', { path: fullPath });
-                    if (meta) {
-                        size = (typeof meta.size === 'number') ? meta.size : 0;
-                        mtimeSec = (meta.modified && meta.modified > 0) ? meta.modified : Math.floor(now.getTime() / 1000);
-                    }
-                }
-            } catch (e) {
-                console.warn('[tree] 获取文件元信息失败，使用默认值:', e);
-            }
-            patchScanDataForNewFile(normalizedPath, parentPath, fileName, size, mtimeSec);
-        }
-        async function handleFileRename(relPath, oldPath) {
-            const normalizedPath = normalizePath(relPath);
-            const parentPath = dirname(normalizedPath);
-            const fileName = basename(normalizedPath);
+        // 文件系统变更统一由 Rust 快照服务监听并推送 scan://changed。
+        // 这些钩子只保留调用点兼容，不再维护任何前端扫描数据副本。
+        async function handleFileCreated(relPath) { markInternalScanMutation(relPath); }
+        async function handleFileRename(relPath, oldPath) { markInternalScanMutation(relPath, oldPath); }
+        async function handleFileDel(relPath) { markInternalScanMutation(relPath); }
 
-            const oldNormalizedPath = normalizePath(oldPath);
-            const oldParentPath = dirname(oldNormalizedPath);
-            const oldFileName = basename(oldNormalizedPath);
-            if (!fileName || !oldFileName) return;
-            // 不创建空桶副作用：旧桶不存在直接返回
-            const oldBucket = _scanData.files[oldParentPath];
-            if (!oldBucket || isEmpty(oldBucket)) return;
-            const fileEntry = oldBucket.find(f => f.name === oldFileName);
-            if (!fileEntry) return;
-            if (parentPath === oldParentPath) {
-                // 同目录重命名：原地更新 name/path 并重排
-                fileEntry.name = fileName;
-                fileEntry.path = normalizedPath;
-                oldBucket.sort(_naturalCompare);
-            } else {
-                // 跨目录重命名：从旧桶移除，插入新桶
-                oldBucket.splice(oldBucket.indexOf(fileEntry), 1);
-                fileEntry.name = fileName;
-                fileEntry.path = normalizedPath;
-                const newBucket = _scanData.files[parentPath] || (_scanData.files[parentPath] = []);
-                newBucket.push(fileEntry);
-                newBucket.sort(_naturalCompare);
-            }
-            // 同步 _scanFileList（用 oldNormalizedPath 查找，与 scan 条目的 path 格式一致）
-            const entry = _scanFileList.find(i => i.path === oldNormalizedPath);
-            if (entry) {
-                entry.name = fileName;
-                entry.path = normalizedPath;
-            }
-        }
-        async function handleFileDel(relPath) {
-            const normalizedPath = normalizePath(relPath);
-            const parentPath = dirname(normalizedPath);
-            const fileName = basename(normalizedPath);
-            if (!fileName) return;
-            // 不创建空桶副作用
-            const bucket = _scanData.files[parentPath];
-            if (!bucket || isEmpty(bucket)) return;
-            // 从 _scanFileList 中删除
-            const entry = _scanFileList.find(i => i.path === normalizedPath);
-            if (entry) {
-                _scanFileList.splice(_scanFileList.indexOf(entry), 1);
-            }
-            // 从 _scanData 中删除（findIndex 替代 indexOf，避免误删最后一个元素）
-            const idx = bucket.findIndex(f => f.name === fileName);
-            if (idx >= 0) bucket.splice(idx, 1);
-        }
-
-        // ── Agent 写文件后的增量文件树同步（10 万级知识库：绝不全量刷新）──
-        // 由 css_js/modules/agent.js 的 `agent:file-written` 监听调用：
-        // - created=false（编辑/覆盖已有文件）：树节点已存在 → 零成本，仅定位高亮
-        // - created=true（新建文件）：补 _scanData + 增量插入节点（复用 UI 保存流程的
-        //   createFileItem / _ensureLazyDirLoaded 模式）→ O(目录深度)，不扫描、不重建 DOM
-        // - 任何异常兜底为一次全量刷新（refreshTree），保证新文件不丢失
+        // Agent 写文件后：仅新增文件时局部对账父目录；已有文件内容修改不刷新文件树。
         async function handleAgentFileWritten(relPath, payload) {
             if (!relPath) return;
-            const created = !!(payload && payload.created);
-            const size = (payload && typeof payload.size === 'number') ? payload.size : 0;
-            const mtime = (payload && typeof payload.mtime === 'number') ? payload.mtime : Math.floor(Date.now() / 1000);
             try {
-                if (!created) {
-                    // 编辑/覆盖：树中已有节点，定位高亮即可（找不到则静默，不强制刷新）
-                    await navigateToFile(relPath);
-                    return;
-                }
-                // 新建：增量更新
-                const normalizedPath = normalizePath(relPath);
-                const lastSlash = normalizedPath.lastIndexOf(SLASH);
-                const parentPath = lastSlash >= 0 ? normalizedPath.slice(0, lastSlash) : '';
-                const fileName = lastSlash >= 0 ? normalizedPath.slice(lastSlash + 1) : normalizedPath;
-                if (!fileName) return;
-                // 1) 增量补 _scanData（files 桶 + folderTree 链 + stats）：
-                //    先于 DOM 操作，使后续懒加载/搜索/统计都能看到新文件
-                patchScanDataForNewFile(normalizedPath, parentPath, fileName, size, mtime);
-                // 2) DOM 增量插入：父目录懒加载 stub → _ensureLazyDirLoaded（此时 _scanData
-                //    已补，懒加载渲染会包含新文件）；父目录已物化 → createFileItem 就地插入
-                let fileItem = null;
-                if (parentPath) {
-                    const parentDom = await _ensureLazyDirLoaded(parentPath);
-                    if (parentDom) {
-                        fileItem = parentDom.querySelector(`.file-item[data-file-path="${CSS.escape(normalizedPath)}"]`);
-                        if (!fileItem) {
-                            const ext = getExt(fileName);
-                            const iconType = ext ? getFileTypeByExt(ext) : '';
-                            fileItem = await createFileItem(fileName, normalizedPath, +parentDom.dataset.depth + 1, iconType);
-                            if (fileItem) {
-                                parentDom.appendChild(fileItem);
-                                if (!parentDom.open) {
-                                    parentDom.open = true;
-                                    saveDirExpandedState(parentPath, true);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // 根目录文件：直接挂到树根
-                    fileItem = treeElement.querySelector(`.file-item[data-file-path="${CSS.escape(normalizedPath)}"]`);
-                    if (!fileItem) {
-                        const ext = getExt(fileName);
-                        const iconType = ext ? getFileTypeByExt(ext) : '';
-                        fileItem = await createFileItem(fileName, normalizedPath, 0, iconType);
-                        if (fileItem) treeElement.appendChild(fileItem);
+                if (!payload || payload.created !== false) {
+                    // Watcher 的结构事件会负责权威对账；这里等事件落到快照后
+                    // 做一次轻量父目录对账，避免每个 Agent 新文件都强制全库扫描。
+                    await new Promise((resolve) => setTimeout(resolve, 250));
+                    if (!await window.__exitTreeSearchIfActive()) {
+                        await TreeView.reconcileDirectory(dirname(relPath));
                     }
                 }
-                if (fileItem) {
-                    fileItem.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    fileItem.style.background = '#ffe0a0';
-                    setTimeout(() => { fileItem.style.removeProperty('background'); }, 2500);
-                } else {
-                    // 兜底：树未就绪 / 父目录链未渲染 → 一次全量刷新（罕见路径）
-                    await refreshTree(false);
-                    await navigateToFile(normalizedPath);
-                }
+                await navigateToFile(relPath);
             } catch (err) {
-                console.warn('[tree] Agent 写文件增量同步失败，回退全量刷新:', err);
-                try {
-                    await refreshTree(false);
-                    await navigateToFile(relPath);
-                } catch (e2) { console.error('[tree] 全量刷新兜底失败:', e2); }
-            }
-        }
-
-        // 增量补 _scanData：新文件写入 files 桶、folderTree 目录链与 stats（O(深度)）。
-        // 条目结构与 scanDirToIndexByLocal 保持一致；不触发扫描/重建。
-        function patchScanDataForNewFile(relPath, parentPath, fileName, size, mtimeSec) {
-            if (!_scanData || !_scanData.files) return;
-            const extLower = (getExt(fileName) || '').toLowerCase();
-            const timeStr = _formatTimeFast(mtimeSec);
-            const entry = {
-                name: fileName, ext: extLower,
-                file_type: _EXT_TYPE_MAP[extLower] || '其他',
-                sub_type: getFileTypeByExt(extLower),
-                size: size, size_str: formatSize(size),
-                ctime: mtimeSec, mtime: mtimeSec,
-                ctime_str: timeStr, mtime_str: timeStr,
-                ctime_date_str: timeStr.slice(0, 10), mtime_date_str: timeStr.slice(0, 10),
-                path: relPath,
-            };
-            // files 桶：dirPath → 文件数组（对象格式），保持自然排序
-            const bucket = _scanData.files[parentPath] || (_scanData.files[parentPath] = []);
-            if (!bucket.some(f => f.name === fileName)) {
-                bucket.push(entry);
-                if (bucket.length > 1) bucket.sort(_naturalCompare);
-                _scanFileList.push(entry);
+                console.warn('[tree] Agent 写文件后刷新失败:', err);
             }
         }
 
@@ -18079,7 +18141,7 @@
         async function expandPathToFile(filePath) {
             const normalizedPath = normalizePath(filePath);
             const parts = normalizedPath.split(SLASH).filter(Boolean);
-            if (parts.length <= 1) return treeElement.querySelector(`.file-item[data-file-path="${CSS.escape(normalizedPath)}"]`);
+            if (parts.length <= 1) return _findTreeFileItem(normalizedPath);
             const dirParts = parts.slice(0, -1);
             let currentPath = '';
             for (const dirName of dirParts) {
@@ -18097,7 +18159,7 @@
                 }
             }
             // 尝试查找目标文件
-            const rtn = treeElement.querySelector(`.file-item[data-file-path="${CSS.escape(normalizedPath)}"]`);
+            const rtn = _findTreeFileItem(normalizedPath);
             return rtn || null;
         }
 
@@ -18519,21 +18581,21 @@
         async function doSaveAIResult(dirHandle, dirPath, fileName, content, overwrite = false) {
             const newFileHandle = await writeFileByDirHandle(dirHandle, fileName, content);
             const newRelativePath = dirPath ? joinPath(dirPath, fileName) : fileName;
-            const dirDom = document.querySelector('[data-dir-key="' + dirPath + '"]');
+            const dirDom = _findTreeDirItem(dirPath);
             if (dirDom) {
                 if (!overwrite) {
                     const fileItem = await createFileItem(fileName, newRelativePath, +dirDom.dataset.depth + 1);
-                    if (fileItem) { dirDom.appendChild(fileItem); handleFileCreated(newRelativePath); }
+                    if (fileItem) { TreeView.insertElement(dirDom, fileItem); handleFileCreated(newRelativePath); }
                 }
-                const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+                const fileSpan = _findTreeFileItem(newRelativePath);
                 if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
             } else {
                 const tree = document.getElementById('tree');
                 if (!overwrite) {
                     const fileItem = await createFileItem(fileName, newRelativePath, 0);
-                    if (fileItem) { tree.appendChild(fileItem); handleFileCreated(newRelativePath); }
+                    if (fileItem) { TreeView.insertElement(tree, fileItem); handleFileCreated(newRelativePath); }
                 }
-                const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+                const fileSpan = _findTreeFileItem(newRelativePath);
                 if (fileSpan) clickFileSpan(newRelativePath, fileSpan);
             }
             safeLocalStorageSet(LAST_FILE_KEY, newRelativePath);
@@ -18551,7 +18613,7 @@
 
         async function selectFileSpan(newRelativePath, expand = true) {
             if (!newRelativePath) return;
-            const fileSpan = document.querySelector('.file-item[data-file-path="' + newRelativePath + '"]');
+            const fileSpan = _findTreeFileItem(newRelativePath);
             if (!fileSpan) return;
             if (currentActiveItem) {
                 currentActiveItem.classList.remove('active-file');
@@ -19484,6 +19546,8 @@
 
         async function clearOldData() {
             await destroyEverything();
+            try { await window.__TAURI__.core.invoke('scan_reset_active'); } catch (e) { }
+            _scanVisibilitySignature = '';
             currentExternalDoc = null;
             currentActiveItem = null;
             currentFileHandle = null;
@@ -19508,12 +19572,6 @@
             _cachedLastFile = null;    // createFileItem 预缓存：最后一次打开的文件路径
             _browserRefreshed = false;   // createFileItem 预缓存：是否浏览器刷新场景
             _pendingAutoClickFile = null; // 待自动打开的文件路径
-            _scanData = null; // 扫描数据缓存
-            _scanFileList = []; // 扫描文件列表缓存
-            _dashStatsGeneration++; // 使 stats 缓存失效
-            _dashCachedStats = null; // 清除缓存的 stats
-            _dashCachedGeneration = -1;
-            _folderNodeMap = null; // 目录节点索引缓存
             // 清理目录句柄数据库
             idbDeleteDatabase(DIRECTORY_STORE_NAME);
         }
@@ -19560,14 +19618,8 @@
             }
             try {
                 if (!refresh) {
-                    // 先尝试从缓存加载（index_file_scan_data.json），避免每次启动全量扫描
-                    showGlobalLoading('正在加载文件目录...');
-                    let data = await scanDashboardData(false);
-                    // 缓存无效（首次使用/目录变更）时回退到全量扫描
-                    if (!data || !data.files || typeof data.files !== 'object' || Object.keys(data.files).length === 0 || !data.stats) {
-                        showGlobalLoading('正在扫描目录中...');
-                        data = await scanDashboardData(true);
-                    }
+                    showGlobalLoading('正在建立文件树快照...');
+                    const data = await scanDashboardData(false);
                     await Promise.all([renderDirectory(handle, data), toggleDashboardView(true, data)]);
                 }
             } finally {
@@ -19676,7 +19728,7 @@
          * @param {'image'|'file'} options.type - 选择类型：'image' 显示文件名列表，'file' 显示图标列表
          * @param {function} options.onSelect - (filePath: string, fileName: string) => void 选中回调
          */
-        function showFileSelectModal(options) {
+        async function showFileSelectModal(options) {
             const { type = 'image', onSelect = () => { } } = options || {};
             const isImage = type === 'image';
 
@@ -19685,13 +19737,9 @@
             if (existing) existing.remove();
 
             // 过滤文件列表
-            const files = getScanFileList().filter(f => {
-                if (isImage) {
-                    const ext = (f.name || f.path || '').toLowerCase().split(DOT).pop();
-                    return ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp'].includes(ext);
-                }
-                return true;
-            });
+            const files = await scanQueryFilesAll(isImage
+                ? { extensions: ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp'], sortBy: 'nameAsc' }
+                : { sortBy: 'nameAsc' });
 
             const title = isImage ? '选择图片' : '选择文件';
 
@@ -19726,7 +19774,7 @@
                             ${files.map(f => {
                     const fp = (f.path && f.path.trim()) ? f.path : (f.name || '');
                     const fn = f.name || fp;
-                    const icon = _fileIcon(f.name, f.sub_type);
+                    const icon = _fileIcon(f.name, f.iconType || '');
                     return `<div class="canvas-file-item" data-path="${fp}" data-name="${fn}">
                                     ${icon ? icon.outerHTML : ''}
                                     <span class="canvas-file-name" style="margin-left:0.5rem;">${fn}</span>
@@ -19946,6 +19994,13 @@
         }
         // 写入文件句柄（创建可写流 → 写入 → 关闭）
         async function _writeToFileHandle(fileHandle, content) {
+            try {
+                const abs = String((fileHandle && (fileHandle.path || fileHandle._path)) || '').replace(/\\/g, '/');
+                const root = String(getScanRootPath()).replace(/\\/g, '/').replace(/\/+$/, '');
+                if (abs && root && abs.toLowerCase().startsWith((root + '/').toLowerCase())) {
+                    markInternalScanMutation(abs.slice(root.length + 1));
+                }
+            } catch (e) { /* 仅用于屏蔽保存引起的树刷新，失败不影响保存 */ }
             const writable = await fileHandle.createWritable();
             try {
                 // Git 对象必须是精确的二进制数据，确保类型正确
@@ -20173,114 +20228,6 @@
 
         function _buildPath(parentPath, name) {
             return parentPath ? joinPath(parentPath, name) : name;
-        }
-
-        // 在 folderTree 中按路径查找目录节点，优先用预建索引 O(1)
-        function _findFolderNode(folderTree, path) {
-            if (!folderTree) return null;
-            const normalized = path || '';
-            // 有预建索引则 O(1) 查找，找不到时回退线性搜索（防御索引与树不一致）
-            if (_folderNodeMap) {
-                const fromMap = _folderNodeMap.get(normalized);
-                if (fromMap !== undefined) return fromMap;
-                // 索引缺失：回退到线性搜索（可能索引构建时出错）
-            }
-            if (!normalized) return folderTree;
-            const parts = normalizePath(normalized).split(SLASH).filter(Boolean);
-            let node = folderTree;
-            for (const part of parts) {
-                const children = node.children || [];
-                let found = null;
-                for (const child of children) {
-                    if (child.name === part) { found = child; break; }
-                }
-                if (!found) return null;
-                node = found;
-            }
-            return node;
-        }
-
-        // folderTree 路径→节点索引 Map（懒加载 O(1) 查找用，在 _scanData 设置后构建）
-        /** @type {Map<string, object>|null} */
-        let _folderNodeMap = null;
-        function _buildFolderNodeMap(folderTree) {
-            const map = new Map();
-            if (!folderTree) { _folderNodeMap = map; return; }
-            const stack = [{ node: folderTree, path: '' }];
-            while (stack.length) {
-                const { node, path } = stack.pop();
-                map.set(path, node);
-                for (const child of (node.children || [])) {
-                    stack.push({ node: child, path: _buildPath(path, child.name) });
-                }
-            }
-            _folderNodeMap = map;
-        }
-
-        // 从 files（对象/数组）中获取指定目录下的文件列表，兼容两种格式
-        function _findFilesForDir(files, dirPath) {
-            if (!files) return [];
-            // 对象格式：files[dirPath] O(1)
-            if (!Array.isArray(files)) {
-                return files[dirPath] || [];
-            }
-            // 数组格式：O(n) 过滤
-            return files.filter(f => dirname(f.path) === dirPath);
-        }
-
-        async function buildTreeDataFromScan(folderTree, files, depth = 0, parentPath = '', maxDepth = MAX_DIR_DEPTH, lazyDepth = LAZY_LOAD_DEPTH) {
-            // 迭代栈遍历，避免深层目录递归导致栈溢出
-            // lazyDepth: 超过此深度且未展开的目录标记 lazy=true，不递归构建子节点
-            const result = [];
-            if (depth > maxDepth || !folderTree) return result;
-
-            // 栈元素：{ node, depth, parentPath, parentChildren }
-            const stack = [{ node: folderTree, depth, parentPath, parentChildren: result }];
-
-            while (stack.length > 0) {
-                const { node, depth: d, parentPath: pp, parentChildren } = stack.pop();
-                if (d > maxDepth) continue;
-
-                const dirs = node.children || [];
-                const rpath = pp || '';
-                const filesList = _findFilesForDir(files, rpath);
-                // 文件直接添加到父级
-                if (filesList) {
-                    for (let i = 0; i < filesList.length; i++) {
-                        const entry = filesList[i];
-                        parentChildren.push({
-                            kind: 'file',
-                            name: entry.name,
-                            path: _buildPath(rpath, entry.name),
-                            depth: d,
-                            iconType: entry.sub_type
-                        });
-                    }
-                }
-
-                // 目录逆序入栈（保证正序处理）
-                for (let i = dirs.length - 1; i >= 0; i--) {
-                    const dirNode = dirs[i];
-                    const entryPath = _buildPath(pp, dirNode.name);
-                    const wasExpanded = getDirExpandedState(entryPath);
-                    // 深度超过 lazyDepth 且未展开 → 标记为懒加载，不递归子节点
-                    const isLazy = d >= lazyDepth && !wasExpanded;
-                    const childList = [];
-                    parentChildren.push({
-                        kind: 'directory',
-                        name: dirNode.name,
-                        path: entryPath,
-                        depth: d,
-                        open: wasExpanded,
-                        lazy: isLazy,
-                        children: childList
-                    });
-                    if (!isLazy) {
-                        stack.push({ node: dirNode, depth: d + 1, parentPath: entryPath, parentChildren: childList });
-                    }
-                }
-            }
-            return result;
         }
 
         // ---- 看板/日历等模块的全局状态 ----
@@ -20562,10 +20509,13 @@
             if (start && end) timelineObj.setWindow(start, end, { animation: false });
         }
 
-        function timelineUpdate() {
+        async function timelineUpdate() {
             if (!timelineObj) return;
-            const { items, docCount, codeCount, days } = _timelineFilterBuild(getScanFileList());
+            const files = await scanQueryFileViews({ sortBy: 'mtimeDesc' });
+            if (!timelineObj) return;
+            const { items, docCount, codeCount, days } = _timelineFilterBuild(files);
             requestAnimationFrame(() => {
+                if (!timelineObj) return;
                 timelineObj.setItems(items);
                 timelineSetWindow();
                 requestAnimationFrame(() => timelineUpdateStats(items.length, docCount, codeCount, days));
@@ -20654,13 +20604,10 @@
             const wrapper = document.getElementById('heatmapWrapper');
             wrapper.style.display = 'block';
             const now = new Date(), y = now.getFullYear();
-            // 优先使用缓存，避免全量遍历
-            let cnt = new Map();
-            const allFilesList = getScanFileList();
-            for (let i = 0; i < allFilesList.length; i++) {
-                const d = allFilesList[i].mtime_date_str;
-                cnt.set(d, (cnt.get(d) || 0) + 1);
-            }
+            const dateCounts = await window.__TAURI__.core.invoke('scan_mtime_date_counts', {
+                rootPath: getScanRootPath(),
+            });
+            const cnt = new Map(Object.entries(dateCounts || {}));
             const getColor = c => {
                 if (c <= 0) return null;
                 if (c < 3) return '#bfddff';
@@ -22168,9 +22115,9 @@
                 showNotification('✗ 请先打开根目录', 'error');
                 return null;
             }
-            const allFiles = getScanFileList();
+            const allFiles = await scanQueryFilesAll({ sortBy: 'mtimeDesc' });
             if (!allFiles || allFiles.length === 0) {
-                showNotification('✗ 文件缓存为空，请先刷新文件树', 'error');
+                showNotification('✗ 没有可扫描的文件', 'error');
                 return null;
             }
 
@@ -23359,7 +23306,7 @@
             input.focus();
         }
 
-        async function _doRefreshGraphData() {
+        async function _doRefreshGraphDataInner() {
             _savedNodePositions = null;
             if (!graphCanvas) initGraphCanvas();
             if (graphMode === 'link') {
@@ -23375,6 +23322,16 @@
             loadGraphParams();
             await startSimulation(true);
             showNotification(`✓ 文件图谱更新完成: ${graphDataMap.nodes.size} 个节点, ${graphDataMap.edges.length} 条连线`, 'success');
+        }
+
+        async function _doRefreshGraphData() {
+            _graphRefreshDepth++;
+            try {
+                return await _doRefreshGraphDataInner();
+            } finally {
+                _graphRefreshDepth = Math.max(0, _graphRefreshDepth - 1);
+                _scanRefreshSuppressedUntil = Date.now() + 800;
+            }
         }
 
         async function refreshGraphData() {
@@ -23451,10 +23408,6 @@
                 processGraphData(graphCachedNodes, graphCachedEdges);
                 return;
             }
-            if (!_scanData || !_scanData.files || !_scanData.folderTree) {
-                showNotification('✗ 扫描数据不可用，请先刷新文件树', 'error');
-                return;
-            }
             if (graphRenderer) graphRenderer.invalidateDataCaches();
             if (_graphTraversing) {
                 showNotification('正在构建图谱，请稍候...', 'info');
@@ -23465,7 +23418,13 @@
             graphCachedEdges = null; // 清空缓存连线
             graphCachedRootName = null; // 清空缓存根目录名
             try {
-                const { nodes, edges } = buildGraphFromScanData(rootName, allFile);
+                const rootPath = getScanRootPath();
+                const [dirTree, rawFiles] = await Promise.all([
+                    window.__TAURI__.core.invoke('scan_directory_tree', { rootPath }),
+                    scanQueryFilesAll({ sortBy: 'mtimeDesc' }),
+                ]);
+                const graphFiles = rawFiles.map(scanFileView);
+                const { nodes, edges } = buildGraphFromScanData(rootName, allFile, dirTree, graphFiles);
                 graphCachedNodes = nodes;
                 graphCachedEdges = edges;
                 graphCachedRootName = rootName;
@@ -23478,7 +23437,7 @@
             }
         }
 
-        function buildGraphFromScanData(rootName, allFile = true) {
+        function buildGraphFromScanData(rootName, allFile = true, dirTree = null, allFiles = []) {
             _nodeIdCounter = 0; // 重置 ID 计数器
             let nodes = [];
             let edges = [];
@@ -23511,7 +23470,7 @@
                 addNode(rootId, rootName, 'root', -100, 0, false);
                 groupMap.set('root', 0);
                 groupCounter++;
-                const folderTree = _scanData.folderTree;
+                const folderTree = dirTree;
                 if (folderTree) {
                     const stack = [];
                     for (const child of (folderTree.children || [])) {
@@ -23527,7 +23486,6 @@
                         }
                     }
                 }
-                const allFiles = getScanFileList();
                 for (let i = 0; i < allFiles.length; i++) {
                     const f = allFiles[i];
                     if (!f || !f.path || isSkipFile(f.path)) continue;
@@ -23556,7 +23514,7 @@
                     return current;
                 }
 
-                const targetNode = findNodeByPath(_scanData.folderTree, graphRootPath);
+                const targetNode = findNodeByPath(dirTree, graphRootPath);
                 if (targetNode) {
                     const rootId = _nodeIdCounter++;
                     groupMap.set(graphRootPath, 0);
@@ -23575,18 +23533,13 @@
                             stack.push({ node: child, dirPath: _buildPath(dirPath, child.name), parentPath: dirPath, depth: depth + 1 });
                         }
                     }
-                    const fileMap = _scanData.files;
-                    if (fileMap) {
-                        for (const [filePath, list] of Object.entries(fileMap)) {
-                            if (filePath === graphRootPath || filePath.startsWith(graphRootPath)) {
-                                for (const f of list) {
-                                    if (!f || !f.path || isSkipFile(f.path)) continue;
-                                    const id = _nodeIdCounter++;
-                                    const depth = f.path.split(SLASH).length;
-                                    addNode(id, f.name, f.path, f.size || 1, depth, true);
-                                }
-                            }
-                        }
+                    const prefix = graphRootPath + SLASH;
+                    for (const f of allFiles) {
+                        if (!f || !f.path || isSkipFile(f.path)) continue;
+                        if (f.path !== graphRootPath && !f.path.startsWith(prefix)) continue;
+                        const id = _nodeIdCounter++;
+                        const depth = f.path.split(SLASH).length;
+                        addNode(id, f.name, f.path, f.size || 1, depth, true);
                     }
                 }
             }
@@ -24117,18 +24070,12 @@
             return visible;
         }
 
-        function _getFilesByDirPath(dirPath) {
-            var allFiles = getScanFileList();
-            if (!allFiles || allFiles.length === 0) return [];
-            var prefix = dirPath ? dirPath + SLASH : '';
-            var results = [];
-            for (var i = 0; i < allFiles.length; i++) {
-                var f = allFiles[i];
-                if (f.path && (!prefix || f.path.startsWith(prefix))) {
-                    results.push(f);
-                }
-            }
-            return results;
+        async function _getFilesByDirPath(dirPath) {
+            const items = await scanQueryFilesAll({
+                dirPath: dirPath || '', recursive: true, sortBy: 'mtimeDesc'
+            });
+            if (!items || items.length === 0) return [];
+            return items.map(scanFileView);
         }
 
         function _buildWordCloudItems(fileList) {
@@ -24318,7 +24265,7 @@
             if (tocEl) tocEl.style.display = 'none';
             const tocToggleEl = document.getElementById('toc-toggle-btn');
             if (tocToggleEl) tocToggleEl.style.display = 'none';
-            const allFiles = _getFilesByDirPath(dirPath || '');
+            const allFiles = await _getFilesByDirPath(dirPath || '');
             if (allFiles.length === 0) {
                 showNotification(`目录下没有文件`, 'warning');
                 return;
@@ -24397,7 +24344,7 @@
                 await switchToView(contentCommonContainer, 'flex');
                 contentCommonContainer.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;min-height:80vh;gap:16px;"><div class="raw-spinner"></div><span style="color:var(--color-text-secondary);font-size:14px">正在生成词云…</span></div>';
                 // 全量获取并打乱顺序，使大小文件在各页均匀分布
-                var allFiles = _getFilesByDirPath(dirPath || '');
+                var allFiles = await _getFilesByDirPath(dirPath || '');
                 if (allFiles.length === 0) {
                     showNotification(`目录下没有文件`, 'warning');
                     return;
@@ -24477,11 +24424,13 @@
         }
 
         async function getCustomFileList(relPath, callback) {
-            return _getCustomFileListFromCache(relPath || '', callback);
+            return await _getCustomFileListFromCache(relPath || '', callback);
         }
 
-        function _getCustomFileListFromCache(relPath, callback, maxCount) {
-            var allFiles = getScanFileList();
+        async function _getCustomFileListFromCache(relPath, callback, maxCount) {
+            var allFiles = await scanQueryFileViews({
+                dirPath: relPath || '', recursive: true, sortBy: 'mtimeDesc'
+            });
             if (!allFiles || allFiles.length === 0) return [];
             var prefix = relPath ? relPath + SLASH : '';
             var results = [];
@@ -25657,7 +25606,7 @@
             await switchToView(contentMain);
             currentCvsDirPath = dirPath;
             const children = [];
-            var allFiles = _getFilesByDirPath(dirPath || '');
+            var allFiles = await _getFilesByDirPath(dirPath || '');
             if (allFiles.length === 0) {
                 showNotification(`目录下没有文件`, 'warning');
                 return;
@@ -28228,24 +28177,19 @@
             return { start, end: pos, token: value.slice(start + 1, pos) };
         }
 
-        /** 收集候选文件：scan 数据按 mtime 倒序，支持名称/路径模糊过滤 */
-        function collectChatFileCandidates(filter) {
-            let list = getScanFileList();
-            if (!list || !list.length) return [];
-            const kw = (filter || '').trim().toLowerCase();
-            const items = list
-                .filter(f => f && !f.is_dir && typeof f.mtime === 'number')
-                .map(f => ({
-                    name: f.name || '',
-                    path: f.path || '',
-                    mtime: f.mtime || 0,
-                    mtimeStr: f.mtime_str || '',
-                }))
-                .sort((a, b) => b.mtime - a.mtime);
-            if (!kw) return items.slice(0, 100);
-            return items.filter(f =>
-                f.name.toLowerCase().includes(kw) || f.path.toLowerCase().includes(kw)
-            ).slice(0, 100);
+        /** 收集候选文件：后端按 mtime 倒序过滤并分页，前端只做展示。 */
+        async function collectChatFileCandidates(filter) {
+            const items = await scanQueryFileViews({
+                keyword: (filter || '').trim() || undefined,
+                sortBy: 'mtimeDesc',
+                limit: 100,
+            });
+            return items.map(f => ({
+                name: f.name || '',
+                path: f.path || '',
+                mtime: f.mtime || 0,
+                mtimeStr: f.mtime_str || '',
+            }));
         }
 
         /** 相对路径（相对知识库根目录）；无法计算时返回原始 path */
@@ -28258,11 +28202,11 @@
             return p;
         }
 
-        function openChatFilePicker(tokenStart, token) {
+        async function openChatFilePicker(tokenStart, token) {
             _chatAtPicker = { active: true, start: tokenStart, end: tokenStart + 1 + token.length, filter: token, selected: 0, items: [], suppressToken: null };
             const overlay = document.getElementById('chat-file-picker-overlay');
             if (overlay) overlay.style.display = 'flex';
-            renderChatFilePicker();
+            await renderChatFilePicker();
         }
 
         function closeChatFilePicker() {
@@ -28284,11 +28228,14 @@
             }
         }
 
-        function renderChatFilePicker() {
+        let _chatFilePickerSeq = 0;
+        async function renderChatFilePicker() {
             const listEl = document.getElementById('chat-file-picker-list');
             const hintEl = document.getElementById('chat-file-picker-hint');
             if (!listEl) return;
-            const items = collectChatFileCandidates(_chatAtPicker.filter);
+            const seq = ++_chatFilePickerSeq;
+            const items = await collectChatFileCandidates(_chatAtPicker.filter);
+            if (seq !== _chatFilePickerSeq || !_chatAtPicker.active) return;
             _chatAtPicker.items = items;
             if (_chatAtPicker.selected >= items.length) _chatAtPicker.selected = 0;
             if (hintEl) hintEl.textContent = _chatAtPicker.filter ? `${_chatAtPicker.filter}` : '';
@@ -32141,7 +32088,7 @@
                 if (!confirmed) return;
                 try {
                     let count = await window.__TAURI__.core.invoke('clear_trash', { path: np });
-                    await refreshTree(false);
+                    await refreshAffectedDirs(np);
                     recordNonFileOperation(OPERATION_TYPES.DELETE_PERMANENT, '清空垃圾箱', '已清空 ' + count + ' 项');
                     showNotification(`✓ 垃圾箱已清空（${count} 项）`, 'success');
                 } catch (err) {
@@ -32853,7 +32800,6 @@
             }
             return clockData;
         }
-        let _statsData = null;
 
         // ==================== 全局搜索 / 反向链接：宿主桥 ====================
         // 说明：两个新功能以独立模块（css_js/modules/global-search.js、backlinks.js）实现，
@@ -32863,7 +32809,7 @@
         async function openFileByPath(relPath) {
             if (!relPath) return false;
             const p = normalizePath(relPath);
-            let span = treeElement.querySelector(`.file-item[data-file-path="${CSS.escape(p)}"]`);
+            let span = _findTreeFileItem(p);
             if (!span) {
                 try { span = await expandPathToFile(p); } catch (e) { span = null; }
             }
@@ -32965,7 +32911,20 @@
             container: () => globalSearchContainer,
             showSearchView: showGlobalSearchView,
             exitSearch: exitGlobalSearch,
-            files: () => getScanFileList(),
+            /** 后端按需查询文件（返回带展示字段的 DTO 数组；不缓存）。 */
+            queryFiles: async (query = {}) => await scanQueryFileViews(query),
+            /** 后端分页查询（含 total/nextOffset）。 */
+            filesPage: async (query = {}) => await scanQueryFiles(query),
+            /** 后端快照状态/总量摘要。 */
+            scanStatus: async (force = false) => await scanDashboardData(force),
+            /** 全局搜索文件名命中（评分/排序后端完成）。 */
+            searchFiles: async (keyword, limit = 60) => await window.__TAURI__.core.invoke('scan_search_files', {
+                rootPath: getScanRootPath(), keyword, limit,
+            }),
+            /** 批量获取文件摘要元数据（用于混合检索命中结果的展示/过滤）。 */
+            fileMetas: async (paths) => await window.__TAURI__.core.invoke('scan_file_metas', {
+                rootPath: getScanRootPath(), paths,
+            }),
             fileType: (ext) => _EXT_TYPE_MAP[String(ext || '').toLowerCase()] || '其他',
             basename: (p) => basename(p || ''),
             getExt: (p) => getExt(p || ''),

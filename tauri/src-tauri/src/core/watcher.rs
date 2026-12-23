@@ -189,9 +189,9 @@ impl WatcherService {
                 Ok(e) => e,
                 Err(e) => {
                     if is_benign_notify_error(&e) {
-                        log::info!("[watcher] 文件监听路径已删除/移动（良性，忽略）: {}", e);
+                        log::info!("[watcher] 索引文件监听路径已删除/移动（良性，忽略）: {}", e);
                     } else {
-                        log::error!("[watcher] 文件监听错误: {}", e);
+                        log::error!("[watcher] 索引文件监听错误: {}", e);
                     }
                     return;
                 }
@@ -257,11 +257,11 @@ impl WatcherService {
 
         // 创建 notify watcher
         let mut notify_watcher = notify::recommended_watcher(event_handler)
-            .map_err(|e| format!("创建文件监听器失败: {}", e))?;
+            .map_err(|e| format!("创建索引文件监听器失败: {}", e))?;
 
         notify_watcher
             .watch(&path, RecursiveMode::Recursive)
-            .map_err(|e| format!("开始监听目录失败: {}", e))?;
+            .map_err(|e| format!("索引开始监听目录失败: {}", e))?;
 
         // ── 后台防抖任务 ──
         let debounce_indexer = indexer.clone();
@@ -288,7 +288,7 @@ impl WatcherService {
         // ── 同步启动 Skill 监控 ──
         self.ensure_skill_watching(dir_path);
 
-        log::info!("[watcher] 文件监听已启动: {}", dir_path);
+        log::info!("[watcher] 索引文件监听已启动: {}", dir_path);
         Ok(())
     }
 
@@ -326,13 +326,13 @@ impl WatcherService {
         // ── 同步停止 Skill 监控 ──
         self.stop_skill_inner();
 
-        log::info!("[watcher] 文件监听已停止");
+        log::info!("[watcher] 索引文件监听已停止");
     }
 
     /// 暂停增量处理（index_all 期间调用，避免并发写 DB）
     pub fn pause(&self) {
         self.paused.store(true, Ordering::Release);
-        log::info!("[watcher] 增量处理已暂停");
+        log::info!("[watcher] 索引增量处理已暂停");
     }
 
     /// 恢复增量处理（index_all 完成后调用）

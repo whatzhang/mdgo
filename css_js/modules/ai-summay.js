@@ -11,7 +11,7 @@
  *
  * 依赖（main.html / 适配层全局能力，须在 main.html 内联脚本与
  * bookmark/schedule/git 适配层之后加载）：
- * - loadViewData / getScanFileList / getAssetsData / readMarkers /
+ * - loadViewData / __mdgoHost.queryFiles / getAssetsData / readMarkers /
  *   videoGetHistory / renderDashStats / scanDashboardData / _fmtDuration /
  *   isEmpty / currentRootPath / INDEX_DELETED_FILE / INDEX_HISTORY_FILE
  * - window.__mdgoBookmark / window.GitRustAdapter / ScheduleService
@@ -167,9 +167,9 @@
     }
 
     /** 3. 文件统计：新增/编辑/僵尸/臃肿目录/类型分布 */
-    function collectFiles(day = 7) {
+    async function collectFiles(day = 7) {
         try {
-            const files = getScanFileList();
+            const files = await window.__mdgoHost.queryFiles({ sortBy: 'mtimeDesc' });
             if (!files || !files.length) return '文件列表为空';
             const threshold = Date.now() - day * DAY_MS;
             const now = Date.now();
@@ -364,9 +364,9 @@
     /** 12. 知识库基础（scanDashboardData） */
     async function collectKbBase() {
         try {
-            const data = await scanDashboardData(true);
-            const st = (data && data.stats) || {};
-            return `文件数量: ${st.total_files || 0}，文件夹数量: ${st.total_folders || 0}，总占用空间: ${st.total_size_str || '--'}`;
+            const data = await scanDashboardData(false);
+            const st = data || {};
+            return `文件数量: ${st.totalFiles || 0}，文件夹数量: ${st.totalFolders || 0}，总占用空间: ${formatSize(st.totalSizeBytes || 0)}`;
         } catch (e) {
             console.warn('[aiSummay] 知识库基础统计失败', e);
             return '知识库基础统计获取失败';
@@ -454,7 +454,7 @@
                 collectKbEco(),
             ]);
         const operation = await collectOperation(day);
-        const files = collectFiles(day);
+        const files = await collectFiles(day);
 
         // 行为分类（左卡片）
         const behaviorSections = [

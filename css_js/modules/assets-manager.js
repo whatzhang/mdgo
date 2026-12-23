@@ -1758,8 +1758,7 @@ const PAGE_SHELL = `
             return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon">${icon('refresh', 28, 'am-spin')}</div>
                 <h2>正在分析知识库附件…</h2>
-                <p>并行读取 mdgo_assets、解析文档引用、校验失效引用与重复文件。</p>
-                <div class="am-progress-track am-indeterminate am-blank-progress"><span class="am-progress-fill"></span></div>
+                <p>并行读取 mdgo_assets、解析文档引用、校验失效引用与重复文件。</p> 
             </div></div>`;
         }
         if (state.loadError) {

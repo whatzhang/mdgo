@@ -34,6 +34,7 @@ pub mod plantuml;
 pub mod prompt;
 pub mod question;
 pub mod schedule;
+pub mod scan_view;
 pub mod skill;
 pub mod stats;
 pub mod system;

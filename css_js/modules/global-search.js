@@ -6,7 +6,7 @@
  *   2. 全局快捷键 Ctrl/Cmd + K
  *
  * 【检索分层】渐进增强，避免"输入即卡"：
- *   L1 文件名/路径 —— 内存索引（getScanFileList），输入即出（<50ms）；
+ *   L1 文件名/路径 —— Rust 后端内存快照检索（scan_search_files），输入即出；
  *   L2 全文 + 语义 —— `kb_search_v2`（向量 + BM25 + 符号 + RRF + 精排），
  *      过滤器（类型/标签/目录）在**召回阶段**生效（分面下推），停顿 350ms 或回车触发；
  *   L3 精确子串 —— 对 L2 结果做二次判定，供「精确」通道过滤；
@@ -77,9 +77,6 @@
         index: null,
         indexAt: 0,
         buildingIndex: false,
-        fileIdx: null,
-        fileIdxRoot: '',
-        pathMeta: null,
         recent: [],
         expanded: new Set(),
         hybridPending: false,
@@ -150,48 +147,25 @@
         return out;
     }
 
-    // ─────────────────────────── 本地文件索引（L1）───────────────────────────
-    function buildFileIndex() {
-        const root = H().rootName();
-        const files = H().files();
-        if (S.fileIdx && S.fileIdxRoot === root && S.fileIdx.length === files.length) return;
-        const idx = new Array(files.length);
-        const meta = new Map();
-        for (let i = 0; i < files.length; i++) {
-            const f = files[i];
-            const p = norm(f.path || f.name);
-            const name = String(f.name || baseOf(p));
-            const ext = String(f.ext || extOf(p)).toLowerCase();
-            const type = H().fileType(ext);
-            idx[i] = {
-                p, name, n: name.toLowerCase(), l: p.toLowerCase(), ext, type,
-                mt: Number(f.mtime) || 0, sz: Number(f.size) || 0,
-            };
-            meta.set(lower(p), { mtime: idx[i].mt, size: idx[i].sz, type, ext, name });
-        }
-        S.fileIdx = idx;
-        S.pathMeta = meta;
-        S.fileIdxRoot = root;
-    }
-
-    function searchNames(q) {
+    // ─────────────────────────── 文件名检索（L1，后端）───────────────────────────
+    async function searchNames(q) {
         const nq = String(q || '').trim().toLowerCase();
         if (!nq) return [];
-        const out = [];
-        const list = S.fileIdx || [];
-        for (let i = 0; i < list.length; i++) {
-            const f = list[i];
-            let sc = 0;
-            if (f.n === nq) sc = 130;
-            else if (f.n.startsWith(nq)) sc = 110;
-            else if (f.n.includes(nq)) sc = 84;
-            else if (f.l.includes(nq)) sc = 52;
-            else continue;
-            if (f.ext && nq === f.ext) sc += 6;
-            out.push({ kind: 'name', path: f.p, name: f.name, ext: f.ext, type: f.type, mtime: f.mt, size: f.sz, sc });
-        }
-        out.sort((a, b) => b.sc - a.sc || b.mtime - a.mtime || a.path.localeCompare(b.path));
-        return out.slice(0, MAX_NAME_ROWS);
+        const hits = await H().searchFiles(nq, MAX_NAME_ROWS);
+        return (hits || []).map((h) => {
+            const path = norm(h.path || '');
+            const ext = String(h.ext || extOf(path)).toLowerCase();
+            return {
+                kind: 'name',
+                path,
+                name: String(h.name || baseOf(path)),
+                ext,
+                type: h.typeLabel || H().fileType(ext),
+                mtime: (Number(h.mtimeMs) || 0) / 1000,
+                size: Number(h.size) || 0,
+                sc: Number(h.score) || 0,
+            };
+        });
     }
 
     // ─────────────────────────── 混合检索（L2）───────────────────────────
@@ -214,14 +188,14 @@
         return ch;
     }
 
-    function normalizeHits(hits) {
+    function normalizeHits(hits, pathMeta) {
         const out = [];
         for (let i = 0; i < hits.length; i++) {
             const h = hits[i] || {};
             const path = norm(h.doc_name || '');
             if (!path) continue;
             const ext = extOf(path);
-            const meta = (S.pathMeta && S.pathMeta.get(lower(path))) || {};
+            const meta = (pathMeta && pathMeta.get(lower(path))) || {};
             const text = String(h.text || '');
             const ch = channelsOf(h);
             const q = S.q.trim().toLowerCase();
@@ -272,21 +246,37 @@
         if (!hybridReady()) return;
         const q = S.q.trim();
         if (q.length < 2) return;
-        const seq = ++S.seq;
+        const querySeq = S.seq;
+        const reqSeq = ++_hybridReqSeq;
         S.hybridPending = true;
         renderMeta();
         const t0 = performance.now();
         try {
             if (!H().searchFiltered) throw new Error('当前宿主未提供分面检索（kb_search_v2）');
             const resp = await H().searchFiltered(q, TOP_K, buildFilters());
-            if (seq !== S.seq) return;                  // 旧响应丢弃
+            if (reqSeq !== _hybridReqSeq || querySeq !== S.seq) return;                  // 旧响应丢弃
             S.applied = (resp && resp.applied) || null;
             S.hybridError = '';
-            S.hits = normalizeHits((resp && resp.hits) || []);
+            const rawHits = (resp && resp.hits) || [];
+            const paths = [...new Set(rawHits.map((h) => norm((h && h.doc_name) || '')).filter(Boolean))];
+            const pathMeta = new Map();
+            try {
+                const metas = await H().fileMetas(paths);
+                for (const m of (metas || [])) {
+                    pathMeta.set(lower(m.path), {
+                        name: m.name,
+                        type: m.typeLabel || H().fileType(m.ext),
+                        mtime: (Number(m.mtimeMs) || 0) / 1000,
+                        size: Number(m.size) || 0,
+                    });
+                }
+            } catch (e) { console.warn('[global-search] 文件元数据获取失败:', e); }
+            if (reqSeq !== _hybridReqSeq || querySeq !== S.seq) return;
+            S.hits = normalizeHits(rawHits, pathMeta);
             S.timings.l2 = Math.round(performance.now() - t0);
             S.status = 'done';
         } catch (e) {
-            if (seq !== S.seq) return;
+            if (reqSeq !== _hybridReqSeq || querySeq !== S.seq) return;
             S.hits = [];
             S.applied = null;
             S.timings.l2 = Math.round(performance.now() - t0);
@@ -294,7 +284,7 @@
             S.hybridError = (e && (e.message || e)) + '';
             S.errorMsg = S.hybridError;
         } finally {
-            if (seq === S.seq) {
+            if (reqSeq === _hybridReqSeq && querySeq === S.seq) {
                 S.hybridPending = false;
                 rebuildResults();
                 renderAll();
@@ -303,6 +293,7 @@
     }
 
     let _hybridTimer = null;
+    let _hybridReqSeq = 0;
     function scheduleHybrid(immediate) {
         clearTimeout(_hybridTimer);
         if (S.mode === 'name') return;
@@ -821,7 +812,7 @@
         renderAll();
     }
 
-    function onQueryChanged() {
+    async function onQueryChanged() {
         S.seq++;
         S.hybridPending = false;
         S.page = 1;
@@ -840,13 +831,31 @@
             return;
         }
         const t0 = performance.now();
-        S.name = searchNames(q);
-        S.timings.l1 = Math.round(performance.now() - t0);
-        S.timings.l2 = 0;
-        S.hits = [];                 // 旧结果立即失效，避免"输入新词却显示旧命中"
+        const searchSeq = S.seq;
+        clearTimeout(_hybridTimer);
+        S.hybridPending = false;
+        // 先清空上一查询的可见结果，避免异步 L1 返回前与新媒体结果混用。
+        S.name = [];
+        S.hits = [];
         S.baseGroups = [];
+        S.groups = [];
+        S.flat = [];
         S.applied = null;
         S.hybridError = '';
+        S.status = 'loading';
+        rebuildResults();
+        renderAll();
+        let nameRows = [];
+        try {
+            nameRows = await searchNames(q);
+        } catch (e) {
+            console.warn('[global-search] 文件名检索失败:', e);
+            nameRows = [];
+        }
+        if (searchSeq !== S.seq) return;
+        S.name = nameRows;
+        S.timings.l1 = Math.round(performance.now() - t0);
+        S.timings.l2 = 0;
         S.status = 'loading';
         rebuildResults();
         if (!allGroups().length && hybridReady() && S.mode !== 'name') S.status = 'loading';
@@ -1351,7 +1360,7 @@ ${body}
         const name = baseOf(path);
         const ext = extOf(path);
         const type = row.type || H().fileType(ext);
-        const meta = (S.pathMeta && S.pathMeta.get(lower(path))) || row;
+        const meta = row;
         const badges = [];
         badges.push('<span class="gs-badge">' + esc(type) + '</span>');
         badges.push('<span class="gs-badge">' + esc(ext || '?') + '</span>');
@@ -1588,7 +1597,6 @@ ${body}
         await H().showSearchView();
         if (!S.shell) buildShell();
         loadRecent();
-        buildFileIndex();
         renderAll();
         const q = (typeof query === 'string' ? query : '').trim();
         if (q && S.shell && S.shell.input) {

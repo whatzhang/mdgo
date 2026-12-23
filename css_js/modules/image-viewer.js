@@ -466,26 +466,12 @@
                 showNotification('✗ 目录不存在', 'error');
                 return;
             }
-            // 优先从 _scanData 缓存获取（O(n) 单次遍历），避免递归遍历文件系统
-            const allFiles = getScanFileList();
-            if (allFiles.length > 0) {
-                const prefix = relPath ? relPath + SLASH : '';
-                currentPhotoDirData = [];
-                let id = 0;
-                for (let i = 0; i < allFiles.length; i++) {
-                    const f = allFiles[i];
-                    if (f.path.startsWith(prefix) && isPicImage(f.ext)) {
-                        currentPhotoDirData.push({ id: id++, title: f.name, url: f.path });
-                    }
-                }
-            } else {
-                // 降级：_scanData 缓存不可用时，走文件系统递归遍历
-                const judgePic = (str) => {
-                    return !isPicImage(getExt(str));
-                };
-                var fileList = await getCustomFileList(relPath, judgePic);
-                currentPhotoDirData = fileList.map((h, i) => ({ id: i, title: h.nameFull, url: h.path }));
-            }
+            const allFiles = await window.__mdgoHost.queryFiles({
+                dirPath: relPath || '', recursive: true,
+                extensions: ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico'],
+                sortBy: 'nameAsc',
+            });
+            currentPhotoDirData = allFiles.map((f, i) => ({ id: i, title: f.name, url: f.path }));
         }
 
         async function photoRenderMasonry(isFirstPage = false, relPath = '') {

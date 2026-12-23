@@ -71,12 +71,12 @@
         // 新鲜度校验：图谱生成时间必须不早于"最新的 md 修改时间"，
         // 否则边可能已过期（用户改过链接但没刷新图谱）→ 宁可自己重建，也不能展示错的入链。
         try {
-            const list = H().files();
+            const list = await H().queryFiles({ extensions: ['md', 'markdown'], sortBy: 'mtimeDesc' });
             let maxMt = 0;
             for (let i = 0; i < list.length; i++) {
                 const f = list[i];
                 if (!isMd(f.path || f.name)) continue;
-                const t = Number(f.mtime) || 0;
+                const t = Math.floor(Number(f.mtime) || 0);
                 if (t > maxMt) maxMt = t;
             }
             const genAt = Number(g.generatedAt) || 0;
@@ -108,17 +108,17 @@
             eArr.push(s, t);
             lArr.push(0);
         }
-        adopt(root, src, eArr, lArr);
+        await adopt(root, src, eArr, lArr);
         BK.at = Number(g.generatedAt) || Date.now();
         BK.builtFrom = 'graph';
         return true;
     }
     /** 兜底：自己扫一遍 md 文件（并发 8），解析 [[ ]] 与 [](x.md) 并解析目标 */
     async function buildFromScan(root, onProgress) {
-        const list = H().files().filter((f) => isMd(f.path || f.name));
+        const list = await H().queryFiles({ extensions: ['md', 'markdown'], sortBy: 'mtimeDesc' });
         const src = list.map((f) => String(f.path || f.name).replace(/\\/g, '/'));
-        const mt = list.map((f) => Number(f.mtime) || 0);
-        adopt(root, src, [], []);
+        const mt = list.map((f) => Math.floor(Number(f.mtime) || 0));
+        await adopt(root, src, [], []);
         BK.mt = Int32Array.from(mt);
         BK.builtFrom = 'scan';
         BK.readErrors = 0;
@@ -238,7 +238,7 @@
     }
 
     /** 建立 src 数组与索引；e/ln 由调用方填充 */
-    function adopt(root, src, eArr, lArr) {
+    async function adopt(root, src, eArr, lArr) {
         BK.root = root;
         BK.src = src;
         BK.idx = new Map();
@@ -257,7 +257,7 @@
         BK.e = Int32Array.from(eArr || []);
         BK.ln = Int32Array.from(lArr || []);
         if (!BK.mt || BK.mt.length !== src.length) {
-            const ms = mtimeMap();
+            const ms = await mtimeMap();
             BK.mt = Int32Array.from(src.map((p) => Number(ms.get(lower(p))) || 0));
         }
     }
@@ -339,13 +339,13 @@
     // ─────────────────────── 查询 ───────────────────────
 
     /** mtime 表：path(lower) -> 秒 */
-    function mtimeMap() {
+    async function mtimeMap() {
         const map = new Map();
-        const list = H().files();
+        const list = await H().queryFiles({ extensions: ['md', 'markdown'], sortBy: 'mtimeDesc' });
         for (let i = 0; i < list.length; i++) {
             const f = list[i];
             const p = f.path || f.name;
-            if (p) map.set(lower(p), Number(f.mtime) || 0);
+            if (p) map.set(lower(p), Math.floor(Number(f.mtime) || 0));
         }
         return map;
     }
@@ -439,7 +439,7 @@
     async function refreshChanged() {
         if (!BK.ready) return 0;
         if (String(BK.root || '') !== String(H().rootName() || '')) return 0;   // 期间切换了知识库
-        const ms = mtimeMap();
+        const ms = await mtimeMap();
         const changed = [];
         for (let i = 0; i < BK.src.length; i++) {
             const m = ms.get(lower(BK.src[i]));

@@ -8,28 +8,20 @@
     'use strict';
 
         async function renderDashboardLight(param = null, opts = {}) {
-            let data = {
-                "stats": {
-                    "total_files": 0,
-                    "total_folders": 0,
-                    "total_size_bytes": 0,
-                    "total_size_str": ""
-                },
-                "files": [],
-                "folderTree": {}
-            };
-            if (!param || !isEmpty(param)) data = param;
-            _currentDirTotalBytes = data.stats.total_size_bytes;
-            // 单次遍历完成所有数据处理 (stats + heatmap + 活动列表预排序)
+            const status = (param && typeof param === 'object' && typeof param.totalFiles === 'number')
+                ? param
+                : await scanDashboardData(false);
+            _currentDirTotalBytes = status.totalSizeBytes || 0;
+            // 后端聚合快照只读返回，前端不缓存任何扫描数据。
             const stats = await renderDashStats();
             // 更新统计卡片 (轻量操作,同步)
             const { todayEdit, deletedCount, sortedByMtimeTop10 } = stats;
             const viewData = loadViewData();
             const todayMs = new Date().setHours(0, 0, 0, 0);
             document.getElementById('todayViewCount').innerText = viewData.sumList.filter(r => r.lastViewTime >= todayMs).length;
-            document.getElementById('totalFiles').innerText = data.stats.total_files;
-            document.getElementById('totalFolders').innerText = data.stats.total_folders;
-            document.getElementById('totalSpace').innerText = data.stats.total_size_str;
+            document.getElementById('totalFiles').innerText = status.totalFiles || 0;
+            document.getElementById('totalFolders').innerText = status.totalFolders || 0;
+            document.getElementById('totalSpace').innerText = formatSize(status.totalSizeBytes || 0);
             document.getElementById('todayEdit').innerText = todayEdit;
             document.getElementById('deletedCount').innerText = deletedCount;
             const todayDuration_ = viewData.sumList
@@ -37,7 +29,7 @@
                 .reduce((sum, r) => sum + (r.durationMs || 0), 0);
             const todayMinutes_ = Math.floor(todayDuration_ / 60000);
             document.getElementById('todayDurationStat').innerText = todayMinutes_ + ' 分钟';
-            // 构建热力图数据 (从 stats 中直接取，无需二次遍历)
+            // 构建热力图数据 (从后端聚合 DTO 直接取，无需二次遍历)
             const heatmapData = {
                 monthData: stats.heatmapMonthData,
                 // 完整日期(YYYY-MM-DD)新增计数：半年视图跨年时按真实日期取数
@@ -53,7 +45,7 @@
             };
             // 并行启动所有板块渲染（不含图表——图表已移至 DirSpace）
             await Promise.all([
-                renderFileSumPanel(data, fileTypeCounts),
+                renderFileSumPanel({ stats: { total_files: status.totalFiles || 0 } }, fileTypeCounts),
                 renderDashHeatmap(heatmapData),
                 renderDashAiHeatmap(),
                 renderDashActivity(sortedByMtimeTop10, viewData),
@@ -191,134 +183,7 @@
         }
 
         async function renderDashStats() {
-            let todayEdit = 0;
-            const monthData = {};
-            const monthCreateTrend = {};
-            const year = new Date().getFullYear();
-            const typeMap = {};
-            const docExtMap = {};
-            const filesByDateTop10 = {};
-            const heatmapFilesByDate = {};       // 热力图用：全量文件，不过滤 mdgo_trash
-            const heatmapMonthData = {};         // 热力图用：monthData（不含 deleted）
-            const heatmapCountByDate = {};       // 热力图用：完整日期(YYYY-MM-DD)计数（不含 deleted），支持跨年半年视图
-            const dirFileCountMap = {};          // treemap 数量图用：目录→文件计数
-            let deletedCount = 0;
-            let docCount = 0, codeCount = 0, imgCount = 0;  // 性能面板用: isDoc/isCode/isImage 分类
-            const fileSizeRangeMap = { '0-1KB': 0, '1-10KB': 0, '10-100KB': 0, '100KB-1MB': 0, '1-10MB': 0, '10MB+': 0 };
-            const BATCH = 3000;
-            const DAY_MS = 86400000; // 1000 * 60 * 60 * 24
-            const todayStart = new Date().setHours(0, 0, 0, 0);
-            const tomorrowStart = todayStart + DAY_MS;
-
-            const allFilesList = getScanFileList();
-            for (let i = 0; i < allFilesList.length; i++) {
-                const f = allFilesList[i];
-                // ===== 统一反序列化，避免重复 new Date(x * 1000) =====
-                const createTs = f.ctime * 1000;
-                const editTs = f.mtime * 1000;
-                const createDate = new Date(createTs);
-                const isDeleteFolder = isInDeletedDir(f.path);
-
-                // ===== 日期 Key 统一构建，复用于 stats + heatmap =====
-                const cYear = createDate.getFullYear();
-                const cMonth = createDate.getMonth() + 1;
-                const cDay = createDate.getDate();
-                const createDateKey = `${cYear}-${String(cMonth).padStart(2, '0')}-${String(cDay).padStart(2, '0')}`;
-
-                // --- stats: filesByDate (top10, 含 mdgo_trash) ---
-                if (!filesByDateTop10[createDateKey]) filesByDateTop10[createDateKey] = [];
-                filesByDateTop10[createDateKey].push(f);
-
-                // --- heatmap: filesByDate (全量, 含 mdgo_trash) ---
-                if (!heatmapFilesByDate[createDateKey]) heatmapFilesByDate[createDateKey] = [];
-                heatmapFilesByDate[createDateKey].push(f);
-
-                // mdgo_trash 文件：只算热力图，跳过类型/大小/统计等
-                if (isDeleteFolder) {
-                    deletedCount++;
-                    if (i > 0 && i % BATCH === 0) await yieldToMain();
-                    continue; // 跳过 typeMap/size/trend/dirCount 等非 mdgo_trash 统计
-                }
-
-                // 今日编辑/新增：时间戳比较比 toDateString 快 3-5 倍
-                if (editTs >= todayStart && editTs < tomorrowStart) todayEdit++;
-
-                // 热力图：按完整日期累计新增量（半年视图可跨年取数）
-                heatmapCountByDate[createDateKey] = (heatmapCountByDate[createDateKey] || 0) + 1;
-
-                // 今年数据：按日/月统计新增量
-                if (cYear === year) {
-                    const dateStr = `${cMonth}-${cDay}`;
-                    monthData[dateStr] = (monthData[dateStr] || 0) + 1;
-                    heatmapMonthData[dateStr] = (heatmapMonthData[dateStr] || 0) + 1;
-                    const monthKey = `${cYear}-${String(cMonth).padStart(2, '0')}`;
-                    monthCreateTrend[monthKey] = (monthCreateTrend[monthKey] || 0) + 1;
-                }
-
-                // 文件类型统计
-                if (f.file_type) typeMap[f.file_type] = (typeMap[f.file_type] || 0) + 1;
-
-                // 文件大小分布
-                const size = f.size || 0;
-                if (size < 1024) fileSizeRangeMap['0-1KB']++;
-                else if (size < 10240) fileSizeRangeMap['1-10KB']++;
-                else if (size < 102400) fileSizeRangeMap['10-100KB']++;
-                else if (size < 1048576) fileSizeRangeMap['100KB-1MB']++;
-                else if (size < 10485760) fileSizeRangeMap['1-10MB']++;
-                else fileSizeRangeMap['10MB+']++;
-
-                // treemap 用：目录 → 文件数
-                const lastSlash = f.path.lastIndexOf(SLASH);
-                const dir = lastSlash >= 0 ? f.path.substring(0, lastSlash) : '';
-                dirFileCountMap[dir] = (dirFileCountMap[dir] || 0) + 1;
-
-                // 性能面板：文档/代码/图片分类计数
-                const extLower = (f.ext || '').toLowerCase();
-                if (isDoc(extLower)) {
-                    docCount++;
-                    docExtMap[f.ext] = (docExtMap[f.ext] || 0) + 1;
-                } else if (isCode(extLower)) codeCount++;
-                else if (isImage(extLower)) imgCount++;
-
-                // 每批让出主线程
-                if (i > 0 && i % BATCH === 0) await yieldToMain();
-            }
-
-            // 后处理：filesByDateTop10 排序截断
-            Object.keys(filesByDateTop10).forEach(dateKey => {
-                filesByDateTop10[dateKey].sort((a, b) => b.ctime - a.ctime);
-                filesByDateTop10[dateKey] = filesByDateTop10[dateKey].slice(0, 10);
-            });
-
-            // 后处理：线性扫描取 Top10（O(n)，避免全排序）
-            let top10 = [];
-            for (let i = 0; i < allFilesList.length; i++) {
-                const f = allFilesList[i];
-                const mtime = f.mtime;
-                if (top10.length < 10) {
-                    top10.push(f);
-                    top10.sort((a, b) => b.mtime - a.mtime);
-                } else if (mtime > top10[9].mtime) {
-                    top10[9] = f;
-                    top10.sort((a, b) => b.mtime - a.mtime);
-                }
-            }
-            const sortedByMtimeTop10 = top10.map(f => ({ time: f.mtime * 1000, name: f.name, path: f.path }));
-
-            return {
-                todayEdit, deletedCount,
-                monthData, monthCreateTrend, year,
-                typeMap, docExtMap,
-                filesByDateTop10, fileSizeRangeMap,
-                // 热力图数据
-                heatmapMonthData, heatmapFilesByDate, heatmapCountByDate,
-                // treemap 数量图数据
-                dirFileCountMap,
-                // 活动列表预排序数据
-                sortedByMtimeTop10,
-                // 性能面板文件分类计数
-                docCount, codeCount, imgCount
-            };
+            return await scanDashboardStats();
         }
 
         function makeViewportAwareTooltipPosition(hostEl, opts) {
@@ -716,16 +581,16 @@
                         const weekDays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
                         const weekDay = weekDays[new Date(dateStr).getDay()];
                         let content = `<div style="font-weight:500; margin-bottom:0.125rem;font-size:0.8125rem;">📅 ${dateStr} (${weekDay})</div><div style="margin-bottom:0.25rem;font-size:0.8125rem;font-weight:500;">📄 共 ${count} 个文件</div>`;
-                        const dayFileCount = dayFiles.length;
-                        if (dayFileCount > 0) {
+                        if (count > 0) {
                             content += `<div style="border-top:1px solid #eee; padding-top:0.2rem; margin-top:0.2rem;font-weight:500;">`;
-                            dayFiles.sort((a, b) => b.ctime - a.ctime).slice(0, 10).forEach(f => {
-                                const t = new Date(f.ctime * 1000);
+                            dayFiles.slice(0, 10).forEach(f => {
+                                const t = new Date(f.ctimeMs);
                                 const ts = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
                                 content += `<div style="font-size:0.75rem;white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:12.5rem;" title="${f.name}">📄 ${f.name} <span style="color:var(--t3);">${ts}</span></div>`;
                             });
-                            if (dayFileCount > 10) {
-                                content += `<div style="font-size:0.75rem;">♻️ 还有 ${dayFileCount - 10} 个文件</div>`;
+                            const hiddenCount = Math.max(0, count - dayFiles.slice(0, 10).length);
+                            if (hiddenCount > 0) {
+                                content += `<div style="font-size:0.75rem;">♻️ 还有 ${hiddenCount} 个文件</div>`;
                             }
                             content += `</div>`;
                         }
@@ -936,6 +801,7 @@
         }
 
         async function renderDashCharts(stats, data) {
+            if (!data || !data.folderTree) data = { folderTree: stats.folderTree };
             const { typeMap, monthCreateTrend } = stats;
             const monthKeys = Object.keys(monthCreateTrend).sort();
 
@@ -1017,15 +883,15 @@
                                     }
                                 }
                             }
-                            // 复制其他属性 (剔除 value 和 file_num 防止污染)
+                            // 复制其他属性 (剔除 value 和 fileNum 防止污染)
                             for (const key in node) {
-                                if (key !== 'children' && key !== 'value' && key !== 'file_num') {
+                                if (key !== 'children' && key !== 'value' && key !== 'fileNum') {
                                     countCloned[key] = sizeCloned[key] = node[key];
                                 }
                             }
-                            countCloned.file_num = sizeCloned.file_num = node.file_num || 0;
-                            // 如果有子节点，value 是子节点的总和；如果没有，用自身的 file_num/size
-                            countCloned.value = countChildren.length > 0 ? countSum : (node.file_num || 0);
+                            countCloned.fileNum = sizeCloned.fileNum = node.fileNum || 0;
+                            // 如果有子节点，value 是子节点的总和；如果没有，用自身的 fileNum/size
+                            countCloned.value = countChildren.length > 0 ? countSum : (node.fileNum || 0);
                             sizeCloned.value = sizeChildren.length > 0 ? sizeSum : (node.size || 0);
 
                             if (countChildren.length > 0) countCloned.children = countChildren;
@@ -1046,7 +912,7 @@
                                 formatter: (p) => {
                                     const n = p.data;
                                     return `<div style="font-weight:600;margin-bottom:6px;">📁 ${n.name}</div>` +
-                                        (n.size_str ? `<div style="font-size:12px;">📊 大小: ${n.size_str}</div>` : '');
+                                        (n.sizeStr ? `<div style="font-size:12px;">📊 大小: ${n.sizeStr}</div>` : '');
                                 }
                             },
                             series: [{
@@ -1069,7 +935,7 @@
                                 formatter: (info) => {
                                     const parts = [];
                                     for (let i = 1; i < info.treePathInfo.length; i++) parts.push(info.treePathInfo[i].name);
-                                    return '📦&nbsp;' + escapeHtml(parts.join(SLASH)) + '<br>📊&nbsp;' + info.data.size_str;
+                                    return '📦&nbsp;' + escapeHtml(parts.join(SLASH)) + '<br>📊&nbsp;' + info.data.sizeStr;
                                 }
                             },
                             series: [{
@@ -1091,7 +957,7 @@
                                 formatter: (info) => {
                                     const parts = [];
                                     for (let i = 1; i < info.treePathInfo.length; i++) parts.push(info.treePathInfo[i].name);
-                                    return '📦&nbsp;' + escapeHtml(parts.join(SLASH)) + '<br>📊&nbsp;' + info.data.file_num;
+                                    return '📦&nbsp;' + escapeHtml(parts.join(SLASH)) + '<br>📊&nbsp;' + info.data.fileNum;
                                 }
                             },
                             series: [{
@@ -1142,7 +1008,6 @@
                 const invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
                 if (invoke && currentRootPath) {
                     stats = await invoke('stats_ai_usage', { dirPath: currentRootPath, days: 365 });
-                    _statsData = stats;
                 }
             } catch (e) {
                 console.warn('[mdgo] AI 用量统计获取失败:', e);

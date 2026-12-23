@@ -13566,7 +13566,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     align-items: center;
     padding: 0 5px;
     transition: 0.2s;
-    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
     transition: all 0.2s ease;
     width: 160px;
     height: 30px;
@@ -13606,7 +13606,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .net-search-btn {
-    background: var(--color-bg-secondary);
+    background: var(--color-bg);
     border: none;
     border-radius: 0.375rem;
     width: 1.625rem;
@@ -13621,7 +13621,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .net-search-btn:hover {
-    background: var(--color-border);
+    background: var(--color-bg-secondary);
 }
 
 .net-search-dropdown {

@@ -100,7 +100,8 @@
                     document.getElementById('kb-stat-messages').textContent = chatStats?.message_count ?? 0;
                     document.getElementById('kb-stat-ai-ops').textContent = aiStats?.total_count ?? 0;
 
-                    const unindexed = Math.max(0, _scanFileList.length - (kbStatus.file_count || 0));
+                    const totalFiles = ((await window.__mdgoHost.scanStatus(false)) || {}).totalFiles || 0;
+                    const unindexed = Math.max(0, totalFiles - (kbStatus.file_count || 0));
                     document.getElementById('kb-stat-unindexed').textContent = unindexed;
 
                     // 书签 / skill / MCP：混合图形（环形进度 + 分段条 + 状态条），见 renderDistributionCards

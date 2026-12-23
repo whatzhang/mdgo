@@ -134,6 +134,8 @@ pub struct AppState {
     pub config_store: Arc<ConfigStore>,
     pub indexer: Arc<Indexer>,
     pub watcher: Arc<WatcherService>,
+    /// 文件树视图快照服务：内存权威快照 + 实时 Watcher 增量（无磁盘缓存）。
+    pub scan_service: Arc<crate::core::scan_view::ScanService>,
     /// 按目录路径缓存的 ChatStore 实例（惰性创建）
     pub chat_stores: Mutex<HashMap<String, Arc<services::chat::ChatStore>>>,
     /// 按目录路径缓存的 AiHistoryStore 实例（惰性创建）
@@ -661,10 +663,18 @@ pub fn run() {
                 app.handle().clone(),
                 Arc::clone(&email_store),
             ));
+            let scan_service = crate::core::scan_view::ScanService::new();
+            {
+                let handle = app.handle().clone();
+                scan_service.set_on_change(Arc::new(move |event| {
+                    let _ = handle.emit("scan://changed", event);
+                }));
+            }
             app.manage(AppState {
                 config_store,
                 indexer,
                 watcher,
+                scan_service,
                 chat_stores: Mutex::new(HashMap::new()),
                 ai_history_stores: Mutex::new(HashMap::new()),
                 ai_summary_stores: Mutex::new(HashMap::new()),
@@ -835,7 +845,19 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::fs::scan_dir_full,
+            commands::scan_view::scan_ensure_root,
+            commands::scan_view::scan_set_visibility_rules,
+            commands::scan_view::scan_reset_active,
+            commands::scan_view::scan_tree_children,
+            commands::scan_view::scan_tree_subtree,
+            commands::scan_view::scan_directory_tree,
+            commands::scan_view::scan_query_files,
+            commands::scan_view::scan_search_files,
+            commands::scan_view::scan_file_metas,
+            commands::scan_view::scan_pick_random_file,
+            commands::scan_view::scan_status,
+            commands::scan_view::scan_dashboard_stats,
+            commands::scan_view::scan_mtime_date_counts,
             commands::fs::read_dir,
             commands::fs::read_file,
             commands::fs::read_file_binary,

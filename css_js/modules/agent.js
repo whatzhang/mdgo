@@ -1259,7 +1259,11 @@ async function AgentInit() {
                             }
                         } else {
                             // 兜底（主脚本函数未就绪）：全量刷新 + 定位
-                            if (typeof refreshTree === 'function') await refreshTree(false);
+        if (window.TreeView) {
+            await window.TreeView.reconcileFromPaths(entries.map(([rel]) => rel));
+        } else if (typeof refreshTree === 'function') {
+            await refreshTree(false);
+        }
                             const last = entries.length > 0 ? entries[entries.length - 1][0] : null;
                             if (last && typeof navigateToFile === 'function') {
                                 await navigateToFile(last);

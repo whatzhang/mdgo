@@ -275,7 +275,8 @@
         state.files = fileList;
         state.range = r;
         try {
-            state.totalFiles = (H().files() || []).length;
+            const status = await H().scanStatus(false);
+            state.totalFiles = status.totalFiles || 0;
         } catch (e) {
             state.totalFiles = 0;
         }

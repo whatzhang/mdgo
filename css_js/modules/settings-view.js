@@ -644,8 +644,16 @@
                     }
                     await closeModal(true);
                     const data = await scanDashboardData(true);
+                    if (window.__exitTreeSearchIfActive) await window.__exitTreeSearchIfActive();
                     if (isInit) {
-                        await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                        if (treeElement && treeElement.children.length && window.TreeView) {
+                            await Promise.all([window.TreeView.reconcileDirectory(''), toggleDashboardView(true, data)]);
+                        } else {
+                            await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                        }
+                    } else if (treeElement && treeElement.children.length && window.TreeView) {
+                        // 目录排除规则/显示设置可能改变可见性，普通设置保存后也需对账当前根。
+                        await window.TreeView.reconcileDirectory('');
                     }
                 } catch (e) {
                     showNotification('✗ 保存设置参数失败', 'error');

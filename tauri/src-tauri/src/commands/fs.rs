@@ -8,8 +8,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Local;
 use tauri::{AppHandle, Manager};
 
-use crate::core::db::utils::IgnoreMatcher;
-
 /// 安全规范化路径：先检查路径存在性，再调用 canonicalize 解析为绝对路径。
 /// 用于在文件操作前确保路径有效并阻止符号链接绕过。
 fn canonicalize_safe(path: &str) -> Result<PathBuf, String> {
@@ -55,104 +53,6 @@ pub struct FileMeta {
     pub created: u64,
     pub is_file: bool,
     pub is_dir: bool,
-}
-
-// =====================================================
-// 全量扫描（单次 IPC）— 供前端 scanDirToIndexByLocal 使用
-// 忽略规则复用 core::db::utils::IgnoreMatcher（与知识库索引/监视/Agent 工具共用同一套黑名单语义）
-// =====================================================
-
-/// 全量扫描目录：walkdir 单次遍历 + IgnoreMatcher 黑名单过滤，一次 IPC 返回全部文件/目录条目。
-/// 返回 path 为相对根目录的相对路径（正斜杠分隔），不含根目录自身；根目录自身条目被排除。
-#[tauri::command]
-pub fn scan_dir_full(
-    path: String,
-    ignore_dirs: Vec<String>,
-    ignore_files: Vec<String>,
-    max_depth: Option<usize>,
-) -> Result<Vec<FileEntry>, String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
-    if !canon.is_dir() {
-        return Err(format!("不是目录: {}", path));
-    }
-
-    let ignore = IgnoreMatcher::new(&ignore_dirs, &ignore_files);
-    let depth = max_depth.unwrap_or(usize::MAX);
-
-    let mut entries = Vec::new();
-    let walker = walkdir::WalkDir::new(&canon)
-        .follow_links(false)
-        .max_depth(depth)
-        .into_iter()
-        .filter_entry(|e| {
-            // 根目录自身不参与过滤（walkdir 的入口）
-            if e.depth() == 0 {
-                return true;
-            }
-            let rel = match e.path().strip_prefix(&canon) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => return true,
-            };
-            if e.file_type().is_dir() {
-                !ignore.should_skip_dir(&rel)
-            } else {
-                !ignore.should_skip_file(&rel)
-            }
-        });
-
-    for entry in walker {
-        let Ok(entry) = entry else { continue };
-        // 排除根目录自身
-        if entry.depth() == 0 {
-            continue;
-        }
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let rel = match entry.path().strip_prefix(&canon) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if rel.is_empty() {
-            continue;
-        }
-
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let created = metadata
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        entries.push(FileEntry {
-            name: entry
-                .file_name()
-                .to_string_lossy()
-                .to_string(),
-            path: rel,
-            kind: if metadata.is_dir() {
-                "directory".to_string()
-            } else {
-                "file".to_string()
-            },
-            size: metadata.len(),
-            modified,
-            created,
-        });
-    }
-
-    Ok(entries)
 }
 
 /// 扫描单个目录（非递归）

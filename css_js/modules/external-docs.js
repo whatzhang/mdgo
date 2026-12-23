@@ -606,14 +606,15 @@
 
     /* -------------------- “另存入文档库” -------------------- */
 
-    async function refreshTreeAfterImport() {
+    async function refreshTreeAfterImport(report) {
         const prevToggle = lastToggle;
         lastToggle = 'externalImport';
         try {
-            await initTreeBrowser(true);
-            const handle = await getRootHandle();
-            const data = await scanDashboardData(true);
-            await renderDirectory(handle, data, true);
+            await scanDashboardData(true);
+            if (window.__exitTreeSearchIfActive && await window.__exitTreeSearchIfActive()) return;
+            const rel = report && report.relativePath ? String(report.relativePath) : '';
+            const parent = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+            if (window.TreeView) await window.TreeView.reconcileDirectory(parent);
         } finally {
             lastToggle = prevToggle;
         }
@@ -688,7 +689,7 @@
                 // 用户已经确认把当前内容保存成了库内副本：切换时不再把外部缓冲当作“丢失的修改”。
                 markBufferCleanBecauseSavedElsewhere();
                 try {
-                    await refreshTreeAfterImport();
+                    await refreshTreeAfterImport(report);
                 } catch (e) {
                     console.warn('[external] 另存后刷新文件树失败:', e);
                 }
