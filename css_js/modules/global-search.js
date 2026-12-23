@@ -1566,7 +1566,7 @@ ${body}
         try { localStorage.setItem(recentKey(), JSON.stringify(arr)); } catch (e) { /* 忽略配额 */ }
         try {
             if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
-                recordNonFileOperation(OPERATION_TYPES.SEARCH, query, '搜索 · ' + n + ' 条结果');
+                recordNonFileOperation(OPERATION_TYPES.SEARCH, query,  n + ' 条结果');
             }
         } catch (e) { /* 操作记录失败不影响搜索 */ }
     }

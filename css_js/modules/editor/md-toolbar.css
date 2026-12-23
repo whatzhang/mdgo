@@ -3,10 +3,9 @@
  * 风格对齐系统：--color-bg / --color-border / --radius-* / --shadow-* / --t*
  * ========================================================================== */
 
-/* 槽位：固定 38px 占位，未挂载时布局也稳定（避免编辑器区高度跳动） */
 .md-toolbar-slot {
-    height: 38px;
-    flex: 0 0 38px;
+    height: 32px;
+    flex: 0 0 32px;
     box-sizing: border-box;
     background: var(--color-bg-subtle);
     border-bottom: 1px solid var(--color-border);
@@ -16,7 +15,7 @@
 }
 
 .md-toolbar {
-    height: 38px;
+    height: 100%;
     width: 100%;
     background: var(--color-bg-subtle);
     box-sizing: border-box;
@@ -34,7 +33,6 @@
     align-items: center;
     gap: 2px;
     height: 100%;
-    /* 内容宽度自适应并整体居中；内容超宽时受 max-width 约束，仍可横向滚动 */
     width: auto;
     max-width: 100%;
     min-width: 0;

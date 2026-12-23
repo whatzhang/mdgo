@@ -752,7 +752,7 @@
 
 .todo-history-source-tab:hover { color: var(--color-text); }
 .todo-history-source-tab.todo-history-source-tab-active {
-  color: var(--agent-schedule-text);
+  color: var(--color-primary);
   background: var(--color-bg);
   box-shadow: var(--shadow-sm-l);
   font-weight: 600;

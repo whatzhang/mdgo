@@ -621,7 +621,6 @@ summary:hover {
 #toc-link {
     flex: 0 0 30%;
     font-size: 0.75rem;
-
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -684,12 +683,11 @@ summary:hover {
 #toc li.active > a::before {
     content: '';
     position: absolute;
-    left: 2px;
+    left: 0;
     top: 50%;
     transform: translateY(-50%);
     width: 3px;
-    height: 14px;
-    border-radius: 999px;
+    height: 100%;
     background: var(--todo-event-orange-text);
 }
 
@@ -2299,7 +2297,6 @@ iframe {
     justify-content: center;
     top: 50%;
     right: 0.25rem;
-    margin-left: 4px;
     transform: translateY(-50%);
     width: 18px;
     height: 18px;
@@ -2308,6 +2305,7 @@ iframe {
     border-radius: 50%;
     background: rgba(255, 255, 255, 0.10);
     color: inherit;
+    line-height: 1;
     cursor: pointer;
     opacity: 0.8;
     transition: opacity 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
@@ -2328,9 +2326,13 @@ iframe {
 }
 
 .editor-notification-close svg {
+    position: absolute;
+    inset: 0;
+    margin: auto;
     display: block;
     width: 11px;
     height: 11px;
+    pointer-events: none;
 }
 
 @keyframes notificationFadeIn {
@@ -5601,7 +5603,7 @@ summary:hover .file-item-more-btn {
 
 .chat-message {
     position: relative;
-    max-width: 85%;
+    max-width: 100%;
     border-radius: 0.625rem;
     font-size: 13px;
     line-height: 1.5;

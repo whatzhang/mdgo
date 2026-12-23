@@ -2353,7 +2353,7 @@
                             <div id="chat-header-actions">
                                 <button class="chat-switch-btn on" id="chat-memory-session-btn" role="switch"
                                     aria-checked="true" onclick="toggleChatMemoryForSession()"
-                                    title="本会话自动参考已开启；点击临时关闭">
+                                    title="本会话记忆自动参考已开启；点击临时关闭">
                                     <span class="chat-switch-label">本会话</span>
                                     <span class="chat-switch-track"><span class="chat-switch-thumb"></span></span>
                                 </button>
@@ -26799,8 +26799,8 @@
                 sessionBtn.title = chatMemoryGlobalEnabled
                     ? (sessionDisabled
                         ? '本会话已临时关闭自动参考；点击恢复'
-                        : '本会话自动参考已开启；点击临时关闭')
-                    : '全局自动参考已关闭，请先在记忆中心开启';
+                        : '本会话记忆自动参考已开启；点击临时关闭')
+                    : '全局记忆自动参考已关闭，请先在记忆中心开启';
             }
             const noRecordBtn = document.getElementById('chat-memory-norecord-btn');
             if (noRecordBtn) {

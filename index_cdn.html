@@ -2140,7 +2140,7 @@
 
         /* 可关闭通知（closable 类型，如 sticky）：右上角叉号手动关闭 */
         .editor-notification.closable {
-            padding-right: 1.6rem;
+            padding-right: 2.25rem;
             /* 为右上角关闭按钮留位 */
         }
 
@@ -2156,23 +2156,46 @@
             position: absolute;
             display: flex;
             align-items: center;
-            justify-content: flex-end;
+            justify-content: center;
+            top: 50%;
             right: 0.25rem;
-            margin-left: 0.25rem;
+            transform: translateY(-50%);
+            width: 18px;
+            height: 18px;
+            padding: 0;
             border: none;
-            background: transparent;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.10);
             color: inherit;
-            font-size: 1rem;
-            padding: 0.15rem 0.35rem;
-            border-radius: 0.3125rem;
+            line-height: 1;
             cursor: pointer;
-            opacity: 0.65;
-            transition: opacity 0.2s ease, background-color 0.2s ease;
+            opacity: 0.8;
+            transition: opacity 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
         }
 
         .editor-notification-close:hover {
             opacity: 1;
             background: rgba(255, 255, 255, 0.18);
+        }
+
+        .editor-notification-close:active {
+            transform: translateY(-50%) scale(0.94);
+        }
+
+        .editor-notification-close:focus-visible {
+            outline: 2px solid rgba(255, 255, 255, 0.72);
+            outline-offset: 1px;
+        }
+
+        /* 图标脱离按钮的字体基线/行高，绝对居中，不受字体度量影响 */
+        .editor-notification-close svg {
+            position: absolute;
+            inset: 0;
+            margin: auto;
+            display: block;
+            width: 11px;
+            height: 11px;
+            pointer-events: none;
         }
 
         @keyframes notificationFadeIn {
@@ -24533,7 +24556,7 @@
                     closeBtn.type = 'button';
                     closeBtn.className = 'editor-notification-close';
                     closeBtn.setAttribute('aria-label', '关闭通知');
-                    closeBtn.innerHTML = '&times;';
+                    closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
                     el.appendChild(textSpan);
                     el.appendChild(closeBtn);
                 } else {
