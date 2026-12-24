@@ -792,14 +792,6 @@
     cursor: default;
 }
 
-.bk-empty {
-    padding: 18px 10px;
-    text-align: center;
-    color: var(--color-text-tertiary);
-    font-size: 11px;
-    line-height: 1.7;
-}
-
 .gs-btn-mini {
     height: 1.25rem;
     padding: 0 0.4rem;

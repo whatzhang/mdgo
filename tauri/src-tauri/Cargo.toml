@@ -136,6 +136,7 @@ percent-encoding = "2"
 keyring = { version = "3", features = ["windows-native"] }
 # 类型化错误 
 thiserror = "2"
+tauri-plugin-window-state = "=2.5.1"
 
 # ─── ONNX Runtime / 推理引擎 按平台选择 ───
 # Windows：原生 ONNX Runtime + DirectML GPU

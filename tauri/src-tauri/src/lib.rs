@@ -573,6 +573,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
+        // 记住主窗口上次的尺寸 / 位置 / 最大化状态，下次启动自动恢复。
+        // 刻意不启用 VISIBLE：Windows/Linux 点关闭只是隐藏到托盘，若记住「不可见」，
+        // 下次启动窗口会直接处于隐藏状态。持久化文件为 app_config_dir 下的 .window-state.json。
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
+                )
+                .build(),
+        )
         .manage(SystemMonitorState::new())
         .manage(TaskRegistry::new())
         .setup(move |app| {

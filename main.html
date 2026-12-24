@@ -19618,7 +19618,7 @@ function cleanupDashboardData() {
             }
             try {
                 if (!refresh) {
-                    showGlobalLoading('正在建立文件树快照...');
+                    showGlobalLoading('正在扫描文件...');
                     const data = await scanDashboardData(false);
                     await Promise.all([renderDirectory(handle, data), toggleDashboardView(true, data)]);
                 }

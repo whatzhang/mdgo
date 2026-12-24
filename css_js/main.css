@@ -12216,25 +12216,26 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .photo-layout-tabs {
-    position: fixed;
-    right: 12px;
+    height:  1.65rem;
+    position: sticky;
+    right: 10px;
     top: 4px;
     z-index: 100;
     display: inline-flex;
+    float: inline-end;
     gap: 6px;
     background: var(--color-bg);
-    padding: 4px;
+    padding: 3px;
     border-radius: 10px;
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-sm);
 }
 
 .photo-tab {
-    height: clamp(1.4rem, 1.8vw, 1.65rem);
-    padding: 0 clamp(6px, 1vw, 12px);
+    padding: 0 6px;
     border: none;
     background: transparent;
     color: var(--color-text);
-    font-size: clamp(11px, 1.1vw, 0.813rem);
+    font-size: 0.75rem;
     font-weight: 500;
     border-radius: 8px;
     cursor: pointer;
@@ -12271,6 +12272,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     background: var(--color-bg);
     padding: 10px;
     opacity: 0;
+    box-sizing: border-box;
 }
 
 .photo-masonry-item.loaded {
@@ -12278,7 +12280,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .photo-masonry-item:hover {
-    transform: scale(1.03);
+    transform: scale(1.01);
     box-shadow: var(--photo-shadow-hover);
 }
 
@@ -12360,15 +12362,13 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .photo-layout {
     display: none;
-    padding: 16px;
+    padding: 12px;
     padding-bottom: 0;
 }
 
 .photo-layout.active {
     display: block;
 }
-
-/* 加载动画 */
 
 .photo-pager {
     position: fixed;
@@ -12377,7 +12377,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: clamp(6px, 1vw, 12px);
+    gap: 10px;
     z-index: 9999;
     background: var(--color-bg);
     padding: 4px;
@@ -12387,9 +12387,8 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 }
 
 .photo-pager-info {
-    font-size: clamp(11px, 1vw, 13px);
+    font-size: 12px;
     color: var(--color-text-secondary);
-    min-width: clamp(40px, 6vw, 70px);
     text-align: center;
     white-space: nowrap;
 }

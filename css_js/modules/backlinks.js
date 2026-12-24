@@ -577,7 +577,7 @@
         BK.pending.token = token;
         setTimeout(() => { try { paint(token); } catch (e) { console.error('[backlinks] paint 失败', e); } }, 0);
         return '<div class="bk-wrap" data-bk-token="' + token + '" data-bk-file="' + esc(relPath) + '">' +
-            '<div class="bk-empty">正在准备链接索引…</div>' +
+            '<div class="toc-link-empty">正在准备链接索引…</div>' +
             '</div>';
     }
 
@@ -603,7 +603,7 @@
         const relPath = ctx.relPath;
 
         if (!relPath) {
-            wrap.innerHTML = '<div class="bk-empty">当前没有打开文档</div>';
+            wrap.innerHTML = '<div class="toc-link-empty">当前没有打开文档</div>';
             return;
         }
 
@@ -613,11 +613,11 @@
                 await ensureIndex((done, total) => {
                     const w = document.querySelector('.bk-wrap[data-bk-token="' + token + '"]');
                     if (!w) return;
-                    const el = w.querySelector('.bk-empty');
+                    const el = w.querySelector('.toc-link-empty');
                     if (el) el.textContent = '正在建立链接索引 ' + done + ' / ' + total + ' …';
                 });
             } catch (e) {
-                wrap.innerHTML = '<div class="bk-empty">链接索引建立失败<br>' + esc(e && e.message) + '</div>';
+                wrap.innerHTML = '<div class="toc-link-empty">链接索引建立失败<br>' + esc(e && e.message) + '</div>';
                 return;
             }
             const cost = Math.round(performance.now() - t0);
@@ -627,7 +627,7 @@
         // 索引里没有当前文件（新建 / 索引落后）→ 重建一次再查
         if (indexOfPath(relPath) < 0) {
             try {
-                wrap.innerHTML = '<div class="bk-empty">正在更新链接索引…</div>';
+                wrap.innerHTML = '<div class="toc-link-empty">正在更新链接索引…</div>';
                 await rebuild();
             } catch (e) { /* 重建失败则按空结果展示 */ }
         }
@@ -635,7 +635,7 @@
         if (!BK.src.length) {
             BK.ready = false;
             logStats(relPath, 0);
-            wrap.innerHTML = '<div class="bk-empty">没有可索引的 Markdown 文件</div>';
+            wrap.innerHTML = '<div class="toc-link-empty">没有可索引的 Markdown 文件</div>';
             return;
         }
 
@@ -645,7 +645,7 @@
             renderList(wrap, relPath, items);
         } catch (e) {
             console.error('[backlinks] 渲染失败', e);
-            wrap.innerHTML = '<div class="bk-empty">反向链接渲染失败<br>' + esc(e && e.message) + '</div>';
+            wrap.innerHTML = '<div class="toc-link-empty">反向链接渲染失败<br>' + esc(e && e.message) + '</div>';
         }
     }
 
@@ -659,7 +659,7 @@
             '</div>';
         let html = '';
         if (!items.length) {
-            html += '<div class="bk-empty">暂无反向链接</div>';
+            html += '<div class="toc-link-empty">暂无反向链接</div>';
             wrap.innerHTML = html;
             return;
         }
