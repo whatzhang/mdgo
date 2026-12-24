@@ -282,6 +282,11 @@ impl McpRegistry {
         }
     }
 
+    /// 当前已加载配置的知识库根目录（供后台任务判断 MCP 连接是否属于该任务）。
+    pub async fn current_dir(&self) -> Option<PathBuf> {
+        self.dir_path.lock().await.clone()
+    }
+
     /// 服务器列表（前端列表视图）。
     pub async fn list(&self) -> Vec<McpServerInfo> {
         let servers = self.servers.lock().await;

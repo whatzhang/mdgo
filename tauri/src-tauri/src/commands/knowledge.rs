@@ -1,7 +1,7 @@
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::core::skill::SkillScope;
-use crate::core::types::{FileTypeCount, IndexMeta};
+use crate::core::types::{FileTypeCount, IndexMeta, IndexTypeStats};
 use crate::core::{IndexerConfig, KbIndexResult, KbProgress, KbStatus, SearchHit, call_embedding_query};
 use crate::AppState;
 
@@ -11,6 +11,8 @@ use crate::AppState;
 pub struct KbDashboardStats {
     pub storage_size: String,
     pub type_distribution: Vec<FileTypeCount>,
+    /// 底层索引类型（source_kind）维度的核心数据类型统计。
+    pub index_type_stats: IndexTypeStats,
 }
 
 /// Skill 统计项（列表每项仅展示名称 / ID / description / tools）
@@ -434,10 +436,12 @@ pub async fn kb_dashboard_stats(
             .unwrap_or_default(),
         Err(_) => vec![],
     };
+    let index_type_stats = crate::core::indexer::source_kind_stats(&dir_path).unwrap_or_default();
 
     Ok(KbDashboardStats {
         storage_size,
         type_distribution,
+        index_type_stats,
     })
 }
 
@@ -543,39 +547,81 @@ pub async fn kb_mcp(
 /// 模型下载由启动后台线程驱动；若尚未下载/部署完成，快速返回
 /// `downloading` / `error` 状态，避免前端 invoke 挂起等待下载结束。
 /// 已就绪时才进入 spawn_blocking 初始化 ONNX session 并返回真实维度。
+///
+/// 初始化失败也返回 `Ok(status = "error", error = Some(..))`，让「模型信息」
+/// 卡片始终能显示真实模型名与错误原因，而不是整条命令失败后回退到旧名字。
 #[tauri::command]
 pub async fn kb_embedding_info() -> Result<crate::core::types::KbEmbeddingInfo, String> {
     use crate::core::db::utils as db_utils;
+    use crate::core::types::KbEmbeddingInfo;
 
     // 模型既未在进程内就绪，也未在磁盘缓存 → 返回下载中/失败状态（非阻塞）
     if !db_utils::is_model_ready() && !crate::core::model_download::is_model_cached() {
-        let status = if db_utils::model_load_error().is_some() {
-            "error"
-        } else {
-            "downloading"
-        };
-        return Ok(crate::core::types::KbEmbeddingInfo {
+        let error = db_utils::model_load_error();
+        let status = if error.is_some() { "error" } else { "downloading" };
+        return Ok(KbEmbeddingInfo {
             model_name: db_utils::get_local_embedding_model_name(),
             dimension: 0,
             status: status.into(),
             max_position_embeddings: 0,
+            error,
         });
     }
 
-    // 模型已就绪，在阻塞池中初始化并返回真实维度
-    tokio::task::spawn_blocking(|| {
+    // 模型已缓存但可能尚未初始化：在阻塞池中初始化并返回真实维度与窗口。
+    let init = tokio::task::spawn_blocking(|| {
         let dimension = db_utils::get_local_embedding_dimension()?;
-        let model_name = db_utils::get_local_embedding_model_name();
-        Ok::<_, String>(crate::core::types::KbEmbeddingInfo {
+        Ok::<_, String>((dimension, crate::core::get_max_seq_len() as u32))
+    })
+    .await;
+    let model_name = db_utils::get_local_embedding_model_name();
+    match init {
+        Ok(Ok((dimension, max_position_embeddings))) => Ok(KbEmbeddingInfo {
             model_name,
             dimension,
             status: "loaded".into(),
             // P0-1：前端据此约束 chunk_size 上限（窗口 - special tokens 预留）
-            max_position_embeddings: crate::core::get_max_seq_len() as u32,
-        })
+            max_position_embeddings,
+            error: None,
+        }),
+        Ok(Err(e)) => Ok(KbEmbeddingInfo {
+            model_name,
+            dimension: 0,
+            status: "error".into(),
+            max_position_embeddings: 0,
+            error: Some(e),
+        }),
+        Err(e) => Ok(KbEmbeddingInfo {
+            model_name,
+            dimension: 0,
+            status: "error".into(),
+            max_position_embeddings: 0,
+            error: Some(format!("Embedding 任务执行失败: {}", e)),
+        }),
+    }
+}
+
+/// 获取 Reranker（精排）模型信息与运行状态（知识库「模型信息」卡片消费）。
+///
+/// 仅读取内存配置与运行时标志，不触发模型加载/下载，可安全地反复刷新。
+#[tauri::command]
+pub async fn kb_reranker_info(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::core::types::KbRerankerInfo, String> {
+    let enabled = state.config_store.read().reranker_enabled;
+    let cached = crate::core::model_download::is_reranker_cached();
+    let loaded = crate::core::search::rerank::is_loaded();
+    let (downloading, error) = crate::core::model_download::reranker_download_status();
+
+    Ok(crate::core::types::KbRerankerInfo {
+        model_name: crate::core::model_download::RERANKER_MODEL_NAME.to_string(),
+        enabled,
+        cached,
+        loaded,
+        downloading,
+        error,
+        max_length: crate::core::search::rerank::RERANK_MAX_SEQ as u32,
     })
-    .await
-    .map_err(|e| format!("Embedding 任务执行失败: {}", e))?
 }
 
 #[cfg(test)]

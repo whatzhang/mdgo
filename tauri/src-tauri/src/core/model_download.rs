@@ -1,4 +1,6 @@
-﻿use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 // ─── 下载源配置 ───
@@ -91,18 +93,44 @@ pub fn is_reranker_cached() -> bool {
     is_model_cached_impl(&reranker_cache_dir(), &RERANKER_REQUIRED_FILES)
 }
 
+/// Reranker 后台下载状态（供「模型信息」卡片展示，不参与下载控制）。
+static RERANKER_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+static RERANKER_DOWNLOAD_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// 读取 reranker 下载状态快照：`(是否正在下载, 最近一次下载失败原因)`。
+/// 下载成功后失败原因清空；开始新一轮下载时也会先清空上一次的失败记录。
+pub fn reranker_download_status() -> (bool, Option<String>) {
+    let downloading = RERANKER_DOWNLOADING.load(Ordering::SeqCst);
+    let error = RERANKER_DOWNLOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    (downloading, error)
+}
+
 /// 确保 Reranker 模型已下载并部署到本地缓存目录（复用 Embedding 的下载/校验/部署流程）。
 ///
 /// 下载源优先级与 Embedding 模型一致：ModelScope → hf-mirror → HuggingFace。
 pub fn ensure_reranker_downloaded() -> Result<PathBuf, String> {
-    ensure_model_downloaded_impl(
+    RERANKER_DOWNLOADING.store(true, Ordering::SeqCst);
+    *RERANKER_DOWNLOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+
+    let result = ensure_model_downloaded_impl(
         &reranker_cache_dir(),
         RERANKER_MODEL_NAME,
         RERANKER_MODEL_REPO,
         RERANKER_MODEL_REVISION,
         RERANKER_MODEL_FILES,
         &RERANKER_REQUIRED_FILES,
-    )
+    );
+
+    *RERANKER_DOWNLOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+    RERANKER_DOWNLOADING.store(false, Ordering::SeqCst);
+    result
 }
 
 /// 单文件下载整体超时（小文件适用）

@@ -1,6 +1,8 @@
 //! 定时 Agent 任务 IPC 命令（薄壳：参数校验/编解码 → 共享领域服务）。
 
-use tauri::{AppHandle, Emitter, State};
+use std::collections::HashSet;
+
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::agent_schedule::ops;
 use crate::core::agent_schedule::store::AgentScheduleStore;
@@ -17,10 +19,49 @@ fn emit_changed(app: &AppHandle, task_id: Option<&str>, run_id: Option<&str>) {
 }
 
 #[tauri::command]
-pub async fn agent_schedule_allowed_tools() -> Vec<crate::core::skill::AllowedToolInfo> {
-    crate::core::skill::allowed_tools_info()
-        .into_iter()
-        .filter(|x| !crate::core::agent_schedule::BANNED_SCHEDULED_TOOLS.contains(&x.key.as_str()))
+pub async fn agent_schedule_allowed_tools(
+    app: AppHandle,
+    dir_path: String,
+) -> Vec<crate::core::skill::AllowedToolInfo> {
+    let mut seen = HashSet::new();
+    let mut tools = Vec::new();
+    let mut push = |key: String, label: String| {
+        if seen.insert(key.clone()) {
+            tools.push(crate::core::skill::AllowedToolInfo { key, label });
+        }
+    };
+    for item in crate::core::skill::allowed_tools_info() {
+        if !crate::core::agent_schedule::BANNED_SCHEDULED_TOOLS.contains(&item.key.as_str()) {
+            push(item.key, item.label);
+        }
+    }
+    for def in crate::core::agent::external_tools::load_external_tools_or_default() {
+        push(def.name.clone(), format!("外部工具 · {}", def.name));
+    }
+    let state = app.state::<crate::AppState>();
+    state.mcp.set_root(&dir_path).await;
+    for info in state.mcp.list().await {
+        if info.status != crate::core::mcp::STATUS_CONNECTED {
+            continue;
+        }
+        if let Some(detail) = state.mcp.get(&info.name).await {
+            for def in detail.tools {
+                let key = crate::core::agent::loop_tools::mcp_tool_name(&info.name, &def.name);
+                push(key, format!("MCP · {} / {}", info.name, def.name));
+            }
+        }
+    }
+    tools
+}
+
+/// 只读模式下仍可用的工具 key（schedule 为混合工具，由运行期按 action 裁决）。
+#[tauri::command]
+pub async fn agent_schedule_readonly_tools() -> Vec<String> {
+    crate::core::skill::ALLOWED_TOOLS
+        .iter()
+        .filter(|tool| !crate::core::agent_schedule::BANNED_SCHEDULED_TOOLS.contains(tool))
+        .filter(|tool| crate::core::agent_schedule::permission::is_read_only_capable(tool))
+        .map(|tool| (*tool).to_string())
         .collect()
 }
 

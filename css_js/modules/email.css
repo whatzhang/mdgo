@@ -17,7 +17,7 @@
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 0 10px;
   background: var(--color-bg);
   border-bottom: 1px solid var(--color-border-light);
@@ -48,7 +48,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   padding: 0 10px;
-  font-size: 12px;
+  font-size: 13px;
   background: var(--color-bg);
   color: var(--t1);
   outline: none;
@@ -567,7 +567,7 @@
   flex-direction: column;
   gap: 4px;
   flex: none;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t2);
 }
 .mail-compose-form input,
@@ -579,7 +579,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
   padding: 4px 9px;
-  font-size: 12px;
+  font-size: 13px;
   font-family: inherit;
   line-height: 1.5;
   color: var(--t1);

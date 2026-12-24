@@ -73,6 +73,41 @@ pub fn init_all(conn: &Connection) -> Result<(), String> {
             total_dispatches   INTEGER NOT NULL DEFAULT 0,
             matched_dispatches INTEGER NOT NULL DEFAULT 0
         );
+
+        -- Function Tool 单次真实执行明细（仅元数据：工具名/结果/错误码/耗时/触发技能）。
+        CREATE TABLE IF NOT EXISTS tool_exec_metrics (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id   TEXT NOT NULL,
+            call_id      TEXT NOT NULL,
+            tool_name    TEXT NOT NULL,
+            ok           INTEGER NOT NULL,
+            error_code   TEXT,
+            duration_ms  INTEGER,
+            skill_id     TEXT,
+            created_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_metrics_created
+            ON tool_exec_metrics (created_at);
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_metrics_tool_created
+            ON tool_exec_metrics (tool_name, created_at);
+
+        -- 子 Agent 单次执行摘要（通用 SubagentRunner + 文档 DocAgent）。
+        CREATE TABLE IF NOT EXISTS subagent_exec_metrics (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            subagent_id        TEXT NOT NULL UNIQUE,
+            kind               TEXT NOT NULL DEFAULT 'general',
+            mode               TEXT NOT NULL,
+            status             TEXT NOT NULL,
+            turns_used         INTEGER NOT NULL DEFAULT 0,
+            duration_ms        INTEGER,
+            prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+            completion_tokens  INTEGER NOT NULL DEFAULT 0,
+            task_excerpt       TEXT,
+            error_code         TEXT,
+            created_at         INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_subagent_exec_metrics_created
+            ON subagent_exec_metrics (created_at);
         ",
     )
     .map_err(|e| format!("[schema] 建表失败: {}", e))?;

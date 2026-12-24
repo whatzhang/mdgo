@@ -6,16 +6,16 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use tauri::Manager;
 
 use super::{
-    default_scheduled_tools, due_occurrences_ms, next_run_ms, normalize_recipients, normalize_skills,
-    now_ms, validate_task_fields, AgentScheduleNotification, AgentScheduleRun, AgentScheduleTask,
-    AgentScheduleTaskCreate, AgentScheduleTaskPatch,
+    AgentScheduleNotification, AgentScheduleRun, AgentScheduleTask, AgentScheduleTaskCreate,
+    AgentScheduleTaskPatch, due_occurrences_ms, next_run_ms, normalize_recipients,
+    normalize_skills, now_ms, permission, validate_task_fields,
 };
 
-const TASK_COLS: &str = "id, dir_path, name, prompt, cron, skills_json, tools_json, notify_in_app, notify_email, email_recipients_json, enabled, next_run_at, created_at, updated_at, deleted_at";
+const TASK_COLS: &str = "id, dir_path, name, prompt, cron, skills_json, tools_json, notify_in_app, notify_email, email_recipients_json, enabled, next_run_at, created_at, updated_at, deleted_at, allow_writes";
 const RUN_COLS: &str = "id, task_id, dir_path, task_title, scheduled_for, trigger, status, started_at, finished_at, duration_ms, error_code, error_message, result_summary, result_text, tool_trace_json, prompt_tokens, completion_tokens, turns_used, tool_calls, config_snapshot_json, created_at";
 const MAX_OCCURRENCES_PER_SCAN: usize = 2000;
 
@@ -41,10 +41,15 @@ impl AgentScheduleStore {
 
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("打开定时任务数据库失败: {e}"))?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(map_err)?;
-        conn.pragma_update(None, "synchronous", "NORMAL").map_err(map_err)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(map_err)?;
-        let store = Self { conn: Arc::new(Mutex::new(conn)) };
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(map_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(map_err)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(map_err)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -68,7 +73,8 @@ impl AgentScheduleStore {
                 next_run_at INTEGER,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                deleted_at INTEGER
+                deleted_at INTEGER,
+                allow_writes INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_agent_task_dir ON agent_schedule_tasks(dir_path, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_task_due ON agent_schedule_tasks(enabled, next_run_at);
@@ -119,6 +125,25 @@ impl AgentScheduleStore {
             "#,
         )
         .map_err(|e| format!("初始化定时任务数据库失败: {e}"))?;
+        // 开发阶段不保留旧任务语义；但已有数据库文件仍需补列，避免直接打开失败。
+        let has_allow_writes = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(agent_schedule_tasks)")
+                .map_err(|e| format!("检查任务表字段失败: {e}"))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取任务表字段失败: {e}"))?;
+            names
+                .filter_map(Result::ok)
+                .any(|name| name == "allow_writes")
+        };
+        if !has_allow_writes {
+            conn.execute(
+                "ALTER TABLE agent_schedule_tasks ADD COLUMN allow_writes INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("升级任务表权限字段失败: {e}"))?;
+        }
         Ok(())
     }
 
@@ -134,6 +159,7 @@ impl AgentScheduleStore {
             cron: row.get(4)?,
             skills: serde_json::from_str(&skills_json).unwrap_or_default(),
             tools: serde_json::from_str(&tools_json).unwrap_or_default(),
+            allow_writes: row.get::<_, i64>(15)? != 0,
             notify_in_app: row.get::<_, i64>(7)? != 0,
             notify_email: row.get::<_, i64>(8)? != 0,
             email_recipients: serde_json::from_str(&recipients_json).unwrap_or_default(),
@@ -147,11 +173,27 @@ impl AgentScheduleStore {
 
     fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentScheduleRun> {
         let trace_json: String = row.get(14)?;
+        let config_snapshot_json: String = row.get(19)?;
+        let snapshot_task = serde_json::from_str::<AgentScheduleTask>(&config_snapshot_json).ok();
+        let selection_mode = snapshot_task
+            .as_ref()
+            .map(|task| {
+                if permission::is_auto_selection(&task.skills, &task.tools) {
+                    "auto"
+                } else {
+                    "custom"
+                }
+            })
+            .unwrap_or_default()
+            .to_string();
+        let allow_writes = snapshot_task.as_ref().is_some_and(|task| task.allow_writes);
         Ok(AgentScheduleRun {
             id: row.get(0)?,
             task_id: row.get(1)?,
             dir_path: row.get(2)?,
             task_title: row.get(3)?,
+            selection_mode,
+            allow_writes,
             scheduled_for: row.get(4)?,
             trigger: row.get(5)?,
             status: row.get(6)?,
@@ -167,23 +209,15 @@ impl AgentScheduleStore {
             completion_tokens: row.get(16)?,
             turns_used: row.get(17)?,
             tool_calls: row.get(18)?,
-            config_snapshot_json: row.get(19)?,
+            config_snapshot_json,
             created_at: row.get(20)?,
         })
     }
 
-    fn clean_tools(&self, tools: Option<Vec<String>>) -> Result<Vec<String>, String> {
-        let selected = match tools {
-            Some(v) => v,
-            None => return Ok(default_scheduled_tools()),
-        };
+    fn clean_tools(&self, tools: Vec<String>) -> Result<Vec<String>, String> {
+        let selected = tools;
         for t in &selected {
-            if !crate::core::skill::ALLOWED_TOOLS.contains(&t.as_str()) {
-                return Err(format!("未知工具: {t}"));
-            }
-            if super::BANNED_SCHEDULED_TOOLS.contains(&t.as_str()) {
-                return Err(format!("该工具不能在定时任务中使用: {t}"));
-            }
+            permission::validate_selected_tool(t)?;
         }
         let mut v = selected;
         v.sort();
@@ -193,12 +227,7 @@ impl AgentScheduleStore {
 
     fn validate_tools_for_task(&self, tools: &[String]) -> Result<(), String> {
         for t in tools {
-            if !crate::core::skill::ALLOWED_TOOLS.contains(&t.as_str()) {
-                return Err(format!("未知工具: {t}"));
-            }
-            if super::BANNED_SCHEDULED_TOOLS.contains(&t.as_str()) {
-                return Err(format!("该工具不能在定时任务中使用: {t}"));
-            }
+            permission::validate_selected_tool(t)?;
         }
         Ok(())
     }
@@ -213,7 +242,8 @@ impl AgentScheduleStore {
     ) -> Result<Option<AgentScheduleRun>, String> {
         let now = now_ms();
         let id = uuid::Uuid::new_v4().to_string();
-        let snapshot = serde_json::to_string(task).map_err(|e| format!("序列化任务快照失败: {e}"))?;
+        let snapshot =
+            serde_json::to_string(task).map_err(|e| format!("序列化任务快照失败: {e}"))?;
         let affected = conn
             .execute(
                 "INSERT OR IGNORE INTO agent_schedule_runs
@@ -240,6 +270,12 @@ impl AgentScheduleStore {
             task_id: task.id.clone(),
             dir_path: task.dir_path.clone(),
             task_title: task.name.clone(),
+            selection_mode: if permission::is_auto_selection(&task.skills, &task.tools) {
+                "auto".into()
+            } else {
+                "custom".into()
+            },
+            allow_writes: task.allow_writes,
             scheduled_for,
             trigger: trigger.to_string(),
             status: status.to_string(),
@@ -265,11 +301,14 @@ impl AgentScheduleStore {
         let sql = format!(
             "SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE dir_path=?1 AND deleted_at IS NULL ORDER BY updated_at DESC, id"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询任务失败: {e}"))?;
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("查询任务失败: {e}"))?;
         let rows = stmt
             .query_map(params![dir_path], Self::row_to_task)
             .map_err(|e| format!("查询任务失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取任务失败: {e}"))
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取任务失败: {e}"))
     }
 
     pub fn get_task(&self, task_id: &str) -> Result<Option<AgentScheduleTask>, String> {
@@ -283,7 +322,10 @@ impl AgentScheduleStore {
     }
 
     #[allow(dead_code)]
-    pub fn get_task_including_deleted(&self, task_id: &str) -> Result<Option<AgentScheduleTask>, String> {
+    pub fn get_task_including_deleted(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<AgentScheduleTask>, String> {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         let sql = format!("SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE id=?1");
         conn.query_row(&sql, params![task_id], Self::row_to_task)
@@ -304,6 +346,7 @@ impl AgentScheduleStore {
         let cron = input.cron.trim().to_string();
         let skills = normalize_skills(input.skills)?;
         let tools = self.clean_tools(input.tools)?;
+        let allow_writes = input.allow_writes;
         let recipients = normalize_recipients(input.email_recipients);
         validate_task_fields(&name, &prompt, &cron, input.notify_email, &recipients)?;
         let now = now_ms();
@@ -312,8 +355,8 @@ impl AgentScheduleStore {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         conn.execute(
             "INSERT INTO agent_schedule_tasks
-             (id, dir_path, name, prompt, cron, skills_json, tools_json, notify_in_app, notify_email, email_recipients_json, enabled, next_run_at, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12,?12)",
+             (id, dir_path, name, prompt, cron, skills_json, tools_json, allow_writes, notify_in_app, notify_email, email_recipients_json, enabled, next_run_at, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12,?13,?13)",
             params![
                 id,
                 dir_path,
@@ -322,6 +365,7 @@ impl AgentScheduleStore {
                 cron,
                 serde_json::to_string(&skills).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&tools).unwrap_or_else(|_| "[]".into()),
+                i64::from(allow_writes),
                 i64::from(input.notify_in_app),
                 i64::from(input.notify_email),
                 serde_json::to_string(&recipients).unwrap_or_else(|_| "[]".into()),
@@ -338,6 +382,7 @@ impl AgentScheduleStore {
             cron,
             skills,
             tools,
+            allow_writes,
             notify_in_app: input.notify_in_app,
             notify_email: input.notify_email,
             email_recipients: recipients,
@@ -356,8 +401,12 @@ impl AgentScheduleStore {
     ) -> Result<AgentScheduleTask, String> {
         let now = now_ms();
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
-        let sql = format!("SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE id=?1 AND deleted_at IS NULL");
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
+        let sql = format!(
+            "SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE id=?1 AND deleted_at IS NULL"
+        );
         let mut task = tx
             .query_row(&sql, params![task_id], Self::row_to_task)
             .optional()
@@ -386,6 +435,9 @@ impl AgentScheduleStore {
             t.sort();
             t.dedup();
             task.tools = t;
+        }
+        if let Some(v) = patch.allow_writes {
+            task.allow_writes = v;
         }
         if let Some(v) = patch.notify_in_app {
             task.notify_in_app = v;
@@ -421,14 +473,16 @@ impl AgentScheduleStore {
         .map_err(|e| format!("取消旧排队任务失败: {e}"))?;
         tx.execute(
             "UPDATE agent_schedule_tasks SET name=?1, prompt=?2, cron=?3, skills_json=?4, tools_json=?5,
-             notify_in_app=?6, notify_email=?7, email_recipients_json=?8, next_run_at=?9, updated_at=?10
-             WHERE id=?11 AND deleted_at IS NULL",
+             allow_writes=?6, notify_in_app=?7, notify_email=?8, email_recipients_json=?9,
+             next_run_at=?10, updated_at=?11
+             WHERE id=?12 AND deleted_at IS NULL",
             params![
                 task.name,
                 task.prompt,
                 task.cron,
                 serde_json::to_string(&task.skills).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&task.tools).unwrap_or_else(|_| "[]".into()),
+                i64::from(task.allow_writes),
                 i64::from(task.notify_in_app),
                 i64::from(task.notify_email),
                 serde_json::to_string(&task.email_recipients).unwrap_or_else(|_| "[]".into()),
@@ -445,8 +499,12 @@ impl AgentScheduleStore {
     pub fn set_enabled(&self, task_id: &str, enabled: bool) -> Result<AgentScheduleTask, String> {
         let now = now_ms();
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
-        let sql = format!("SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE id=?1 AND deleted_at IS NULL");
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
+        let sql = format!(
+            "SELECT {TASK_COLS} FROM agent_schedule_tasks WHERE id=?1 AND deleted_at IS NULL"
+        );
         let mut task = tx
             .query_row(&sql, params![task_id], Self::row_to_task)
             .optional()
@@ -454,7 +512,11 @@ impl AgentScheduleStore {
             .ok_or_else(|| "任务不存在".to_string())?;
         task.enabled = enabled;
         task.updated_at = now;
-        task.next_run_at = if enabled { next_run_ms(&task.cron, now) } else { None };
+        task.next_run_at = if enabled {
+            next_run_ms(&task.cron, now)
+        } else {
+            None
+        };
         tx.execute(
             "UPDATE agent_schedule_tasks SET enabled=?1, next_run_at=?2, updated_at=?3 WHERE id=?4",
             params![i64::from(enabled), task.next_run_at, now, task_id],
@@ -476,7 +538,9 @@ impl AgentScheduleStore {
     pub fn soft_delete(&self, task_id: &str) -> Result<(), String> {
         let now = now_ms();
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
         let affected = tx
             .execute(
                 "UPDATE agent_schedule_tasks SET deleted_at=?1, enabled=0, next_run_at=NULL, updated_at=?1
@@ -504,11 +568,17 @@ impl AgentScheduleStore {
             "SELECT {RUN_COLS} FROM agent_schedule_runs WHERE dir_path=?1
              ORDER BY COALESCE(started_at, scheduled_for, created_at) DESC, created_at DESC LIMIT ?2"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询运行失败: {e}"))?;
-        let rows = stmt
-            .query_map(params![dir_path, limit.clamp(1, 500) as i64], Self::row_to_run)
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(|e| format!("查询运行失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取运行失败: {e}"))
+        let rows = stmt
+            .query_map(
+                params![dir_path, limit.clamp(1, 500) as i64],
+                Self::row_to_run,
+            )
+            .map_err(|e| format!("查询运行失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取运行失败: {e}"))
     }
 
     /// Agent 总览：按本地自然日聚合本知识库定时运行的真实 Token 用量（prompt + completion）。
@@ -540,17 +610,27 @@ impl AgentScheduleStore {
             .map_err(|e| format!("读取定时任务 Token 用量失败: {e}"))
     }
 
-    pub fn list_runs_for_task(&self, task_id: &str, limit: usize) -> Result<Vec<AgentScheduleRun>, String> {
+    pub fn list_runs_for_task(
+        &self,
+        task_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AgentScheduleRun>, String> {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         let sql = format!(
             "SELECT {RUN_COLS} FROM agent_schedule_runs WHERE task_id=?1
              ORDER BY COALESCE(started_at, scheduled_for, created_at) DESC, created_at DESC LIMIT ?2"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|e| format!("查询运行失败: {e}"))?;
-        let rows = stmt
-            .query_map(params![task_id, limit.clamp(1, 500) as i64], Self::row_to_run)
+        let mut stmt = conn
+            .prepare(&sql)
             .map_err(|e| format!("查询运行失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取运行失败: {e}"))
+        let rows = stmt
+            .query_map(
+                params![task_id, limit.clamp(1, 500) as i64],
+                Self::row_to_run,
+            )
+            .map_err(|e| format!("查询运行失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取运行失败: {e}"))
     }
 
     pub fn get_run(&self, run_id: &str) -> Result<Option<AgentScheduleRun>, String> {
@@ -565,7 +645,9 @@ impl AgentScheduleStore {
     /// 活动中的运行（queued/running）不允许删除，避免误删正在执行的实例。
     pub fn delete_run(&self, run_id: &str) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
         let running: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM agent_schedule_runs WHERE id=?1 AND status IN ('queued','running')",
@@ -636,17 +718,22 @@ impl AgentScheduleStore {
     /// 调度器单次 tick：扫描到期任务、生成运行/错过记录、推进下一次触发时间。
     pub fn collect_due_tasks(&self, now: i64) -> Result<usize, String> {
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
         let sql = format!(
             "SELECT {TASK_COLS} FROM agent_schedule_tasks
              WHERE enabled=1 AND deleted_at IS NULL AND next_run_at IS NOT NULL AND next_run_at <= ?1"
         );
         let tasks: Vec<AgentScheduleTask> = {
-            let mut stmt = tx.prepare(&sql).map_err(|e| format!("查询到期任务失败: {e}"))?;
+            let mut stmt = tx
+                .prepare(&sql)
+                .map_err(|e| format!("查询到期任务失败: {e}"))?;
             let rows = stmt
                 .query_map(params![now], Self::row_to_task)
                 .map_err(|e| format!("查询到期任务失败: {e}"))?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取到期任务失败: {e}"))?
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取到期任务失败: {e}"))?
         };
         let mut affected = 0usize;
         for task in tasks {
@@ -689,14 +776,21 @@ impl AgentScheduleStore {
                 // 只补最近一次；更早的命中按 missed 记录。
                 for t in &all_occ {
                     if *t < latest {
-                        let _ = self.insert_missed_in_tx(&tx, &task, *t, "同一轮有多条到期，只补跑最近一次");
+                        let _ = self.insert_missed_in_tx(
+                            &tx,
+                            &task,
+                            *t,
+                            "同一轮有多条到期，只补跑最近一次",
+                        );
                     }
                 }
-                let trigger = if all_occ.len() == 1 && latest_in_all && now.saturating_sub(latest) <= 120_000 {
-                    "schedule"
-                } else {
-                    "catch_up"
-                };
+                let trigger =
+                    if all_occ.len() == 1 && latest_in_all && now.saturating_sub(latest) <= 120_000
+                    {
+                        "schedule"
+                    } else {
+                        "catch_up"
+                    };
                 let _ = self.insert_run(&tx, &task, Some(latest), trigger, "queued")?;
             } else {
                 // 最近一次已超过 24 小时：全部记为错过，不自动补跑。
@@ -715,9 +809,15 @@ impl AgentScheduleStore {
     /// 认领队列中最早的一条并把状态置为 running。全局并发=1：只要已有 running 就不认领。
     pub fn claim_next_queued(&self) -> Result<Option<AgentScheduleRun>, String> {
         let mut conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
-        let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
         let running: i64 = tx
-            .query_row("SELECT COUNT(*) FROM agent_schedule_runs WHERE status='running'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM agent_schedule_runs WHERE status='running'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| format!("查询运行状态失败: {e}"))?;
         if running > 0 {
             return Ok(None);
@@ -730,7 +830,9 @@ impl AgentScheduleStore {
             .query_row(&sql, [], Self::row_to_run)
             .optional()
             .map_err(|e| format!("读取排队任务失败: {e}"))?;
-        let Some(mut run) = run else { return Ok(None); };
+        let Some(mut run) = run else {
+            return Ok(None);
+        };
         let now = now_ms();
         let changed = tx
             .execute(
@@ -842,7 +944,10 @@ impl AgentScheduleStore {
         Ok(())
     }
 
-    pub fn notifications_for_run(&self, run_id: &str) -> Result<Vec<AgentScheduleNotification>, String> {
+    pub fn notifications_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<AgentScheduleNotification>, String> {
         let conn = self.conn.lock().map_err(|e| format!("任务库锁异常: {e}"))?;
         let mut stmt = conn
             .prepare(
@@ -865,7 +970,8 @@ impl AgentScheduleStore {
                 })
             })
             .map_err(|e| format!("查询通知失败: {e}"))?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取通知失败: {e}"))
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取通知失败: {e}"))
     }
 }
 
@@ -885,7 +991,8 @@ mod tests {
             prompt: "汇总".into(),
             cron: "0 9 * * *".into(),
             skills: Vec::new(),
-            tools: Some(vec!["read".into()]),
+            tools: vec!["read".into()],
+            allow_writes: false,
             notify_in_app: true,
             notify_email: false,
             email_recipients: Vec::new(),
@@ -905,12 +1012,16 @@ mod tests {
                 AgentScheduleTaskPatch {
                     name: Some("改名".into()),
                     cron: Some("0 10 * * *".into()),
+                    allow_writes: Some(true),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(patched.name, "改名");
-        assert!(store.get_task(&task.id).unwrap().is_some());
+        assert!(patched.allow_writes);
+        let persisted = store.get_task(&task.id).unwrap().unwrap();
+        assert!(persisted.allow_writes, "权限开关应随任务持久化");
+        assert_eq!(persisted.tools, vec!["read".to_string()]);
         let disabled = store.set_enabled(&task.id, false).unwrap();
         assert!(!disabled.enabled);
         assert!(disabled.next_run_at.is_none());
@@ -923,10 +1034,18 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(edited_while_paused.next_run_at.is_none(), "暂停任务修改 Cron 后不应设置下次运行");
+        assert!(
+            edited_while_paused.next_run_at.is_none(),
+            "暂停任务修改 Cron 后不应设置下次运行"
+        );
         store.soft_delete(&task.id).unwrap();
         assert!(store.get_task(&task.id).unwrap().is_none());
-        assert!(store.get_task_including_deleted(&task.id).unwrap().is_some());
+        assert!(
+            store
+                .get_task_including_deleted(&task.id)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -934,22 +1053,83 @@ mod tests {
         let (_dir, store) = temp_store();
         let task = store.create_task("G:/kb", make_input()).unwrap();
         let occ = 1_700_000_000_000i64;
-        let run = store.create_queued_run(&store.get_task_including_deleted(&task.id).unwrap().unwrap(), Some(occ), "schedule").unwrap();
+        let run = store
+            .create_queued_run(
+                &store.get_task_including_deleted(&task.id).unwrap().unwrap(),
+                Some(occ),
+                "schedule",
+            )
+            .unwrap();
         assert!(run.is_some());
-        let again = store.create_queued_run(&store.get_task_including_deleted(&task.id).unwrap().unwrap(), Some(occ), "schedule").unwrap();
+        let again = store
+            .create_queued_run(
+                &store.get_task_including_deleted(&task.id).unwrap().unwrap(),
+                Some(occ),
+                "schedule",
+            )
+            .unwrap();
         assert!(again.is_none());
     }
 
     #[test]
     fn rejected_control_plane_and_interactive_tools_cannot_be_saved_in_tasks() {
         let (_dir, store) = temp_store();
-        assert!(store.create_task("", make_input()).is_err(), "空知识库路径应拒绝");
+        assert!(
+            store.create_task("", make_input()).is_err(),
+            "空知识库路径应拒绝"
+        );
         for banned in ["agent_schedule", "ask_user_question"] {
             let mut input = make_input();
-            input.tools = Some(vec![banned.into()]);
+            input.tools = vec![banned.into()];
             let err = store.create_task("G:/kb", input).unwrap_err();
-            assert!(err.contains("不能") || err.contains("未知"), "unexpected error: {err}");
+            assert!(
+                err.contains("不能") || err.contains("未知"),
+                "unexpected error: {err}"
+            );
         }
+    }
+
+    #[test]
+    fn empty_selection_stays_empty_and_is_auto_mode() {
+        let (_dir, store) = temp_store();
+        let mut input = make_input();
+        input.skills = Vec::new();
+        input.tools = Vec::new();
+        let task = store.create_task("G:/kb", input).unwrap();
+        assert!(task.skills.is_empty());
+        assert!(task.tools.is_empty());
+        assert!(!task.allow_writes);
+        let persisted = store.get_task(&task.id).unwrap().unwrap();
+        assert!(permission::is_auto_selection(&persisted.skills, &persisted.tools));
+    }
+
+    #[test]
+    fn run_keeps_snapshot_permission_after_task_is_edited() {
+        let (_dir, store) = temp_store();
+        let mut input = make_input();
+        input.skills = Vec::new();
+        input.tools = Vec::new();
+        input.allow_writes = true;
+        let task = store.create_task("G:/kb", input).unwrap();
+        let run = store
+            .create_queued_run(&task, None, "manual")
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.selection_mode, "auto");
+        assert!(run.allow_writes);
+
+        store
+            .update_task(
+                &task.id,
+                AgentScheduleTaskPatch {
+                    allow_writes: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let historical = store.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(historical.selection_mode, "auto");
+        assert!(historical.allow_writes, "历史运行应保留当时的权限快照");
     }
 
     #[test]
@@ -959,10 +1139,8 @@ mod tests {
         let (_dir, store) = temp_store();
         let task = store.create_task("G:/kb", make_input()).unwrap();
         let ms = |s: &str| {
-            local_naive_to_ms(
-                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap(),
-            )
-            .unwrap()
+            local_naive_to_ms(chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap())
+                .unwrap()
         };
         let start = ms("2026-08-12T09:00");
         let latest = ms("2026-08-14T09:00");
@@ -984,10 +1162,11 @@ mod tests {
         let queued = runs.iter().find(|r| r.status == "queued").unwrap();
         assert_eq!(queued.trigger, "catch_up");
         assert_eq!(queued.scheduled_for, Some(latest));
-        assert!(runs
-            .iter()
-            .filter(|r| r.status == "missed")
-            .all(|r| r.finished_at.is_some()));
+        assert!(
+            runs.iter()
+                .filter(|r| r.status == "missed")
+                .all(|r| r.finished_at.is_some())
+        );
     }
 
     /// 总览 Token 趋势的定时任务部分：只统计指定知识库与时间窗口，prompt+completion 合并，
@@ -1019,10 +1198,17 @@ mod tests {
         let rows = store.daily_token_usage_since("G:/kb", 0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, 120);
-        assert!(store.daily_token_usage_since("G:/other", 0).unwrap().is_empty());
-        assert!(store
-            .daily_token_usage_since("G:/kb", i64::MAX / 2)
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .daily_token_usage_since("G:/other", 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .daily_token_usage_since("G:/kb", i64::MAX / 2)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

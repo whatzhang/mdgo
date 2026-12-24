@@ -2104,7 +2104,9 @@
       <div class="todo-modal">
         <div class="todo-modal-header">
           <span class="todo-modal-title">忘掉这条记忆？</span>
-          <button type="button" class="todo-modal-close" data-close="1" title="关闭">×</button>
+          <button type="button" class="todo-modal-close" data-close="1" title="关闭"><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
         </div>
         <div class="todo-modal-body">
           <div class="gs-confirm"><div class="gs-confirm-text" id="mc-delete-name"></div></div>

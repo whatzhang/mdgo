@@ -103,6 +103,9 @@ pub struct ToolRunContext<'a> {
 pub trait ToolEventSink: Send + Sync {
     fn on_call(&self, call_id: &str, tool: &str, args_preview: &str, args: &Value);
     fn on_result(&self, call_id: &str, tool: &str, ok: bool, summary: &str, result: Option<&str>);
+    /// 真实工具执行完成后的指标出口（调度器 `run_one` 每调用一次；默认空实现）。
+    /// `error_code` 取值：timeout / invalid_args / cancelled / not_found / invalid_output / failed / internal。
+    fn on_metric(&self, _call_id: &str, _tool: &str, _ok: bool, _duration_ms: u64, _error_code: Option<&str>) {}
 }
 
 /// 空实现（默认；未接命令层时事件丢弃）。

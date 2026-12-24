@@ -5133,6 +5133,7 @@ async fn run_subagent_with_prior(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
+    let metrics_started = std::time::Instant::now();
     let outcome = if let Some(prior) = prior_events {
         crate::core::subagent::SubagentRunner::run_continued(
             adapter,
@@ -5149,6 +5150,13 @@ async fn run_subagent_with_prior(
     let interrupted = crate::core::subagent::get_record(&sub_request_id)
         .map(|r| r.status == "interrupted")
         .unwrap_or(false);
+    let final_status = if interrupted {
+        "interrupted"
+    } else if outcome.failed {
+        "failed"
+    } else {
+        "completed"
+    };
     // P1-3：保存事件日志，支持事件级续跑。
     crate::core::subagent::remember_events(&sub_request_id, outcome.events.clone());
     // P1-3：保存可续跑记录（原任务 + 上一轮摘要 + 状态），完整输出仍走 LRU。
@@ -5169,12 +5177,34 @@ async fn run_subagent_with_prior(
         },
         summary: outcome.summary.clone(),
         turns_used: outcome.turns_used,
-        status: if interrupted { "interrupted" } else if outcome.failed { "failed" } else { "completed" }.into(),
+        status: final_status.into(),
         updated_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
+    let duration_ms = metrics_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (prompt_tokens, completion_tokens) = outcome
+        .usage
+        .as_ref()
+        .map(|u| (u64::from(u.prompt_tokens), u64::from(u.completion_tokens)))
+        .unwrap_or((0, 0));
+    crate::core::agent::exec_metrics::record_subagent(
+        &cfg.dir_path,
+        &sub_request_id,
+        "general",
+        match spec.mode {
+            SubagentMode::ReadOnly => "readonly",
+            SubagentMode::Write => "write",
+        },
+        final_status,
+        outcome.turns_used,
+        Some(duration_ms),
+        prompt_tokens,
+        completion_tokens,
+        &spec.task,
+        if final_status == "completed" { None } else { Some(final_status) },
+    );
 
     // 完整输出入存储（LRU 有界：最多保留 16 条，按最近访问淘汰）
     state

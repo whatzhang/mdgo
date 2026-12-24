@@ -937,6 +937,7 @@ pub fn run() {
             commands::knowledge::kb_clear,
             commands::knowledge::kb_dashboard_stats,
             commands::knowledge::kb_embedding_info,
+            commands::knowledge::kb_reranker_info,
             commands::knowledge::kb_skill,
             commands::knowledge::kb_mcp,
             commands::ai_summary::kb_ai_summary,
@@ -1132,6 +1133,8 @@ pub fn run() {
             commands::skill::skill_detach,
             commands::skill::skill_get_attached,
             commands::skill::skill_metrics,
+            commands::agent_metrics::tool_metrics_summary,
+            commands::agent_metrics::subagent_metrics_summary,
             // Prompt 模板命令
             commands::prompt::prompt_list,
             commands::prompt::prompt_create,
@@ -1161,6 +1164,7 @@ pub fn run() {
             commands::schedule::schedule_clear_active_dir,
             // 定时 Agent 任务
             commands::agent_schedule::agent_schedule_allowed_tools,
+            commands::agent_schedule::agent_schedule_readonly_tools,
             commands::agent_schedule::agent_schedule_list_tasks,
             commands::agent_schedule::agent_schedule_get_task,
             commands::agent_schedule::agent_schedule_create_task,
@@ -1277,6 +1281,10 @@ pub fn run() {
                         .await;
                     });
                 }
+                // 退出前刷新 Function Tool / 子 Agent 指标的内存队列（有界等待，失败不阻塞退出）
+                crate::core::agent::exec_metrics::flush_blocking(
+                    std::time::Duration::from_millis(1500),
+                );
             }
             // macOS：点击 Dock 图标 → 恢复/重新打开主窗口（系统原生习惯）
             #[cfg(target_os = "macos")]

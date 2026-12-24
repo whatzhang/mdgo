@@ -32,7 +32,8 @@ use crate::core::db::schema;
 /// BASE_TOOLS 工具本就常驻可见，声明仅影响技能详情展示与 SkillGateHook 的 declared 匹配。
 /// ⚠️ 新增/改名注册表工具时须同步本清单（编译期断言见 tests::allowed_tools_cover_registry）。
 pub const ALLOWED_TOOLS: &[&str] = &[
-    "kb_search", "code_lookup", "read", "edit", "multi_edit", "delete", "ls", "glob", "grep", "write",
+    "kb_search", "code_lookup", "read", "read_document", "read_tool_output",
+    "edit", "multi_edit", "delete", "ls", "glob", "grep", "write",
     "move", "copy", "mkdir", "rmdir",
     "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search",
     // 大文档结构读写（技能可显式声明，如"按章节改写"类技能）
@@ -41,7 +42,9 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "search_bookmarks", "get_bookmark",
     "search_github_stars", "get_github_star",
     "mail_accounts", "mail_list", "mail_search", "mail_get", "mail_related_docs", "mail_send", "mail_save_draft", "mail_save_to_kb",
-    "deep_research", "read_subagent_result", "spawn_subagent", "parallel_research", "self_review",
+    "deep_research", "read_subagent_result", "spawn_subagent", "subagent_followup", "subagent_list",
+    "subagent_interrupt", "parallel_research", "doc_agent", "parallel_doc_agent",
+    "goal_create", "goal_status", "goal_complete", "workflow_run", "self_review",
     "remember", "forget", "search_memory", "update_memory", "todo_write", "ask_user_question",
     "ai_usage", "agent_schedule",
 ];
@@ -52,6 +55,8 @@ fn tool_label(key: &str) -> String {
         "kb_search" => "知识库搜索".into(),
         "code_lookup" => "知识库代码查找".into(),
         "read" => "读取文件(read)".into(),
+        "read_document" => "读取文档".into(),
+        "read_tool_output" => "读取工具输出".into(),
         "write" => "写入文件(write)".into(),
         "glob" => "文件匹配(glob)".into(),
         "edit" => "编辑文件(edit)".into(),
@@ -98,12 +103,22 @@ fn tool_label(key: &str) -> String {
         "read_subagent_result" => "读取子代理结果".into(),
         "spawn_subagent" => "派生子代理".into(),
         "parallel_research" => "并行调研".into(),
+        "subagent_followup" => "续跑子代理".into(),
+        "subagent_list" => "列出子代理".into(),
+        "subagent_interrupt" => "中断子代理".into(),
+        "doc_agent" => "文档 Agent".into(),
+        "parallel_doc_agent" => "并行文档 Agent".into(),
+        "goal_create" => "创建目标".into(),
+        "goal_status" => "查看目标".into(),
+        "goal_complete" => "完成目标".into(),
+        "workflow_run" => "运行工作流".into(),
         "self_review" => "自检".into(),
         "remember" => "记住(agent记忆)".into(),
         "forget" => "遗忘(agent记忆遗忘)".into(),
         "search_memory" => "搜索agent记忆".into(),
         "update_memory" => "更新agent记忆".into(),
         "todo_write" => "任务清单".into(),
+        "ask_user_question" => "向用户提问".into(),
         "ai_usage" => "AI 使用统计 / usage 查询".into(),
         "agent_schedule" => "定时 Agent 任务管理".into(),
         "activate_skill" => "激活技能".into(),
@@ -806,6 +821,23 @@ impl SkillRegistry {
         Ok(())
     }
 
+    /// 为后台任务构建一份独立技能快照。
+    ///
+    /// 扫描口径与全局注册表一致（system / global / 指定目录 project），但所有状态都是
+    /// 新建实例自己的：不会替换 `self.inner`、不会修改 `self.last_loaded_dir`，也不会
+    /// 清掉其他知识库的 DB 连接。定时任务不能调用 `ensure_loaded` 切换全局注册表，否则
+    /// 正在使用主 Agent 的另一个知识库会被中途换掉项目和技能。
+    pub fn isolated_snapshot(&self, dir_path: &str) -> Result<Self, String> {
+        let snapshot = Self::new();
+        let system_dir = self.system_dir();
+        *snapshot
+            .system_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(system_dir);
+        snapshot.reload(dir_path)?;
+        Ok(snapshot)
+    }
+
     /// 全量重建注册表（扫描系统/全局/项目三层 + 同步 DB 缓存）。
     ///
     /// 热更新入口：文件变更、增删改后均调用此方法，不重启服务。
@@ -1020,5 +1052,30 @@ mod tests {
                 "技能可见工具 {t} 未列入 ALLOWED_TOOLS（技能表单无法声明）"
             );
         }
+        // 主 Agent 的基础工具必须都能进入定时任务的统一工具全集，不能再出现
+        // workflow / goal / subagent 等工具只在主 Agent 可用的语义断层。
+        for t in crate::core::agent::BASE_TOOLS {
+            assert!(
+                ALLOWED_TOOLS.contains(t),
+                "基础工具 {t} 未列入 ALLOWED_TOOLS"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_snapshot_does_not_mutate_global_registry() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let a = dir_a.path().to_string_lossy().to_string();
+        let b = dir_b.path().to_string_lossy().to_string();
+        let global = SkillRegistry::new();
+        global.ensure_loaded(&a).unwrap();
+
+        let snapshot = global.isolated_snapshot(&b).unwrap();
+
+        assert!(snapshot.find_enabled("schedule").is_some(), "快照仍应加载系统技能");
+        assert_eq!(*global.last_loaded_dir.read().unwrap(), Some(a));
+        assert_eq!(*snapshot.last_loaded_dir.read().unwrap(), Some(b));
+        assert!(global.find_enabled("schedule").is_some(), "全局注册表应保持可用");
     }
 }

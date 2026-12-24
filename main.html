@@ -2016,7 +2016,11 @@
                         <div class="todo-modal-header">
                             <div class="todo-modal-title" id="todo-modalTitle">新建日程</div>
                             <div class="todo-modal-title-time" id="todo-modalTitle-time">2026-6-1 10:00:00</div>
-                            <button class="todo-modal-close" onclick="todoCloseModal()">×</button>
+                            <button class="todo-modal-close" onclick="todoCloseModal()">
+                                <svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg>
+                            </button>
                         </div>
                         <div class="todo-modal-body">
                             <div class="todo-form-group">
@@ -2101,7 +2105,9 @@
                     <div class="todo-modal">
                         <div class="todo-modal-header">
                             <div class="todo-modal-title" id="todo-reminderModalTitle">新建提醒</div>
-                            <button class="todo-modal-close" onclick="todoCloseReminderModal()">×</button>
+                            <button class="todo-modal-close" onclick="todoCloseReminderModal()"><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
                         </div>
                         <div class="todo-modal-body">
                             <div class="todo-form-group">
@@ -2528,11 +2534,13 @@
             <!-- @ 文件选择模态框（v2：复用 todo-modal 样式，最近修改倒序） -->
             <div id="chat-file-picker-overlay" class="todo-modal-overlay" style="display:none;"
                 onclick="closeChatFilePicker()">
-                <div class="todo-modal" onclick="event.stopPropagation()" style="width:26rem;max-width:92vw;">
+                <div class="todo-modal" onclick="event.stopPropagation()" style="width:30%;max-width:60%;">
                     <div class="todo-modal-header" style="padding:0.25rem 0.5rem;">
                         <span id="chat-file-picker-hint"
-                            style="font-size:0.75rem;color:var(--color-note);font-weight:600;"></span>
-                        <button class="todo-modal-close" onclick="closeChatFilePicker()">×</button>
+                            style="font-size:14px;color:var(--todo-event-blue-text);font-weight:700;"></span>
+                        <button class="todo-modal-close" onclick="closeChatFilePicker()"><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
                     </div>
                     <div class="todo-modal-body" style="max-height:18rem;overflow-y:auto;padding:0.375rem;">
                         <div id="chat-file-picker-list"></div>
@@ -2726,7 +2734,7 @@
                             <div class="activity-section-three">
                                 <!-- 书签：环形进度（已解析率）+ 状态构成数字 -->
                                 <div class="chart-card">
-                                    <div class="chart-title kb-card-title">
+                                    <div class="chart-title kb-card-title kb-ico-indigo">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2739,7 +2747,7 @@
 
                                 <!-- skill：按来源分段的堆叠条，段内再分启用/停用 -->
                                 <div class="chart-card">
-                                    <div class="chart-title kb-card-title">
+                                    <div class="chart-title kb-card-title kb-ico-purple">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2752,7 +2760,7 @@
 
                                 <!-- MCP：一条状态构成条（已连接 / 已断开 / 失败） -->
                                 <div class="chart-card">
-                                    <div class="chart-title kb-card-title">
+                                    <div class="chart-title kb-card-title kb-ico-cyan">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2765,7 +2773,7 @@
 
                                 <!-- GitHub Stars：环形进度（已入库率）+ 状态构成数字 -->
                                 <div class="chart-card">
-                                    <div class="chart-title kb-card-title">
+                                    <div class="chart-title kb-card-title kb-ico-gold">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2777,10 +2785,14 @@
                                 </div>
                             </div>
 
+                            <!-- 资产分析（记忆中心 / Agent 定时任务 / Prompt / 会话）：
+                                 由 knowledge-dashboard.js 的 renderAssetInsights 填充 -->
+                            <div class="activity-section" id="kb-asset-insights" aria-label="资产分析"></div>
+
                             <div class="activity-section">
                                 <!-- 文档类型分布 -->
-                                <div class="chart-card">
-                                    <div class="chart-title">
+                                <div class="chart-card" style="margin-bottom: 0.25rem;">
+                                    <div class="chart-title kb-ico-blue">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2789,28 +2801,26 @@
                                             <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
                                             <line x1="12" y1="22.08" x2="12" y2="12" />
                                         </svg>文档类型分布
+                                        <span id="kb-type-total" class="kb-type-total"></span>
                                     </div>
-                                    <div id="kb-type-distribution" style="height:7rem;">
-                                    </div>
+                                    <div id="kb-type-distribution" class="kb-mini-chart"></div>
                                 </div>
 
                                 <!-- 知识库健康度 -->
-                                <div class="chart-card">
-                                    <div class="chart-title">
+                                <div class="chart-card" style="margin-bottom: 0.25rem;">
+                                    <div class="chart-title kb-ico-green">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
                                             <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
                                         </svg>知识库健康度
                                     </div>
-                                    <div id="kb-health-section"
-                                        style="display:flex;flex-direction:column;gap:0.4rem;padding:0.5rem;">
-                                    </div>
+                                    <div id="kb-health-section" class="kb-health-section"></div>
                                 </div>
 
-                                <!-- 向量库信息 -->
-                                <div class="chart-card">
-                                    <div class="chart-title">
+                                <!-- 模型信息：Embedding + Reranker 两个模型的信息与状态 -->
+                                <div class="chart-card" style="margin-bottom: 0.25rem;">
+                                    <div class="chart-title kb-ico-purple">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2818,16 +2828,14 @@
                                             <line x1="2" y1="12" x2="22" y2="12" />
                                             <path
                                                 d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-                                        </svg>向量库信息
+                                        </svg>模型信息
                                     </div>
-                                    <div id="kb-vector-info"
-                                        style="display:grid;grid-template-columns:35% 65%;gap:0.75rem 0.5rem;padding:0.5rem;font-size:0.75rem;color:var(--t2);">
-                                    </div>
+                                    <div id="kb-model-info" class="kb-model-info"></div>
                                 </div>
 
                                 <!-- AI 使用统计 -->
-                                <div class="chart-card">
-                                    <div class="chart-title">
+                                <div class="chart-card" style="margin-bottom: 0.25rem;">
+                                    <div class="chart-title kb-ico-teal">
                                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
@@ -2836,33 +2844,63 @@
                                                 d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
                                         </svg>AI 使用统计
                                         <span id="kb-ai-summary"
-                                            style="font-size:0.6875rem;color:var(--t3);margin-left:auto;"></span>
+                                            style="font-size:12px;color:var(--t3);margin-left:auto;"></span>
                                     </div>
-                                    <div id="kb-ai-trend" style="height:7rem;"></div>
+                                    <div id="kb-ai-trend" class="kb-mini-chart"></div>
                                 </div>
                             </div>
                         </div>
                         <!-- 技能执行统计（独立于知识库索引状态，始终展示） -->
                         <div class="chart-card" style="margin-bottom: 0.25rem;">
                             <div class="activity-column">
-                                <div class="chart-title" style="display: flex; justify-content: space-between;">
+                                <div class="chart-title kb-ico-amber" style="display:flex;justify-content:space-between;align-items:center;">
                                     <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
                                             stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
                                             <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
                                         </svg>技能执行统计</div>
-                                    <span id="kb-skill-summary" style="font-size:0.6875rem;color:var(--t3);"></span>
+                                    <span id="kb-skill-summary" class="kb-wide-window"></span>
                                 </div>
-                                <div id="kb-skill-metrics"
-                                    style="padding:0.5rem;font-size:0.75rem;color:var(--t2);overflow-x:auto;display:flex;justify-content: center;align-items: center;">
-                                    <div style="color:var(--t3);">暂无执行数据，使用 /技能名 或关键词触发技能后刷新查看</div>
+                                <div id="kb-skill-metrics" class="kbe-stats kbs-stats">
+                                    <div class="kbe-empty">暂无执行数据，使用 /技能名 或关键词触发技能后刷新查看</div>
                                 </div>
+                            </div>
+                        </div>
+                        <!-- Function Tool 执行统计（独立于知识库索引状态，始终展示） -->
+                        <div class="chart-card" style="margin-bottom: 0.25rem;">
+                            <div class="activity-column">
+                                <div class="chart-title kb-ico-blue" style="display:flex;justify-content:space-between;align-items:center;">
+                                    <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                            stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>
+                                        </svg>Function Tool 执行统计</div>
+                                    <span id="kb-tool-exec-window" class="kb-wide-window"></span>
+                                </div>
+                                <div id="kb-tool-exec-stats" class="kbe-stats"></div>
+                            </div>
+                        </div>
+                        <!-- 子 Agent 执行统计（独立于知识库索引状态，始终展示；含通用子代理与文档 DocAgent） -->
+                        <div class="chart-card" style="margin-bottom: 0.25rem;">
+                            <div class="activity-column">
+                                <div class="chart-title kb-ico-purple" style="display:flex;justify-content:space-between;align-items:center;">
+                                    <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
+                                            stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                                            stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
+                                            <circle cx="6" cy="5" r="2.2" />
+                                            <circle cx="18" cy="5" r="2.2" />
+                                            <circle cx="12" cy="18" r="2.2" />
+                                            <path d="M7.7 6.8 10.7 16M16.3 6.8 13.3 16M8.2 5h7.6" />
+                                        </svg>子 Agent 执行统计</div>
+                                    <span id="kb-subagent-exec-window" class="kb-wide-window"></span>
+                                </div>
+                                <div id="kb-subagent-exec-stats" class="kbe-stats"></div>
                             </div>
                         </div>
                         <!-- AI 内联建议交互统计（元数据入库，跨会话；数据源 {dir}/.mdgo/mdgo.db） -->
                         <div class="chart-card" style="margin-bottom: 0.25rem;">
                             <div class="activity-column">
-                                <div class="chart-title"
+                                <div class="chart-title kb-ico-indigo"
                                     style="display: flex; justify-content: space-between; align-items: center;">
                                     <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
@@ -2870,7 +2908,7 @@
                                             <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
                                             <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z" />
                                         </svg>AI 内联建议</div>
-                                    <span id="kb-inline-summary" style="font-size:0.6875rem;color:var(--t3);"></span>
+                                    <span id="kb-inline-summary" style="font-size:12px;color:var(--t3);"></span>
                                 </div>
                                 <div id="kb-inline-panel" class="kb-inline-panel">
                                     <div class="kb-inline-ring-wrap">
@@ -2889,7 +2927,7 @@
                                     <div id="kb-inline-trend" class="kb-inline-trend"></div>
                                 </div>
                                 <div id="kb-inline-empty"
-                                    style="display:none;padding:0.75rem;font-size:0.75rem;color:var(--t3);">
+                                    style="display:none;padding:0.75rem;font-size:12px;color:var(--t3);">
                                     暂无数据：在 Markdown 编辑区使用内联建议后自动统计（仅记录元数据，可在设置中关闭）
                                 </div>
                             </div>
@@ -2897,7 +2935,7 @@
                         <!-- AI 节点补全统计（思维导图 / 大纲记录，独立卡片，不与内联建议混排） -->
                         <div class="chart-card" style="margin-bottom: 0.25rem;">
                             <div class="activity-column">
-                                <div class="chart-title"
+                                <div class="chart-title kb-ico-blue"
                                     style="display: flex; justify-content: space-between; align-items: center;">
                                     <div><svg viewBox="0 0 24 24" width="16" height="16" fill="none"
                                             stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
@@ -2905,14 +2943,14 @@
                                             <path d="M4 6h6M4 12h6M4 18h6" />
                                             <path d="M14 8l3 0M17 8l3 0M17 8v8M14 16h3M17 16h3" />
                                         </svg>AI 节点补全</div>
-                                    <span id="kb-node-summary" style="font-size:0.6875rem;color:var(--t3);"></span>
+                                    <span id="kb-node-summary" style="font-size:12px;color:var(--t3);"></span>
                                 </div>
                                 <div id="kb-node-panel" class="kb-node-panel">
                                     <div id="kb-node-surfaces" class="kb-node-surfaces"></div>
                                     <div id="kb-node-trend" class="kb-node-trend"></div>
                                 </div>
                                 <div id="kb-node-empty"
-                                    style="display:none;padding:0.75rem;font-size:0.75rem;color:var(--t3);">
+                                    style="display:none;padding:0.75rem;font-size:12px;color:var(--t3);">
                                     暂无数据：在思维导图 / 大纲笔记中使用节点补全后自动统计（仅记录元数据，可在设置中关闭）
                                 </div>
                             </div>
@@ -21800,7 +21838,9 @@ function cleanupDashboardData() {
                 <div class="todo-modal" onclick="event.stopPropagation()" style="width:70%">
                     <div class="todo-modal-header">
                         <div class="todo-modal-title">Prompt 自定义</div>
-                        <button class="todo-modal-close" id="prompt-custom-close">×</button>
+                        <button class="todo-modal-close" id="prompt-custom-close"><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
                     </div>
                     <div class="todo-modal-body">${html}</div>
                     <div class="todo-modal-footer">
@@ -31842,7 +31882,9 @@ function cleanupDashboardData() {
                 <div class="todo-modal" onclick="event.stopPropagation()" style="width:50rem">
                     <div class="todo-modal-header">
                         <div class="todo-modal-title">${escapeHtml(title)}</div>
-                        <button class="todo-modal-close" id="prompt-modal-close">×</button>
+                        <button class="todo-modal-close" id="prompt-modal-close"><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
                     </div>
                     <div class="todo-modal-body">
                         <div class="prompt-modal-field">

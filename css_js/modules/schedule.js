@@ -2253,7 +2253,12 @@ function _todoPopoverRender(ctx) {
     }
     if (isAgentTask) {
         const at = ev._agentTask || {};
-        rows.push(_todoPopoverRow('sparkles', `定时 Agent · 工具 ${(at.tools || []).length} 个 · 技能 ${(at.skills || []).length} 个`));
+        const autoMode = !(at.skills || []).length && !(at.tools || []).length;
+        const modeText = autoMode
+            ? '自动选择'
+            : `自定义（技能 ${(at.skills || []).length} · 手选工具 ${(at.tools || []).length}）`;
+        const permText = at.allow_writes ? '完整权限' : '只读';
+        rows.push(_todoPopoverRow('sparkles', `定时 Agent · ${modeText} · ${permText}`));
         const lr = ev._agentLatestRun;
         if (lr) {
             const stText = ({ success: '成功', failed: '失败', cancelled: '已取消', missed: '错过', interrupted: '已中断', running: '运行中', queued: '排队中' })[lr.status] || lr.status || '';

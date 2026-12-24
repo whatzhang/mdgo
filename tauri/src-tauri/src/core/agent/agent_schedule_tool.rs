@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::TimeZone;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::{Emitter, Manager};
 
 use crate::core::agent_schedule::ops;
@@ -35,7 +35,9 @@ fn parse_skills(args: &Value) -> Result<Vec<AgentScheduleSkillRef>, ToolError> {
 }
 
 fn parse_string_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, ToolError> {
-    let Some(v) = args.get(key) else { return Ok(None); };
+    let Some(v) = args.get(key) else {
+        return Ok(None);
+    };
     if v.is_null() {
         return Ok(Some(Vec::new()));
     }
@@ -111,7 +113,11 @@ impl AgentScheduleTool {
             .clone()
     }
 
-    fn ensure_task_in_dir(&self, store: &AgentScheduleStore, task_id: &str) -> Result<AgentScheduleTask, ToolError> {
+    fn ensure_task_in_dir(
+        &self,
+        store: &AgentScheduleStore,
+        task_id: &str,
+    ) -> Result<AgentScheduleTask, ToolError> {
         let task = store
             .get_task(task_id)
             .map_err(ToolError::Failed)?
@@ -122,7 +128,11 @@ impl AgentScheduleTool {
         Ok(task)
     }
 
-    fn ensure_run_in_dir(&self, store: &AgentScheduleStore, run_id: &str) -> Result<AgentScheduleRun, ToolError> {
+    fn ensure_run_in_dir(
+        &self,
+        store: &AgentScheduleStore,
+        run_id: &str,
+    ) -> Result<AgentScheduleRun, ToolError> {
         let run = store
             .get_run(run_id)
             .map_err(ToolError::Failed)?
@@ -143,6 +153,8 @@ impl Tool for AgentScheduleTool {
                 "agent_schedule",
                 "创建和管理当前知识库的「定时 Agent 任务」：list/get/create/update/remove/set_enabled/run_now/runs/run_detail/retry。\
                  定时任务会在后台按 Cron 周期执行 Agent 指令，并同步到日历；聊天中创建的定时任务与任务页创建的完全一致。\
+                 技能和工具都省略/为空时是自动模式（复用主 Agent 技能路由）；任一非空是自定义模式，授权工具 = 手选工具 ∪ 手选技能声明的工具。\
+                 allow_writes 默认 false（只读）；需要写入/删除/发送时必须显式设为 true。\
                  当前知识库由会话自动确定，不能传 dir_path/路径。\
                  删除、修改、暂停、立即执行等写操作可能弹出审批，以当前权限模式为准；不要伪造创建结果，一切以工具返回为准。",
                 json!({
@@ -173,7 +185,11 @@ impl Tool for AgentScheduleTool {
                         "tools": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "可用工具 key；省略则使用默认（全部可用工具），传 [] 表示不允许工具"
+                            "description": "手选工具 key。与 skills 同时省略/为空 = 自动模式；任一非空 = 自定义模式，最终授权为手选工具与手选技能声明工具的并集"
+                        },
+                        "allow_writes": {
+                            "type": "boolean",
+                            "description": "是否允许写入、删除、发送等副作用；默认 false（只读）。只有用户明确要求完整权限时才传 true"
                         },
                         "notify_in_app": { "type": "boolean", "description": "完成后是否显示消息提示" },
                         "notify_email": { "type": "boolean", "description": "完成后是否发送邮件" },
@@ -196,11 +212,14 @@ impl Tool for AgentScheduleTool {
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
         let action = trim_arg(&args, "action").unwrap_or_default();
         let store = self.store();
-        ctx.sink.on_call(ctx.call_id, "agent_schedule", &action, &args);
+        ctx.sink
+            .on_call(ctx.call_id, "agent_schedule", &action, &args);
         let result: Result<Value, ToolError> = async {
             match action.as_str() {
                 "list" => {
-                    let tasks = store.list_tasks(&self.cfg.dir_path).map_err(ToolError::Failed)?;
+                    let tasks = store
+                        .list_tasks(&self.cfg.dir_path)
+                        .map_err(ToolError::Failed)?;
                     Ok(json!({
                         "knowledge_base": self.cfg.dir_path,
                         "tasks": tasks.iter().map(task_value).collect::<Vec<_>>()
@@ -210,7 +229,9 @@ impl Tool for AgentScheduleTool {
                     let id = trim_arg(&args, "task_id")
                         .ok_or_else(|| ToolError::InvalidArgs("get 需要 task_id".into()))?;
                     let task = self.ensure_task_in_dir(&store, &id)?;
-                    let runs = store.list_runs_for_task(&id, 10).map_err(ToolError::Failed)?;
+                    let runs = store
+                        .list_runs_for_task(&id, 10)
+                        .map_err(ToolError::Failed)?;
                     let recent: Vec<Value> = runs.iter().map(run_value).collect();
                     Ok(json!({ "task": task_value(&task), "recent_runs": recent }))
                 }
@@ -223,19 +244,35 @@ impl Tool for AgentScheduleTool {
                         .ok_or_else(|| ToolError::InvalidArgs("create 需要 cron".into()))?;
                     let skills = parse_skills(&args)?;
                     let tools = parse_string_list(&args, "tools")?;
-                    let email_recipients = parse_string_list(&args, "email_recipients")?.unwrap_or_default();
+                    let email_recipients =
+                        parse_string_list(&args, "email_recipients")?.unwrap_or_default();
                     let input = AgentScheduleTaskCreate {
                         name,
                         prompt,
                         cron,
                         skills,
-                        tools,
-                        notify_in_app: args.get("notify_in_app").and_then(|v| v.as_bool()).unwrap_or(true),
-                        notify_email: args.get("notify_email").and_then(|v| v.as_bool()).unwrap_or(false),
+                        tools: tools.unwrap_or_default(),
+                        allow_writes: args
+                            .get("allow_writes")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        notify_in_app: args
+                            .get("notify_in_app")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                        notify_email: args
+                            .get("notify_email")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                         email_recipients,
                     };
-                    let task = store.create_task(&self.cfg.dir_path, input).map_err(ToolError::Failed)?;
-                    let _ = self.cfg.app_handle.emit("agent_schedule:changed", json!({"task_id": task.id}));
+                    let task = store
+                        .create_task(&self.cfg.dir_path, input)
+                        .map_err(ToolError::Failed)?;
+                    let _ = self
+                        .cfg
+                        .app_handle
+                        .emit("agent_schedule:changed", json!({"task_id": task.id}));
                     Ok(json!({ "created": task_value(&task) }))
                 }
                 "update" => {
@@ -246,8 +283,12 @@ impl Tool for AgentScheduleTool {
                         name: trim_arg(&args, "name"),
                         prompt: trim_arg(&args, "prompt"),
                         cron: trim_arg(&args, "cron"),
-                        skills: args.get("skills").map(|_| parse_skills(&args)).transpose()?,
+                        skills: args
+                            .get("skills")
+                            .map(|_| parse_skills(&args))
+                            .transpose()?,
                         tools: parse_string_list(&args, "tools")?,
+                        allow_writes: args.get("allow_writes").and_then(|v| v.as_bool()),
                         notify_in_app: args.get("notify_in_app").and_then(|v| v.as_bool()),
                         notify_email: args.get("notify_email").and_then(|v| v.as_bool()),
                         email_recipients: parse_string_list(&args, "email_recipients")?,
@@ -257,14 +298,20 @@ impl Tool for AgentScheduleTool {
                         && patch.cron.is_none()
                         && patch.skills.is_none()
                         && patch.tools.is_none()
+                        && patch.allow_writes.is_none()
                         && patch.notify_in_app.is_none()
                         && patch.notify_email.is_none()
                         && patch.email_recipients.is_none()
                     {
-                        return Err(ToolError::InvalidArgs("update 至少需要一个要修改的字段".into()));
+                        return Err(ToolError::InvalidArgs(
+                            "update 至少需要一个要修改的字段".into(),
+                        ));
                     }
                     let task = store.update_task(&id, patch).map_err(ToolError::Failed)?;
-                    let _ = self.cfg.app_handle.emit("agent_schedule:changed", json!({"task_id": task.id}));
+                    let _ = self
+                        .cfg
+                        .app_handle
+                        .emit("agent_schedule:changed", json!({"task_id": task.id}));
                     Ok(json!({ "updated": task_value(&task) }))
                 }
                 "remove" => {
@@ -273,19 +320,27 @@ impl Tool for AgentScheduleTool {
                     let _ = self.ensure_task_in_dir(&store, &id)?;
                     crate::core::agent_schedule::scheduler::cancel_running_for_task(&id);
                     store.soft_delete(&id).map_err(ToolError::Failed)?;
-                    let _ = self.cfg.app_handle.emit("agent_schedule:changed", json!({"task_id": id}));
+                    let _ = self
+                        .cfg
+                        .app_handle
+                        .emit("agent_schedule:changed", json!({"task_id": id}));
                     Ok(json!({ "removed": id }))
                 }
                 "set_enabled" => {
                     let id = trim_arg(&args, "task_id")
                         .ok_or_else(|| ToolError::InvalidArgs("set_enabled 需要 task_id".into()))?;
-                    let enabled = args
-                        .get("enabled")
-                        .and_then(|v| v.as_bool())
-                        .ok_or_else(|| ToolError::InvalidArgs("set_enabled 需要 enabled 布尔值".into()))?;
+                    let enabled =
+                        args.get("enabled")
+                            .and_then(|v| v.as_bool())
+                            .ok_or_else(|| {
+                                ToolError::InvalidArgs("set_enabled 需要 enabled 布尔值".into())
+                            })?;
                     let _ = self.ensure_task_in_dir(&store, &id)?;
                     let task = store.set_enabled(&id, enabled).map_err(ToolError::Failed)?;
-                    let _ = self.cfg.app_handle.emit("agent_schedule:changed", json!({"task_id": task.id}));
+                    let _ = self
+                        .cfg
+                        .app_handle
+                        .emit("agent_schedule:changed", json!({"task_id": task.id}));
                     Ok(json!({ "task": task_value(&task) }))
                 }
                 "run_now" => {
@@ -300,13 +355,21 @@ impl Tool for AgentScheduleTool {
                     Ok(json!({ "queued": run_value(&run) }))
                 }
                 "runs" => {
-                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 100) as usize;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20)
+                        .clamp(1, 100) as usize;
                     let filter_task = trim_arg(&args, "task_id");
                     let runs = if let Some(id) = filter_task {
                         let _ = self.ensure_task_in_dir(&store, &id)?;
-                        store.list_runs_for_task(&id, limit).map_err(ToolError::Failed)?
+                        store
+                            .list_runs_for_task(&id, limit)
+                            .map_err(ToolError::Failed)?
                     } else {
-                        store.list_runs(&self.cfg.dir_path, limit).map_err(ToolError::Failed)?
+                        store
+                            .list_runs(&self.cfg.dir_path, limit)
+                            .map_err(ToolError::Failed)?
                     };
                     let out: Vec<Value> = runs.iter().map(run_value).collect();
                     Ok(json!({ "runs": out }))
@@ -336,11 +399,13 @@ impl Tool for AgentScheduleTool {
         match &result {
             Ok(v) => {
                 let text = serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into());
-                ctx.sink.on_result(ctx.call_id, "agent_schedule", true, &action, Some(&text));
+                ctx.sink
+                    .on_result(ctx.call_id, "agent_schedule", true, &action, Some(&text));
             }
             Err(e) => {
                 let msg = e.to_string();
-                ctx.sink.on_result(ctx.call_id, "agent_schedule", false, &msg, Some(&msg));
+                ctx.sink
+                    .on_result(ctx.call_id, "agent_schedule", false, &msg, Some(&msg));
             }
         }
         result
@@ -389,7 +454,8 @@ impl Tool for AiUsageTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(7)
             .clamp(1, 365) as u32;
-        ctx.sink.on_call(ctx.call_id, "ai_usage", &format!("days={days}"), &args);
+        ctx.sink
+            .on_call(ctx.call_id, "ai_usage", &format!("days={days}"), &args);
         let dir_path = self.cfg.dir_path.clone();
         let state = self.cfg.app_handle.state::<crate::AppState>();
         let ai = crate::commands::stats::stats_ai_usage(state, dir_path.clone(), Some(days))
@@ -419,7 +485,8 @@ impl Tool for AiUsageTool {
             "usage_summary": usage
         });
         let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
-        ctx.sink.on_result(ctx.call_id, "ai_usage", true, "ok", Some(&text));
+        ctx.sink
+            .on_result(ctx.call_id, "ai_usage", true, "ok", Some(&text));
         Ok(Value::String(text))
     }
 }

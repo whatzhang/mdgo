@@ -1652,6 +1652,7 @@ pub(crate) async fn run_doc_agent_direct(
 
     let mut full = String::new();
     let mut failed = false;
+    let metrics_started = std::time::Instant::now();
     let outcome = agent
         .turn(
             &sub_request_id,
@@ -1691,6 +1692,29 @@ pub(crate) async fn run_doc_agent_direct(
         s
     };
     let summary = crate::core::security::wrap_suspicious(&summary);
+    let metric_status = match &outcome {
+        crate::core::r#loop::TurnOutcome::Cancelled { .. } => "interrupted",
+        crate::core::r#loop::TurnOutcome::Failed { .. } => "failed",
+        _ => "completed",
+    };
+    let (prompt_tokens, completion_tokens) = outcome
+        .usage()
+        .map(|u| (u64::from(u.prompt_tokens), u64::from(u.completion_tokens)))
+        .unwrap_or((0, 0));
+    let task_label = format!("文档精读：{} · {}", file_path, question);
+    crate::core::agent::exec_metrics::record_subagent(
+        &cfg.dir_path,
+        &sub_request_id,
+        "doc",
+        "doc",
+        metric_status,
+        outcome.turns_used(),
+        Some(metrics_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        prompt_tokens,
+        completion_tokens,
+        &task_label,
+        if metric_status == "completed" { None } else { Some(metric_status) },
+    );
 
     state.subagent_results.insert(sub_request_id.clone(), full.clone());
     Ok(DocAgentRun {
@@ -3097,6 +3121,15 @@ impl Tool for McpTool {
     }
 }
 
+/// MCP 工具的统一注册名：`mcp_<server>_<tool>`（空格/冒号转下划线）。
+pub fn mcp_tool_name(server: &str, tool: &str) -> String {
+    format!(
+        "mcp_{}_{}",
+        server.replace([' ', ':'], "_"),
+        tool.replace([' ', ':'], "_")
+    )
+}
+
 /// 注册当前已连接的 MCP 服务器工具；返回注册名列表（供 Hook 可见性/放行集补齐）。
 /// 子代理（filter_registry 白名单）默认不含 MCP 工具，由调用方决定是否使用本函数。
 pub async fn register_mcp_tools(reg: &mut HashMapToolRegistry, cfg: KbSearchConfig) -> Vec<String> {
@@ -3109,11 +3142,7 @@ pub async fn register_mcp_tools(reg: &mut HashMapToolRegistry, cfg: KbSearchConf
         }
         if let Some(detail) = mcp.get(&info.name).await {
             for def in detail.tools {
-                let normalized = format!(
-                    "mcp_{}_{}",
-                    info.name.replace([' ', ':'], "_"),
-                    def.name.replace([' ', ':'], "_")
-                );
+                let normalized = mcp_tool_name(&info.name, &def.name);
                 let description = if def.description.trim().is_empty() {
                     format!("MCP 工具（服务器 {}）", info.name)
                 } else {
@@ -5071,6 +5100,19 @@ impl crate::core::r#loop::ToolEventSink for BusToolEventSink {
             }
         }
         super::tools::record_tool_result_for_call(&self.cfg, call_id, tool, ok, summary, result);
+    }
+    fn on_metric(&self, call_id: &str, tool: &str, ok: bool, duration_ms: u64, error_code: Option<&str>) {
+        // 调度器只在 `run_one` 真实执行完成后调用一次；缓存回放路径不会触发这里。
+        crate::core::agent::exec_metrics::record_tool(
+            &self.cfg.dir_path,
+            &self.cfg.request_id,
+            call_id,
+            tool,
+            ok,
+            duration_ms,
+            error_code,
+            self.cfg.skill_id.as_deref(),
+        );
     }
 }
 

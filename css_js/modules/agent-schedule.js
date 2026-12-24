@@ -18,6 +18,8 @@
     runs: [],
     tools: [],
     skills: [],
+    readonlyTools: [],
+    readonlyToolsLoaded: false,
     emailAccounts: [],
     editingTaskId: null,
     filter: 'tasks',
@@ -112,6 +114,38 @@
       ? status : 'idle';
   }
 
+  /** 右下角通知使用完整状态文案；运行列表的短标签保持原样。 */
+  function notifyStatusLabel(status) {
+    return ({
+      success: '已完成',
+      failed: '执行失败',
+      interrupted: '已中断',
+      missed: '已错过',
+      cancelled: '已取消',
+      queued: '排队中',
+      running: '运行中',
+    })[status] || statusLabel(status) || '任务已结束';
+  }
+
+  function fmtToastDuration(ms) {
+    if (ms == null || ms === '') return '—';
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    const totalTenths = Math.round(n / 100);
+    if (totalTenths < 600) return `${(totalTenths / 10).toFixed(1)} 秒`;
+    const totalSec = totalTenths / 10;
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec - m * 60;
+    if (m < 60) return `${m} 分 ${s.toFixed(1).padStart(4, '0')} 秒`;
+    const h = Math.floor(m / 60);
+    return `${h} 小时 ${String(m % 60).padStart(2, '0')} 分 ${s.toFixed(1).padStart(4, '0')} 秒`;
+  }
+
+  function fmtToastCount(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.trunc(n).toLocaleString('en-US') : '0';
+  }
+
   function triggerLabel(trigger) {
     return ({ schedule: '到点', catch_up: '补跑', manual: '手动', retry: '重试', missed: '错过' })[trigger] || trigger || '';
   }
@@ -144,6 +178,24 @@
 
   function selectedSkillKey(s) { return `${s.scope}:${s.id}`; }
 
+  function isAutoTask(task) {
+    return !((task && task.skills) || []).length && !((task && task.tools) || []).length;
+  }
+
+  function toolName(key) {
+    const tool = (state.tools || []).find((t) => t && t.key === key);
+    return tool ? (tool.label || tool.key) : key;
+  }
+
+  function skillByKey(key) {
+    return (state.skills || []).find((s) => s && `${s.scope}:${s.id}` === key) || null;
+  }
+
+  function skillNameByKey(key) {
+    const skill = skillByKey(key);
+    return skill ? (skill.name || skill.id) : key;
+  }
+
   function activeRunForTask(taskId) {
     return (state.runs || []).find((r) => r.task_id === taskId && (r.status === 'queued' || r.status === 'running'));
   }
@@ -154,12 +206,21 @@
     if (!window.__TAURI__ || !currentRootPath) return;
     if (force || !state.toolsLoaded) {
       try {
-        const tools = await invoke('agent_schedule_allowed_tools');
+        const tools = await invoke('agent_schedule_allowed_tools', { dirPath: currentRootPath });
         state.tools = Array.isArray(tools) ? tools : [];
         state.toolsLoaded = true;
       } catch (e) {
         state.tools = [];
         toast('读取可用工具失败: ' + e, 'error');
+      }
+    }
+    if (force || !state.readonlyToolsLoaded) {
+      try {
+        const readonlyTools = await invoke('agent_schedule_readonly_tools');
+        state.readonlyTools = Array.isArray(readonlyTools) ? readonlyTools : [];
+        state.readonlyToolsLoaded = true;
+      } catch (e) {
+        state.readonlyTools = [];
       }
     }
     if (force || !state.skillsLoaded) {
@@ -331,8 +392,10 @@
       const nextTitle = t.enabled ? '' : ' title="任务已暂停，恢复后会重新计算下次执行时间"';
       const tags = [
         `<span class="as-tag"${nextTitle}>下次 ${esc(t.next_run_at ? fmtMs(t.next_run_at) : '—')}</span>`,
-        `<span class="as-tag">技能 ${(t.skills || []).length}</span>`,
-        `<span class="as-tag">工具 ${(t.tools || []).length}</span>`,
+        `<span class="as-tag ${isAutoTask(t) ? 'is-auto' : 'is-custom'}">${isAutoTask(t)
+          ? '自动选择'
+          : `自定义 · 技能 ${(t.skills || []).length} · 手选工具 ${(t.tools || []).length}`}</span>`,
+        `<span class="as-tag ${t.allow_writes ? 'is-full' : 'is-readonly'}">${t.allow_writes ? '完整权限' : '只读'}</span>`,
       ];
       // 状态徽标紧跟在「上次执行时间」后，避免与右上角状态重复
       if (lastRun) {
@@ -388,11 +451,12 @@
           </div>
           ${badge(r.status)}
         </div>
-        ${summary ? `<div class="as-run-summary as-md as-run-md-clamp${r.error_message ? ' as-run-error' : ''}"><div class="markdown-body">${mdHtml(summary)}</div></div>` : ''}
+        ${summary ? `<div class="as-run-summary as-md as-run-md-clamp${r.error_message ? ' as-run-error' : ''}">${esc(summary)}</div>` : ''}
         <div class="as-run-meta">
           <span>耗时 ${r.duration_ms != null ? esc(r.duration_ms + ' ms') : '—'}</span>
           <span>工具 ${esc(r.tool_calls || 0)} 次</span>
           <span>Token ${esc((r.prompt_tokens || 0) + (r.completion_tokens || 0))}</span>
+          <span>${r.selection_mode === 'auto' ? '自动选择' : (r.selection_mode === 'custom' ? '自定义' : '旧快照')} · ${r.allow_writes ? '完整权限' : '只读'}</span>
         </div>
         <div class="as-run-actions">
           ${canRetry ? `<button class="btn btn-sm no-shadow" type="button" data-as-action="retry-run" data-run-id="${esc(r.id)}">重试</button>` : ''}
@@ -506,22 +570,24 @@
 
   function toolCheckboxes(selected) {
     if (!state.tools.length) return '<div class="as-empty-check">当前没有可用工具</div>';
-    return state.tools.map((t) =>
-      `<label class="skill-form-tool" title="${esc(t.label || t.key)}"><input type="checkbox" data-as-tool value="${esc(t.key)}" ${selected.has(t.key) ? 'checked' : ''}> ${esc(t.label || t.key)}</label>`
-    ).join('');
+    return state.tools.map((t) => {
+      const search = esc([t.key, t.label || ''].join(' ').toLowerCase());
+      return `<label class="skill-form-tool" data-as-option="tool" data-as-search="${search}" title="${esc(t.label || t.key)}"><input type="checkbox" data-as-tool value="${esc(t.key)}" ${selected.has(t.key) ? 'checked' : ''}> ${esc(t.label || t.key)}</label>`;
+    }).join('');
   }
 
   function skillCheckboxes(selected) {
     if (!state.skills.length) return '<div class="as-empty-check">当前没有可预激活的技能</div>';
     return state.skills.map((s) => {
       const key = selectedSkillKey(s);
-      return `<label class="skill-form-tool" title="${esc(s.description || s.name || s.id)}"><input type="checkbox" data-as-skill value="${esc(key)}" ${selected.has(key) ? 'checked' : ''}> ${esc(s.name || s.id)}</label>`;
+      const search = esc([s.name, s.id, s.description || ''].join(' ').toLowerCase());
+      return `<label class="skill-form-tool" data-as-option="skill" data-as-search="${search}" title="${esc(s.description || s.name || s.id)}"><input type="checkbox" data-as-skill value="${esc(key)}" ${selected.has(key) ? 'checked' : ''}> ${esc(s.name || s.id)}</label>`;
     }).join('');
   }
 
   function taskFormHtml(task) {
     const isEdit = !!task;
-    // 新建任务默认不勾选任何工具，由用户按需勾选（保存时显式传 tools 列表）
+    // 新建任务默认两处都不勾选 = 自动模式；保存时仍显式传两个列表。
     const selectedTools = new Set(isEdit ? (task.tools || []) : []);
     const selectedSkills = new Set(isEdit ? (task.skills || []).map((s) => selectedSkillKey(s)) : []);
     const recipients = isEdit ? (task.email_recipients || []).join(', ') : '';
@@ -530,6 +596,7 @@
     const title = task ? task.name : '';
     const prompt = task ? task.prompt : '';
     const cron = task ? task.cron : '';
+    const allowWrites = isEdit ? !!task.allow_writes : false;
     return `
       <div class="todo-form-group">
         <label class="todo-form-label">任务名称</label>
@@ -555,21 +622,61 @@
           <button type="button" class="todo-cron-btn todo-cron-btn-clear" data-as-cron="">清除</button>
         </div>
       </div>
-      <div class="todo-form-group">
-        <div class="as-label-row">
-          <label class="todo-form-label">技能选择（预激活）</label>
+      <div class="as-mode-note" data-as-mode-note>
+        <span class="as-mode-chip" data-as-mode-chip></span>
+        <div class="as-mode-copy">
+          <div class="as-mode-desc" data-as-mode-desc></div>
+          <div class="as-grant-preview" data-as-grant-preview hidden></div>
         </div>
-        <div class="as-skill-scroll"><div class="skill-form-tools">${skillCheckboxes(selectedSkills)}</div></div>
       </div>
-      <div class="todo-form-group">
+      <div class="todo-form-group as-select-section">
         <div class="as-label-row">
-          <label class="todo-form-label">可用工具</label>
+          <label class="todo-form-label">技能选择 <span class="as-label-note">预激活并解锁其声明的工具</span></label>
+          <span class="as-mini-actions">
+            <button type="button" class="as-mini-btn" data-as-select-skills="none">清空</button>
+          </span>
+        </div>
+        <div class="as-picked-box" data-as-picked="skills" aria-live="polite" hidden></div>
+        <label class="as-filter-box">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+          <input class="as-filter-input" type="search" data-as-filter="skills" placeholder="搜索技能名称或描述" autocomplete="off" aria-label="搜索技能">
+          <span class="as-filter-count" data-as-filter-count="skills"></span>
+        </label>
+        <div class="as-skill-scroll" data-as-list="skills"><div class="skill-form-tools">${skillCheckboxes(selectedSkills)}</div></div>
+      </div>
+      <div class="todo-form-group as-select-section">
+        <div class="as-label-row">
+          <label class="todo-form-label">可用工具 <span class="as-label-note">手选后直接加入授权范围</span></label>
           <span class="as-mini-actions">
             <button type="button" class="as-mini-btn" data-as-select-tools="all">全选</button>
             <button type="button" class="as-mini-btn" data-as-select-tools="none">清空</button>
           </span>
         </div>
-        <div class="as-tool-scroll"><div class="skill-form-tools" data-as-field="tools">${toolCheckboxes(selectedTools)}</div></div>
+        <div class="as-picked-box" data-as-picked="tools" aria-live="polite" hidden></div>
+        <label class="as-filter-box">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+          <input class="as-filter-input" type="search" data-as-filter="tools" placeholder="搜索工具名称或 key" autocomplete="off" aria-label="搜索工具">
+          <span class="as-filter-count" data-as-filter-count="tools"></span>
+        </label>
+        <div class="as-tool-scroll" data-as-list="tools"><div class="skill-form-tools" data-as-field="tools">${toolCheckboxes(selectedTools)}</div></div>
+      </div>
+      <div class="as-perm-box" data-as-perm-box>
+        <div class="as-perm-row">
+          <span class="as-perm-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-2.9 8.3-7 10-4.1-1.7-7-5.5-7-10V6l7-3z"></path><path d="M9 12l2 2 4-4"></path></svg>
+          </span>
+          <div class="as-perm-copy">
+            <div class="as-perm-title">允许工具写入与外发</div>
+          </div>
+          <label class="as-perm-toggle" title="切换定时任务的执行权限">
+            <input type="checkbox" data-as-field="allow_writes" aria-label="允许工具写入与外发"${allowWrites ? ' checked' : ''}>
+            <span class="as-switch-track"><span class="as-switch-thumb"></span></span>
+            <span class="as-perm-state" data-as-perm-state></span>
+          </label>
+        </div>
+        <div class="as-perm-desc" data-as-perm-desc></div>
+        <div class="as-perm-note" data-as-perm-note hidden></div>
+        <div class="as-perm-scope"></div>
       </div>
       <div class="todo-form-group" style="margin-bottom:0;">
         <label class="todo-form-label">通知方式</label>
@@ -592,6 +699,9 @@
 
   function mountTaskForm(host, task, opts) {
     if (!host) return;
+    if (host._asFormAbort) host._asFormAbort.abort();
+    const formAbort = new AbortController();
+    host._asFormAbort = formAbort;
     host.innerHTML = taskFormHtml(task);
     const root = host;
     const q = (sel) => root.querySelector(sel);
@@ -622,9 +732,218 @@
       notifyEmail.addEventListener('change', sync);
       sync();
     }
-    qa('[data-as-select-tools]').forEach((b) => b.addEventListener('click', () => {
-      qa('[data-as-tool]').forEach((i) => { i.checked = b.dataset.asSelectTools === 'all'; });
-    }));
+    const selectedSkillValues = () => qa('[data-as-skill]:checked').map((i) => i.value);
+    const selectedToolValues = () => qa('[data-as-tool]:checked').map((i) => i.value);
+    const pickedExpanded = { skills: false, tools: false };
+    const PICKED_PREVIEW_LIMIT = 8;
+
+    const syncOptionClasses = () => {
+      qa('.skill-form-tool').forEach((label) => {
+        const input = label.querySelector('input[type="checkbox"]');
+        label.classList.toggle('is-selected', !!(input && input.checked));
+      });
+    };
+
+    const visibleToolInputs = () => qa('[data-as-tool]').filter((input) => {
+      const label = input.closest('.skill-form-tool');
+      return !!(label && !label.hidden);
+    });
+
+    const syncToolBulkButtons = () => {
+      const all = qa('[data-as-tool]');
+      const visible = visibleToolInputs();
+      const search = q('[data-as-filter="tools"]');
+      const searching = !!(search && search.value.trim());
+      const anyChecked = all.some((input) => input.checked);
+      qa('[data-as-select-tools]').forEach((button) => {
+        const mode = button.dataset.asSelectTools;
+        if (mode === 'all') {
+          button.disabled = visible.length === 0 || visible.every((input) => input.checked);
+          button.textContent = searching ? `全选当前 ${visible.length} 项` : '全选';
+          button.title = searching ? '只勾选当前搜索结果' : '勾选全部工具';
+        } else {
+          button.disabled = all.length === 0 || !anyChecked;
+        }
+      });
+    };
+
+    const applyFilter = (kind) => {
+      const input = q(`[data-as-filter="${kind}"]`);
+      const list = q(`[data-as-list="${kind}"]`);
+      if (!input || !list) return;
+      const term = String(input.value || '').trim().toLowerCase();
+      const options = Array.from(list.querySelectorAll('.skill-form-tool'));
+      let visible = 0;
+      options.forEach((label) => {
+        const show = !term || String(label.dataset.asSearch || label.textContent || '').toLowerCase().includes(term);
+        label.hidden = !show;
+        if (show) visible += 1;
+      });
+      const count = q(`[data-as-filter-count="${kind}"]`);
+      if (count) count.textContent = term ? `${visible} / ${options.length}` : '';
+      if (kind === 'tools') syncToolBulkButtons();
+    };
+
+    const renderPicked = (kind) => {
+      const box = q(`[data-as-picked="${kind}"]`);
+      if (!box) return;
+      const values = kind === 'skills' ? selectedSkillValues() : selectedToolValues();
+      if (!values.length) {
+        box.hidden = true;
+        box.innerHTML = '';
+        pickedExpanded[kind] = false;
+        return;
+      }
+      const expanded = pickedExpanded[kind] || values.length <= PICKED_PREVIEW_LIMIT;
+      const shownValues = expanded ? values : values.slice(0, PICKED_PREVIEW_LIMIT);
+      const chips = shownValues.map((value) => {
+        const label = kind === 'skills' ? skillNameByKey(value) : toolName(value);
+        return `<button type="button" class="as-picked-chip" data-as-picked-remove="${kind}" data-as-picked-value="${esc(value)}" title="移除 ${esc(label)}">
+          <span class="as-picked-chip-text">${esc(label)}</span><span class="as-picked-chip-x" aria-hidden="true">×</span>
+        </button>`;
+      }).join('');
+      const extra = values.length - shownValues.length;
+      const expandBtn = values.length > PICKED_PREVIEW_LIMIT
+        ? `<button type="button" class="as-picked-more" data-as-picked-toggle="${kind}">${expanded ? '收起' : `展开其余 ${extra} 项`}</button>`
+        : '';
+      box.hidden = false;
+      box.innerHTML = `<span class="as-picked-caption">已选 ${values.length} 项</span><span class="as-picked-list">${chips}${expandBtn}</span>`;
+    };
+
+    const refreshSelectionUi = () => {
+      syncOptionClasses();
+      const skills = selectedSkillValues();
+      const tools = selectedToolValues();
+      renderPicked('skills');
+      renderPicked('tools');
+      const auto = !skills.length && !tools.length;
+      const allowWrites = !!((q('[data-as-field="allow_writes"]') || {}).checked);
+      const unionSet = new Set(tools);
+      skills.forEach((key) => {
+        const skill = skillByKey(key);
+        ((skill && skill.tools) || []).forEach((tool) => unionSet.add(tool));
+      });
+      // 只展示运行时会真正进入候选集的工具，过滤掉后台永久禁用项（如 scheduled-agent）。
+      const knownToolKeys = new Set((state.tools || []).map((tool) => tool.key));
+      const unionTools = Array.from(unionSet).filter((tool) => knownToolKeys.has(tool));
+      const readonlyReady = allowWrites || state.readonlyToolsLoaded;
+      const blocked = !allowWrites && state.readonlyToolsLoaded
+        ? unionTools.filter((tool) => !(state.readonlyTools || []).includes(tool))
+        : [];
+      const blockedSet = new Set(blocked);
+      const effectiveTools = readonlyReady
+        ? unionTools.filter((tool) => !blockedSet.has(tool))
+        : unionTools;
+      const modeNote = q('[data-as-mode-note]');
+      if (modeNote) {
+        modeNote.classList.toggle('is-auto', auto);
+        modeNote.classList.toggle('is-custom', !auto);
+      }
+      const modeChip = q('[data-as-mode-chip]');
+      if (modeChip) modeChip.textContent = auto ? '自动模式' : '自定义模式';
+      const modeDesc = q('[data-as-mode-desc]');
+      if (modeDesc) {
+        modeDesc.textContent = auto
+          ? '未手动选择技能或工具，执行时会自动选择匹配的技能，再解锁其声明的工具。'
+          : `已选 ${skills.length} 项技能、${tools.length} 项工具；授权工具 = 已选工具 ∪ 已选技能声明的工具。`;
+        modeDesc.title = '';
+      }
+      const grantPreview = q('[data-as-grant-preview]');
+      if (grantPreview) {
+        if (auto || !readonlyReady) {
+          grantPreview.hidden = true;
+          grantPreview.textContent = '';
+          grantPreview.title = '';
+        } else if (!effectiveTools.length) {
+          grantPreview.hidden = false;
+          grantPreview.textContent = '当前没有可生效的工具';
+          grantPreview.title = '';
+        } else {
+          const names = effectiveTools.map((tool) => toolName(tool));
+          grantPreview.hidden = false;
+          grantPreview.textContent = `实际授权 ${effectiveTools.length} 个工具：${names.slice(0, 5).join('、')}${names.length > 5 ? ` 等 ${names.length} 个` : ''}`;
+          grantPreview.title = names.join('、');
+        }
+      }
+      const permBox = q('[data-as-perm-box]');
+      if (permBox) permBox.classList.toggle('is-full', allowWrites);
+      const permState = q('[data-as-perm-state]');
+      if (permState) permState.textContent = allowWrites ? '完整权限' : '只读';
+      const permDesc = q('[data-as-perm-desc]');
+      if (permDesc) {
+        permDesc.textContent = allowWrites
+          ? '在授权范围内允许写入、删除、发送等操作；后台运行不会再次弹窗确认。'
+          : '只允许读取和查询；写入、删除、发送、联网检索和子代理调用不可用。';
+      }
+      const permNote = q('[data-as-perm-note]');
+      if (permNote) {
+        if (!allowWrites && state.readonlyToolsLoaded && blocked.length) {
+          const names = blocked.slice(0, 4).map((tool) => toolName(tool)).join('、');
+          permNote.hidden = false;
+          permNote.textContent = `只读模式下不会生效：${names}${blocked.length > 4 ? ` 等 ${blocked.length} 个工具` : ''}`;
+        } else {
+          permNote.hidden = true;
+          permNote.textContent = '';
+        }
+      }
+
+      const clearSkills = q('[data-as-select-skills="none"]');
+      if (clearSkills) clearSkills.disabled = skills.length === 0;
+      syncToolBulkButtons();
+    };
+
+    root.addEventListener('click', (event) => {
+      const toggleBtn = event.target.closest('[data-as-picked-toggle]');
+      if (toggleBtn) {
+        const kind = toggleBtn.dataset.asPickedToggle;
+        pickedExpanded[kind] = !pickedExpanded[kind];
+        renderPicked(kind);
+        return;
+      }
+      const removeBtn = event.target.closest('[data-as-picked-remove]');
+      if (removeBtn) {
+        const kind = removeBtn.dataset.asPickedRemove;
+        const value = removeBtn.dataset.asPickedValue || '';
+        const selector = kind === 'skills' ? '[data-as-skill]' : '[data-as-tool]';
+        qa(selector).forEach((input) => {
+          if (input.value === value) input.checked = false;
+        });
+        refreshSelectionUi();
+        return;
+      }
+      const skillClear = event.target.closest('[data-as-select-skills="none"]');
+      if (skillClear) {
+        qa('[data-as-skill]').forEach((input) => { input.checked = false; });
+        refreshSelectionUi();
+        return;
+      }
+      const toolSelect = event.target.closest('[data-as-select-tools]');
+      if (toolSelect) {
+        const selectAll = toolSelect.dataset.asSelectTools === 'all';
+        if (selectAll) {
+          // 搜索时只勾选当前可见结果，绝不能把被隐藏的写入/发送工具一并授权。
+          visibleToolInputs().forEach((input) => { input.checked = true; });
+        } else {
+          qa('[data-as-tool]').forEach((input) => { input.checked = false; });
+        }
+        refreshSelectionUi();
+      }
+    }, { signal: formAbort.signal });
+
+    root.addEventListener('change', (event) => {
+      if (event.target.matches('[data-as-tool], [data-as-skill], [data-as-field="allow_writes"]')) {
+        refreshSelectionUi();
+      }
+    }, { signal: formAbort.signal });
+
+    root.addEventListener('input', (event) => {
+      const kind = event.target.dataset ? event.target.dataset.asFilter : '';
+      if (kind) applyFilter(kind);
+    }, { signal: formAbort.signal });
+
+    refreshSelectionUi();
+    qa('[data-as-filter]').forEach((input) => applyFilter(input.dataset.asFilter));
+
     const setBusy = (busy) => {
       qa('[data-as-form-action]').forEach((b) => { b.disabled = busy; });
     };
@@ -642,6 +961,7 @@
         cron: String((q('[data-as-field="cron"]') || {}).value || '').trim(),
         skills,
         tools: qa('[data-as-tool]:checked').map((i) => i.value),
+        allow_writes: !!((q('[data-as-field="allow_writes"]') || {}).checked),
         notify_in_app: !!((q('[data-as-field="notify_in_app"]') || {}).checked),
         notify_email: !!((q('[data-as-field="notify_email"]') || {}).checked),
         email_recipients: recipients,
@@ -705,7 +1025,9 @@
       <div class="todo-modal">
         <div class="todo-modal-header">
           <div class="todo-modal-title" id="as-task-modal-title">新建定时 Agent 任务</div>
-          <button class="todo-modal-close" type="button" data-as-close-modal>×</button>
+          <button class="todo-modal-close" type="button" data-as-close-modal><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
         </div>
         <div class="todo-modal-body" id="as-task-modal-host"></div>
       </div>`;
@@ -769,7 +1091,9 @@
       <div class="todo-modal">
         <div class="todo-modal-header">
           <div class="todo-modal-title" id="as-run-detail-title">运行详情</div>
-          <button class="todo-modal-close" type="button" data-as-close-detail>×</button>
+          <button class="todo-modal-close" type="button" data-as-close-detail><svg width="13" height="13" viewBox="0 0 14 14" aria-hidden="true">
+                                <path d="M2 2 L12 12 M12 2 L2 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                                </svg></button>
         </div>
         <div class="todo-modal-body" id="as-run-detail-body"></div>
         <!-- 操作按钮统一放在固定底栏，避免与正文内的操作区重复 -->
@@ -847,6 +1171,8 @@
             <div class="as-tags">
               ${badge(run.status)}
               <span class="as-tag">触发 ${esc(triggerLabel(run.trigger))}</span>
+              <span class="as-tag">${run.selection_mode === 'auto' ? '自动选择' : (run.selection_mode === 'custom' ? '自定义' : '旧快照')}</span>
+              <span class="as-tag">${run.allow_writes ? '完整权限' : '只读'}</span>
               <span class="as-tag">计划 ${esc(fmtMs(run.scheduled_for))}</span>
               <span class="as-tag">耗时 ${run.duration_ms != null ? esc(run.duration_ms + ' ms') : '—'}</span>
               <span class="as-tag">工具 ${esc(run.tool_calls || 0)} 次</span>
@@ -909,6 +1235,18 @@
 
   /* ───────────────────────── 右下角富内容通知 ───────────────────────── */
 
+  const AS_TOAST_ICONS = {
+    success: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.2 12.6l4.3 4.3L18.9 7.2"></path></svg>',
+    failed: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.6v5.5"></path><circle cx="12" cy="16.4" r=".9" fill="currentColor" stroke="none"></circle></svg>',
+    interrupted: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M9.6 9v6M14.4 9v6"></path></svg>',
+    missed: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path></svg>',
+    cancelled: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M8 12h8"></path></svg>',
+    info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="M12 10.8v5.4"></path><circle cx="12" cy="7.5" r=".9" fill="currentColor" stroke="none"></circle></svg>',
+    close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"></path></svg>',
+    arrow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>',
+    retry: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.8 10.2A7.6 7.6 0 1 1 6.4 17"></path><path d="M4.8 5.5v4.7h4.7"></path></svg>',
+  };
+
   function ensureNotifDock() {
     let dock = document.getElementById('as-notif-dock');
     if (!dock) {
@@ -924,28 +1262,35 @@
   function pushAgentRunNotification(run) {
     if (!run || !run.id) return;
     const card = document.createElement('div');
-    card.className = `as-toast-card ${esc(run.status || '')}`;
+    card.className = `as-toast-card ${statusClass(run.status)}`;
     card.dataset.runId = run.id;
     card.setAttribute('role', 'status');
-    const icon = run.status === 'success' ? '✓' : (run.status === 'cancelled' ? '−' : '!');
+    const icon = AS_TOAST_ICONS[run.status] || AS_TOAST_ICONS.info;
     const summary = run.result_summary || run.error_message || '任务已结束';
     const canRetry = run.status === 'failed' || run.status === 'interrupted';
+    const totalTokens = (Number(run.prompt_tokens) || 0) + (Number(run.completion_tokens) || 0);
     card.innerHTML = `
-      <div class="as-toast-top">
-        <div class="as-toast-title"><span class="as-toast-dot">${icon}</span><span>${esc(run.task_title || '定时任务')}</span></div>
-        <button class="as-toast-close" type="button" data-as-notif-close title="关闭">×</button>
+      <div class="as-toast-head">
+        <span class="as-toast-status-icon" aria-hidden="true">${icon}</span>
+        <div class="as-toast-identity">
+          <div class="as-toast-title">${esc(run.task_title || '定时任务')}</div>
+          <div class="as-toast-status-line">
+            <span class="as-toast-state">${esc(notifyStatusLabel(run.status))}</span>
+            <i aria-hidden="true">·</i>
+            <span class="as-toast-time">${esc(fmtMs(run.finished_at))}</span>
+          </div>
+        </div>
+        <button class="as-toast-close" type="button" data-as-notif-close title="关闭" aria-label="关闭通知">${AS_TOAST_ICONS.close}</button>
       </div>
       <div class="as-toast-desc">${esc(summary)}</div>
       <div class="as-toast-meta">
-        <span>${esc(statusLabel(run.status))}</span>
-        <span>${esc(fmtMs(run.finished_at))}</span>
-        <span>耗时 ${run.duration_ms != null ? esc(run.duration_ms + ' ms') : '—'}</span>
-        <span>工具 ${esc(run.tool_calls || 0)} 次</span>
-        <span>Token ${esc((run.prompt_tokens || 0) + (run.completion_tokens || 0))}</span>
+        <span>耗时 ${esc(fmtToastDuration(run.duration_ms))}</span>
+        <span>工具 ${esc(fmtToastCount(run.tool_calls || 0))} 次</span>
+        <span>Token ${esc(fmtToastCount(totalTokens))}</span>
       </div>
       <div class="as-toast-actions">
-        <button class="as-link-btn" type="button" data-as-notif-view>查看记录</button>
-        ${canRetry ? '<button class="as-link-btn danger" type="button" data-as-notif-retry>重试</button>' : '<span style="margin-left:auto;font-size:12px;color:var(--t3);">已推送</span>'}
+        <button class="as-toast-link" type="button" data-as-notif-view>查看记录${AS_TOAST_ICONS.arrow}</button>
+        ${canRetry ? `<button class="as-toast-retry" type="button" data-as-notif-retry>${AS_TOAST_ICONS.retry}重试</button>` : '<span class="as-toast-delivery"><i></i>已推送</span>'}
       </div>`;
     let handle = null;
     const closeCard = () => {

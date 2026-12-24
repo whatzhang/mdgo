@@ -8,6 +8,27 @@ pub struct FileTypeCount {
     pub percentage: f32,
 }
 
+/// 按底层索引类型（`source_kind`）汇总的文件/切片统计。
+///
+/// 与旧 `FileTypeCount` 的展示分类不同，这里直接使用索引管线与 LanceDB chunk
+/// 共用的 `source_kind`（markdown / pdf / office / epub / code / data / text）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IndexTypeKindStat {
+    pub source_kind: String,
+    pub file_count: u32,
+    pub chunk_count: u32,
+    pub file_percentage: f32,
+    pub chunk_percentage: f32,
+}
+
+/// 知识库「核心数据类型」统计（来自文件清单 + 当前索引类型注册表）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IndexTypeStats {
+    pub total_files: u32,
+    pub total_chunks: u32,
+    pub kinds: Vec<IndexTypeKindStat>,
+}
+
 /// 索引分段耗时（全量索引可观测性；单位毫秒）。
 ///
 /// 目标：把"全量索引为什么慢"从猜测变成可读数字——prepare(转换+分块+分词/hash)、
@@ -264,6 +285,28 @@ pub struct KbEmbeddingInfo {
     /// 模型 max_position_embeddings（P0-1：前端据此约束 chunk_size 上限）
     #[serde(default)]
     pub max_position_embeddings: u32,
+    /// 最近一次加载/初始化失败原因（正常或下载中为空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Reranker（精排）模型信息与运行状态（知识库「模型信息」卡片消费）。
+#[derive(Debug, Serialize)]
+pub struct KbRerankerInfo {
+    pub model_name: String,
+    /// 设置中的精排开关是否开启
+    pub enabled: bool,
+    /// 模型文件是否已完整下载，可按需离线加载
+    pub cached: bool,
+    /// 当前进程内是否持有已加载的 ONNX 会话（空闲卸载后为 false）
+    pub loaded: bool,
+    /// 后台是否正在下载模型
+    pub downloading: bool,
+    /// 最近一次下载/初始化失败原因（无失败为空）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// cross-encoder 输入窗口（token）
+    pub max_length: u32,
 }
 
 /// 检索链路分阶段耗时（A2：Latency 分阶段计时；benchmark 消费，定位瓶颈）。

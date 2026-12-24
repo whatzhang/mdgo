@@ -24,8 +24,12 @@ pub mod planner;
 pub mod limits;
 pub mod goal;
 pub mod workflow;
+/// Function Tool / 子 Agent 执行指标（持久化到 <dir>/.mdgo/mdgo.db）。
+pub mod exec_metrics;
 /// Agent 后台任务状态中心（切出页面任务继续、切回恢复视图）
 pub mod task_store;
+/// 主 Agent 与定时 Agent 共用的只读工具语义。
+pub mod tool_policy;
 
 pub use limits::{
     AGREEMENT_BONUS_WEIGHT, DEFAULT_MAX_TURNS, MAX_CONTEXT_CHARS, QUERY_DIVERSITY_THRESHOLD,

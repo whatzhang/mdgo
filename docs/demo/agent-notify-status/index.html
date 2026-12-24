@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>定时 Agent · 通知状态设计稿</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <header class="review-bar">
+        <div class="review-bar__left">
+            <span class="review-tag"><i></i>DESIGN REVIEW</span>
+            <span>定时 Agent · 通知状态</span>
+        </div>
+        <span class="review-bar__right">方案 B · 仅设计稿 · 未修改生产代码</span>
+    </header>
+
+    <main class="page">
+        <section class="intro" aria-labelledby="pageTitle">
+            <div class="intro__main">
+                <p class="eyebrow">定时 Agent / 右下角消息通知 / 视觉提案</p>
+                <h1 id="pageTitle">让状态被一眼看见，<br>而不是靠一圈边框去猜。</h1>
+                <p class="lead">
+                    保留通知卡片的宽度、内容区和操作区；拿掉左侧色条和整卡彩色描边，
+                    让状态只以<strong>一块图标 + 一行状态与时间</strong>出现在抬头里。
+                </p>
+                <div class="intro__principles" aria-label="设计原则">
+                    <span><i></i>卡片不染边框</span>
+                    <span><i></i>图标 + 文案双重提示</span>
+                    <span><i></i>其它布局保持不变</span>
+                </div>
+            </div>
+            <div class="intro__aside" aria-label="方案变更摘要">
+                <span class="aside-label">FROM → TO</span>
+                <div class="change-row">
+                    <span class="change-old">整卡边框 / 侧边色条</span>
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+                    <span class="change-new">状态图标 + 状态行</span>
+                </div>
+                <p>状态和任务标题组成清楚的抬头：先看到<b>图标</b>，再读到<b>任务名与状态</b>。</p>
+            </div>
+        </section>
+
+        <section class="preview-section" aria-labelledby="previewTitle">
+            <div class="section-head">
+                <div class="section-head__title">
+                    <span class="section-index">01</span>
+                    <div>
+                        <h2 id="previewTitle">桌面右下角实时预览</h2>
+                        <p>点击状态切换，卡片保持真实的 360px 宽度；卡片本身不带任何彩色边线</p>
+                    </div>
+                </div>
+                <div class="state-tabs" id="stateTabs" role="group" aria-label="选择通知状态"></div>
+            </div>
+
+            <div class="desktop-preview" aria-label="通知卡片上下文预览">
+                <div class="desktop-preview__top" aria-hidden="true">
+                    <span class="window-dots"><i></i><i></i><i></i></span>
+                    <span class="window-name">知识库大屏</span>
+                    <span class="window-fake-search">搜索知识库...</span>
+                    <span class="window-fake-avatar"></span>
+                </div>
+                <div class="desktop-preview__body">
+                    <aside class="fake-sidebar" aria-hidden="true">
+                        <i class="is-active"></i><i></i><i></i><i></i><i></i>
+                    </aside>
+                    <div class="fake-content" aria-hidden="true">
+                        <div class="fake-heading">
+                            <i></i>
+                            <span></span>
+                        </div>
+                        <div class="fake-stats">
+                            <i></i><i></i><i></i><i></i>
+                        </div>
+                        <div class="fake-panel">
+                            <i></i><i></i><i></i><i></i><i></i>
+                        </div>
+                    </div>
+                    <div class="preview-dock-label">右下角消息通知</div>
+                    <div class="preview-card" id="heroCard"></div>
+                </div>
+                <div class="size-chip">卡片宽度 360px</div>
+            </div>
+            <p class="preview-footnote">
+                布局沿用现有通知：标题行 / 结果摘要 / 时间与用量 / 操作区。只重做状态表达和底部信息的呈现。
+            </p>
+        </section>
+
+        <section class="states-section" aria-labelledby="statesTitle">
+            <div class="section-head section-head--compact">
+                <div class="section-head__title">
+                    <span class="section-index">02</span>
+                    <div>
+                        <h2 id="statesTitle">五种状态，一眼区分</h2>
+                        <p>同一种骨架，不同状态使用对应的图标、文案和低饱和色彩</p>
+                    </div>
+                </div>
+                <div class="state-legend" aria-label="状态色图例">
+                    <span data-state-dot="success">已完成</span>
+                    <span data-state-dot="failed">执行失败</span>
+                    <span data-state-dot="interrupted">已中断</span>
+                    <span data-state-dot="missed">已错过</span>
+                    <span data-state-dot="cancelled">已取消</span>
+                </div>
+            </div>
+            <div class="states-grid" id="statesGrid"></div>
+        </section>
+
+        <section class="notes-section" aria-labelledby="notesTitle">
+            <div class="section-head section-head--compact">
+                <div class="section-head__title">
+                    <span class="section-index">03</span>
+                    <div>
+                        <h2 id="notesTitle">为什么这样改</h2>
+                        <p>让状态更醒目，同时不把通知变成公告牌</p>
+                    </div>
+                </div>
+            </div>
+            <div class="notes-grid">
+                <article class="note">
+                    <span class="note-number">01</span>
+                    <h3>状态进入抬头，而不是贴在卡片上</h3>
+                    <p>原设计用整卡边框或侧边色条表达状态；新设计把状态放进标题左侧的图标块，以及标题下方的一行“状态 · 时间”。看一眼图标和文案，就知道结果。</p>
+                    <div class="note-compare">
+                        <span class="note-old">整卡绿边框</span>
+                        <span class="note-arrow">→</span>
+                        <span class="note-new" data-state-dot="success">✓ 图标 + 已完成</span>
+                    </div>
+                </article>
+                <article class="note">
+                    <span class="note-number">02</span>
+                    <h3>卡片回归中性，颜色只落在状态局部</h3>
+                    <p>卡片保持中性描边与阴影，不用边线或色条暗示状态。颜色只出现在图标底和状态文案上，并由不同的图标形状与完整文案共同编码。</p>
+                    <div class="note-swatches" aria-hidden="true">
+                        <i data-state-dot="success"></i>
+                        <i data-state-dot="failed"></i>
+                        <i data-state-dot="interrupted"></i>
+                        <i data-state-dot="missed"></i>
+                        <i data-state-dot="cancelled"></i>
+                        <span>色值降低饱和度；“失败 / 中断 / 错过”不再被同一根红边混在一起</span>
+                    </div>
+                </article>
+                <article class="note">
+                    <span class="note-number">03</span>
+                    <h3>时间归入状态行，元信息更轻</h3>
+                    <p>状态与时间组成抬头第二行；底部只留耗时、工具次数、Token。耗时改成“秒”，大数字加千分位，操作区位置保持不变。</p>
+                    <div class="note-metrics">
+                        <span>耗时 10.1 秒</span>
+                        <span>工具 1 次</span>
+                        <span>Token 29,212</span>
+                    </div>
+                </article>
+            </div>
+        </section>
+
+        <section class="review-box" aria-labelledby="reviewTitle">
+            <div class="review-box__head">
+                <span class="review-mark">待确认</span>
+                <h2 id="reviewTitle">三个需要你拍板的小问题</h2>
+            </div>
+            <div class="review-questions">
+                <div>
+                    <span>01</span>
+                    <p><b>状态文案</b>是否采用“已完成 / 执行失败 / 已中断 / 已错过 / 已取消”？当前草稿使用了更自然的完整状态描述。</p>
+                </div>
+                <div>
+                    <span>02</span>
+                    <p><b>信息顺序</b>把时间从底部移到标题下的状态行，底部只留耗时、工具次数和 Token，你是否接受这个调整？</p>
+                </div>
+                <div>
+                    <span>03</span>
+                    <p><b>状态图标</b>用 34px 的浅色圆角方块（当前方案），还是希望更小、更克制？卡片本身已不再使用任何彩色边线。</p>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <div class="demo-toast" id="demoToast" role="status" aria-live="polite"></div>
+    <script src="app.js"></script>
+</body>
+</html>

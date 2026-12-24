@@ -21,8 +21,8 @@ use crate::core::search::query_plan::{QueryPlanner, RetrievalIntent, RuleQueryPl
 use crate::core::search::rerank::{LocalBgeReranker, Reranker};
 use crate::core::search::rrf::{rrf_fuse, RrfConfig};
 use crate::core::types::{
-    FileEntry, FileManifest, FileTypeCount, IndexMeta, IndexTimings, KbIndexResult, KbStatus,
-    FILE_MANIFEST_VERSION,
+    FileEntry, FileManifest, FileTypeCount, IndexMeta, IndexTimings, IndexTypeKindStat,
+    IndexTypeStats, KbIndexResult, KbStatus, FILE_MANIFEST_VERSION,
 };
 
 // 格式白名单已收敛到 `core::document::filekind`（D7）：本文件不再持有 KB_SUPPORTED_EXTS，
@@ -5060,6 +5060,64 @@ fn manifest_totals(files: &BTreeMap<String, FileEntry>) -> (u32, u32, Vec<FileTy
     (file_count, chunk_count, distribution)
 }
 
+/// 按底层 `source_kind` 汇总文件数与切片数（「核心数据类型」面板数据源）。
+///
+/// 口径与 `IndexMeta.file_count` / `IndexMeta.chunk_count` 对齐：只统计真正入库、
+/// 且至少写入 1 个切片的文件（`!skipped && chunks > 0`）。`source_kind` 通过当前
+/// `filekind` 注册表从相对路径解析，和索引管线的版本失效粒度键保持同一来源。
+fn aggregate_index_type_stats(files: &BTreeMap<String, FileEntry>) -> IndexTypeStats {
+    let mut grouped: BTreeMap<&'static str, (u32, u32)> = BTreeMap::new();
+    let mut total_files = 0u32;
+    let mut total_chunks = 0u32;
+    for (rel, entry) in files {
+        if entry.skipped || entry.chunks == 0 {
+            continue;
+        }
+        let kind = filekind::lookup(rel)
+            .map(|k| k.caps.source_kind)
+            .unwrap_or("other");
+        let bucket = grouped.entry(kind).or_insert((0, 0));
+        bucket.0 = bucket.0.saturating_add(1);
+        bucket.1 = bucket.1.saturating_add(entry.chunks);
+        total_files = total_files.saturating_add(1);
+        total_chunks = total_chunks.saturating_add(entry.chunks);
+    }
+    let mut kinds: Vec<IndexTypeKindStat> = grouped
+        .into_iter()
+        .map(|(source_kind, (file_count, chunk_count))| IndexTypeKindStat {
+            source_kind: source_kind.to_string(),
+            file_count,
+            chunk_count,
+            file_percentage: if total_files > 0 {
+                (file_count as f32 / total_files as f32 * 1000.0).round() / 10.0
+            } else {
+                0.0
+            },
+            chunk_percentage: if total_chunks > 0 {
+                (chunk_count as f32 / total_chunks as f32 * 1000.0).round() / 10.0
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    kinds.sort_by(|a, b| {
+        b.file_count
+            .cmp(&a.file_count)
+            .then_with(|| b.chunk_count.cmp(&a.chunk_count))
+            .then_with(|| a.source_kind.cmp(&b.source_kind))
+    });
+    IndexTypeStats {
+        total_files,
+        total_chunks,
+        kinds,
+    }
+}
+
+/// 读取清单并按底层索引类型汇总；清单缺失/损坏时返回 `None`（调用方显示空态）。
+pub fn source_kind_stats(dir_path: &str) -> Option<IndexTypeStats> {
+    load_file_manifest(dir_path).map(|m| aggregate_index_type_stats(&m.files))
+}
+
 /// 增量写入后的类型分布：**从文件清单重算**（清单缺失时退回 fallback）。
 ///
 /// 调用点约定：清单（`file_manifest.json`）已由 `upsert_manifest_entries` /
@@ -5321,6 +5379,51 @@ mod reconcile_tests {
         assert_eq!(got[0].file_type, "Markdown");
         assert_eq!(got[0].count, 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_kind_stats_group_core_index_types_from_manifest() {
+        let mut m = manifest();
+        for (rel, chunks) in [
+            ("notes/a.md", 4),
+            ("paper/b.pdf", 7),
+            ("deck/c.pptx", 2),
+            ("book/d.epub", 3),
+            ("src/e.rs", 5),
+            ("data/f.csv", 1),
+            ("notes/g.txt", 2),
+        ] {
+            m.files.insert(rel.to_string(), entry(rel, chunks, false));
+        }
+        // 被跳过 / 没有切片的文件不进入“已索引数据”口径。
+        m.files.insert("skip/h.md".into(), skipped_entry("h", "empty"));
+        m.files.insert("empty/i.md".into(), entry("i", 0, false));
+
+        let stats = aggregate_index_type_stats(&m.files);
+        assert_eq!(stats.total_files, 7);
+        assert_eq!(stats.total_chunks, 24);
+        assert_eq!(stats.kinds.len(), 7);
+        for (kind, expected_chunks) in [
+            ("markdown", 4u32),
+            ("pdf", 7),
+            ("office", 2),
+            ("epub", 3),
+            ("code", 5),
+            ("data", 1),
+            ("text", 2),
+        ] {
+            let row = stats
+                .kinds
+                .iter()
+                .find(|k| k.source_kind == kind)
+                .unwrap_or_else(|| panic!("缺少 source_kind={kind}: {:?}", stats.kinds));
+            assert_eq!(row.file_count, 1, "{kind} 文件数");
+            assert_eq!(row.chunk_count, expected_chunks, "{kind} 切片数");
+        }
+        let file_pct_sum: f32 = stats.kinds.iter().map(|k| k.file_percentage).sum();
+        let chunk_pct_sum: f32 = stats.kinds.iter().map(|k| k.chunk_percentage).sum();
+        assert!((file_pct_sum - 100.0).abs() < 0.2, "文件占比: {file_pct_sum}");
+        assert!((chunk_pct_sum - 100.0).abs() < 0.2, "切片占比: {chunk_pct_sum}");
     }
 
     /// 对账差异：未变化 / 变化或新增 / 已删除

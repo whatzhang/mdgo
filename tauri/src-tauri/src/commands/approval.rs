@@ -123,36 +123,6 @@ fn save_approval_mode(mode: ApprovalMode) {
     }
 }
 
-/// 写类工具前缀（read-only 模式拒绝的集合）
-const WRITE_TOOL_NAMES: &[&str] = &[
-    "edit", "doc_edit", "write", "delete", "multi_edit", "git_commit", "git_checkout", "git_reset",
-    "move", "copy", "mkdir", "rmdir",
-    // 大文档结构写工具：与 edit/write 同等风险（只读模式必须同样拒绝）
-    "replace_section", "insert_after_heading", "apply_patch",
-];
-
-/// 只读模式下除写工具外，还必须禁止可能把本地内容外发的网络/子进程工具。
-/// 这不是“工具不可用”的产品限制，而是“只读承诺”的安全边界。
-const NETWORK_OR_SUBPROCESS_TOOL_NAMES: &[&str] = &[
-    "webfetch",
-    "web_search",
-    "deep_research",
-    "spawn_subagent",
-    "parallel_research",
-    "parallel_doc_agent",
-    "doc_agent",
-];
-
-fn is_write_tool(tool: &str) -> bool {
-    WRITE_TOOL_NAMES.contains(&tool) || tool.starts_with("mcp_")
-}
-
-fn is_read_only_denied(tool: &str) -> bool {
-    is_write_tool(tool)
-        || NETWORK_OR_SUBPROCESS_TOOL_NAMES.contains(&tool)
-        || tool == "schedule"
-}
-
 /// 按模式构建策略集合（对齐 lib.rs 启动时的组装：默认策略 + 配置策略叠加）。
 pub fn policies_for_mode(
     mode: ApprovalMode,
@@ -198,17 +168,12 @@ impl ApprovalPolicy for ReadOnlyPolicy {
     }
 
     fn deny(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
-        if tool == "agent_schedule" {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            if !matches!(action, "list" | "get" | "runs" | "run_detail") {
-                return Some("只读模式禁止创建/修改/删除/执行定时 Agent 任务".into());
-            }
-            return None;
-        }
-        if is_read_only_denied(tool) {
-            Some(format!("只读模式已禁止写操作/网络外发/子进程调用: {tool}"))
-        } else {
+        if crate::core::agent::tool_policy::is_read_only_call_allowed(tool, args) {
             None
+        } else if tool == "agent_schedule" {
+            Some("只读模式禁止创建/修改/删除/执行定时 Agent 任务".into())
+        } else {
+            Some(format!("只读模式已禁止该操作: {tool}"))
         }
     }
 }

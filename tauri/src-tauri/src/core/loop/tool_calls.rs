@@ -12,6 +12,7 @@
 //! drain 到 quiescence（工具尊重 `ctx.cancel`）。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -98,6 +99,7 @@ pub async fn execute_tool_calls(
                 is_error: true,
             };
             sink.on_result(&call.id, &call.name, false, &result.content, Some(&result.content));
+            sink.on_metric(&call.id, &call.name, false, 0, Some("blocked"));
             out[i] = Some(ToolExecution { call: call.clone(), result });
         }
     }
@@ -171,6 +173,7 @@ pub async fn execute_tool_calls(
                     let call = calls[i].clone();
                     let content = format!("工具执行任务异常中止: {join_err}");
                     sink.on_result(&call.id, &call.name, false, &content, Some(&content));
+                    sink.on_metric(&call.id, &call.name, false, 0, Some("internal"));
                     out[i] = Some(ToolExecution {
                         call: call.clone(),
                         result: ToolResult {
@@ -198,6 +201,8 @@ async fn run_one(
     let args = parse_args(&call.arguments);
     let args_preview = preview(&args);
     sink.on_call(&call.id, &call.name, &args_preview, &args);
+    let metric_started = Instant::now();
+    let elapsed_ms = || metric_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     let Some(tool) = tools.get(&call.name) else {
         let result = ToolResult {
@@ -206,6 +211,7 @@ async fn run_one(
             is_error: true,
         };
         sink.on_result(&call.id, &call.name, false, &result.content, Some(&result.content));
+        sink.on_metric(&call.id, &call.name, false, elapsed_ms(), Some("not_found"));
         return ToolExecution { call, result };
     };
 
@@ -245,6 +251,7 @@ async fn run_one(
                 let call_id = call.id.clone();
                 let content = format!("工具输出不符合 output_schema: {msg}");
                 sink.on_result(&call_id, &call.name, false, &content, Some(&content));
+                sink.on_metric(&call_id, &call.name, false, elapsed_ms(), Some("invalid_output"));
                 return ToolExecution { call, result: ToolResult { call_id, content, is_error: true } };
             }
             let call_id = call.id.clone();
@@ -258,6 +265,7 @@ async fn run_one(
             }
             let summary = preview(&v);
             sink.on_result(&call_id, &call.name, true, &summary, Some(&content));
+            sink.on_metric(&call_id, &call.name, true, elapsed_ms(), None);
             ToolExecution {
                 call,
                 result: ToolResult { call_id, content, is_error: false },
@@ -265,13 +273,26 @@ async fn run_one(
         }
         Err(e) => {
             let call_id = call.id.clone();
+            let error_code = tool_error_code(&e);
             let msg = e.to_string();
             sink.on_result(&call_id, &call.name, false, &msg, Some(&msg));
+            sink.on_metric(&call_id, &call.name, false, elapsed_ms(), Some(error_code));
             ToolExecution {
                 call,
                 result: ToolResult { call_id, content: msg, is_error: true },
             }
         }
+    }
+}
+
+fn tool_error_code(e: &ToolError) -> &'static str {
+    match e {
+        ToolError::NotFound(_) => "not_found",
+        ToolError::InvalidArgs(_) => "invalid_args",
+        ToolError::Failed(_) => "failed",
+        ToolError::Timeout { .. } => "timeout",
+        ToolError::Cancelled => "cancelled",
+        ToolError::Internal(_) => "internal",
     }
 }
 

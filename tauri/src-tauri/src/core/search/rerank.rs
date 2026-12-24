@@ -1,4 +1,4 @@
-﻿//! 精排层：本地 Cross-Encoder（**bge-reranker-base**，XLM-R base，FP32）。
+//! 精排层：本地 Cross-Encoder（**bge-reranker-base**，XLM-R base，FP32）。
 //!
 //! # 为什么是它
 //!
@@ -143,7 +143,7 @@ static PAD_TOKEN_ID: OnceLock<i64> = OnceLock::new();
 const RERANK_BATCH: usize = 16;
 
 /// 精排输入最大 token（cross-encoder 的 `[CLS] q [SEP] d [SEP]`，**只截 second**，query 保完整）
-const RERANK_MAX_SEQ: usize = 512;
+pub(crate) const RERANK_MAX_SEQ: usize = 512;
 
 /// 形状分桶粒度（与 embedding 侧同理：减少唯一 shape，压低推理期内存尖峰）
 const RERANK_SHAPE_BUCKET: usize = 64;
@@ -268,6 +268,11 @@ pub(crate) fn unload_now() -> bool {
         log::debug!("[reranker] 卸载请求与并发加载竞争，本次未卸载");
     }
     freed
+}
+
+/// 当前进程是否持有已加载的精排会话（供「模型信息」卡片展示状态）。
+pub(crate) fn is_loaded() -> bool {
+    SESSION.is_loaded()
 }
 
 /// 无状态结构体：Session 由进程级 [`SESSION`] 槽管理（惰性加载 + 空闲 20 分钟卸载），实例可廉价共享。
