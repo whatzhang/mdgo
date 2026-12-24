@@ -436,10 +436,13 @@ GitQuickStatus {
 
 命令契约：
 
+> 后续优化更新：最新类型文档已改为读取 `ScanService` 的活跃快照派生索引；快捷面板刷新可通过 `force_creations_refresh=true` 触发一次当前活动根的重建。原 `dir_blacklist/file_blacklist` 参数已移除，可见性统一由 `scan_set_visibility_rules` 同步。详见 `Dashboard最近数据高性能读取方案.md`。
+
 ```text
 dashboard_quick_overview(
-  app, dir_path, force_refresh: Option<bool>,
-  dir_blacklist: Option<Vec<String>>, file_blacklist: Option<Vec<String>>
+  app, dir_path,
+  force_refresh: Option<bool>,
+  force_creations_refresh: Option<bool>
 )
   -> Result<DashboardQuickSnapshot, String>
 ```
@@ -447,7 +450,7 @@ dashboard_quick_overview(
 - 入口先做路径规范化/校验（复用 `sanitize_kb_dir`）；非法路径等致命错误返回 `Err`；
 - 单个数据源失败不使整个命令失败：对应 section 返回 `state`/`error`，其它 section 正常返回；
 - 「全局搜索最近记录」不在后端快照中（D2 选择 localStorage），由前端合并；
-- `dir_blacklist` / `file_blacklist` 由前端传入与 Dashboard 文件扫描同一套全局规则，保证「最近新增」过滤口径一致；
+- 最新类型文档的可见性跟随后端 `ScanService`（`scan_set_visibility_rules`），快捷面板不再单独接收黑名单参数；
 - 响应字段（实际 DTO，字段统一为 snake_case，与前端读取一致）：
 
 ```text

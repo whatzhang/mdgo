@@ -128,7 +128,7 @@
     min-width: 0;
     min-height: 64px;
     border-radius: var(--radius-xl);
-    background: linear-gradient(180deg, #fcfdfe 0%, #f8fafc 100%);
+    background: linear-gradient(180deg, rgba(37, 99, 235, 0.09), rgba(255, 255, 255, 0) 60px), var(--color-bg, #fff);
     box-shadow: var(--shadow-sm-qp);
     transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
@@ -341,7 +341,7 @@
 }
 
 .qp-tile.is-off {
-    background: linear-gradient(180deg, #fcfcfd 0%, #f8f9fb 100%);
+    background: linear-gradient(180deg, rgba(37, 99, 235, 0.09), rgba(255, 255, 255, 0) 60px), var(--color-bg, #fff); 
 }
 
 .qp-tile.is-muted .qp-value {
@@ -349,7 +349,7 @@
 }
 
 .qp-tile.is-warn {
-    background: linear-gradient(180deg, #fffdf9 0%, #fffaf2 100%);
+    background: linear-gradient(180deg, rgba(217, 119, 6, 0.09), rgba(255, 255, 255, 0) 60px), var(--color-bg, #fff);
 }
 
 .qp-tile.is-warn .qp-value {
@@ -357,7 +357,7 @@
 }
 
 .qp-tile.is-error {
-    background: linear-gradient(180deg, #fffdfc 0%, #fff7f6 100%);
+    background: linear-gradient(180deg, rgba(220, 38, 38, 0.075), rgba(255, 255, 255, 0) 60px), var(--color-bg, #fff);
 }
 
 .qp-tile.is-error .qp-value {

@@ -4071,7 +4071,7 @@ button.am-ext {
 .am-blank-state h2 {
     margin: 4px 0 0;
     color: var(--am-ink);
-    font-size: 19px;
+    font-size: 16px;
     font-weight: 700;
     line-height: 1.4;
 }

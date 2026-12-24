@@ -438,6 +438,26 @@ impl GitReadService {
         })
     }
 
+    /// 仅取当前分支名（含逗号的合法分支名也无歧义），不枚举全部 refs。
+    pub fn current_branch(
+        &self,
+        dir: &str,
+        cancel: &CancelFlag,
+    ) -> Result<Option<String>, GitError> {
+        let scope = RepoScope::resolve(&self.runner, dir, cancel)?;
+        let out = self.run_strs(
+            &scope.root,
+            &["symbolic-ref", "-q", "--short", "HEAD"],
+            5,
+            cancel,
+        )?;
+        if !out.success() {
+            return Ok(None);
+        }
+        let branch = out.stdout_text().trim().to_string();
+        Ok((!branch.is_empty()).then_some(branch))
+    }
+
     // ─────────────────────────── show ───────────────────────────
 
     pub fn show(

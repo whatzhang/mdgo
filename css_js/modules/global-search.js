@@ -78,6 +78,7 @@
         indexAt: 0,
         buildingIndex: false,
         recent: [],
+        recentLoadedKey: null,
         expanded: new Set(),
         hybridPending: false,
         page: 1,
@@ -1554,8 +1555,10 @@ ${body}
 
     // ─────────────────────────── 最近搜索 ───────────────────────────
     function loadRecent() {
+        let key = '';
         try {
-            const raw = localStorage.getItem(recentKey());
+            key = recentKey();
+            const raw = localStorage.getItem(key);
             const arr = raw ? JSON.parse(raw) : [];
             S.recent = Array.isArray(arr)
                 ? arr.map((x) => (typeof x === 'string' ? { q: x, n: 0, t: 0 } : x))
@@ -1563,6 +1566,7 @@ ${body}
                     .slice(0, 10)
                 : [];
         } catch (e) { S.recent = []; }
+        S.recentLoadedKey = key;
     }
 
     /** 记录查询（带结果数）；输入停顿即记录，不要求用户"打开某条结果"。 */
@@ -1573,6 +1577,7 @@ ${body}
         const arr = [{ q: query, n, t: Date.now() }, ...S.recent.filter((x) => x.q !== query)].slice(0, 10);
         S.recent = arr;
         try { localStorage.setItem(recentKey(), JSON.stringify(arr)); } catch (e) { /* 忽略配额 */ }
+        try { S.recentLoadedKey = recentKey(); } catch (e) { /* 忽略 */ }
         try {
             if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
                 recordNonFileOperation(OPERATION_TYPES.SEARCH, query,  n + ' 条结果');
@@ -1622,7 +1627,9 @@ ${body}
     window.mdgoSearch = {
         open: openGlobalSearch,
         recent: () => {
-            loadRecent();
+            let key = '';
+            try { key = recentKey(); } catch (e) { /* 忽略 */ }
+            if (S.recentLoadedKey !== key) loadRecent();
             return S.recent.slice();
         },
         stats: () => ({

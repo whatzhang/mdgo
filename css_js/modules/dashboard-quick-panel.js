@@ -520,14 +520,21 @@
         };
     }
 
-    function requestLoad(force) {
+    function requestLoad(force, forceCreationsRefresh = false) {
         if (!mounted || !currentRoot) return Promise.resolve();
         if (!hasBackend) {
             renderUnavailable();
             return Promise.resolve();
         }
         if (flight && flight.root === currentRoot) {
-            if (force) flight.pendingForce = true;
+            if (force) {
+                // 即使当前在途请求已经是 force，也要在它结束后再强制拉一次：
+                // 该请求可能在用户点击刷新前就已发出（例如随后刚切换了 VPN 节点、
+                // 刚新增了文件），其结果不包含点击时刻的最新状态，不能视为本次
+                // 刷新的结果。否则刷新按钮会被在途的旧请求静默吞掉。
+                flight.pendingForce = true;
+                if (forceCreationsRefresh) flight.pendingCreationsForce = true;
+            }
             return flight.promise;
         }
         const rootAtStart = currentRoot;
@@ -537,14 +544,18 @@
             renderSkeleton();
         }
         const seq = ++requestSeq;
-        const currentFlight = { root: rootAtStart, pendingForce: false, promise: null };
+        const currentFlight = {
+            root: rootAtStart,
+            pendingForce: false,
+            pendingCreationsForce: false,
+            promise: null,
+        };
         currentFlight.promise = (async () => {
             try {
                 const data = await invokeTauri('dashboard_quick_overview', {
                     dirPath: rootAtStart,
                     forceRefresh: baseForce,
-                    dirBlacklist: currentScanDirBlacklist(),
-                    fileBlacklist: currentFileBlacklist(),
+                    forceCreationsRefresh: baseForce && !!forceCreationsRefresh,
                 });
                 if (!mounted || seq !== requestSeq || currentRoot !== rootAtStart) return;
                 const previous = snapshot;
@@ -576,7 +587,9 @@
             flight = null;
             if (currentFlight.pendingForce && mounted && currentRoot === rootAtStart) {
                 setTimeout(() => {
-                    if (mounted && currentRoot === rootAtStart) requestLoad(true);
+                    if (mounted && currentRoot === rootAtStart) {
+                        requestLoad(true, currentFlight.pendingCreationsForce);
+                    }
                 }, 0);
             } else if (manualRefresh) {
                 // 最后一次在途请求结束（没有排队的 force 追加）→ 退出手动刷新忙碌态
@@ -1464,22 +1477,11 @@
             case 'github-sync-now':
                 return handleGithubRetry();
             case 'reload-force':
-                return requestLoad(true);
+                return requestLoad(true, true);
             case 'refresh-manual': {
-                // 手动刷新：force 重采全部数据并回写后端缓存。
-                // manualRefresh 标记 + 根节点 .qp-refreshing（按钮旋转 + 禁用），
-                // 忙碌态一直保持到「最后一次」在途请求结束（含排队的 force 追加）。
                 manualRefresh = true;
                 if (root) root.classList.add('qp-refreshing');
-                let p;
-                if (flight) {
-                    // 已有请求在途：标记完成后追加一次 force 重采，避免本次点击被丢弃
-                    flight.pendingForce = true;
-                    p = flight.promise;
-                } else {
-                    p = requestLoad(true);
-                }
-                return p;
+                return requestLoad(true, true);
             }
             case 'open-knowledge':
                 return openView('knowledge');

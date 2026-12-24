@@ -3,6 +3,7 @@ pub mod ai_summary;
 pub mod anthropic;
 pub mod chat;
 pub mod dashboard;
+pub mod dashboard_cache;
 pub mod inline_suggest;
 pub mod llm;
 pub mod llm_chat;

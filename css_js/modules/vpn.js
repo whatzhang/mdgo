@@ -757,7 +757,7 @@
             <td class="vpn-chain">${vpnEsc((c.chains || []).join(' → ') || '—')}</td>
             ${showProcess ? `<td class="vpn-muted">${vpnEsc(c.process || '—')}</td>` : ''}
             <td class="vpn-col-num">${vpnFmtBytes(c.upload)}</td><td class="vpn-col-num">${vpnFmtBytes(c.download)}</td>
-            <td class="vpn-col-num"><button class="btn btn-danger btn-sm" data-vpn-act="kill" data-vpn-id="${vpnEsc(c.id)}">断开</button></td>
+            <td class="vpn-col-num"><button class="btn btn-sm no-shadow" data-vpn-act="kill" data-vpn-id="${vpnEsc(c.id)}">断开</button></td>
         </tr>`).join('');
     }
 

@@ -110,9 +110,8 @@ button.aop-pill:focus-visible { outline: 2px solid var(--color-primary); outline
     min-width: 0;
     min-height: 76px;
     padding: 8px 10px;
-    border: 1px solid transparent;
     border-radius: var(--radius-xl);
-    background: linear-gradient(180deg, #fcfdfe 0%, #f8fafc 100%);
+    background: linear-gradient(180deg, rgba(124, 58, 237, 0.08), rgba(255, 255, 255, 0) 60px), var(--color-bg, #fff);
     box-shadow: var(--shadow-sm-qp);
 }
 .aop-kpi:hover {

@@ -6,6 +6,7 @@
 
 pub mod analytics;
 pub mod classifier;
+pub mod creations;
 pub mod model;
 pub mod order;
 pub mod query;

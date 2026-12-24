@@ -39,6 +39,7 @@ use commands::system::SystemMonitorState;
 use futures_util::future::BoxFuture;
 use log::LevelFilter;
 use tauri::{Emitter, Manager};
+use tauri_plugin_window_state::{StateFlags, WindowExt};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 use crate::core::knowledge::bookmark::enrichment::BookmarkSummarizer;
@@ -54,6 +55,14 @@ use crate::core::approval::{ApprovalGate, ApprovalOutcome};
 
 use std::sync::RwLock;
 use std::time::Duration;
+
+/// 主窗口持久化到 `.window-state.json` 的状态：尺寸、位置、最大化。
+///
+/// 刻意不启用 VISIBLE：Windows/Linux 点关闭只是隐藏到托盘，若记住「不可见」，
+/// 下次启动窗口会直接处于隐藏状态。
+pub(crate) fn main_window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
+}
 
 /// LLM 连接配置（中央化，由前端保存后通过命令更新）
 #[derive(Clone, Debug)]
@@ -574,20 +583,31 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         // 记住主窗口上次的尺寸 / 位置 / 最大化状态，下次启动自动恢复。
-        // 刻意不启用 VISIBLE：Windows/Linux 点关闭只是隐藏到托盘，若记住「不可见」，
-        // 下次启动窗口会直接处于隐藏状态。持久化文件为 app_config_dir 下的 .window-state.json。
+        // 持久化文件为 app_config_dir 下的 .window-state.json。
+        // skip_initial_state("main")：插件不再在窗口就绪后才恢复（那会让窗口先以
+        // tauri.conf.json 的初始尺寸显示一帧）；改由 setup 在首次 show 前手动恢复。
+        // 插件仍会注册窗口事件监听，并在退出时保存状态。
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::SIZE
-                        | tauri_plugin_window_state::StateFlags::POSITION
-                        | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-                )
+                .with_state_flags(main_window_state_flags())
+                .skip_initial_state("main")
                 .build(),
         )
         .manage(SystemMonitorState::new())
         .manage(TaskRegistry::new())
         .setup(move |app| {
+            // 主窗口在 tauri.conf.json 中以 visible=false 创建。先同步恢复上次的位置/
+            // 尺寸/最大化状态，再首次 show，避免先以初始尺寸显示一帧再跳到恢复尺寸。
+            let autostart = std::env::args().any(|a| a == "--autostart");
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(e) = window.restore_state(main_window_state_flags()) {
+                    log::warn!("[window-state] 恢复主窗口状态失败: {e}");
+                }
+                if !autostart {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
             // Intel macOS：ORT 的 x86_64 官方运行时是独立动态库，只随 Intel DMG 打包。
             // Tauri 把它放进 Contents/Frameworks（签名时可一并签名，避免资源目录内
             // 未签名 dylib 被 Hardened Runtime 拒绝）。
@@ -806,7 +826,7 @@ pub fn run() {
                 Err(e) => log::warn!("[tray] 系统托盘创建失败，应用将以无托盘模式运行: {}", e),
             }
             // `--autostart`（开机自启）：静默进入托盘，不弹主窗口
-            if std::env::args().any(|a| a == "--autostart") {
+            if autostart {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }

@@ -102,6 +102,24 @@ pub struct EmailStore {
     fts: bool,
 }
 
+/// Dashboard「最近工具记录」需要的最新收件箱邮件摘要。
+#[derive(Debug, Clone)]
+pub struct DashboardInboxMessage {
+    pub id: String,
+    pub subject: String,
+    pub from_name: String,
+    pub from_email: String,
+    pub date: i64,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DashboardInboxMail {
+    Unconfigured,
+    Empty,
+    Message(DashboardInboxMessage),
+}
+
 /// 批量落库项（借用已有解析结果，避免复制大正文）。
 pub struct MessageBatchItem<'a> {
     pub summary: &'a EmailSummary,
@@ -185,6 +203,9 @@ impl EmailStore {
                 ON email_messages(folder_id, date DESC);
             CREATE INDEX IF NOT EXISTS idx_email_msg_account_date
                 ON email_messages(account_id, date DESC);
+            -- Dashboard 最新收件箱邮件：account/folder 等值 + date/uid 有序，直接索引 seek。
+            CREATE INDEX IF NOT EXISTS idx_email_msg_folder_date_uid
+                ON email_messages(account_id, folder_id, date DESC, uid DESC);
 
 
             CREATE TABLE IF NOT EXISTS email_vectors (
@@ -940,6 +961,62 @@ impl EmailStore {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(inserted)
+    }
+
+    /// Dashboard 专用：一个只读连接内完成当前账号收件箱最新邮件摘要的读取。
+    ///
+    /// 与原 `accounts().first() → folders().find(inbox) → list_messages(limit=1)`
+    /// 选择规则一致；返回状态用于区分“未配置 / 空箱 / 有邮件”。
+    pub fn dashboard_latest_inbox(&self) -> Result<DashboardInboxMail, String> {
+        let conn = self.read()?;
+        let account_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM email_accounts ORDER BY created_at ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(account_id) = account_id else {
+            return Ok(DashboardInboxMail::Unconfigured);
+        };
+        let folder_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM email_folders
+                 WHERE account_id=?1 AND role='inbox'
+                 ORDER BY name ASC LIMIT 1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(folder_id) = folder_id else {
+            return Ok(DashboardInboxMail::Empty);
+        };
+        let message = conn
+            .query_row(
+                "SELECT id, subject, from_name, from_email, date, flags
+                 FROM email_messages
+                 WHERE account_id=?1 AND folder_id=?2
+                 ORDER BY date DESC, uid DESC LIMIT 1",
+                params![account_id, folder_id],
+                |row| {
+                    let flags: String = row.get(5)?;
+                    Ok(DashboardInboxMessage {
+                        id: row.get(0)?,
+                        subject: row.get(1)?,
+                        from_name: row.get(2)?,
+                        from_email: row.get(3)?,
+                        date: row.get(4)?,
+                        unread: !flags.contains("\\Seen"),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(message
+            .map(DashboardInboxMail::Message)
+            .unwrap_or(DashboardInboxMail::Empty))
     }
 
     /// 邮件列表。
@@ -2394,6 +2471,67 @@ mod tests {
         }
         assert_eq!(store.search_all("attachment-only-token", 10).unwrap().len(), 1);
         assert_eq!(store.message(&summary.id).unwrap().unwrap().attachments.len(), 1);
+    }
+
+    #[test]
+    fn dashboard_latest_inbox_distinguishes_states_and_picks_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EmailStore::open(&dir.path().join("email.db")).unwrap();
+        assert!(matches!(
+            store.dashboard_latest_inbox().unwrap(),
+            DashboardInboxMail::Unconfigured
+        ));
+        store.add_account(&account()).unwrap();
+        assert!(matches!(
+            store.dashboard_latest_inbox().unwrap(),
+            DashboardInboxMail::Empty
+        ));
+        let folder = EmailFolder {
+            id: "acc-1:INBOX".into(),
+            account_id: "acc-1".into(),
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: "inbox".into(),
+            unread: 0,
+            total: 0,
+        };
+        store.upsert_folder(&folder).unwrap();
+        assert!(matches!(
+            store.dashboard_latest_inbox().unwrap(),
+            DashboardInboxMail::Empty
+        ));
+
+        let make = |id: &str, uid: u32, date: i64, subject: &str, flags: Vec<String>| EmailSummary {
+            id: id.into(),
+            account_id: "acc-1".into(),
+            folder_id: folder.id.clone(),
+            uid,
+            message_id: format!("<{id}@example.com>"),
+            subject: subject.into(),
+            from: EmailAddress { name: "Alice".into(), email: "alice@example.com".into() },
+            to: vec![],
+            date,
+            flags,
+            snippet: String::new(),
+            has_attachments: false,
+            unread: true,
+            starred: false,
+            marker: String::new(),
+        };
+        let old = make("old", 1, 100, "Old", vec![r"\Seen".into()]);
+        let newer = make("newer", 2, 200, "Newer", vec![]);
+        store.upsert_message(&old, &[], "", "", &[], false).unwrap();
+        store.upsert_message(&newer, &[], "", "", &[], false).unwrap();
+        match store.dashboard_latest_inbox().unwrap() {
+            DashboardInboxMail::Message(message) => {
+                assert_eq!(message.id, "newer");
+                assert_eq!(message.subject, "Newer");
+                assert_eq!(message.from_name, "Alice");
+                assert_eq!(message.date, 200);
+                assert!(message.unread);
+            }
+            other => panic!("应返回最新邮件，实际为 {other:?}"),
+        }
     }
 
     #[test]

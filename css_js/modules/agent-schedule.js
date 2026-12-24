@@ -604,7 +604,7 @@
       </div>
       <div class="todo-form-group">
         <label class="todo-form-label">Agent 指令</label>
-        <textarea class="todo-form-input" data-as-field="prompt" rows="5" placeholder="描述任务执行时要做什么；未来执行时不能依赖当前聊天上下文...">${esc(prompt)}</textarea>
+        <textarea class="todo-form-input" data-as-field="prompt" rows="5" placeholder="描述任务执行时要做什么；未来执行时不能依赖当前聊天上下文..." style="max-height: 400px;">${esc(prompt)}</textarea>
       </div>
       <div class="todo-form-group">
         <label class="todo-form-label">Cron 定时任务</label>

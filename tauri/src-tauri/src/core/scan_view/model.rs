@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::creations::{CreationFile, CreationsIndex, LatestCreation};
 use super::order::ChildOrder;
 use super::visibility::ViewVisibilityPolicy;
 
@@ -86,6 +87,8 @@ pub struct RootIndex {
     by_path: HashMap<String, NodeId>,
     next_id: NodeId,
     stats: ScanStats,
+    /// Dashboard 最新类型文档的派生索引；随文件树变化增量维护。
+    creations: CreationsIndex,
 }
 
 pub fn now_ms() -> i64 {
@@ -179,6 +182,7 @@ impl RootIndex {
             by_path: HashMap::from([(String::new(), 0)]),
             next_id: 1,
             stats: ScanStats::default(),
+            creations: CreationsIndex::default(),
         }
     }
 
@@ -317,6 +321,9 @@ impl RootIndex {
             );
             self.stats.total_files += 1;
             self.stats.total_size_bytes = self.stats.total_size_bytes.saturating_add(size);
+            if let Some(file) = self.files.get(&id) {
+                self.creations.add_file(file);
+            }
             ChildOrder::new(mtime_ns, &name, NodeKind::File, id)
         };
         self.by_path.insert(rel_path.to_string(), id);
@@ -347,6 +354,7 @@ impl RootIndex {
                     stack.push(*child_id);
                 }
             } else if let Some(file) = self.files.remove(&node_id) {
+                self.creations.remove_file(&file);
                 self.by_path.remove(&file.rel_path);
                 self.stats.total_files = self.stats.total_files.saturating_sub(1);
                 self.stats.total_size_bytes =
@@ -520,6 +528,7 @@ impl RootIndex {
                     return ApplyOutcome::Unchanged;
                 }
                 self.remove_from_parent(parent_id, &Self::file_child_order(&old));
+                self.creations.remove_file(&old);
                 self.stats.total_size_bytes = self
                     .stats
                     .total_size_bytes
@@ -537,6 +546,9 @@ impl RootIndex {
                 };
                 let new_order = Self::file_child_order(&new_node);
                 self.files.insert(id, new_node);
+                if let Some(file) = self.files.get(&id) {
+                    self.creations.add_file(file);
+                }
                 if let Some(parent) = self.dirs.get_mut(&parent_id) {
                     parent.children.insert(new_order, id);
                 }
@@ -591,6 +603,33 @@ impl RootIndex {
     /// impossible); kept for completeness of the domain API.
     pub fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
+    }
+
+    /// Dashboard「最新类型文档」的派生查询；不触碰文件系统。
+    pub fn latest_creations(&self) -> Vec<LatestCreation> {
+        self.creations.latest_creations()
+    }
+
+    /// 下一个需要读取文件头的 Markdown（只返回可能改变“最新看板”的候选）。
+    pub fn next_kanban_candidate(&self) -> Option<CreationFile> {
+        self.creations.next_kanban_candidate()
+    }
+
+    pub fn cached_kanban_verdict(&self, candidate: &CreationFile) -> Option<bool> {
+        self.creations.cached_kanban_verdict(candidate)
+    }
+
+    pub fn apply_kanban_verdict(&mut self, candidate: &CreationFile, kanban: bool) -> bool {
+        self.creations.apply_kanban_verdict(candidate, kanban)
+    }
+
+    pub fn kanban_results_snapshot(&self) -> HashMap<CreationFile, bool> {
+        self.creations.results_snapshot()
+    }
+
+    /// 非强制重建时保留同一文件版本的看板分类结果。
+    pub fn carry_kanban_results_from(&mut self, previous: &HashMap<CreationFile, bool>) {
+        self.creations.carry_kanban_results_from(previous);
     }
 
     pub fn root_path_ref(&self) -> &Path {

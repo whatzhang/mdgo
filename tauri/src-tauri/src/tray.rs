@@ -15,6 +15,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder,
 };
+use tauri_plugin_window_state::WindowExt;
 
 use crate::core::vpn::types::{ProxyGroup, ProxyNode, VpnState};
 
@@ -477,6 +478,12 @@ fn create_main_window<R: Runtime>(app: &AppHandle<R>) {
     };
     match result {
         Ok(window) => {
+            // 主窗口按 tauri.conf.json 以 visible=false 创建，且插件跳过了初始恢复；
+            // 重建时同样要先恢复上次状态再显示，避免再次出现启动闪烁或一直不显示。
+            if let Err(e) = window.restore_state(crate::main_window_state_flags()) {
+                log::warn!("[tray] 恢复主窗口状态失败: {e}");
+            }
+            let _ = window.show();
             let _ = window.set_focus();
         }
         Err(e) => log::error!("[tray] 重新创建主窗口失败: {}", e),

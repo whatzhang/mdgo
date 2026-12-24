@@ -2,46 +2,40 @@
 //!
 //! 设计目标（D1）：
 //! - 前端只发一次 IPC，拿到各卡片的完整快照；
-//! - 阻塞型数据源（Git 子进程 / SQLite / 文件扫描 / keyring）在阻塞线程并行执行，
-//!   异步数据源并发等待；每个 section 独立捕获错误，不拖垮整个面板；
-//! - 状态类数据实时读取；Git / 邮件 / 会话 / GitHub 设置统计 / 最近新增做短 TTL 缓存；
+//! - 阻塞型数据源（Git 子进程 / SQLite / keyring）在阻塞线程并行执行，异步数据源并发等待；
+//!   每个 section 独立捕获错误，不拖垮整个面板；
+//! - 状态类数据实时读取；Git / 邮件用单飞 + stale-while-revalidate 的 TTL 缓存，
+//!   GitHub 设置统计仍用普通短 TTL 缓存；最新类型文档直接读取 ScanService 的增量派生索引；
 //! - 不返回 token / 密码等敏感明文。
 //!
 //! 当前快照不包含“全局搜索最近记录”（D2：前端 localStorage 按库维护）。
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
-use walkdir::WalkDir;
-
-use crate::core::db::utils::IgnoreMatcher;
-use crate::core::email::{EmailStore, ListQuery};
-use crate::core::git::{CancelFlag, GitError, GitReadService, LogQuery, RefKind, RefsQuery};
+use crate::core::email::store::DashboardInboxMail;
+use crate::core::email::EmailStore;
+use crate::core::git::{CancelFlag, GitError, GitReadService, LogQuery};
 use crate::core::knowledge::githubstars;
+use crate::core::scan_view::ScanService;
 use crate::core::sync::types::SyncSnapshot;
 use crate::core::sync::SyncManager;
-use crate::core::vpn::VpnManager;
+use crate::core::vpn::{types::ProxyGroup, VpnManager};
 use crate::core::Indexer;
 use crate::AppState;
 
+use super::dashboard_cache::SwrCache;
+
 // 慢数据源统一 30 分钟缓存：过期后切到 Dashboard 自动重采并回写；
 // 用户也可点面板「快捷操作」行右侧的刷新按钮（force_refresh）立即重采。
-// 实时分区（VPN 状态 / 索引状态 / 同步状态）不走缓存，仍每次现读。
+// 实时分区（VPN 状态与当前节点 / 索引状态 / 同步状态）不走缓存，仍每次现读。
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30 * 60);
 const GIT_TTL: Duration = SNAPSHOT_TTL;
 const EMAIL_TTL: Duration = SNAPSHOT_TTL;
 const GITHUB_TTL: Duration = SNAPSHOT_TTL;
-const CREATIONS_TTL: Duration = SNAPSHOT_TTL;
-const VPN_NODE_TTL: Duration = SNAPSHOT_TTL;
-
-const CREATION_MAX_DEPTH: usize = 20;
-const KANBAN_HEADER_BYTES: usize = 8192;
 const ERROR_MAX_CHARS: usize = 500;
 
 // ─── DTO ───
@@ -239,12 +233,6 @@ impl<T> TtlCache<T> {
     }
 }
 
-#[derive(Clone)]
-struct VpnNodeMeta {
-    node: String,
-    delay_ms: Option<u64>,
-}
-
 #[derive(Clone, Default)]
 struct GithubBase {
     last_synced_at_ms: Option<i64>,
@@ -254,21 +242,17 @@ struct GithubBase {
 }
 
 struct DashboardCaches {
-    git: TtlCache<DashboardGit>,
-    email: TtlCache<DashboardEmail>,
+    git: SwrCache<DashboardGit>,
+    email: SwrCache<DashboardEmail>,
     github: TtlCache<GithubBase>,
-    creations: TtlCache<Vec<DashboardCreation>>,
-    vpn_node: TtlCache<VpnNodeMeta>,
 }
 
 fn caches() -> &'static DashboardCaches {
     static CACHE: OnceLock<DashboardCaches> = OnceLock::new();
     CACHE.get_or_init(|| DashboardCaches {
-        git: TtlCache::new(),
-        email: TtlCache::new(),
+        git: SwrCache::new(),
+        email: SwrCache::new(),
         github: TtlCache::new(),
-        creations: TtlCache::new(),
-        vpn_node: TtlCache::new(),
     })
 }
 
@@ -282,27 +266,28 @@ pub fn invalidate_github_cache(dir_path: &str) {
 // ─── 聚合入口 ───
 
 /// 聚合 Dashboard 左卡片数据。单个数据源失败会写入对应 section 的 error，不影响其它 section。
+///
 pub async fn gather(
     app: &AppHandle,
     dir_path: &str,
     force_refresh: bool,
-    dir_blacklist: &[String],
-    file_blacklist: &[String],
+    force_creations_refresh: bool,
 ) -> Result<DashboardQuickSnapshot, String> {
     let canonical = crate::core::db::global::sanitize_kb_dir(dir_path)?;
     let dir = canonical.to_string_lossy().to_string();
 
-    let (indexer, email_store, vpn_manager, sync_manager) = {
+    let (indexer, email_store, vpn_manager, sync_manager, scan_service) = {
         let state = app.state::<AppState>();
         (
             state.indexer.clone(),
             state.email_store.clone(),
             app.state::<Arc<VpnManager>>().inner().clone(),
             crate::core::sync::manager(app),
+            state.scan_service.clone(),
         )
     };
 
-    let vpn_fut = gather_vpn(vpn_manager, force_refresh);
+    let vpn_fut = gather_vpn(vpn_manager);
     let dir_for_index = dir.clone();
     let index_fut = async move { gather_index(indexer, &dir_for_index).await };
 
@@ -314,23 +299,9 @@ pub async fn gather(
     let github_handle =
         tokio::task::spawn_blocking(move || gather_github(&dir_for_github, force_refresh));
 
-    let dir_for_git = dir.clone();
-    let git_handle = tokio::task::spawn_blocking(move || gather_git(&dir_for_git, force_refresh));
-
-    let email_handle =
-        tokio::task::spawn_blocking(move || gather_email(email_store, force_refresh));
-
-    let dir_for_creations = dir.clone();
-    let dir_blacklist = dir_blacklist.to_vec();
-    let file_blacklist = file_blacklist.to_vec();
-    let creations_handle = tokio::task::spawn_blocking(move || {
-        gather_creations(
-            &dir_for_creations,
-            &dir_blacklist,
-            &file_blacklist,
-            force_refresh,
-        )
-    });
+    let git_fut = gather_git(dir.clone(), force_refresh);
+    let email_fut = gather_email(email_store, force_refresh);
+    let creations_fut = gather_creations(scan_service, dir.clone(), force_creations_refresh);
 
     let (vpn, index, sync_res, github_res, git_res, email_res, creations_res) =
         tokio::join!(
@@ -338,19 +309,19 @@ pub async fn gather(
             index_fut,
             sync_handle,
             github_handle,
-            git_handle,
-            email_handle,
-            creations_handle
+            git_fut,
+            email_fut,
+            creations_fut
         );
 
     let sync = sync_res.unwrap_or_else(|e| DashboardSync::error(format!("同步查询任务失败: {}", e)));
     let github_stars = github_res
         .unwrap_or_else(|e| DashboardGithubStars::error(format!("GitHub Star 查询任务失败: {}", e)));
-    let git = git_res.unwrap_or_else(|e| DashboardGit::error(format!("Git 查询任务失败: {}", e)));
-    let email = email_res.unwrap_or_else(|e| DashboardEmail::error(format!("邮件查询任务失败: {}", e)));
+    let git = git_res.unwrap_or_else(|e| DashboardGit::error(e));
+    let email = email_res.unwrap_or_else(|e| DashboardEmail::error(e));
     let creations = creations_res.unwrap_or_else(|e| DashboardCreations {
         items: Vec::new(),
-        error: Some(format!("最近新增扫描任务失败: {}", e)),
+        error: Some(truncate_message(&e)),
     });
 
     Ok(DashboardQuickSnapshot {
@@ -368,7 +339,7 @@ pub async fn gather(
 
 // ─── VPN ───
 
-async fn gather_vpn(manager: Arc<VpnManager>, force_refresh: bool) -> DashboardVpn {
+async fn gather_vpn(manager: Arc<VpnManager>) -> DashboardVpn {
     let vpn = manager.state();
     let connection = vpn.connection.state.as_str();
     let core_state = vpn.core.state.as_str();
@@ -418,7 +389,7 @@ async fn gather_vpn(manager: Arc<VpnManager>, force_refresh: bool) -> DashboardV
     }
 
     let (node, delay_ms) = if matches!(state, "connected" | "degraded") {
-        load_vpn_node(&manager, force_refresh).await
+        load_vpn_node(&manager).await
     } else {
         (None, None)
     };
@@ -431,19 +402,35 @@ async fn gather_vpn(manager: Arc<VpnManager>, force_refresh: bool) -> DashboardV
     }
 }
 
-async fn load_vpn_node(manager: &VpnManager, force_refresh: bool) -> (Option<String>, Option<u64>) {
-    if !force_refresh {
-        if let Some(cached) = caches().vpn_node.get("global", VPN_NODE_TTL) {
-            return (Some(cached.node), cached.delay_ms);
+/// 选出 VPN 页面正在展示的「当前节点」所在策略组。
+///
+/// 必须与 `vpn.js` 的 `vpnCurrentGroup()` 一致：先忽略内核自带的 GLOBAL 策略组，
+/// 再找 `now` 是该组成员的第一个组。GLOBAL 也是 Selector，按名称排序后通常排在
+/// 最前；若把它算进来，快捷面板会一直显示 GLOBAL 的 now，而用户实际切换的是
+/// VPN 页面里另一个策略组的节点，刷新多少次都不会变。
+fn pick_current_proxy_group(groups: &[ProxyGroup]) -> Option<&ProxyGroup> {
+    let mut fallback = None;
+    for group in groups
+        .iter()
+        .filter(|group| !group.name.trim().eq_ignore_ascii_case("GLOBAL"))
+    {
+        if fallback.is_none() {
+            fallback = Some(group);
+        }
+        if group.nodes.iter().any(|node| node.name == group.now) {
+            return Some(group);
         }
     }
+    fallback
+}
+
+async fn load_vpn_node(manager: &VpnManager) -> (Option<String>, Option<u64>) {
+    // 当前节点是高频变化的状态，不做 TTL 缓存：选中节点后快捷面板应立即反映，
+    // 不能依赖用户点“强制刷新”或等 30 分钟缓存过期。GLOBAL 组的 now 只反映
+    // GLOBAL 自身的选择，不代表 VPN 页面中用户切换的节点，因此同样要忽略。
     match manager.proxies().await {
         Ok(groups) => {
-            let chosen = groups
-                .iter()
-                .find(|g| g.nodes.iter().any(|n| n.name == g.now))
-                .or_else(|| groups.first());
-            let Some(group) = chosen else {
+            let Some(group) = pick_current_proxy_group(&groups) else {
                 return (None, None);
             };
             if group.now.trim().is_empty() {
@@ -452,17 +439,9 @@ async fn load_vpn_node(manager: &VpnManager, force_refresh: bool) -> (Option<Str
             let delay = group
                 .nodes
                 .iter()
-                .find(|n| n.name == group.now)
-                .and_then(|n| n.delay);
-            let node = group.now.clone();
-            caches().vpn_node.set(
-                "global".into(),
-                VpnNodeMeta {
-                    node: node.clone(),
-                    delay_ms: delay,
-                },
-            );
-            (Some(node), delay)
+                .find(|node| node.name == group.now)
+                .and_then(|node| node.delay);
+            (Some(group.now.clone()), delay)
         }
         Err(e) => {
             log::debug!("[dashboard] 读取 VPN 节点失败: {}", e);
@@ -703,17 +682,20 @@ fn fetch_github_base(dir_path: &str) -> Result<GithubBase, String> {
 
 // ─── Git ───
 
-fn gather_git(dir_path: &str, force_refresh: bool) -> DashboardGit {
-    if !force_refresh {
-        if let Some(cached) = caches().git.get(dir_path, GIT_TTL) {
-            return cached;
-        }
-    }
-    let dto = fetch_git(dir_path);
-    if dto.state != "error" {
-        caches().git.set(dir_path.to_string(), dto.clone());
-    }
-    dto
+async fn gather_git(dir_path: String, force_refresh: bool) -> Result<DashboardGit, String> {
+    let cache_key = dir_path.clone();
+    let cached = caches()
+        .git
+        .get_or_load(&cache_key, GIT_TTL, force_refresh, move || {
+            let dto = fetch_git(&dir_path);
+            if dto.state == "error" {
+                Err(dto.error.unwrap_or_else(|| "Git 查询失败".to_string()))
+            } else {
+                Ok(dto)
+            }
+        })
+        .await?;
+    Ok((*cached).clone())
 }
 
 fn fetch_git(dir_path: &str) -> DashboardGit {
@@ -726,17 +708,9 @@ fn fetch_git(dir_path: &str) -> DashboardGit {
     };
     match service.log(dir_path, &query, &cancel) {
         Ok(log) => {
-            let branch = service
-                .refs(
-                    dir_path,
-                    &RefsQuery {
-                        kind: RefKind::Branches,
-                        max: 1,
-                    },
-                    &cancel,
-                )
-                .ok()
-                .and_then(|refs| refs.current_branch);
+            // 不再为了取当前分支枚举全部 branches/remotes/tags；用单条
+            // symbolic-ref 获取，避免装饰字符串以逗号切分时误解析含逗号的合法分支名。
+            let branch = service.current_branch(dir_path, &cancel).ok().flatten();
             if log.unborn || log.commits.is_empty() {
                 return DashboardGit {
                     state: "unborn".into(),
@@ -768,338 +742,72 @@ fn fetch_git(dir_path: &str) -> DashboardGit {
 
 // ─── 邮件 ───
 
-fn gather_email(store: Arc<EmailStore>, force_refresh: bool) -> DashboardEmail {
-    if !force_refresh {
-        if let Some(cached) = caches().email.get("global", EMAIL_TTL) {
-            return cached;
-        }
-    }
-    let dto = fetch_email(&store);
-    if dto.state == "ok" {
-        caches().email.set("global".into(), dto.clone());
-    }
-    dto
+async fn gather_email(store: Arc<EmailStore>, force_refresh: bool) -> Result<DashboardEmail, String> {
+    let cached = caches()
+        .email
+        .get_or_load("global", EMAIL_TTL, force_refresh, move || {
+            let dto = fetch_email(&store);
+            if dto.state == "error" {
+                Err(dto.error.unwrap_or_else(|| "邮件查询失败".to_string()))
+            } else {
+                Ok(dto)
+            }
+        })
+        .await?;
+    Ok((*cached).clone())
 }
 
 fn fetch_email(store: &EmailStore) -> DashboardEmail {
-    let accounts = match store.accounts() {
-        Ok(accounts) => accounts,
-        Err(e) => return DashboardEmail::error(e),
-    };
-    let Some(account) = accounts.first() else {
-        return DashboardEmail {
+    match store.dashboard_latest_inbox() {
+        Ok(DashboardInboxMail::Unconfigured) => DashboardEmail {
             state: "unconfigured".into(),
             ..Default::default()
-        };
-    };
-    let folders = match store.folders(&account.id) {
-        Ok(folders) => folders,
-        Err(e) => return DashboardEmail::error(e),
-    };
-    let Some(inbox) = folders.iter().find(|f| f.role == "inbox") else {
-        return DashboardEmail {
+        },
+        Ok(DashboardInboxMail::Empty) => DashboardEmail {
             state: "empty".into(),
             ..Default::default()
-        };
-    };
-    let messages = match store.list_messages(&ListQuery {
-        account_id: account.id.clone(),
-        folder_id: inbox.id.clone(),
-        limit: Some(1),
-        offset: Some(0),
-        unread_only: None,
-        starred_only: None,
-        query: None,
-        marker: None,
-    }) {
-        Ok(messages) => messages,
-        Err(e) => return DashboardEmail::error(e),
-    };
-    let Some(msg) = messages.into_iter().next() else {
-        return DashboardEmail {
-            state: "empty".into(),
-            ..Default::default()
-        };
-    };
-    DashboardEmail {
-        state: "ok".into(),
-        message: Some(DashboardEmailMessage {
-            id: msg.id,
-            subject: msg.subject,
-            from_name: msg.from.name,
-            from_email: msg.from.email,
-            date_ms: msg.date.saturating_mul(1000),
-            unread: msg.unread,
-        }),
-        error: None,
+        },
+        Ok(DashboardInboxMail::Message(msg)) => DashboardEmail {
+            state: "ok".into(),
+            message: Some(DashboardEmailMessage {
+                id: msg.id,
+                subject: msg.subject,
+                from_name: msg.from_name,
+                from_email: msg.from_email,
+                date_ms: msg.date.saturating_mul(1000),
+                unread: msg.unread,
+            }),
+            error: None,
+        },
+        Err(e) => DashboardEmail::error(e),
     }
 }
 
 // ─── 最近新增 ───
 
-#[derive(Clone)]
-struct LatestFile {
-    mtime_ms: i64,
-    name: String,
-    path: String,
-}
-
-#[derive(Clone)]
-struct KanbanCacheEntry {
-    mtime_ms: i64,
-    size: u64,
-    kanban: bool,
-}
-
-fn kanban_cache() -> &'static Mutex<HashMap<String, KanbanCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, KanbanCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn gather_creations(
-    dir_path: &str,
-    dir_blacklist: &[String],
-    file_blacklist: &[String],
+/// Dashboard 最新类型文档：直接读取 ScanService 的增量派生索引。
+/// 不再做第二遍 WalkDir；看板 Markdown 的懒分类由 ScanService 负责。
+async fn gather_creations(
+    scan_service: Arc<ScanService>,
+    dir_path: String,
     force_refresh: bool,
-) -> DashboardCreations {
-    let cache_key = format!(
-        "{}|{}|{}",
-        dir_path,
-        dir_blacklist.join("\u{1f}"),
-        file_blacklist.join("\u{1f}")
-    );
-    if !force_refresh {
-        if let Some(items) = caches().creations.get(&cache_key, CREATIONS_TTL) {
-            return DashboardCreations {
-                items,
-                error: None,
-            };
-        }
-    }
-    match scan_creations(dir_path, dir_blacklist, file_blacklist) {
-        Ok(items) => {
-            caches().creations.set(cache_key, items.clone());
-            DashboardCreations {
-                items,
-                error: None,
-            }
-        }
-        Err(e) => DashboardCreations {
-            items: Vec::new(),
-            error: Some(truncate_message(&e)),
-        },
-    }
-}
-
-fn scan_creations(
-    dir_path: &str,
-    dir_blacklist: &[String],
-    file_blacklist: &[String],
-) -> Result<Vec<DashboardCreation>, String> {
-    let root = crate::core::db::global::sanitize_kb_dir(dir_path)?;
-    let ignore = IgnoreMatcher::new(dir_blacklist, file_blacklist);
-    let filter_root = root.clone();
-    let mut latest: HashMap<&'static str, LatestFile> = HashMap::new();
-    let mut markdown_candidates: Vec<(i64, u64, String, String, PathBuf)> = Vec::new();
-
-    let walker = WalkDir::new(&root)
-        .follow_links(false)
-        .max_depth(CREATION_MAX_DEPTH)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let rel = match e.path().strip_prefix(&filter_root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => return true,
-            };
-            if e.file_type().is_dir() {
-                !ignore.should_skip_dir(&rel)
-            } else {
-                !ignore.should_skip_file(&rel)
-            }
-        });
-
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                log::warn!("[dashboard] 最近新增扫描跳过条目: {}", e);
-                continue;
-            }
-        };
-        if entry.depth() == 0 || !entry.file_type().is_file() {
-            continue;
-        }
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-        let rel = match entry.path().strip_prefix(&root) {
-            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if rel.is_empty() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let ext = entry
-            .path()
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let mtime_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        match ext.as_str() {
-            "mmd" => update_latest(&mut latest, "chart", mtime_ms, &name, &rel),
-            "excalidraw" => update_latest(&mut latest, "whiteboard", mtime_ms, &name, &rel),
-            "canvas" => update_latest(&mut latest, "canvas", mtime_ms, &name, &rel),
-            "mm" => update_latest(&mut latest, "mindmap", mtime_ms, &name, &rel),
-            "opml" => update_latest(&mut latest, "outline", mtime_ms, &name, &rel),
-            "md" => {
-                markdown_candidates.push((
-                    mtime_ms,
-                    metadata.len(),
-                    rel.clone(),
-                    name,
-                    entry.path().to_path_buf(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    markdown_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-    let mut kanban: Option<LatestFile> = None;
-    for (mtime_ms, size, rel, name, full_path) in markdown_candidates {
-        if md_is_kanban(&full_path, mtime_ms, size) {
-            kanban = Some(LatestFile {
-                mtime_ms,
-                name,
-                path: rel,
-            });
-            break;
-        }
-    }
-
-    const TYPE_ORDER: [&str; 6] = [
-        "chart",
-        "whiteboard",
-        "canvas",
-        "mindmap",
-        "outline",
-        "kanban",
-    ];
-    let mut items = Vec::new();
-    for kind in TYPE_ORDER {
-        let file = if kind == "kanban" {
-            kanban.as_ref()
-        } else {
-            latest.get(kind)
-        };
-        if let Some(file) = file {
-            items.push(DashboardCreation {
-                kind: kind.to_string(),
-                name: file.name.clone(),
-                path: file.path.clone(),
-                mtime_ms: file.mtime_ms,
-            });
-        }
-    }
-    Ok(items)
-}
-
-fn update_latest(
-    latest: &mut HashMap<&'static str, LatestFile>,
-    kind: &'static str,
-    mtime_ms: i64,
-    name: &str,
-    rel: &str,
-) {
-    let replace = match latest.get(kind) {
-        None => true,
-        Some(current) => {
-            mtime_ms > current.mtime_ms
-                || (mtime_ms == current.mtime_ms && rel < current.path.as_str())
-        }
-    };
-    if replace {
-        latest.insert(
-            kind,
-            LatestFile {
-                mtime_ms,
-                name: name.to_string(),
-                path: rel.to_string(),
-            },
-        );
-    }
-}
-
-fn md_is_kanban(path: &Path, mtime_ms: i64, size: u64) -> bool {
-    let key = path.to_string_lossy().to_string();
-    {
-        let guard = kanban_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
-            if entry.mtime_ms == mtime_ms && entry.size == size {
-                return entry.kanban;
-            }
-        }
-    }
-    let kanban = read_kanban_header(path);
-    let mut guard = kanban_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        key,
-        KanbanCacheEntry {
-            mtime_ms,
-            size,
-            kanban,
-        },
-    );
-    kanban
-}
-
-fn read_kanban_header(path: &Path) -> bool {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
-    let mut buf = vec![0u8; KANBAN_HEADER_BYTES];
-    let read = match file.read(&mut buf) {
-        Ok(read) => read,
-        Err(_) => return false,
-    };
-    let text = String::from_utf8_lossy(&buf[..read]);
-    is_kanban_text(&text)
-}
-
-/// 与前端 `isObsidianKanban` 对齐：frontmatter 起始行 `---` 且包含 `kanban-plugin:`，再以 `---` 结束。
-fn is_kanban_text(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.split_inclusive('\n');
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    if first.trim_end_matches(['\r', '\n']) != "---" {
-        return false;
-    }
-    let mut header = String::new();
-    for line in lines {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
-            return header
-                .lines()
-                .any(|line| line.trim_start().starts_with("kanban-plugin:"));
-        }
-        header.push_str(line);
-    }
-    false
+) -> Result<DashboardCreations, String> {
+    // 只操作当前活动根：滞后旧库请求不能切换全局 ScanService。快捷面板自身刷新
+    // 通过 force_creations_refresh 重建一次快照；顶部刷新按钮已经在外层做过 force。
+    scan_service.ensure_if_active(&dir_path, force_refresh).await?;
+    let items = scan_service.latest_creations(&dir_path).await?;
+    Ok(DashboardCreations {
+        items: items
+            .into_iter()
+            .map(|item| DashboardCreation {
+                kind: item.kind.to_string(),
+                name: item.name,
+                path: item.path,
+                mtime_ms: item.mtime_ms,
+            })
+            .collect(),
+        error: None,
+    })
 }
 
 // ─── 工具函数 ───
@@ -1697,13 +1405,53 @@ fn truncate_message(message: &str) -> String {
 mod tests {
     use super::*;
 
+    fn proxy_group(name: &str, now: &str, node_names: &[&str]) -> ProxyGroup {
+        ProxyGroup {
+            name: name.into(),
+            kind: "Selector".into(),
+            now: now.into(),
+            nodes: node_names
+                .iter()
+                .map(|node| crate::core::vpn::types::ProxyNode {
+                    name: (*node).into(),
+                    kind: "Direct".into(),
+                    delay: None,
+                    delay_state: "untested".into(),
+                    tested_at: None,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
-    fn kanban_header_detection_matches_frontmatter() {
-        assert!(is_kanban_text("---\nkanban-plugin: basic\n---\nbody"));
-        assert!(is_kanban_text("---\r\nkanban-plugin: board\r\n---\r\n"));
-        assert!(!is_kanban_text("---\ntitle: demo\n---\nkanban-plugin: x"));
-        assert!(!is_kanban_text("body\n---\nkanban-plugin: x\n---\n"));
-        assert!(!is_kanban_text("---\nkanban-plugin: x\n"));
+    fn vpn_current_node_ignores_global_group() {
+        // Tauri 侧 /proxies 排序后 GLOBAL 通常排在第一位，但它不是用户实际
+        // 在 VPN 页面里切换的策略组；快捷面板应取 GLOBAL 之后的第一组。
+        let groups = vec![
+            proxy_group("GLOBAL", "线路B", &["线路A", "线路B"]),
+            proxy_group("Ghelper", "线路A", &["线路A", "线路B"]),
+        ];
+        let chosen = pick_current_proxy_group(&groups).expect("must pick non-GLOBAL group");
+        assert_eq!(chosen.name, "Ghelper");
+        assert_eq!(chosen.now, "线路A");
+    }
+
+    #[test]
+    fn vpn_current_node_falls_back_to_first_non_global_group() {
+        let groups = vec![
+            proxy_group("GLOBAL", "线路B", &["线路B"]),
+            proxy_group("节点选择", "线路A", &["线路C"]),
+            proxy_group("自动选择", "线路D", &["线路C"]),
+        ];
+        let chosen = pick_current_proxy_group(&groups).expect("must keep VPN page fallback");
+        assert_eq!(chosen.name, "节点选择");
+        assert_eq!(chosen.now, "线路A");
+    }
+
+    #[test]
+    fn vpn_current_node_ignores_groups_when_only_global_exists() {
+        let groups = vec![proxy_group("GLOBAL", "线路B", &["线路B"])];
+        assert!(pick_current_proxy_group(&groups).is_none());
     }
 
     #[test]
@@ -1720,29 +1468,6 @@ mod tests {
         assert_eq!(cache.get("b", Duration::from_secs(30)), None);
     }
 
-    #[test]
-    fn scan_creations_picks_latest_of_each_type() {
-        let dir = std::env::temp_dir().join(format!(
-            "mdgo-dashboard-creations-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).expect("创建临时目录");
-        std::fs::write(dir.join("a.mmd"), "graph TD\n").expect("写图表");
-        std::fs::write(dir.join("b.excalidraw"), "{}").expect("写白板");
-        std::fs::write(dir.join("c.canvas"), "{}").expect("写画板");
-        std::fs::write(dir.join("d.mm"), "{}").expect("写导图");
-        std::fs::write(dir.join("e.opml"), "<opml/>").expect("写大纲");
-        std::fs::write(dir.join("board.md"), "---\nkanban-plugin: basic\n---\n").expect("写看板");
-        std::fs::write(dir.join("note.md"), "---\ntitle: plain\n---\n").expect("写普通笔记");
-        let items = scan_creations(&dir.to_string_lossy(), &[], &[]).expect("扫描成功");
-        let kinds: Vec<&str> = items.iter().map(|i| i.kind.as_str()).collect();
-        assert_eq!(
-            kinds,
-            vec!["chart", "whiteboard", "canvas", "mindmap", "outline", "kanban"]
-        );
-        assert!(items.iter().any(|i| i.name == "board.md"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 #[cfg(test)]

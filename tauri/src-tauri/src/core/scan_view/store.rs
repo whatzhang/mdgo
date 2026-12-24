@@ -14,6 +14,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use super::creations::{read_kanban_header, LatestCreation};
 use super::model::{now_ms, ApplyOutcome, RootIndex};
 use super::analytics::{self, DashboardStatsDto};
 use super::query::{
@@ -114,6 +115,8 @@ struct RootScanState {
     worker_epoch: AtomicU64,
     visibility: StdMutex<ViewVisibilityPolicy>,
     watcher_start: tokio::sync::Mutex<()>,
+    /// 串行化懒分类（读看板文件头），避免同一候选在并发查询中被重复读取。
+    creations_gate: tokio::sync::Mutex<()>,
 }
 
 impl RootScanState {
@@ -134,6 +137,7 @@ impl RootScanState {
             worker_epoch: AtomicU64::new(0),
             visibility: StdMutex::new(ViewVisibilityPolicy::new()),
             watcher_start: tokio::sync::Mutex::new(()),
+            creations_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -306,6 +310,30 @@ impl ScanService {
             return Err(format!("知识库根路径不是目录: {}", root_path));
         }
         let state = self.get_or_create_state(&canon);
+        self.ensure_state(state, force).await
+    }
+
+    /// 只读/刷新已经存在的当前活动根；绝不创建新根或切换 active root。
+    ///
+    /// Dashboard 的快捷面板读路径使用它，避免切库后滞后的旧库请求把全局
+    /// ScanService 活动根切回旧库。浅比较由 `lookup_state` 完成，切换竞态由
+    /// `ensure_state` 内的 `state.active` 检查兜底。
+    pub async fn ensure_if_active(
+        self: &Arc<Self>,
+        root_path: &str,
+        force: bool,
+    ) -> Result<RootStatusDto, String> {
+        let state = self
+            .lookup_state(root_path)
+            .ok_or_else(|| "当前活动知识库快照不存在，请先完成 Dashboard 扫描".to_string())?;
+        self.ensure_state(state, force).await
+    }
+
+    async fn ensure_state(
+        self: &Arc<Self>,
+        state: Arc<RootScanState>,
+        force: bool,
+    ) -> Result<RootStatusDto, String> {
         self.start_watcher_if_needed(&state).await;
         let _guard = state.mutation.lock().await;
         if !state.active.load(AtomicOrdering::Acquire) {
@@ -347,7 +375,7 @@ impl ScanService {
             slot.state = "building".to_string();
             slot.error = None;
         }
-        self.rebuild_locked(&state).await?;
+        self.rebuild_locked(&state, force).await?;
         if !state.active.load(AtomicOrdering::Acquire) {
             return Err("知识库已切换或刷新已取消".to_string());
         }
@@ -361,7 +389,11 @@ impl ScanService {
     async fn rebuild_locked(
         self: &Arc<Self>,
         state: &Arc<RootScanState>,
+        reset_kanban_results: bool,
     ) -> Result<u64, String> {
+        // 分类读取与快照重建互斥：保证重建前抓取的 previous_kanban 已包含所有已完成
+        // 的分类，也让 force 重建不会允许重建前的在途结果回写到新快照。
+        let _creations_guard = state.creations_gate.lock().await;
         let next_generation = state
             .data
             .read()
@@ -369,6 +401,17 @@ impl ScanService {
             .and_then(|slot| slot.index.as_ref().map(|index| index.generation))
             .unwrap_or(0)
             .wrapping_add(1);
+        // 显式 force（顶部刷新按钮）丢弃看板分类结果，下一查询按当前快照重新读文件头；
+        // watcher 重建沿用同一文件版本的分类，避免无谓重读全部 Markdown。
+        let previous_kanban = if reset_kanban_results {
+            None
+        } else {
+            state
+                .data
+                .read()
+                .ok()
+                .and_then(|slot| slot.index.as_ref().map(|index| index.kanban_results_snapshot()))
+        };
         log::debug!(
             "[scan_view] rebuild 开始 root={} generation={}",
             state.key, next_generation
@@ -402,7 +445,10 @@ impl ScanService {
         };
 
         match result {
-            Ok(index) => {
+            Ok(mut index) => {
+                if let Some(previous) = previous_kanban.as_ref() {
+                    index.carry_kanban_results_from(previous);
+                }
                 let generation = index.generation;
                 let files = index.stats().total_files;
                 let folders = index.stats().total_folders;
@@ -656,7 +702,7 @@ impl ScanService {
             .unwrap_or(true);
         if pending_full_resync {
             log::debug!("[scan_view] apply_batch 因 needs_resync 先重建 root={}", state.key);
-            let generation = self.rebuild_locked(state).await?;
+            let generation = self.rebuild_locked(state, false).await?;
             self.emit_state_change(state, ScanChangeEvent {
                 root_path: state.key.clone(),
                 generation,
@@ -808,7 +854,7 @@ impl ScanService {
                 "[scan_view] apply_batch 开始全量重建 root={} hard_resync={} paths={}",
                 state.key, hard_resync, resync_paths.len()
             );
-            let generation = self.rebuild_locked(state).await?;
+            let generation = self.rebuild_locked(state, false).await?;
             // A full rebuild also consumes non-resync events from the same
             // batch. Include their structural paths so the UI reconciles every
             // affected directory (not only the rename paths).
@@ -906,7 +952,7 @@ impl ScanService {
                 "[scan_view] apply_batch 增量应用返回 NeedsResync，回退全量重建 root={}",
                 state.key
             );
-            let generation = self.rebuild_locked(state).await?;
+            let generation = self.rebuild_locked(state, false).await?;
             self.emit_state_change(state, ScanChangeEvent {
                 root_path: state.key.clone(),
                 generation,
@@ -1134,6 +1180,49 @@ impl ScanService {
             .ok_or_else(|| slot.error.clone().unwrap_or_else(|| "快照尚未构建".into()))?;
         Ok(analytics::mtime_date_counts(index))
     }
+
+    /// Dashboard「最新类型文档」查询。
+    ///
+    /// 五类扩展名结果直接来自 RootIndex 增量索引；只有顶部待分类 Markdown 可能改变
+    /// “最新看板”时才读取文件头。所有查询串行通过每根的 creations_gate，保证同一
+    /// 文件版本在一次快照内最多读取一次（force 重建会清空结果并重新分类）。
+    pub async fn latest_creations(
+        &self,
+        root_path: &str,
+    ) -> Result<Vec<LatestCreation>, String> {
+        let state = self
+            .lookup_state(root_path)
+            .ok_or_else(|| "快照服务未找到该根目录，请先调用 scan_ensure_root".to_string())?;
+        let _classification_guard = state.creations_gate.lock().await;
+        loop {
+            let candidate = {
+                let mut slot = state.data.write().map_err(|_| "快照状态锁异常".to_string())?;
+                if slot.index.is_none() {
+                    return Err(slot.error.clone().unwrap_or_else(|| "快照尚未构建".into()));
+                }
+                let index = slot.index.as_mut().expect("snapshot checked above");
+                let Some(candidate) = index.next_kanban_candidate() else {
+                    return Ok(index.latest_creations());
+                };
+                if let Some(verdict) = index.cached_kanban_verdict(&candidate) {
+                    let _ = index.apply_kanban_verdict(&candidate, verdict);
+                    continue;
+                }
+                candidate
+            };
+            let abs_path = state.root_path.join(&candidate.rel_path);
+            let kanban = tokio::task::spawn_blocking(move || read_kanban_header(&abs_path))
+                .await
+                .map_err(|error| format!("看板分类任务失败: {error}"))?;
+            let mut slot = state.data.write().map_err(|_| "快照状态锁异常".to_string())?;
+            let Some(index) = slot.index.as_mut() else {
+                continue;
+            };
+            // 若读文件期间 watcher 已更新快照，旧候选不在待分类集合里，apply 会返回
+            // false；下一轮按新快照重新判断，不会用旧结果污染新版本。
+            let _ = index.apply_kanban_verdict(&candidate, kanban);
+        }
+    }
 }
 
 fn index_status_from_slot(slot: &RootSlot) -> Result<RootStatusDto, String> {
@@ -1177,5 +1266,59 @@ mod tests {
         assert_eq!(stats.folder_tree.size, 5);
         let second = service.ensure(&root, false).await.unwrap();
         assert_eq!(second.generation, status.generation);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn latest_creations_uses_snapshot_projection_and_classifies_kanban() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, body) in [
+            ("a.mmd", "graph TD\n"),
+            ("b.excalidraw", "{}"),
+            ("c.canvas", "{}"),
+            ("d.mm", "{}"),
+            ("e.opml", "<opml/>"),
+        ] {
+            std::fs::write(root.join(name), body).unwrap();
+        }
+        std::fs::write(root.join("note.md"), "---\ntitle: plain\n---\n").unwrap();
+        std::fs::write(root.join("board.md"), "---\nkanban-plugin: basic\n---\n").unwrap();
+
+        let service = ScanService::new();
+        let root_str = root.to_string_lossy().to_string();
+        let status = service.ensure(&root_str, false).await.unwrap();
+        assert_eq!(status.total_files, 7);
+        let items = service.latest_creations(&root_str).await.unwrap();
+        assert_eq!(
+            items.iter().map(|item| item.kind).collect::<Vec<_>>(),
+            vec!["chart", "whiteboard", "canvas", "mindmap", "outline", "kanban"]
+        );
+        assert_eq!(items[5].name, "board.md");
+
+        // 再次查询不应再读文件头；再次 force 重建后也能得到一致结果。
+        let again = service.latest_creations(&root_str).await.unwrap();
+        assert_eq!(again, items);
+        service.ensure(&root_str, true).await.unwrap();
+        let after_refresh = service.latest_creations(&root_str).await.unwrap();
+        assert_eq!(after_refresh, items);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ensure_if_active_never_switches_active_root() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("a.mmd"), "graph TD\n").unwrap();
+        std::fs::write(b.path().join("b.mmd"), "graph TD\n").unwrap();
+        let a_root = a.path().to_string_lossy().to_string();
+        let b_root = b.path().to_string_lossy().to_string();
+        let service = ScanService::new();
+        service.ensure(&a_root, false).await.unwrap();
+        assert!(service.ensure_if_active(&b_root, false).await.is_err());
+        // A 仍是活动根：状态可读且最新文档仍来自 A。
+        assert!(service.status(&a_root).is_ok());
+        assert!(service.status(&b_root).is_err());
+        let latest = service.latest_creations(&b_root).await;
+        assert!(latest.is_err());
+        assert_eq!(service.latest_creations(&a_root).await.unwrap()[0].name, "a.mmd");
     }
 }
