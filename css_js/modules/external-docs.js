@@ -237,15 +237,16 @@
         for (const item of list) {
             if (!item) continue;
             if (item.kind === 'external') {
-                if (item.batchId && !shownBatches.has(item.batchId)) {
-                    const members = list.filter(it => it && it.kind === 'external' && it.batchId === item.batchId);
+                if (item.batchId) {
+                    // 同一批次的后续成员已经在 buildExternalGroup() 中渲染过，
+                    // 必须跳过，否则会额外生成一个“单独文件”的历史条目。
+                    if (shownBatches.has(item.batchId)) continue;
                     shownBatches.add(item.batchId);
-                    if (members.length > 1) {
-                        c.appendChild(buildExternalGroup(members));
-                        continue;
-                    }
+                    const members = list.filter(it => it && it.kind === 'external' && it.batchId === item.batchId);
+                    c.appendChild(members.length > 1 ? buildExternalGroup(members) : buildExternalElement(item));
+                } else {
+                    c.appendChild(buildExternalElement(item));
                 }
-                c.appendChild(buildExternalElement(item));
             } else if (typeof origCreateHistoryElement === 'function') {
                 c.appendChild(origCreateHistoryElement(item));
             }
@@ -278,11 +279,37 @@
         try { openHistory.storeHistory(); } catch (e) { console.warn('[external] 保存历史失败:', e); }
         renderHistory();
     }
+    /** 批次成员路径集合的签名：与顺序无关，用于判断是否重复打开同一批文件。 */
+    function externalBatchSignature(paths) {
+        const keys = new Set();
+        for (const p of paths) {
+            if (p) keys.add(normCompare(p));
+        }
+        return Array.from(keys).sort().join('\n');
+    }
     function addExternalRecords(items, batch) {
         if (!openHistory || !items.length) return;
-        const keys = new Set(items.map(x => normCompare(x.path)));
-        openHistory.openHistory = openHistory.openHistory.filter(it =>
-            !(it && it.kind === 'external' && keys.has(normCompare(it.filePath))));
+        const newSignature = externalBatchSignature(items.map(x => x.path));
+        const oldList = openHistory.openHistory;
+        const oldGroups = new Map();
+        for (const it of oldList) {
+            if (!it || it.kind !== 'external' || !it.filePath) continue;
+            // 同一批次的记录归属同一个分组；历史版本里可能没有 batchId，则按单条独立记录处理。
+            const key = it.batchId ? 'batch:' + it.batchId : 'item:' + it.id;
+            if (!oldGroups.has(key)) oldGroups.set(key, []);
+            oldGroups.get(key).push(it);
+        }
+        const removeIds = new Set();
+        for (const group of oldGroups.values()) {
+            // 只有“成员集合完全相同”的历史批次才被替换：A+B 重复拖入不会多出一份；
+            // 但批次之前单独打开过的 A（成员集合只有 A）必须保留，批次和单独记录相互隔离。
+            if (externalBatchSignature(group.map(it => it.filePath)) === newSignature) {
+                for (const it of group) removeIds.add(it.id);
+            }
+        }
+        openHistory.openHistory = removeIds.size
+            ? oldList.filter(it => !it || !removeIds.has(it.id))
+            : oldList;
         const records = items.map((info, idx) => makeExternalItem(info, batch, idx));
         openHistory.openHistory.unshift(...records);
         if (openHistory.openHistory.length > 30) openHistory.openHistory.splice(30);
@@ -984,7 +1011,7 @@
     function ensureSaveToLibraryButton() {
         let btn = document.getElementById(SAVE_TO_LIBRARY_BTN_ID);
         if (btn) return btn;
-        const host = document.getElementById('top-right-controls');
+        const host = document.getElementById('external-doc-controls') || document.getElementById('top-right-controls');
         if (!host) return null;
         btn = document.createElement('button');
         btn.id = SAVE_TO_LIBRARY_BTN_ID;
@@ -1001,13 +1028,29 @@
         const btn = ensureSaveToLibraryButton();
         const info = activeInfo();
         if (!btn) return;
-        btn.style.display = info ? 'inline-flex' : 'none';
-        if (info) {
-            const controls = document.getElementById('top-right-controls');
-            const wrapper = document.getElementById('top-right-wrapper');
-            if (controls) controls.style.display = 'flex';
-            if (wrapper) wrapper.style.display = 'flex';
+        const host = document.getElementById('external-doc-controls');
+        if (!host) {
+            btn.style.display = 'none';
+            return;
         }
+        // 已知自带按钮行的查看器：把按钮接在该行末尾（当前为 MMD 的 Mermaid 工具栏，
+        // 排在“演示”按钮之后）。其余情况统一放入右上角按钮栏末尾的独立槽位；
+        // 绝不把整个 #top-right-controls 强行设为可见，否则会带出上一个视图遗留的按钮。
+        let targetHost = host;
+        let inViewerToolbar = false;
+        if (info) {
+            const ext = String(info.extension || extOfPath(info.name || info.path) || '').toLowerCase();
+            const mermaidToolbar = document.querySelector('#mermaid-toolbar .mermaid-toolbar-right');
+            const mermaidView = document.getElementById('mermaid-app-container');
+            if (ext === 'mmd' && mermaidToolbar && mermaidView && mermaidView.style.display !== 'none') {
+                targetHost = mermaidToolbar;
+                inViewerToolbar = true;
+            }
+        }
+        if (btn.parentElement !== targetHost) targetHost.appendChild(btn);
+        btn.style.display = info ? 'inline-flex' : 'none';
+        btn.classList.toggle('external-doc-save-in-toolbar', !!(info && inViewerToolbar));
+        host.style.display = (info && !inViewerToolbar) ? 'inline-flex' : 'none';
     }
     async function onAppReady() {
         appReady = true;

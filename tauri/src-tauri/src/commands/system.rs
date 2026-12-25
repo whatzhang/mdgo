@@ -88,9 +88,10 @@ pub struct ServiceMetrics {
     pub uptime: u64,
     /// 当前应用所有进程（Rust + WebView）CPU 总使用率（0~100*核数）
     pub app_cpu_percent: f32,
-    /// 当前应用所有进程（Rust + WebView）内存占用率（0~100%）
+    /// 当前应用所有进程（Rust + WebView）内存占用率（0~100%，相对系统总内存）
     pub app_mem_percent: f32,
-    /// 当前应用所有进程（Rust + WebView）内存占用绝对值（字节）
+    /// 当前应用所有进程（Rust + WebView）内存占用绝对值（字节）。
+    /// Windows 为各进程私有工作集之和（任务管理器“内存”列口径），其他平台为 RSS 之和。
     pub app_mem_bytes: u64,
 }
 
@@ -853,6 +854,55 @@ fn find_app_pids(sys: &mut System, root_pid: sysinfo::Pid) -> Vec<sysinfo::Pid> 
     result
 }
 
+/// Windows：读取单个进程的私有工作集（Task Manager“内存”列的口径）。
+///
+/// `sysinfo::Process::memory()` 在 Windows 上返回的是 `WorkingSetSize`，包含可共享页。
+/// 把主进程和多个 WebView2 子进程的这个值直接相加，会重复计算共享页，所以面板数值
+/// 会明显高于任务管理器。`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize` 对应
+/// “Working Set - Private”，应用内各进程求和后与任务管理器/资源监视器显示一致。
+#[cfg(target_os = "windows")]
+fn private_working_set_bytes(pid: sysinfo::Pid) -> Option<u64> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+            0,
+            pid.as_u32(),
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        let ok = GetProcessMemoryInfo(
+            handle,
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast(),
+            counters.cb,
+        );
+        CloseHandle(handle);
+        (ok != 0).then_some(counters.PrivateWorkingSetSize as u64)
+    }
+}
+
+/// 单个应用进程用于「应用资源」汇总的内存（字节）。
+#[cfg(target_os = "windows")]
+fn app_process_memory_bytes(process: &sysinfo::Process) -> u64 {
+    private_working_set_bytes(process.pid()).unwrap_or_else(|| process.memory())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn app_process_memory_bytes(process: &sysinfo::Process) -> u64 {
+    process.memory()
+}
+
 /// 从已知 PID 列表汇总 mdgo 应用所有进程的 CPU 和内存。
 /// 不依赖 `sys.processes()` 全量遍历，效率 O(k) 其中 k = 应用进程数（通常 ≤5）。
 ///
@@ -867,13 +917,13 @@ fn sum_app_resources_by_pids(
     mem_total: u64,
 ) -> (f32, u64, f32) {
     let mut total_cpu = 0.0f32;
-    let mut total_rss = 0u64;
+    let mut total_app_mem = 0u64;
     let cpu_count = sys.cpus().len() as f32;
 
     for pid in pids {
         if let Some(process) = sys.process(*pid) {
             total_cpu += process.cpu_usage();
-            total_rss += process.memory();
+            total_app_mem += app_process_memory_bytes(process);
         }
     }
 
@@ -886,12 +936,12 @@ fn sum_app_resources_by_pids(
     };
 
     let mem_pct = if mem_total > 0 {
-        ((total_rss as f32 / mem_total as f32) * 100.0 * 10.0).round() / 10.0
+        ((total_app_mem as f32 / mem_total as f32) * 100.0 * 10.0).round() / 10.0
     } else {
         0.0
     };
 
-    ((normalized_cpu * 10.0).round() / 10.0, total_rss, mem_pct)
+    ((normalized_cpu * 10.0).round() / 10.0, total_app_mem, mem_pct)
 }
 
 /// 采集一次系统指标。
@@ -1272,4 +1322,27 @@ pub fn set_log_level(level: String) {
         }
     }
     log::info!("[config] 日志级别已切换为: {}", level);
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_private_working_set_is_readable_and_bounded_by_working_set() {
+        let pid = sysinfo::Pid::from_u32(std::process::id());
+        let private = private_working_set_bytes(pid)
+            .expect("读取当前进程私有工作集失败，请确认 OpenProcess/GetProcessMemoryInfo 权限");
+        assert!(private > 0);
+
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        let process = sys.process(pid).expect("当前进程必须在 sysinfo 中可见");
+        let working_set = process.memory();
+        // 私有工作集是工作集的子集；两次采样间给一点波动余量，防止内存抖动导致偶发失败。
+        assert!(
+            private <= working_set.saturating_add(16 * 1024 * 1024),
+            "private working set {private} unexpectedly exceeds working set {working_set}"
+        );
+    }
 }

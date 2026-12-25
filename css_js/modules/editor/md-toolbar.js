@@ -143,6 +143,7 @@
     function buildTemplate() {
         return ''
             + '<div class="md-tb-group">'
+            + btnSvg('help', 'help', '快捷键与用法')
             + btnSvg('undo', 'undo', '撤销（Ctrl+Z）')
             + btnSvg('redo', 'redo', '重做（Ctrl+Y）')
             + '</div>'
@@ -191,7 +192,6 @@
             + btnSvg('find', 'search', '查找 / 替换（Ctrl+F）')
             + btnSvg('wordWrap', 'wrap', '自动换行 开/关')
             + btnSvg('fullscreen', 'fullscreen', '全屏专注（Esc 退出）')
-            + btnSvg('help', 'help', '快捷键与用法')
             + '</div>';
     }
 

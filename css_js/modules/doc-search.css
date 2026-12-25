@@ -1,0 +1,86 @@
+/* ==========================================================================
+ * doc-search.css —— 文档内搜索框 + 匹配高亮
+ * 仅用于 Markdown（含看板/即时编辑/分屏右侧）、思维导图、大纲笔记。
+ * ========================================================================== */
+
+.doc-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    height: 1.65rem; /* 与 .btn-sm 等高 */
+    box-sizing: border-box;
+}
+
+.doc-search-input {
+    width: 180px;
+    height: 1.65rem; /* 与 .btn-sm 等高 */
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0 0.5rem;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-bg);
+    color: var(--color-text);
+    font-family: inherit;
+    font-size: 0.8125rem;
+    line-height: 1.2;
+    outline: none;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.doc-search-input::placeholder {
+    color: var(--t3, var(--color-text-secondary));
+    opacity: 0.85;
+}
+
+.doc-search-input:focus {
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 2px rgba(22, 91, 250, 0.15);
+}
+
+.doc-search-input.is-no-result {
+    border-color: var(--color-danger, #d14343);
+    box-shadow: 0 0 0 2px rgba(209, 67, 67, 0.12);
+}
+
+.doc-search-clear {
+    position: absolute;
+    top: 50%;
+    right: 0.25rem;
+    transform: translateY(-50%);
+    width: 1.15rem;
+    height: 1.15rem;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--t2, var(--color-text-secondary));
+    cursor: pointer;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font: inherit;
+    font-size: 1.05rem;
+    line-height: 1;
+}
+
+.doc-search-clear:hover {
+    background: var(--color-hover-subtle, rgba(0, 0, 0, 0.08));
+    color: var(--color-text);
+}
+
+/* 渲染正文内的匹配文字（Markdown / 看板 / 即时编辑 / 分屏右侧） */
+mark.md-doc-search-hit {
+    background-color: #ffe36e;
+    color: inherit;
+    padding: 0;
+    border-radius: 2px;
+}
+
+mark.md-doc-search-hit.is-current {
+    background-color: #ff9100;
+    color: #1f2328;
+}

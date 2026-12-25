@@ -18,6 +18,8 @@
     <link rel="stylesheet" href="./css_js/modules/markdown.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
+    <link rel="stylesheet" href="./css_js/modules/doc-search.css" />
+    <link rel="stylesheet" href="./css_js/modules/export-menu.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -221,6 +223,13 @@
         <!-- ====== 主内容区（文件预览、编辑、统计面板等） ====== -->
         <div id="content-col">
             <div id="top-right-wrapper" class="top-right-wrapper" style="display: flex;">
+                <!-- 文档内搜索：Markdown（含看板/即时编辑/分屏右侧）、思维导图、大纲笔记 -->
+                <div id="doc-search-box" class="doc-search-box" role="search" style="display: none;">
+                    <input id="doc-search-input" class="doc-search-input" type="text" placeholder="搜索当前文档"
+                        autocomplete="off" spellcheck="false" aria-label="搜索当前文档" />
+                    <button id="doc-search-clear" class="doc-search-clear" type="button" title="清空搜索"
+                        aria-label="清空搜索" style="display: none;">×</button>
+                </div>
                 <div id="top-right-controls" class="top-right-controls" style="display: none;">
                     <span class="opml-original-buttons" id="opml-original-buttons">
                         <button id="opml-mindmap-btn" class="btn btn-success btn-sm" onclick="mindmapViewModel()">
@@ -228,18 +237,6 @@
                         </button>
                         <button id="opml-back-btn" class="btn btn-success btn-sm" onclick="outlineViewModel()">
                             大纲笔记
-                        </button>
-                        <button id="jsmind-save-opml-btn" class="btn btn-warning btn-sm" onclick="jsMindSaveOpml()"
-                            style="display:none;">
-                            保存为大纲笔记
-                        </button>
-                        <button id="opml-save-mm-btn" class="btn btn-warning btn-sm" onclick="opmlSaveAsMm()"
-                            style="display:none;">
-                            保存为思维导图
-                        </button>
-                        <button id="jsmind-image-btn" class="btn btn-warning btn-sm" onclick="jsMindSaveImage()"
-                            style="display:none;">
-                            导出为图片
                         </button>
                         <button id="opml-collapse-btn-1" class="btn btn-warning btn-sm" onclick="collapse1Level(2)">
                             一级
@@ -284,7 +281,7 @@
                     <button id="edit-btn" class="btn btn-primary btn-sm" onclick="enterEditMode()">
                         编辑
                     </button>
-                    <button id="save-btn" class="btn btn-primary btn-sm" onclick="saveFileOnly()">
+                    <button id="save-btn" class="btn btn-primary btn-sm">
                         保存
                     </button>
                     <button id="markdown-btn" class="btn btn-warning btn-sm" style="display: none;"
@@ -299,22 +296,29 @@
                         onclick="enterPlantUMLSvg()">
                         渲染
                     </button>
-                    <button id="plantuml-svg-btn" class="btn btn-warning btn-sm" style="display: none;"
-                        onclick="plantUMLSvgSave()">
-                        保存为 svg
-                    </button>
-                    <button id="md-image-btn" class="btn btn-warning btn-sm" style="display: none;"
-                        onclick="mdToImage()">
-                        导出为图片
-                    </button>
-                    <button id="md-html-btn" class="btn btn-warning btn-sm" style="display: none;" onclick="mdToHtml()"
-                        title="导出为HTML">
-                        HTML
-                    </button>
-                    <button id="md-pdf-btn" class="btn btn-warning btn-sm" style="display: none;" onclick="mdToPdf()"
-                        title="导出为PDF">
-                        PDF
-                    </button>
+                    <div id="export-menu-wrap" class="export-menu-wrap" style="display: none;">
+                        <button id="export-menu-toggle" class="btn btn-warning btn-sm export-menu-toggle" type="button"
+                            aria-haspopup="menu" aria-expanded="false">
+                            <span class="export-menu-label">导出</span><span class="export-menu-caret" aria-hidden="true">▾</span>
+                        </button>
+                        <div id="export-menu" class="export-menu" role="menu" hidden>
+                            <button id="md-image-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;">导出为图片</button>
+                            <button id="md-html-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;" title="导出为HTML">导出为HTML</button>
+                            <button id="md-pdf-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;" title="导出为PDF">导出为PDF</button>
+                            <button id="jsmind-image-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;">导出为图片</button>
+                            <button id="plantuml-svg-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;">保存为svg</button>
+                            <div id="export-menu-save-sep" class="export-menu-separator" role="separator" hidden></div>
+                            <button id="jsmind-save-opml-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;">另存为大纲笔记</button>
+                            <button id="opml-save-mm-btn" class="export-menu-item" type="button" role="menuitem"
+                                style="display: none;">另存为思维导图</button>
+                        </div>
+                    </div>
                     <button id="copy-clipboard-btn" class="btn btn-warning btn-sm" style="display: inline-flex;"
                         onclick="copyToClipboard()">
                         复制
@@ -330,6 +334,7 @@
                         演示
                     </button>
                 </div>
+                <div id="external-doc-controls" class="external-doc-controls" style="display: none;"></div>
                 <div id="ai-fab-button" style="display: none;">
                     <img src="data:image/jpeg;base64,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"
                         alt="AI" class="ai-fab-icon">
@@ -3091,6 +3096,9 @@
             </button>
         </div>
     </div>
+    <script src="./css_js/modules/notify.js"></script>
+    <script src="./css_js/modules/timer-manager.js"></script>
+    <script src="./css_js/modules/panzoom.js"></script>
     <script>
         window.mdgo = window.mdgo || {};
         window.mdgo.core = window.mdgo.core || {};
@@ -3746,7 +3754,9 @@
         const DELETED_INDEX_EXPIRE_DAYS = 365; // 删除索引过期天数
         // ====== localStorage 键名 ======
         const LAST_FILE_KEY = "last_opened_File_path";           // 最后打开的文件路径
-        const EXPANDED_STATE_KEY = 'directory_expanded_states'; // 目录展开状态
+        const EXPANDED_STATE_BY_ROOT_PREFIX = 'directory_expanded_states_by_root_v1::'; // 每个知识库独立的展开状态 key
+        const EXPANDED_STATE_ROOT_INDEX_KEY = 'directory_expanded_states_by_root_v1__root_index'; // 仅保存最近使用顺序
+        const EXPANDED_STATE_MAX_ROOTS = 3; // 最多保留最近使用的 3 个知识库
         const LEVEL_SELECTION_KEY = 'level_selection';         // 级别选择状态
         const VIEW_SUM_KEY = 'index_view_sum';         // 浏览记录键名（按库隔离后加 :root 后缀）
         const VIEW_OPER_RECORDS_KEY = 'index_view_records';         // 操作记录键名（按库隔离后加 :root 后缀）
@@ -3980,7 +3990,14 @@
         function setCurrentRootPath(nextPath) {
             const prev = currentRootPath || '';
             const next = String(nextPath == null ? '' : nextPath).replace(/[\/\\]+$/, '');
+            if (prev !== next) {
+                try { _flushExpandedState(); } catch (e) { /* ignore */ }
+            }
             currentRootPath = next;
+            if (prev !== next) {
+                // 立即切换到新库自己的展开状态；renderDirectory 再次读取也是幂等的。
+                try { _loadExpandedStateCache(); } catch (e) { /* ignore */ }
+            }
             // 内联建议交互统计按知识库目录入库：根目录变化时同步给前端引擎
             if (typeof MdInlineSuggest !== 'undefined') {
                 try { MdInlineSuggest.setDirPath(next); } catch (e) { /* ignore */ }
@@ -3995,6 +4012,11 @@
                 }
                 if (openHistory) {
                     try { openHistory.reloadForRoot(); } catch (e) { /* ignore */ }
+                }
+                // 全局搜索的输入、结果、索引状态与在途请求都绑定当前知识库；
+                // 切库后立即清空，避免再次进入搜索页时沿用上一个库的数据。
+                if (window.mdgoSearch && typeof window.mdgoSearch.onRootChanged === 'function') {
+                    try { window.mdgoSearch.onRootChanged(next); } catch (e) { /* ignore */ }
                 }
                 // 切库时主动清理 Chat 状态：用户可能停留在 Dashboard，下次进 Chat 前先清空旧 DOM
                 if (typeof cleanupChatState === 'function') {
@@ -4259,6 +4281,7 @@
         const tocLinkElement = document.getElementById('toc-link');
         const sidebarElement = document.getElementById('sidebar');
         const topRightControls = document.getElementById('top-right-controls');
+        const externalDocControls = document.getElementById('external-doc-controls');
         const opmlOriginalButtons = document.getElementById('opml-original-buttons');
         const editBtn = document.getElementById('edit-btn');
         const formatBtn = document.getElementById('format-btn');
@@ -4335,7 +4358,7 @@
         ];
 
         const AUX_CONTROLS = [
-            topRightControls, newFileControls, tocContainer, commonToolControls
+            topRightControls, newFileControls, tocContainer, commonToolControls, externalDocControls
         ];
 
         mermaid.initialize({
@@ -5436,9 +5459,9 @@
         function createEditorContainer(headerLabel, innerId = 'editor-inner', containerStyle = '', opts = {}) {
             const withToolbar = !!(opts && opts.toolbar);
             const withFooter = !(opts && opts.footer === false);
-            // 高度 = 100% - (header 35 + toolbar 38? + footer 25?)
+            // 高度 = 100% - (header 35 + toolbar 32? + footer 25?)
             const innerHeight = withToolbar
-                ? (withFooter ? 'calc(100% - 98px)' : 'calc(100% - 73px)')
+                ? (withFooter ? 'calc(100% - 92px)' : 'calc(100% - 67px)')
                 : (withFooter ? 'calc(100% - 60px)' : 'calc(100% - 35px)');
             return `<div class="editor-container"${containerStyle ? ` style="${containerStyle}"` : ''}>
                 <div class="editor-header">${headerLabel}</div>
@@ -5555,6 +5578,8 @@
                 copyBtn: true,
                 previewBtn: isOtherFile ? false : !editEnable(currentFileName),
                 mdImageBtn: false,
+                mdHtmlBtn: false,
+                mdPdfBtn: false,
                 livePreviewBtn: (isMarkdownViewActive() && !isKanban) ? true : false,
                 formatBtn: isKanban ? false : true,
                 opmlBtns: false,
@@ -5679,6 +5704,23 @@
             const contentEl = document.getElementById('md-instant-content');
             let initialContent = previewFileText || originalContent;
 
+            // 即时编辑自己维护右侧 TOC：switchToView() 已清掉阅读模式的旧目录，
+            // 这里按即时编辑的滚动容器与文章根重建，并在提交块编辑后同步标题 ID/目录。
+            let instantTocLinksScheduled = false;
+            const syncInstantToc = (withLinks = false) => {
+                if (!instantEditCtl) return;
+                const text = instantEditCtl.getText();
+                const headings = extractMarkdownHeadings(text);
+                if (!headings.length) instantTocLinksScheduled = false;
+                const shouldRenderLinks = withLinks || (!instantTocLinksScheduled && headings.length > 0);
+                generateTOC(text, 'md', undefined, {
+                    scrollEl,
+                    headingRoot: contentEl,
+                    updateLinks: shouldRenderLinks,
+                });
+                if (shouldRenderLinks && headings.length) instantTocLinksScheduled = true;
+            };
+
             const editorHost = document.createElement('div');
             editorHost.className = 'md-instant-editor-host';
             editorHost.style.display = 'none';
@@ -5734,7 +5776,15 @@
                     initialText: initialContent,
                     renderHtml: (md, refIdStart) => markedParse(parseObsidianToHTML(md, { refIdStart })),
                     postProcess: (dom, opts) => postProcessMarkdown(dom, opts),
-                    notify: (text, type, duration) => showNotification(text, type, duration)
+                    notify: (text, type, duration) => showNotification(text, type, duration),
+                    onTextChange: () => {
+                        // 块内输入期间当前编辑块的 DOM 还是旧内容且处于隐藏态，不重建目录；
+                        // 提交（Esc / 切换块）后控制器已退出编辑态，再按最新源码同步标题 ID 和目录。
+                        if (instantEditCtl && !instantEditCtl.isEditing()) {
+                            syncInstantToc(false);
+                            try { if (window.MdDocSearch && window.MdDocSearch.onContentChanged) window.MdDocSearch.onContentChanged(); } catch (e) { /* ignore */ }
+                        }
+                    }
                 });
                 await instantEditCtl.render();
             } catch (e) {
@@ -5774,6 +5824,7 @@
                     _instantSaveKeyHandler = null;
                 }
                 _instantSaveKeyHandler = function (e) {
+                    if (e.target && e.target.closest && e.target.closest('#doc-search-box')) return;
                     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
                     if (e.key === 's' || e.key === 'S') {
                         e.preventDefault();
@@ -5810,6 +5861,7 @@
                 mdPdfBtn: false, demoPPTBtn: false,
             });
             formatBtn.style.display = 'inline-flex';
+            syncInstantToc(true);
         }
 
         // ====== 空闲检测：20 分钟无操作判定为空闲 ======
@@ -5911,142 +5963,6 @@
             };
             treeElement.addEventListener('toggle', _treeToggleHandler);
         }
-
-        // ===== 定时器管理器 =====
-        // system=true 的定时器在页面切到后台时继续跑（比如定时任务通知），普通定时器会暂停
-        const TimerManager = {
-            timers: new Map(), // setInterval timers { id, callback, interval, system }
-            timeoutTimers: new Map(), // setTimeout timers
-            _paused: false, // 全局暂停状态
-
-            // system=true: 页面隐藏时继续运行（如定时任务通知）
-            set(name, callback, interval, system = false) {
-                this.clear(name);
-                const id = setInterval(callback, interval);
-                this.timers.set(name, { id, callback, interval, system });
-                return id;
-            },
-            setTimeout(name, callback, delay) {
-                this.clearTimeout(name);
-                const id = setTimeout(() => {
-                    this.timeoutTimers.delete(name);
-                    callback();
-                }, delay);
-                this.timeoutTimers.set(name, id);
-                return id;
-            },
-            clear(name) {
-                if (this.timers.has(name)) {
-                    clearInterval(this.timers.get(name).id);
-                    this.timers.delete(name);
-                }
-                this.clearTimeout(name);
-            },
-            clearTimeout(name) {
-                if (this.timeoutTimers.has(name)) {
-                    clearTimeout(this.timeoutTimers.get(name));
-                    this.timeoutTimers.delete(name);
-                }
-            },
-            clearAll() {
-                this.timers.forEach((t) => clearInterval(t.id));
-                this.timers.clear();
-                this.timeoutTimers.forEach((id) => clearTimeout(id));
-                this.timeoutTimers.clear();
-            },
-            has(name) {
-                return this.timers.has(name) || this.timeoutTimers.has(name);
-            },
-            // 暂停指定定时器（非系统定时器）
-            pause(name) {
-                if (this.timers.has(name)) {
-                    const t = this.timers.get(name);
-                    if (!t.system) {
-                        clearInterval(t.id);
-                        t.id = null;
-                    }
-                }
-            },
-            // 恢复指定定时器
-            resume(name) {
-                if (this.timers.has(name)) {
-                    const t = this.timers.get(name);
-                    if (t.id === null && !t.system) {
-                        t.id = setInterval(t.callback, t.interval);
-                    }
-                }
-            },
-            // 暂停所有非系统定时器
-            pauseAll() {
-                this._paused = true;
-                this.timers.forEach((t) => {
-                    if (t.id !== null && !t.system) {
-                        clearInterval(t.id);
-                        t.id = null;
-                    }
-                });
-            },
-            // 恢复所有定时器
-            resumeAll() {
-                this._paused = false;
-                this.timers.forEach((t) => {
-                    if (t.id === null) {
-                        t.id = setInterval(t.callback, t.interval);
-                    }
-                });
-            },
-            // 获取当前暂停状态
-            isPaused() {
-                return this._paused;
-            },
-            // 获取所有系统级定时器名称
-            getSystemTimers() {
-                const systems = [];
-                this.timers.forEach((t, name) => {
-                    if (t.system) systems.push(name);
-                });
-                return systems;
-            },
-            // ── 截止时刻计时（deadline）──
-            // 基于 endAt 时间戳计时，页面隐藏/后台节流不影响精度（权威值 = endAt - Date.now()）。
-            // 双保险唤醒：
-            //   1. system 定时器（1s tick，页面隐藏时继续运行，对齐现有 TimerManager 设计）
-            //   2. 一次性 setTimeout（非链式定时器，不受浏览器强节流影响，精确唤醒）
-            // onTick(remainingMs) 每秒回调一次（隐藏时可能被节流）；到点后执行 onComplete()（只触发一次）。
-            setDeadline(name, endAt, onTick, onComplete) {
-                this.clearDeadline(name);
-                if (endAt - Date.now() <= 0) {
-                    if (onComplete) onComplete();
-                    return;
-                }
-                let fired = false;
-                const handler = () => {
-                    if (fired) return;
-                    const remaining = endAt - Date.now();
-                    if (remaining <= 0) {
-                        fired = true;
-                        this.clearDeadline(name);
-                        if (onComplete) onComplete();
-                    } else if (onTick) {
-                        onTick(remaining);
-                    }
-                };
-                // system 定时器：页面隐藏时继续 tick（节流只影响 onTick 频率，不影响精度）
-                this.set(name, handler, 1000, true);
-                // 一次性精确唤醒（到点必然触发 onComplete，最多受 1s 后台节流影响）
-                this.timeoutTimers.set(name + ':dl', setTimeout(handler, endAt - Date.now()));
-            },
-            clearDeadline(name) {
-                this.clear(name);
-                if (this.timeoutTimers.has(name + ':dl')) {
-                    clearTimeout(this.timeoutTimers.get(name + ':dl'));
-                    this.timeoutTimers.delete(name + ':dl');
-                }
-            },
-            hasDeadline(name) {
-                return this.timers.has(name) || this.timeoutTimers.has(name + ':dl');
-            }
-        };
 
         async function getFileText(file) {
             const cacheKey = getFileTextCacheKey();
@@ -6581,6 +6497,7 @@
             }
             await livePreviewCtl.renderer.update(content);
             ensureLivePreviewSync(); // 覆盖空文件首次输入等控制器延迟创建场景
+            try { if (window.MdDocSearch && window.MdDocSearch.onContentChanged) window.MdDocSearch.onContentChanged(); } catch (e) { /* ignore */ }
         }
         async function initPageNone() {
             await switchToView(contentMain);
@@ -6676,10 +6593,12 @@
             for (let i = 0; i < AUX_CONTROLS.length; i++) {
                 AUX_CONTROLS[i].style.display = 'none';
             }
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
             await destroyEverything(targetContainer === vpnContainer, targetContainer === syncContainer);
             // 视图切换完成后重算悬浮按钮（TOC / 小助手）的显隐与贴边：
             // 小助手按钮只在文档阅读/编辑视图出现，切换后要立刻跟着更新
             scheduleSideTogglePositions();
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
         }
 
         async function cleanupImageDragEvents() {
@@ -7312,12 +7231,13 @@ function cleanupDashboardData() {
                         const content = getContent();
                         showInputModal('请输入文件名(含扩展名)', defaultName, async (fileName) => {
                             if (!fileName) return;
-                            if (closeMenu) closeMenu();
                             try {
                                 const { dirHandle } = await getDirHandleByDirPath(currentCvsDirPath);
                                 await onSave(dirHandle, currentCvsDirPath, fileName, content, true);
                             } catch (err) {
                                 console.error('保存失败:', err);
+                            } finally {
+                                if (closeMenu) closeMenu();
                             }
                         });
                     });
@@ -7396,12 +7316,13 @@ function cleanupDashboardData() {
                             const content = getContent();
                             showInputModal('请输入文件名(含扩展名)', defaultName, async (fileName) => {
                                 if (!fileName) return;
-                                if (closeMenu) closeMenu();
                                 try {
                                     const { dirHandle } = await getDirHandleByDirPath(node.path);
                                     await onSave(dirHandle, node.path, fileName, content, true);
                                 } catch (err) {
                                     console.error('Save failed:', err);
+                                } finally {
+                                    if (closeMenu) closeMenu();
                                 }
                             });
                         });
@@ -8068,27 +7989,107 @@ function cleanupDashboardData() {
             }
         }
 
-        //保存目录展开状态 功能:将目录的展开/折叠状态保存到本地存储（防抖优化）
+        // 保存目录展开状态（防抖）；localStorage 内按知识库根路径隔离，只保留最近 3 个库。
         let _pendingExpandedUpdates = {};
         let _expandedStateTimer = null;
-        let _expandedStateCache = {}; // 内存缓存
+        let _expandedStateCache = {}; // 当前知识库的内存缓存
+        let _expandedStateRoot = '';  // _expandedStateCache / pending 所属的知识库
         const _EXPANDED_STATE_DEBOUNCE = 500; // 防抖延迟 500ms
 
+        function _normalizedExpandedRoot(rootPath) {
+            return String(rootPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+        }
+
+        function _expandedStateKeyForRoot(rootKey) {
+            return EXPANDED_STATE_BY_ROOT_PREFIX + rootKey;
+        }
+
+        function _readExpandedRootIndex() {
+            const raw = safeLocalStorageGet(EXPANDED_STATE_ROOT_INDEX_KEY);
+            if (!raw) return [];
+            try {
+                const arr = JSON.parse(raw);
+                return Array.isArray(arr)
+                    ? arr.filter((key) => typeof key === 'string')
+                    : [];
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function _writeExpandedRootIndex(order) {
+            safeLocalStorageSet(EXPANDED_STATE_ROOT_INDEX_KEY, JSON.stringify(order.slice(0, EXPANDED_STATE_MAX_ROOTS)));
+        }
+
+        /** 只更新最近使用顺序；每个库的目录数据在各库自己的 key 里，互不序列化。 */
+        function _rememberExpandedRoot(rootKey) {
+            const order = [rootKey];
+            const seen = new Set(order);
+            for (const key of _readExpandedRootIndex()) {
+                if (seen.has(key)) continue;
+                seen.add(key);
+                order.push(key);
+            }
+            const evicted = order.slice(EXPANDED_STATE_MAX_ROOTS);
+            order.length = Math.min(order.length, EXPANDED_STATE_MAX_ROOTS);
+            for (const key of evicted) {
+                safeLocalStorageRemove(_expandedStateKeyForRoot(key));
+            }
+            _writeExpandedRootIndex(order);
+        }
+
         function _flushExpandedState() {
-            if (!currentRootPath) return;
-            // 只保存当前打开的目录的折叠状态，K 为目录路径，V 为是否展开
+            if (_expandedStateTimer) {
+                clearTimeout(_expandedStateTimer);
+                _expandedStateTimer = null;
+            }
+            const rootKey = _expandedStateRoot || _normalizedExpandedRoot(currentRootPath);
+            if (!rootKey) {
+                _pendingExpandedUpdates = {};
+                return;
+            }
+            if (!Object.keys(_pendingExpandedUpdates).length) return;
+
+            // 只保存当前打开的目录的折叠状态，K 为目录路径，V 为是否展开。
             Object.assign(_expandedStateCache, _pendingExpandedUpdates);
-            safeLocalStorageSet(EXPANDED_STATE_KEY, JSON.stringify(_expandedStateCache));
+            // 只读写当前库自己的数据 key；其它库的数据完全不参与序列化。
+            safeLocalStorageSet(_expandedStateKeyForRoot(rootKey), JSON.stringify(_expandedStateCache));
+            // index 只保存最多 3 个根路径字符串，用于 LRU 淘汰，不保存任何目录状态。
+            _rememberExpandedRoot(rootKey);
             _pendingExpandedUpdates = {};
         }
 
         function _loadExpandedStateCache() {
-            const saved = safeLocalStorageGet(EXPANDED_STATE_KEY);
-            _expandedStateCache = saved ? JSON.parse(saved) : {};
+            const rootKey = _normalizedExpandedRoot(currentRootPath);
+            if (!rootKey) {
+                _expandedStateRoot = '';
+                _expandedStateCache = {};
+                return;
+            }
+            // 同一库重新渲染时，先把尚未落盘的更新写入，避免刚展开/折叠的状态被旧值覆盖。
+            if (_expandedStateRoot === rootKey && Object.keys(_pendingExpandedUpdates).length) {
+                _flushExpandedState();
+            }
+
+            let state = null;
+            const stateKey = _expandedStateKeyForRoot(rootKey);
+            const raw = safeLocalStorageGet(stateKey);
+            if (raw) {
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        state = Object.assign({}, parsed);
+                        _rememberExpandedRoot(rootKey);
+                    }
+                } catch (e) { /* 损坏的数据按默认状态处理 */ }
+            }
+            _expandedStateRoot = rootKey;
+            _expandedStateCache = state || {};
         }
 
         function saveDirExpandedState(dirKey, isExpanded) {
             if (!currentRootPath) return;
+            if (!_expandedStateRoot) _expandedStateRoot = _normalizedExpandedRoot(currentRootPath);
             _pendingExpandedUpdates[dirKey] = isExpanded;
             _expandedStateCache[dirKey] = isExpanded; // 立即更新缓存
             // 防抖：延迟保存，合并多次更新
@@ -8781,6 +8782,7 @@ function cleanupDashboardData() {
             if (!jsMindHandle) return;
             const root = jsMindHandle.get_root();
             collapseNodeRecursive(root, 0, targetLevel);
+            centerJsMindRoot();
         }
 
         function collapseNodeRecursive(node, currentLevel, targetLevel) {
@@ -8796,6 +8798,7 @@ function cleanupDashboardData() {
             if (!jsMindHandle) return;
             const root = jsMindHandle.get_root();
             expandNodeRecursive(root);
+            centerJsMindRoot();
         }
 
         function expandNodeRecursive(node) {
@@ -8805,6 +8808,27 @@ function cleanupDashboardData() {
                     expandNodeRecursive(child);
                 });
             }
+        }
+
+        /**
+         * 层级折叠/展开后把根节点滚回画布视口中央。
+         * 否则大图折叠到低级后，视口仍停留在原来的远偏移位置，根节点会跑到屏幕外。
+         * center_node() 依赖 relayout 后的坐标；立即调用一次后再在下一帧补一次，
+         * 兼容浏览器在 rAF 前尚未完成最终布局/绘制的场景。
+         */
+        function centerJsMindRoot() {
+            if (!jsMindHandle || !jsMindHandle.jm) return;
+            const jm = jsMindHandle.jm;
+            const center = () => {
+                try {
+                    if (typeof jsMindHandle === 'undefined' || !jsMindHandle || jsMindHandle.jm !== jm) return;
+                    if (!jm.view || typeof jm.view.center_node !== 'function') return;
+                    const root = typeof jm.get_root === 'function' ? jm.get_root() : (jm.mind && jm.mind.root);
+                    if (root) jm.view.center_node(root);
+                } catch (e) { /* 容器已销毁时忽略 */ }
+            };
+            center();
+            if (typeof requestAnimationFrame === 'function') requestAnimationFrame(center);
         }
 
 
@@ -9180,6 +9204,7 @@ function cleanupDashboardData() {
             setActiveBtn(initialDir);
             // 初始化时同步 monkey-patch，确保从文件打开的布局模式下新增节点方向正确
             if (jsMindHandle) jsMindHandle._patchNextChildDirection(initialDir);
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
 
         }
 
@@ -9194,7 +9219,7 @@ function cleanupDashboardData() {
             }
             if (opmlHandle) {
                 const opmlXml = opmlHandle._serializeTree();
-                showSaveModal({
+                await showSaveModal({
                     title: '保存为 OPML 格式',
                     getDefaultFileName: () => currentFileName.replace(/\.\w+$/, '') + '.opml',
                     getContent: () => opmlXml,
@@ -9208,7 +9233,7 @@ function cleanupDashboardData() {
             // 优先使用 opmlHandle（大纲视图），降级到 jsMindHandle（思维导图视图）
             if (opmlHandle) {
                 const mmXml = opmlHandle._toFreeMind();
-                showSaveModal({
+                await showSaveModal({
                     title: '保存为 Freemind 格式',
                     getDefaultFileName: () => currentFileName.replace(/\.\w+$/, '') + '.mm',
                     getContent: () => mmXml,
@@ -9220,7 +9245,7 @@ function cleanupDashboardData() {
             if (jsMindHandle && jsMindHandle.jm) {
                 const data = jsMindHandle.jm.get_data('node_tree');
                 const mmXml = exportToFreeMind(data);
-                showSaveModal({
+                await showSaveModal({
                     title: '保存为 Freemind 格式',
                     getDefaultFileName: () => currentFileName.replace(/\.\w+$/, '') + '.mm',
                     getContent: () => mmXml,
@@ -9233,11 +9258,6 @@ function cleanupDashboardData() {
         async function jsMindSaveImage() {
             if (_jsmindIsExporting) return;
             _jsmindIsExporting = true;
-            jmImgBtn.disabled = true;
-            jmImgBtn.style.alignItems = 'center';
-            jmImgBtn.innerHTML = '<span class="spinner"></span>导出中...';
-            void jmImgBtn.offsetHeight;
-            await new Promise(resolve => setTimeout(resolve, 0));
             try {
                 if (!mmModel) return;
                 if (mmModel === 'opml') {
@@ -9253,8 +9273,6 @@ function cleanupDashboardData() {
                 showNotification(`✗ 导出图片导出失败: ${err.message}`, 'error');
             } finally {
                 _jsmindIsExporting = false;
-                jmImgBtn.disabled = false;
-                jmImgBtn.innerHTML = '导出为图片';
             }
         }
 
@@ -9807,6 +9825,7 @@ function cleanupDashboardData() {
             }
             handleGlobalKeydown(e) {
                 if (!this.jm || mmModel !== 'mm') return;
+                if (e.target && e.target.closest && e.target.closest('#doc-search-box')) return;
                 if (document.querySelector('.note-modal-overlay')) return;
                 if (e.target.closest('.input-modal-input')) return;
                 // 先匹配公共快捷键
@@ -9906,7 +9925,7 @@ function cleanupDashboardData() {
                 if (!fileHandle) return;
                 const result = this.jm.get_data('node_tree');
                 const rtn = exportFreeMindToOpml(result);
-                showSaveModal({
+                await showSaveModal({
                     title: '保存思维导图为 OPML',
                     getDefaultFileName: () => 'untitled.opml',
                     getContent: () => rtn,
@@ -9919,7 +9938,7 @@ function cleanupDashboardData() {
                 const rtn = exportToFreeMind(result);
                 // 新建文件：弹出保存对话框（不依赖 currentFileHandle）
                 if (this.isNew) {
-                    showSaveModal({
+                    await showSaveModal({
                         title: '保存思维导图',
                         getDefaultFileName: () => 'untitled.mm',
                         getContent: () => rtn,
@@ -10987,6 +11006,7 @@ function cleanupDashboardData() {
             // ---- 全局键盘快捷键 ----
             handleGlobalKeydown(e) {
                 if (!this._container || mmModel !== 'opml') return;
+                if (e.target && e.target.closest && e.target.closest('#doc-search-box')) return;
                 if (document.querySelector('.note-modal-overlay')) return;
                 if (e.target.closest('.input-modal-input')) return;
                 const action = TreeShortcuts.match(e);
@@ -11194,7 +11214,7 @@ function cleanupDashboardData() {
             async save() {
                 if (this._isNew) {
                     const xml = this._serializeTree();
-                    showSaveModal({
+                    await showSaveModal({
                         title: '保存 OPML 文件',
                         getDefaultFileName: () => 'untitled.opml',
                         getContent: () => xml,
@@ -12383,9 +12403,9 @@ function cleanupDashboardData() {
             const position = editor.getPosition();
             // 即时编辑模式下编辑器只承载当前块：状态栏行号偏移回整篇文档行号
             const instantLineOffset = () => (typeof instantEditCtl !== 'undefined' && instantEditCtl ? Math.max(0, instantEditCtl.getActiveStartLine() - 1) : 0);
-            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber + instantLineOffset()}, 列: ${position.column}`;
+            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber + instantLineOffset()}, 列 ${position.column}`;
             editor.onDidChangeCursorPosition((e) => {
-                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber + instantLineOffset()}, 列: ${e.position.column}`;
+                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber + instantLineOffset()}, 列 ${e.position.column}`;
             });
             editor.onDidChangeCursorSelection((e) => {
                 const selection = editor.getSelection();
@@ -12526,224 +12546,6 @@ function cleanupDashboardData() {
                 if (notify) showNotification('✗ 保存文件失败: ' + (error && error.message ? error.message : error), 'error');
                 return false;
             }
-        }
-
-        /**
-         * 类型配置项：
-         *   duration   默认自动关闭时长(ms)，0 = 不自动关闭（常驻）
-         *   closable   是否显示右上角叉号（仅手动关闭）
-         *   background 背景色（经 --notif-bg 注入，无需改 CSS）
-         *   label      类型说明（可选）
-         *
-         * 用法示例：
-         *   Notify.success('保存成功') / Notify.error('操作失败') / Notify.warning('警告')
-         *   Notify.sticky('AI 任务计划未获批准，任务已中止。\n原因：…')   // 常驻 + 叉号
-         *   Notify.sticky('✓ Agent 后台任务已完成', { onClick: () => openAgent() }) // 整条可点击
-         *   const h = Notify.show('正在处理', 'info', 0); h.dismiss();
-         *   Notify.registerType('urgent', { duration: 0, closable: true, background: 'rgb(...)' });
-         */
-        const Notify = (function () {
-            // ── 内部常量（SRP：仅通知模块持有，外部不可见）──
-            const MAX_COUNT = 5;
-            const GAP = 8;
-            const BOTTOM = 24;
-            const DEFAULT_BG = 'rgb(90, 90, 110)';
-            // ── 内部状态 ──
-            const _active = [];
-            // ── 类型注册表（OCP 扩展点）──
-            const _types = new Map();
-            /** 注册通知类型：新类型仅需注册配置，核心流程无需改动 */
-            function registerType(name, config) {
-                if (!name || typeof name !== 'string' || !config) return false;
-                _types.set(name, {
-                    duration: 3000,
-                    closable: false,
-                    background: DEFAULT_BG,
-                    ...config,
-                });
-                return true;
-            }
-            // 内置类型预注册（颜色与原 CSS 各类型保持一致）
-            registerType('success', { duration: 3000, background: 'rgb(26, 127, 55)', label: '成功' });
-            registerType('error', { duration: 3000, background: 'rgb(207, 34, 46)', label: '错误' });
-            registerType('warning', { duration: 3000, background: 'rgb(207, 150, 0)', label: '警告' });
-            registerType('info', { duration: 3000, background: 'rgb(58, 131, 240)', label: '信息' });
-            // sticky：右下角常驻 + 右上角叉号，只有点击叉号才消失
-            registerType('sticky', { duration: 0, closable: true, background: 'rgb(86, 90, 110)', label: '持续通知' });
-            // ── 定位：读/写分离避免多次重排 ──
-            function _reposition() {
-                const heights = new Array(_active.length);
-                for (let i = 0; i < _active.length; i++) {
-                    heights[i] = _active[i].el.getBoundingClientRect().height;
-                }
-                let bottom = BOTTOM;
-                for (let i = 0; i < _active.length; i++) {
-                    const el = _active[i].el;
-                    el.style.bottom = bottom + 'px';
-                    el.style.setProperty('--notif-layer', i);
-                    bottom += heights[i] + GAP;
-                }
-            }
-            // ── 销毁：从队列移除 + 清理定时器 + 退场动画 ──
-            function _dismiss(item, skipTransition = false) {
-                const idx = _active.indexOf(item);
-                if (idx === -1) return;
-                _active.splice(idx, 1);
-                item.isActive = false;
-                if (item._timer) {
-                    clearTimeout(item._timer);
-                    item._timer = null;
-                }
-                const el = item.el;
-                if (skipTransition) {
-                    el.remove();
-                } else {
-                    el.classList.add('dismissing');
-                    setTimeout(() => {
-                        if (el.parentNode) el.remove();
-                    }, 300);
-                }
-                _reposition();
-            }
-            // ── 渲染：按类型配置构建 DOM（closable 渲染文本 + 叉号）──
-            function _render(text, config) {
-                const el = document.createElement('div');
-                el.className = 'editor-notification';
-                el.setAttribute('role', 'alert');
-                el.style.setProperty('--notif-bg', config.background || DEFAULT_BG);
-                if (config.closable) {
-                    el.classList.add('closable');
-                    const textSpan = document.createElement('span');
-                    textSpan.textContent = text;
-                    const closeBtn = document.createElement('button');
-                    closeBtn.type = 'button';
-                    closeBtn.className = 'editor-notification-close';
-                    closeBtn.setAttribute('aria-label', '关闭通知');
-                    closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>';
-                    el.appendChild(textSpan);
-                    el.appendChild(closeBtn);
-                } else {
-                    el.textContent = text;
-                }
-                return el;
-            }
-            // ── 统一入口（DIP）：所有通知都经此通道 ──
-            function show(text, type = 'success', duration, options = {}) {
-                const config = _types.get(type) || _types.get('info') || {};
-                // 显式 duration 优先，否则用类型默认；0 = 常驻（不自动关闭）
-                const effectiveDuration = duration !== undefined ? duration : (config.duration || 0);
-                // 数量上限淘汰：不可自动关闭（常驻）通知仅能手动关闭，不参与淘汰（保持"一直存在"）
-                while (_active.length >= MAX_COUNT) {
-                    const victim = _active.find(it => it._autoDismissible);
-                    if (!victim) break; // 全部为常驻通知时允许超出上限，不再自动淘汰
-                    _dismiss(victim, true);
-                }
-                const el = _render(text, config);
-                document.body.appendChild(el);
-                // LSP：统一通知句柄契约
-                const item = {
-                    el,
-                    type,
-                    isActive: true,
-                    sticky: type === 'sticky',
-                    _timer: null,
-                    _autoDismissible: effectiveDuration > 0,
-                };
-                item.dismiss = () => _dismiss(item);
-                _active.push(item);
-                _reposition();
-                // closable：右上角叉号，唯一手动关闭途径
-                if (config.closable) {
-                    const closeBtn = el.querySelector('.editor-notification-close');
-                    if (closeBtn) {
-                        closeBtn.addEventListener('click', (event) => {
-                            event.stopPropagation();
-                            _dismiss(item);
-                        });
-                    }
-                }
-                if (options && typeof options.onClick === 'function') {
-                    el.classList.add('is-clickable');
-                    el.addEventListener('click', (event) => {
-                        if (event.target && event.target.closest &&
-                            event.target.closest('.editor-notification-close')) return;
-                        _dismiss(item);
-                        try {
-                            const result = options.onClick();
-                            if (result && typeof result.catch === 'function') {
-                                result.catch((err) => console.warn('[Notify] 通知点击回调失败:', err));
-                            }
-                        } catch (err) {
-                            console.warn('[Notify] 通知点击回调失败:', err);
-                        }
-                    });
-                }
-                // 自动关闭（effectiveDuration > 0 时）
-                if (effectiveDuration > 0) {
-                    item._timer = setTimeout(() => {
-                        item._timer = null;
-                        _dismiss(item);
-                    }, effectiveDuration + 300);
-                }
-                return item;
-            }
-            // ── 富内容卡片：调用方自行构建 DOM，复用通知通道的定位/队列/销毁 ──
-            function showCard(el, options = {}) {
-                if (!el) return null;
-                const effectiveDuration = options.duration !== undefined ? options.duration : 0;
-                while (_active.length >= MAX_COUNT) {
-                    const victim = _active.find(it => it._autoDismissible);
-                    if (!victim) break;
-                    _dismiss(victim, true);
-                }
-                document.body.appendChild(el);
-                const item = {
-                    el,
-                    type: options.type || 'rich',
-                    isActive: true,
-                    sticky: true,
-                    _timer: null,
-                    _autoDismissible: effectiveDuration > 0,
-                };
-                item.dismiss = () => _dismiss(item);
-                _active.push(item);
-                _reposition();
-                if (effectiveDuration > 0) {
-                    item._timer = setTimeout(() => {
-                        item._timer = null;
-                        _dismiss(item);
-                    }, effectiveDuration + 300);
-                }
-                return item;
-            }
-            // ── 清空全部（跳过动画，供页面销毁/重置使用）──
-            function clear() {
-                while (_active.length) _dismiss(_active[0], true);
-            }
-            // ── 查询当前活跃通知（只读快照）──
-            function getActive() {
-                return _active.slice();
-            }
-            // ISP：仅暴露最小接口集
-            return {
-                show,
-                showCard,
-                notify: show,                    // 语义化别名
-                success: (text) => show(text, 'success'),
-                error: (text) => show(text, 'error'),
-                warning: (text) => show(text, 'warning'),
-                info: (text) => show(text, 'info'),
-                sticky: (text, options) => show(text, 'sticky', undefined, options),
-                dismiss: _dismiss,
-                clear,
-                getActive,
-                registerType,
-            };
-        })();
-        // 全局通道挂载；历史 showNotification 兼容适配（转发同一通道，后续新代码统一用 Notify）
-        window.Notify = Notify;
-        function showNotification(text, type, duration) {
-            return Notify.show(text, type, duration);
         }
 
         let mdIsKanban = false; // 是否为看板格式
@@ -12960,7 +12762,7 @@ function cleanupDashboardData() {
             // 思维导图视图的工具栏：提供「预览」返回 md 渲染，隐藏编辑/保存/导出图片
             setControlsState({
                 topControls: true, editBtn: false, previewBtn: true, saveBtn: false, copyBtn: false, mdImageBtn: false, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: false,
-                livePreviewBtn: false, formatBtn: false, commonToolControls: true, demoBtn: true, opmlBtns: true, jmSaveOpmlBtn: false, opmlSaveMmBtn: false
+                livePreviewBtn: false, formatBtn: false, commonToolControls: true, demoBtn: true, opmlBtns: true, jmSaveOpmlBtn: false, opmlSaveMmBtn: false, jmImgBtn: false, plantumlSvgBtn: false
             });
             if (opmlBackBtn) opmlBackBtn.style.display = 'none';
             if (opmlMindmapBtn) opmlMindmapBtn.style.display = 'none';
@@ -12974,6 +12776,7 @@ function cleanupDashboardData() {
                 mdIsKanban = true;
                 const kanbanData = parseMarkdownKanban(text);
                 await renderKanbanToContent(kanbanData);
+                try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
                 return;
             }
             mdIsKanban = false;
@@ -12994,11 +12797,16 @@ function cleanupDashboardData() {
             if (window.MdEmail && window.MdEmail.renderDocRelations) {
                 window.MdEmail.renderDocRelations(window.__mdgoCurrentRelativePath || '');
             }
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
             // TOC 与 TOC links 异步生成：先渲染完文件主内容，避免阻塞首屏
+            const scheduleTocRender = () => {
+                // 已进入即时编辑时由即时编辑自己的 TOC 接管，旧阅读视图的延迟回调不能覆盖它。
+                if (!instantEditCtl) generateTOC(text, 'md');
+            };
             if (typeof requestIdleCallback === 'function') {
-                requestIdleCallback(() => generateTOC(text, 'md'), { timeout: 300 });
+                requestIdleCallback(scheduleTocRender, { timeout: 300 });
             } else {
-                setTimeout(() => generateTOC(text, 'md'), 0);
+                setTimeout(scheduleTocRender, 0);
             }
         }
 
@@ -13887,7 +13695,7 @@ function cleanupDashboardData() {
         }
         /** 点击标签气泡时定位到文档中对应位置 */
         function scrollToTag(tagName) {
-            const article = document.querySelector('#content-article');
+            const article = getActiveTocArticleRoot();
             if (!article) { showNotification('未找到文章容器', 'warning', 2000); return; }
             const spans = article.querySelectorAll('.ob-tag');
             let matched = null;
@@ -14143,7 +13951,7 @@ function cleanupDashboardData() {
         function scrollToTocLink(el) {
             const target = el.dataset.target;
             const alias = el.dataset.label;
-            const article = document.querySelector('#content-article');
+            const article = getActiveTocArticleRoot();
             if (!article) return;
             // 查找匹配的 <a> 元素：优先按 href 匹配，再按文本匹配
             const links = article.querySelectorAll('a');
@@ -14229,10 +14037,52 @@ function cleanupDashboardData() {
             try { tocSpy.dispose(); } catch (e) { /* 忽略 */ }
             tocSpy = null;
         }
+
+        /** 当前进行目录联动的滚动容器：即时编辑用自己的滚动区，不是 #content-main。 */
+        function getActiveTocScrollEl() {
+            if (typeof instantEditCtl !== 'undefined' && instantEditCtl) {
+                const instantScrollEl = document.getElementById('md-instant-scroll');
+                if (instantScrollEl) return instantScrollEl;
+            }
+            return contentMain;
+        }
+
+        /** 当前 TOC 对应的文章根：即时编辑是 #md-instant-content，阅读模式是 #content-article。 */
+        function getActiveTocArticleRoot() {
+            if (typeof instantEditCtl !== 'undefined' && instantEditCtl) {
+                const instantRoot = document.getElementById('md-instant-content');
+                if (instantRoot) return instantRoot;
+            }
+            return document.querySelector('#content-article');
+        }
+
+        /** 在指定滚动容器内解析 TOC 锚点，优先当前模式自己的 DOM，避免命中旧视图的同名标题。 */
+        function findTocTarget(scrollEl, rawId) {
+            if (!rawId) return null;
+            const ids = [rawId];
+            try {
+                const decoded = decodeURIComponent(rawId);
+                if (decoded !== rawId) ids.push(decoded);
+            } catch (e) { /* 非法转义按原样查找 */ }
+            for (const id of ids) {
+                if (scrollEl) {
+                    try {
+                        const target = scrollEl.querySelector('#' + CSS.escape(id));
+                        if (target) return target;
+                    } catch (e) { /* 非法 id 选择器走全局回退 */ }
+                }
+                try {
+                    const target = document.getElementById(id);
+                    if (target) return target;
+                } catch (e) { /* 忽略 */ }
+            }
+            return null;
+        }
+
         /**
          * 绑定「正文滚动 → 目录当前章节高亮」。
          * @param {Element} tocEl    #toc 容器（其内为 buildTOC 生成的 a[href="#id"]）
-         * @param {Element} scrollEl #content-main（正文滚动容器）
+         * @param {Element} scrollEl 当前模式的正文滚动容器
          */
         function bindTocSpy(tocEl, scrollEl) {
             disposeTocSpy();
@@ -14240,11 +14090,7 @@ function cleanupDashboardData() {
             const items = [];
             for (const link of tocEl.querySelectorAll('a[href^="#"]')) {
                 const rawId = (link.getAttribute('href') || '').slice(1);
-                let target = null;
-                try { target = document.getElementById(rawId); } catch (e) { /* 非法 id 字符串 */ }
-                if (!target) {
-                    try { target = document.getElementById(decodeURIComponent(rawId)); } catch (e) { /* 忽略 */ }
-                }
+                const target = findTocTarget(scrollEl, rawId);
                 if (target) items.push({ link, li: link.closest('li'), el: target });
             }
             if (!items.length) return;
@@ -14366,7 +14212,7 @@ function cleanupDashboardData() {
             };
         }
 
-        async function generateTOC(markdownText, type, opmlData) {
+        async function generateTOC(markdownText, type, opmlData, options = {}) {
             // 消费一次即清空，避免影响下一个文件
             const epubToc = _pendingEpubToc;
             _pendingEpubToc = null;
@@ -14390,22 +14236,26 @@ function cleanupDashboardData() {
             contentMain.style.width = '';
             tocContainer.style.display = 'flex';
             // 先给标题打 id，才能按真目录的 heading_index 取到锚点
-            if (type === 'md') { addHeadingIDs(headings); }
+            if (type === 'md') { addHeadingIDs(headings, options.headingRoot || null); }
             // G4：有作者声明的真目录时用它，否则沿用「按标题反推」
             const epubItems = epubToc ? _buildEpubTocItems(headings) : [];
             const tocHTML = buildTOC(epubItems.length ? epubItems : headings);
             tocElement.innerHTML = tocHTML;
             showTocToggleBtn(true);
-            bindTocSpy(tocElement, contentMain);
+            bindTocSpy(tocElement, options.scrollEl || contentMain);
             // TOC link 三页签只对**用户自己的 Markdown 笔记**有意义；
             // 转换类文档（Office/ODF/RTF/EPUB）整块隐藏，理由见 `_pendingConvertedDoc` 注释。
             if (type === 'md' && !convertedDoc) {
                 tocLinkElement.style.display = '';
                 tocElement.style.flex = '';
-                if (typeof requestIdleCallback === 'function') {
-                    requestIdleCallback(() => generateTOCLinks(markdownText, type, opmlData), { timeout: 1000 });
-                } else {
-                    setTimeout(() => generateTOCLinks(markdownText, type, opmlData), 0);
+                // 即时编辑提交块后只刷新标题目录，保留已经生成的链接/标签页签，
+                // 避免每次 Esc 都重绘 mermaid 关系图。首次进入或首次出现标题时仍生成。
+                if (options.updateLinks !== false) {
+                    if (typeof requestIdleCallback === 'function') {
+                        requestIdleCallback(() => generateTOCLinks(markdownText, type, opmlData), { timeout: 1000 });
+                    } else {
+                        setTimeout(() => generateTOCLinks(markdownText, type, opmlData), 0);
+                    }
                 }
             } else {
                 // 转换类文档：连内容都不要生成（避免白跑一次 mermaid 渲染）
@@ -14548,8 +14398,8 @@ function cleanupDashboardData() {
             return html;
         }
 
-        function addHeadingIDs(headings) {
-            let markdownBody = document.querySelector('.markdown-body');
+        function addHeadingIDs(headings, root = null) {
+            let markdownBody = root || document.querySelector('.markdown-body');
             if (!markdownBody) {
                 markdownBody = contentMain.querySelector('.markdown-body');
             }
@@ -14564,16 +14414,16 @@ function cleanupDashboardData() {
 
         function scrollToHeading(id, event) {
             if (event) event.preventDefault();
-            let element = document.getElementById(id);
+            let element = findTocTarget(getActiveTocScrollEl(), id);
             // 如果没找到，在 contentMain 范围内再查一次
             if (!element) {
-                element = contentMain.querySelector('#' + CSS.escape(id));
+                try { element = contentMain.querySelector('#' + CSS.escape(id)); } catch (e) { element = null; }
             }
             if (element) {
                 // Markdown 正文：标题停在滚动容器顶部，目录高亮才能与跳转目标保持一致
                 // （scrollToHeading 仅由目录 buildTOC 的链接调用）；
                 // OPML / 其它视图仍用 center，避免将最后一个节点滚到顶部时露出底部 300px 留白。
-                const inArticle = !!(element.closest && element.closest('#content-article'));
+                const inArticle = !!(element.closest && (element.closest('#content-article') || element.closest('#md-instant-content')));
                 element.scrollIntoView({ behavior: 'smooth', block: inArticle ? 'start' : 'center' });
                 // 高亮效果：短暂闪烁
                 element.style.transition = 'background-color 0.5s ease';
@@ -14674,12 +14524,13 @@ function cleanupDashboardData() {
             if (!vw) return;
             const toc = document.getElementById('toc-container');
             const main = document.getElementById('content-main');
+            const edit = document.getElementById('content-main-edit');
             // 目录可见判定：inline display 由 tocClose/toggleTocVisibility 控制，同时兜底量一下尺寸
             const tocShown = !!(toc && toc.offsetWidth > 0 && getComputedStyle(toc).display !== 'none');
             // 目录可见→贴目录右缘；目录隐藏→回退正文容器右缘（此时正文占满，右缘即目录原位置）。
             // 若首选锚点当前不可见（如编辑模式下 #content-main 为 display:none），退回另一个。
             let anchor = null;
-            for (const el of (tocShown ? [toc, main] : [main, toc])) {
+            for (const el of (tocShown ? [toc, main, edit] : [main, edit, toc])) {
                 if (!el) continue;
                 const r = el.getBoundingClientRect();
                 if (r.width || r.height) { anchor = el; break; }
@@ -15393,21 +15244,16 @@ function cleanupDashboardData() {
             showNotification('图片导出成功！', 'success');
         }
         async function mdToHtml() {
-            window.mdgoExport.exportHtml();
+            return window.mdgoExport.exportHtml();
         }
         async function mdToPdf() {
-            window.mdgoExport.exportPdf();
+            return window.mdgoExport.exportPdf();
         }
 
         let isExporting = false; // 导出状态
         async function mdToImage() {
             if (isExporting) return;
             isExporting = true;
-            mdImageBtn.disabled = true;
-            mdImageBtn.style.alignItems = 'center';
-            mdImageBtn.innerHTML = '<span class="spinner"></span>导出中...';
-            void mdImageBtn.offsetHeight;
-            await new Promise(resolve => setTimeout(resolve, 0));
             try {
                 let fileName = currentFileName;
                 if (!fileName) {
@@ -15451,8 +15297,6 @@ function cleanupDashboardData() {
                 showNotification(`导出失败: ${err.message}`, 'error');
             } finally {
                 isExporting = false;
-                mdImageBtn.disabled = false;
-                mdImageBtn.innerHTML = '导出为图片';
             }
         }
 
@@ -18519,6 +18363,12 @@ function cleanupDashboardData() {
                 if (opts.opmlBtns) {
                     if (opmlMindmapBtn) opmlMindmapBtn.style.display = '';
                     if (opmlBackBtn) opmlBackBtn.style.display = '';
+                } else {
+                    // 导出菜单项已移出 opml-original-buttons（不再受父级隐藏），
+                    // 离开导图/大纲视图时显式收起其专属导出项，避免沿用上一视图的残留状态。
+                    jmSaveOpmlBtn.style.display = 'none';
+                    opmlSaveMmBtn.style.display = 'none';
+                    jmImgBtn.style.display = 'none';
                 }
             }
             if (opts.mdImageBtn !== undefined) mdImageBtn.style.display = opts.mdImageBtn ? 'inline-flex' : 'none';
@@ -18539,6 +18389,8 @@ function cleanupDashboardData() {
             if (window.__mdgoExternalDocs && typeof window.__mdgoExternalDocs.syncControls === 'function') {
                 window.__mdgoExternalDocs.syncControls();
             }
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
+            try { if (window.MdExportMenu && window.MdExportMenu.refresh) window.MdExportMenu.refresh(); } catch (e) { /* ignore */ }
         }
 
         async function showAIResultModal(action, titles, content, fileName, filePath) {
@@ -19084,155 +18936,6 @@ function cleanupDashboardData() {
             { name: "architecture", label: "架构图", codeKey: "architecture-beta" },
             { name: "packet", label: "数据包图", codeKey: "packet-beta" }
         ];
-        /**
-         * 创建一个拖拽缩放控制器
-         * @param {Object} opts
-         * @param {HTMLElement} opts.target        - 应用 transform 的元素
-         * @param {HTMLElement} opts.container     - 捕获鼠标/滚轮事件的容器
-         * @param {number}  [opts.initialZoom=100] - 初始缩放百分比
-         * @param {number}  [opts.minZoom=25]      - 最小缩放
-         * @param {number}  [opts.maxZoom=300]     - 最大缩放
-         * @param {number}  [opts.zoomStep=10]     - 按钮点击缩放步进
-         * @param {number}  [opts.wheelStep=5]     - 滚轮缩放步进
-         * @param {boolean} [opts.panOnlyZoomed=true] - 仅在 >100% 时启用拖拽
-         * @param {Function}[opts.onZoomChange]    - 缩放变化回调(zoom)
-         * @returns {{ setZoom, getZoom, zoomIn, zoomOut, reset, setPan, setTarget, destroy }}
-         */
-        function createPanZoomController(opts) {
-            const {
-                target: initialTarget,
-                container,
-                initialZoom = 100,
-                minZoom = 25,
-                maxZoom = 300,
-                zoomStep = 10,
-                wheelStep = 5,
-                panOnlyZoomed = true,
-                onZoomChange = null,
-            } = opts;
-
-            let target = initialTarget;
-            let zoom = initialZoom;
-            let panX = 0, panY = 0;
-            let isDragging = false;
-            let dragStartX = 0, dragStartY = 0;
-            let panStartX = 0, panStartY = 0;
-            let destroyed = false;
-            let enabled = true;
-            function setEnabled(v) { enabled = v; }
-            function isEnabled() { return enabled; }
-            function applyTransform() {
-                if (destroyed || !target) return;
-                const scale = zoom / 100;
-                target.style.transform = `translate(${panX}px,${panY}px) scale(${scale})`;
-                target.style.transformOrigin = '0 0';
-            }
-            function setZoom(value) {
-                if (destroyed) return;
-                zoom = Math.max(minZoom, Math.min(maxZoom, value));
-                if (!panOnlyZoomed || zoom <= 100) {
-                    panX = 0;
-                    panY = 0;
-                }
-                applyTransform();
-                if (onZoomChange) onZoomChange(zoom);
-                return zoom;
-            }
-            function getZoom() { return zoom; }
-            function zoomIn() { setZoom(zoom + zoomStep); }
-            function zoomOut() { setZoom(zoom - zoomStep); }
-            function reset() { setZoom(initialZoom); }
-            /** 直接设置平移偏移（px，相对 container 原点；初始居中/程序化定位用） */
-            function setPan(x, y) {
-                if (destroyed) return;
-                panX = x;
-                panY = y;
-                applyTransform();
-            }
-            function setTarget(newTarget) {
-                target = newTarget;
-                if (target) applyTransform();
-            }
-            // ── 拖拽事件 ──
-            function onMouseDown(e) {
-                if (!enabled) return;
-                if (e.button !== 0) return;
-                if (panOnlyZoomed && zoom <= 100) return;
-                isDragging = true;
-                dragStartX = e.clientX;
-                dragStartY = e.clientY;
-                panStartX = panX;
-                panStartY = panY;
-                if (target) target.style.transition = 'none';
-                if (container) container.classList.add('dragging');
-                e.preventDefault();
-            }
-            function onMouseMove(e) {
-                if (!isDragging) return;
-                panX = panStartX + (e.clientX - dragStartX);
-                panY = panStartY + (e.clientY - dragStartY);
-                applyTransform();
-                e.preventDefault();
-            }
-            function onMouseUp() {
-                if (!isDragging) return;
-                isDragging = false;
-                if (target) target.style.transition = '';
-                if (container) container.classList.remove('dragging');
-            }
-            // ── 滚轮缩放（以鼠标位置为中心） ──
-            function onWheel(e) {
-                if (destroyed || !enabled || !container) return;
-                e.preventDefault();
-                // 鼠标在容器内的坐标
-                const rect = container.getBoundingClientRect();
-                const mx = e.clientX - rect.left;
-                const my = e.clientY - rect.top;
-                // 缩放前的世界坐标
-                const oldScale = zoom / 100;
-                const worldX = (mx - panX) / oldScale;
-                const worldY = (my - panY) / oldScale;
-                // 计算新缩放值
-                const delta = e.deltaY > 0 ? -wheelStep : wheelStep;
-                const newZoom = Math.max(minZoom, Math.min(maxZoom, zoom + delta));
-                if (newZoom === zoom) return;
-                const newScale = newZoom / 100;
-                zoom = newZoom;
-                // 调整 pan 使鼠标下的世界坐标保持不变
-                panX = mx - worldX * newScale;
-                panY = my - worldY * newScale;
-                // panOnlyZoomed 模式：缩放到 100% 或以下时重置位置
-                if (panOnlyZoomed && zoom <= 100) {
-                    panX = 0;
-                    panY = 0;
-                }
-                applyTransform();
-                if (onZoomChange) onZoomChange(zoom);
-            }
-            // ── 绑定事件 ──
-            if (container) {
-                container.addEventListener('mousedown', onMouseDown);
-                container.addEventListener('wheel', onWheel, { passive: false });
-            }
-            // mousemove/mouseup 绑定在 document 上，确保移出容器仍能跟踪
-            document.addEventListener('mousemove', onMouseMove);
-            document.addEventListener('mouseup', onMouseUp);
-            // 初始化 transform
-            applyTransform();
-            // ── 销毁 ──
-            function destroy() {
-                destroyed = true;
-                if (container) {
-                    container.removeEventListener('mousedown', onMouseDown);
-                    container.removeEventListener('wheel', onWheel);
-                }
-                document.removeEventListener('mousemove', onMouseMove);
-                document.removeEventListener('mouseup', onMouseUp);
-                target = null;
-            }
-            return { setZoom, getZoom, zoomIn, zoomOut, reset, setPan, setTarget, setEnabled, isEnabled, destroy };
-        }
-
         let zoomLevelMermaid = 100,
             renderTimerMermaid = null,
             monacoEditorMermaid = null;
@@ -19593,7 +19296,7 @@ function cleanupDashboardData() {
             cleanupLazyImageBlobUrls();
             // 清理本地存储数据
             safeLocalStorageRemove(LAST_FILE_KEY);
-            safeLocalStorageRemove(EXPANDED_STATE_KEY);
+            // 目录展开状态已按知识库分别存储（最多保留最近 3 个库），切库时不能删除。
             safeLocalStorageRemove(LEVEL_SELECTION_KEY);
             // 操作记录与浏览记录已改为按知识库隔离（key 带 :root 后缀），
             // 切库时不能再删除；切库后由 loadViewData() 自动加载新库自己的一份。
@@ -19862,6 +19565,7 @@ function cleanupDashboardData() {
         let currentWhiteboardContent = '';
 
         let currentSaveModalConfig = null;
+        let _saveModalResolve = null;
         let _saveModalEscHandler = null;
 
         async function showSaveModal(config) {
@@ -19871,6 +19575,12 @@ function cleanupDashboardData() {
                 getContent,
                 onSave
             } = config;
+            // 上一次保存弹窗还没结束时（极少见），先让旧等待者退出。
+            if (_saveModalResolve) {
+                const prevResolve = _saveModalResolve;
+                _saveModalResolve = null;
+                prevResolve();
+            }
             const modal = document.getElementById('common-save-modal');
             const titleEl = document.getElementById('common-save-title');
             const directoryTree = document.getElementById('common-save-directory-tree');
@@ -19893,6 +19603,8 @@ function cleanupDashboardData() {
             if (_saveModalEscHandler) document.removeEventListener('keydown', _saveModalEscHandler);
             _saveModalEscHandler = (e) => { if (e.key === 'Escape') closeCommonSaveModal(); };
             document.addEventListener('keydown', _saveModalEscHandler);
+            // 供真正的保存调用方 await：弹窗关闭（保存完成、取消或出错）后才算结束。
+            return new Promise((resolve) => { _saveModalResolve = resolve; });
         }
 
         function closeCommonSaveModal() {
@@ -19901,6 +19613,9 @@ function cleanupDashboardData() {
                 modal.style.display = 'none';
             }
             currentSaveModalConfig = null;
+            const resolve = _saveModalResolve;
+            _saveModalResolve = null;
+            if (resolve) resolve();
             if (_saveModalEscHandler) {
                 document.removeEventListener('keydown', _saveModalEscHandler);
                 _saveModalEscHandler = null;
@@ -25068,578 +24783,6 @@ function cleanupDashboardData() {
             openrestyEditorContainer.innerHTML = '';
         }
 
-        // ========== 番茄钟：底层服务（SoundPlayer / Notifier / Store / Service，纯前端，Tauri 与本地 HTML 双模式兼容） ==========
-        const POMODORO_CFG = {
-            circumference: 2 * Math.PI * 45,
-            storageKey: 'mdgo-pomodoro'
-        };
-
-        // ── 声音播放器：Web Audio 合成旋律（无需资源文件，双模式通用） ──
-        const SoundPlayer = {
-            _ctx: null,
-            _ensureCtx() {
-                if (!this._ctx) {
-                    const AC = window.AudioContext || window.webkitAudioContext;
-                    if (!AC) return null;
-                    this._ctx = new AC();
-                }
-                return this._ctx;
-            },
-            // 播放音符序列 [{f: 频率Hz, t: 起始偏移秒, d: 时长秒, g: 音量}]
-            play(notes) {
-                const ctx = this._ensureCtx();
-                if (!ctx) return;
-                if (ctx.state === 'suspended') ctx.resume().catch(() => { });
-                const now = ctx.currentTime;
-                notes.forEach(({ f, t = 0, d = 0.8, g = 0.12 }) => {
-                    try {
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.type = 'sine';
-                        osc.frequency.value = f;
-                        const s = now + t;
-                        gain.gain.setValueAtTime(0, s);
-                        gain.gain.linearRampToValueAtTime(g, s + 0.02);
-                        gain.gain.exponentialRampToValueAtTime(0.001, s + d);
-                        osc.start(s);
-                        osc.stop(s + d + 0.05);
-                    } catch (_) { }
-                });
-            },
-            // 开始
-            start() {
-                this.play([
-                    { f: 523.25, t: 0, d: 1.0, g: 0.10 }
-                ]);
-            },
-            // 暂停
-            pause() {
-                this.play([
-                    { f: 523.25, t: 0, d: 1.0, g: 0.10 }
-                ]);
-            },
-            // 专注完成：C 大调上行和弦分解（明亮）
-            playComplete() {
-                this.play([
-                    { f: 523.25, t: 0 },
-                    { f: 659.25, t: 0.18 },
-                    { f: 783.99, t: 0.36 },
-                    { f: 1046.50, t: 0.54, d: 1.2 }
-                ]);
-            },
-            // 休息结束：下行（柔和收尾）
-            playBreakEnd() {
-                this.play([
-                    { f: 1046.50, t: 0, g: 0.08 },
-                    { f: 783.99, t: 0.18, g: 0.08 },
-                    { f: 659.25, t: 0.36, g: 0.08 },
-                    { f: 523.25, t: 0.54, d: 1.0, g: 0.10 }
-                ]);
-            },
-            // 按钮点击短提示（兼容原 paySound）
-            beep() {
-                this.play([
-                    { f: 523.25, t: 0, d: 0.4 },
-                    { f: 659.25, t: 0.12, d: 0.4 }
-                ]);
-            }
-        };
-
-        // ── 通知器：右下角提示 + 音乐 + 隐藏期待提醒（关键时间点触发） ──
-        const PomodoroNotifier = {
-            _pending: null,
-            // 阶段完成提醒：右下角 toast + 播放音乐；页面隐藏（托盘/后台标签）时记录待提醒，可见时补发
-            notify(mode) {
-                const isFocus = mode === 'pomodoro';
-                const text = isFocus ? '专注完成！休息一下吧' : '休息结束！准备开始工作';
-                if (document.hidden) {
-                    // 页面隐藏：音频可能被挂起，记录待提醒并尽力播放
-                    this._pending = { text, isFocus };
-                    if (isFocus) SoundPlayer.playComplete(); else SoundPlayer.playBreakEnd();
-                    this._tryWebNotification(text);
-                    return;
-                }
-                showNotification(text, isFocus ? 'success' : 'info');
-                if (isFocus) SoundPlayer.playComplete(); else SoundPlayer.playBreakEnd();
-                this._tryWebNotification(text);
-            },
-            // 回到可见时补发隐藏期间错过的提醒
-            flushPending() {
-                if (!this._pending) return;
-                const { text, isFocus } = this._pending;
-                this._pending = null;
-                showNotification(text, isFocus ? 'success' : 'info');
-                if (isFocus) SoundPlayer.playComplete(); else SoundPlayer.playBreakEnd();
-            },
-            // 浏览器模式增强：Web Notification（需用户授权；Tauri 模式无权限则跳过）
-            _tryWebNotification(text) {
-                if (typeof Notification === 'undefined') return;
-                try {
-                    if (Notification.permission === 'granted') {
-                        new Notification('番茄钟', { body: text, silent: true });
-                    } else if (Notification.permission === 'default' && !isTauriVisit()) {
-                        Notification.requestPermission().catch(() => { });
-                    }
-                } catch (_) { }
-            }
-        };
-
-        // ── 持久化：设置 + 截止时刻会话快照（刷新/重启后自动恢复） ──
-        const PomodoroStore = {
-            KEY: POMODORO_CFG.storageKey,
-            SETTINGS_KEY: 'mdgo-pomodoro-settings',
-            loadSettings() {
-                const saved = safeLocalStorageGet(this.SETTINGS_KEY);
-                if (!saved) return null;
-                try { return JSON.parse(saved); } catch (_) { return null; }
-            },
-            saveSettings(settings) {
-                safeLocalStorageSet(this.SETTINGS_KEY, JSON.stringify(settings));
-            },
-            loadSession() {
-                const saved = safeLocalStorageGet(this.KEY);
-                if (!saved) return null;
-                try { return JSON.parse(saved); } catch (_) { return null; }
-            },
-            // running 时记录截止时刻 endAt；暂停时记录剩余 remainingMs
-            saveSession(state) {
-                safeLocalStorageSet(this.KEY, JSON.stringify({
-                    streak: state.streak,
-                    lastDate: new Date().toDateString(),
-                    running: state.isRunning,
-                    mode: state.mode,
-                    endAt: state.isRunning ? state.endAt : 0,
-                    remainingMs: state.isRunning ? 0 : state.timeLeft * 1000,
-                    totalMs: state.totalTime * 1000
-                }));
-            }
-        };
-
-        // ── 服务层：番茄钟状态机 + 截止时刻计时 + 自动衔接（纯逻辑，不触碰 DOM） ──
-        const PomodoroService = {
-            state: {
-                mode: 'pomodoro',
-                timeLeft: 25 * 60,   // 剩余秒数（running 时由 endAt - Date.now() 换算，后台节流不影响精度）
-                totalTime: 25 * 60,
-                isRunning: false,
-                endAt: 0,            // 截止时刻时间戳（running 时有效）
-                streak: 0
-            },
-            _render: null,           // UI 渲染回调（由 UI 层注入）
-            _onPhaseComplete: null,  // 阶段完成动画回调（由 UI 层注入）
-
-            // 启动/继续：注册截止时刻计时
-            start() {
-                if (this.state.isRunning) return;
-                // 完成后重新开始：从头开启一个新的完整会话
-                if (this.state.timeLeft <= 0) this.state.timeLeft = this.state.totalTime;
-                this.state.endAt = Date.now() + this.state.timeLeft * 1000;
-                this.state.isRunning = true;
-                TimerManager.setDeadline('pomodoro', this.state.endAt,
-                    () => {   // onTick：换算剩余秒数并刷新 UI
-                        this.state.timeLeft = Math.max(0, Math.ceil((this.state.endAt - Date.now()) / 1000));
-                        if (this._render) this._render();
-                    },
-                    () => this.complete()
-                );
-                PomodoroStore.saveSession(this.state);
-                if (this._render) this._render();
-                SoundPlayer.start();
-            },
-
-            // 暂停：按截止时刻冻结剩余时间
-            pause() {
-                if (!this.state.isRunning) return;
-                this.state.timeLeft = Math.max(0, Math.ceil((this.state.endAt - Date.now()) / 1000));
-                this.state.isRunning = false;
-                this.state.endAt = 0;
-                TimerManager.clearDeadline('pomodoro');
-                PomodoroStore.saveSession(this.state);
-                if (this._render) this._render();
-                SoundPlayer.pause();
-            },
-
-            toggle() {
-                if (this.state.isRunning) this.pause();
-                else this.start();
-            },
-
-            // 停止（保留剩余时间）
-            stop() {
-                this.state.isRunning = false;
-                this.state.endAt = 0;
-                TimerManager.clearDeadline('pomodoro');
-                TimerManager.clearTimeout('pomodoroAuto');
-            },
-
-            // 重置：回到当前模式初始时长
-            reset() {
-                this.stop();
-                this.state.timeLeft = this.state.totalTime;
-                PomodoroStore.saveSession(this.state);
-                if (this._render) this._render();
-            },
-
-            // 按指定时长与模式开始一个全新任务（供前端通信桥调用）。
-            // 单任务语义：每次 start 前先关闭旧任务（含暂停未完成、自动衔接中的），
-            // 系统同时只存在一个定时。此保证是业务内部逻辑，不暴露给模型。
-            startWith(minutes, mode) {
-                this.stop();   // 关闭旧任务：停止计时并取消自动衔接定时（pomodoroAuto）
-                this.state.mode = mode === 'short' || mode === 'long' ? mode : 'pomodoro';
-                this.state.totalTime = Math.max(1, Math.min(180, minutes || 25)) * 60;
-                this.state.timeLeft = this.state.totalTime;
-                PomodoroStore.saveSession(this.state);
-                this.start();
-            },
-
-            // 切换模式（停止当前计时）
-            switchMode(mode, settings) {
-                this.stop();
-                this.state.mode = mode;
-                this.state.totalTime = settings[mode] * 60;
-                this.state.timeLeft = this.state.totalTime;
-                PomodoroStore.saveSession(this.state);
-            },
-
-            // 关键时间点：阶段完成（专注完成 / 休息结束）
-            complete() {
-                this.stop();
-                // 完成即剩余时间归零（stop 保留剩余时间是"暂停/手动停止"语义，
-                // 此处必须清零，否则 status 查询会残留最后一次 tick 的秒数）
-                this.state.timeLeft = 0;
-                const settings = pomodoroGetSettings();
-                if (this.state.mode === 'pomodoro') {
-                    this.state.streak++;
-                    PomodoroStore.saveSession(this.state);
-                    PomodoroNotifier.notify('pomodoro');
-                    // 自动开始休息（每 4 个专注后长休息）
-                    if (settings.autoBreak) {
-                        TimerManager.setTimeout('pomodoroAuto', () => {
-                            if (!document.querySelector('.pomodoro-container')) return;
-                            const next = this.state.streak % 4 === 0 ? 'long' : 'short';
-                            this.switchMode(next, settings);
-                            this.start();
-                        }, 1500);
-                    }
-                } else {
-                    PomodoroStore.saveSession(this.state);
-                    PomodoroNotifier.notify('break');
-                    // 自动开始专注
-                    if (settings.autoPomodoro) {
-                        TimerManager.setTimeout('pomodoroAuto', () => {
-                            if (!document.querySelector('.pomodoro-container')) return;
-                            this.switchMode('pomodoro', settings);
-                            this.start();
-                        }, 1500);
-                    }
-                }
-                if (this._onPhaseComplete) this._onPhaseComplete();
-                if (this._render) this._render();
-            },
-
-            // 从持久化快照恢复会话（刷新/重新打开番茄钟后）；返回是否恢复成功
-            restore(cfg) {
-                const s = PomodoroStore.loadSession();
-                if (!s) return false;
-                const today = new Date().toDateString();
-                this.state.streak = s.lastDate === today ? (s.streak || 0) : 0;
-                if (s.running && s.endAt) {
-                    const remain = s.endAt - Date.now();
-                    this.state.mode = s.mode || 'pomodoro';
-                    this.state.totalTime = s.totalMs ? Math.round(s.totalMs / 1000) : (cfg[s.mode] || 25) * 60;
-                    if (remain > 0) {
-                        // 仍在运行：恢复模式并续跑
-                        this.state.timeLeft = Math.max(1, Math.ceil(remain / 1000));
-                        this.start();
-                    } else {
-                        // 已到期（页面关闭期间错过）：直接进入完成流程
-                        this.state.timeLeft = 0;
-                        this.complete();
-                    }
-                    return true;
-                }
-                if (s.remainingMs) {
-                    // 上次为暂停状态：恢复暂停展示（不自动续跑）
-                    this.state.mode = s.mode || 'pomodoro';
-                    this.state.totalTime = s.totalMs ? Math.round(s.totalMs / 1000) : (cfg[s.mode] || 25) * 60;
-                    this.state.timeLeft = Math.max(1, Math.round(s.remainingMs / 1000));
-                    return true;
-                }
-                return false;
-            }
-        };
-
-        function paySound() {
-            SoundPlayer.beep();
-        }
-
-        // ========== 渲染 UI（入口函数名保持不变，模板/样式零改动） ==========
-        function pomodoroGetSettings() {
-            // 离开番茄钟视图时（DOM 不存在）读取持久化设置，避免默认值误判自动衔接
-            if (!document.querySelector('.pomodoro-container')) {
-                return PomodoroStore.loadSettings() ||
-                    { pomodoro: 25, short: 5, long: 15, autoBreak: true, autoPomodoro: false };
-            }
-            const getVal = id => {
-                const el = document.getElementById(id);
-                if (!el) return 25;
-                const v = parseInt(el.value);
-                return isNaN(v) ? 25 : Math.max(1, Math.min(60, v));
-            };
-            const isOn = id => {
-                const el = document.getElementById(id);
-                return el && el.classList.contains('on');
-            };
-            return {
-                pomodoro: getVal('pomoPomodoro'),
-                short: getVal('pomoShort'),
-                long: getVal('pomoLong'),
-                autoBreak: isOn('pomoAutoBreak'),
-                autoPomodoro: isOn('pomoAutoPomodoro'),
-            };
-        }
-
-        async function openPomodoro() {
-            await switchToView(contentMain);
-            contentMain.innerHTML = `
-            <div class="pomodoro-container">
-                <div class="pomodoro-mode-tabs">
-                    <button class="pomodoro-mode-tab active" data-mode="pomodoro" onclick="pomodoroSwitch('pomodoro')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> 专注</button>
-                    <button class="pomodoro-mode-tab" data-mode="short" onclick="pomodoroSwitch('short')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8h1a4 4 0 0 1 0 8h-1"/><path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/><line x1="6" y1="1" x2="6" y2="4"/><line x1="10" y1="1" x2="10" y2="4"/><line x1="14" y1="1" x2="14" y2="4"/></svg> 短休息</button>
-                    <button class="pomodoro-mode-tab" data-mode="long" onclick="pomodoroSwitch('long')"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg> 长休息</button>
-                </div>
-                <div class="pomodoro-timer-wrapper" id="pomoTimerWrapper">
-                    <svg class="pomodoro-timer-svg" viewBox="0 0 100 100">
-                        <circle class="pomodoro-timer-bg" cx="50" cy="50" r="45"/>
-                        <circle class="pomodoro-timer-progress" id="pomoProgress" cx="50" cy="50" r="45" stroke-dasharray="${POMODORO_CFG.circumference}" stroke-dashoffset="0"/>
-                    </svg>
-                    <div class="pomodoro-timer-content">
-                        <div class="pomodoro-timer-display" id="pomoDisplay">25:00</div>
-                        <div class="pomodoro-timer-label" id="pomoLabel">准备开始专注</div>
-                    </div>
-                </div>
-                <div class="pomodoro-controls">
-                    <button class="pomodoro-btn pomodoro-btn-secondary" onclick="pomodoroReset();paySound()">
-                        <svg class="pomodoro-btn-icon" viewBox="0 0 24 24" width="20" height="20"><path d="M12 4V1L8 5l4 4V6a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z"/></svg>
-                        重置
-                    </button>
-                    <button class="pomodoro-btn pomodoro-btn-primary" id="pomoStartBtn" onclick="pomodoroToggle();paySound()">
-                        <svg class="pomodoro-btn-icon" id="pomoStartIcon" viewBox="0 0 24 24" width="20" height="20"><path d="M8 5v14l11-7z"/></svg>
-                        <span id="pomoStartText">开始</span>
-                    </button>
-                </div>
-                <div class="pomodoro-settings">
-                    <div class="pomodoro-settings-title">⚙️ 设置</div>
-                    <div class="pomodoro-settings-grid">
-                        <div class="pomodoro-setting-group">
-                            <label class="pomodoro-setting-label">专注时长</label>
-                            <input type="number" class="pomodoro-setting-input" id="pomoPomodoro" value="25" min="1" max="60" onchange="pomodoroApplySettings()">
-                            <div class="pomodoro-setting-desc">分钟</div>
-                        </div>
-                        <div class="pomodoro-setting-group">
-                            <label class="pomodoro-setting-label">短休息</label>
-                            <input type="number" class="pomodoro-setting-input" id="pomoShort" value="5" min="1" max="30" onchange="pomodoroApplySettings()">
-                            <div class="pomodoro-setting-desc">分钟</div>
-                        </div>
-                        <div class="pomodoro-setting-group">
-                            <label class="pomodoro-setting-label">长休息</label>
-                            <input type="number" class="pomodoro-setting-input" id="pomoLong" value="15" min="1" max="60" onchange="pomodoroApplySettings()">
-                            <div class="pomodoro-setting-desc">分钟</div>
-                        </div>
-                    </div>
-                    <div class="pomodoro-toggles">
-                        <div class="pomodoro-toggle-row">
-                            <span class="pomodoro-toggle-label">自动开始休息</span>
-                            <div class="pomodoro-toggle-switch on" id="pomoAutoBreak" onclick="pomodoroToggleSwitch(this)"></div>
-                        </div>
-                        <div class="pomodoro-toggle-row">
-                            <span class="pomodoro-toggle-label">自动开始专注</span>
-                            <div class="pomodoro-toggle-switch" id="pomoAutoPomodoro" onclick="pomodoroToggleSwitch(this)"></div>
-                        </div>
-
-                    </div>
-                </div>
-            </div>`;
-            // 应用持久化设置到输入控件（默认值兜底）
-            const savedCfg = PomodoroStore.loadSettings();
-            if (savedCfg) {
-                const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-                setVal('pomoPomodoro', savedCfg.pomodoro ?? 25);
-                setVal('pomoShort', savedCfg.short ?? 5);
-                setVal('pomoLong', savedCfg.long ?? 15);
-                const setOn = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', !!on); };
-                setOn('pomoAutoBreak', savedCfg.autoBreak !== false);
-                setOn('pomoAutoPomodoro', savedCfg.autoPomodoro === true);
-            }
-            const cfg = pomodoroGetSettings();
-            // 注入 UI 回调后恢复会话（运行中续跑 / 暂停展示 / 无会话则默认专注模式）
-            PomodoroService._render = () => pomodoroUpdateUI();
-            PomodoroService._onPhaseComplete = () => {
-                const wr = document.getElementById('pomoTimerWrapper');
-                if (wr) {
-                    wr.classList.add('pomodoro-timer-complete');
-                    setTimeout(() => wr.classList.remove('pomodoro-timer-complete'), 500);
-                }
-            };
-            if (!PomodoroService.restore(cfg)) {
-                PomodoroService.state.mode = 'pomodoro';
-                PomodoroService.state.totalTime = cfg.pomodoro * 60;
-                PomodoroService.state.timeLeft = PomodoroService.state.totalTime;
-            }
-            // 同步模式标签样式与完整 UI
-            pomodoroSyncModeUI(PomodoroService.state.mode);
-            pomodoroRefreshUI();
-        }
-
-        // 同步模式相关的 UI 样式（标签激活态/容器色调/进度条颜色/按钮色调/开关颜色）
-        function pomodoroSyncModeUI(mode) {
-            const modeClass = mode === 'short' ? 'short' : mode === 'long' ? 'long' : '';
-            const container = document.querySelector('.pomodoro-container');
-            if (container) {
-                container.classList.remove('mode-pomodoro', 'mode-short', 'mode-long');
-                container.classList.add('mode-' + mode);
-            }
-            document.querySelectorAll('.pomodoro-mode-tab').forEach(t => {
-                t.classList.toggle('active', t.dataset.mode === mode);
-                if (t.dataset.mode === mode) {
-                    t.classList.remove('short', 'long');
-                    if (modeClass) t.classList.add(modeClass);
-                }
-            });
-            const prog = document.getElementById('pomoProgress');
-            if (prog) prog.className = 'pomodoro-timer-progress' + (modeClass ? ' ' + modeClass : '');
-            const btn = document.getElementById('pomoStartBtn');
-            if (btn) {
-                btn.classList.remove('short-mode', 'long-mode');
-                if (modeClass) btn.classList.add(modeClass + '-mode');
-            }
-            document.querySelectorAll('.pomodoro-toggle-switch.on').forEach(el => {
-                el.classList.remove('short-color', 'long-color');
-                if (modeClass) el.classList.add(modeClass + '-color');
-            });
-        }
-
-        function destroyPomodoro() {
-            // 只清理 UI 层；正在运行的计时由截止时刻继续驱动（后台运行需求）
-            TimerManager.clearTimeout('pomodoroAuto');
-            PomodoroStore.saveSession(PomodoroService.state);
-            PomodoroService._render = null;
-            PomodoroService._onPhaseComplete = null;
-            document.title = '本地文档知识库';
-        }
-
-        // ========== 计时器入口（薄封装，委托服务层） ==========
-        function pomodoroSwitch(mode) {
-            PomodoroService.switchMode(mode, pomodoroGetSettings());
-            pomodoroSyncModeUI(mode);
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroToggle() {
-            PomodoroService.toggle();
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroStart() {
-            PomodoroService.start();
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroPause() {
-            PomodoroService.pause();
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroStop() {
-            PomodoroService.stop();
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroComplete() {
-            PomodoroService.complete();
-            pomodoroRefreshUI();
-        }
-
-        function pomodoroReset() {
-            PomodoroService.reset();
-            pomodoroRefreshUI();
-        }
-
-        // 刷新全部 UI：按钮文案/图标/标签/运行态/进度/标题
-        function pomodoroRefreshUI() {
-            const st = PomodoroService.state;
-            const wrap = document.getElementById('pomoTimerWrapper');
-            if (wrap) wrap.classList.toggle('pomodoro-timer-running', st.isRunning);
-            const stTxt = document.getElementById('pomoStartText');
-            if (stTxt) {
-                stTxt.textContent = st.isRunning ? '暂停'
-                    : (st.timeLeft > 0 && st.timeLeft < st.totalTime) ? '继续' : '开始';
-            }
-            const ic = document.getElementById('pomoStartIcon');
-            if (ic) {
-                ic.innerHTML = st.isRunning
-                    ? '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>'
-                    : '<path d="M8 5v14l11-7z"/>';
-            }
-            const lb = document.getElementById('pomoLabel');
-            if (lb) {
-                if (st.isRunning) lb.textContent = st.mode === 'pomodoro' ? '专注中...' : '休息中...';
-                else if (st.timeLeft > 0 && st.timeLeft < st.totalTime) lb.textContent = '已暂停';
-                else lb.textContent = { pomodoro: '准备开始专注', short: '准备短休息', long: '准备长休息' }[st.mode] || '';
-            }
-            pomodoroUpdateUI();
-        }
-
-        function pomodoroUpdateUI() {
-            const st = PomodoroService.state;
-            const m = Math.floor(st.timeLeft / 60);
-            const s = st.timeLeft % 60;
-            const d = document.getElementById('pomoDisplay');
-            if (d) d.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-            const p = document.getElementById('pomoProgress');
-            if (p) {
-                p.style.strokeDashoffset = POMODORO_CFG.circumference * (1 - st.timeLeft / st.totalTime);
-            }
-            // 仅在番茄钟视图可见时更新标题，避免后台运行干扰其他视图标题
-            if (document.querySelector('.pomodoro-container')) {
-                document.title = st.isRunning
-                    ? `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} - 番茄时钟`
-                    : '本地文档知识库';
-            }
-        }
-
-        function pomodoroApplySettings() {
-            if (!document.querySelector('.pomodoro-container')) return;
-            const s = pomodoroGetSettings();
-            PomodoroStore.saveSettings(s);
-            const st = PomodoroService.state;
-            st.totalTime = s[st.mode] * 60;
-            // 运行中不打断计时，仅更新进度基准；未运行时重置剩余时间
-            if (!st.isRunning) {
-                st.timeLeft = st.totalTime;
-                pomodoroRefreshUI();
-            } else {
-                pomodoroUpdateUI();
-            }
-        }
-
-        function pomodoroToggleSwitch(el) {
-            el.classList.toggle('on');
-            pomodoroApplySettings();
-        }
-
-        // 回到可见时：补发隐藏期间错过的完成提醒，并校正后台节流后的显示
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) return;
-            PomodoroNotifier.flushPending();
-            if (document.querySelector('.pomodoro-container')) {
-                const st = PomodoroService.state;
-                if (st.isRunning) st.timeLeft = Math.max(0, Math.ceil((st.endAt - Date.now()) / 1000));
-                pomodoroUpdateUI();
-            }
-        });
 
         async function dirCanvasDisplay(dirPath) {
             if (!dirPath) return;
@@ -32669,7 +31812,7 @@ function cleanupDashboardData() {
                         }
                     }
                 }
-                if (this.openHistory.length >= 30) {
+                if (this.openHistory.length >= 50) {
                     this.openHistory.pop();
                     openHistoryContainer.removeChild(openHistoryContainer.lastChild);
                 }
@@ -33116,6 +32259,7 @@ function cleanupDashboardData() {
             }, true);
         })();
     </script>
+    <script src="./css_js/modules/pomodoro.js"></script>
     <script src="./css_js/modules/support.js"></script>
     <script src="./css_js/modules/epub-anchor.js"></script>
     <script src="./css_js/modules/canvas.js"></script>
@@ -33189,6 +32333,8 @@ function cleanupDashboardData() {
     <script src="./css_js/modules/knowledge-dashboard.js"></script>
     <script src="./css_js/modules/external-docs.js"></script>
     <script src="./css_js/modules/file-associations.js"></script>
+    <script src="./css_js/modules/doc-search.js"></script>
+    <script src="./css_js/modules/export-menu.js"></script>
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/pptx-preview.mjs"></script>
 </body>

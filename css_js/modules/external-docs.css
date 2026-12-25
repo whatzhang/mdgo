@@ -16,9 +16,18 @@
 .external-history-batch {
     margin: 2px 1px 5px 0;
     padding: 1px 0 2px;
-    border-left: 3px solid var(--ext-tone, #2563eb);
+    border-left: 2px solid var(--ext-tone, #2563eb);
     border-radius: 0 6px 6px 0;
     background: color-mix(in srgb, var(--ext-tone, #2563eb) 6%, transparent);
+}
+.external-history-batch .external-history-item{
+    padding: 2px 2px 2px 6px;
+}
+/* 库外文档专属操作：作为右上角按钮行（或查看器工具栏按钮行）的最后一个项目出现。 */
+.external-doc-controls {
+    display: none;
+    align-items: center;
+    flex: 0 0 auto;
 }
 
 .external-history-batch-header {
@@ -53,7 +62,6 @@
 }
 
 .external-history-text {
-    gap: 3px;
     min-width: 0;
 }
 

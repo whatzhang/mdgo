@@ -264,7 +264,7 @@ kanban-plugin: basic
             if (topRightControls) {
                 setControlsState({
                     topControls: true, editBtn: true, previewBtn: false,
-                    saveBtn: false, copyBtn: true, mdImageBtn: true, mdMindmapBtn: true,
+                    saveBtn: false, copyBtn: true, mdImageBtn: true, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: true,
                     aiFab: true, livePreviewBtn: false, formatBtn: false,
                     commonToolControls: true, demoBtn: true,
                 });
@@ -343,6 +343,7 @@ kanban-plugin: basic
             initKanbanMoreMenu();
             initKanbanPan();
             postProcessCodeAndDiagrams(contentMain);
+            try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
         }
 
         /**

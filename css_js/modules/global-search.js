@@ -30,13 +30,24 @@
     const H = () => window.__mdgoHost;
     const RECENT_KEY_PREFIX = 'mdgo_global_search_recent_v2::';
 
+    function normalizeRootKey(root) {
+        return String(root || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    }
+    function currentRootKey() {
+        let root = '';
+        try {
+            root = (H() && typeof H().rootPath === 'function') ? String(H().rootPath() || '') : '';
+        } catch (e) { root = ''; }
+        return normalizeRootKey(root);
+    }
+
     /** 按知识库隔离最近搜索（D2）；库路径规范化后再分 key。 */
     function recentKey() {
         let root = '';
         try {
             root = (H() && typeof H().rootPath === 'function') ? String(H().rootPath() || '') : '';
         } catch (e) { root = ''; }
-        const normalized = root.replace(/\\/g, '/').replace(/\/+$/, '');
+        const normalized = normalizeRootKey(root);
         return RECENT_KEY_PREFIX + normalized;
     }
     const DEBOUNCE_HYBRID = 350;
@@ -76,6 +87,7 @@
         timings: { l1: 0, l2: 0 },
         index: null,
         indexAt: 0,
+        indexRoot: '',
         buildingIndex: false,
         recent: [],
         recentLoadedKey: null,
@@ -92,6 +104,10 @@
         crossSeq: 0,
         shell: null,
     };
+
+    // 当前搜索状态所属的知识库；切库后用它和 _rootEpoch 一起丢弃旧库的在途响应。
+    let _rootKey = null;
+    let _rootEpoch = 0;
 
     // ─────────────────────────── 工具 ───────────────────────────
     const esc = (s) => H().escapeHtml(String(s === null || s === undefined ? '' : s));
@@ -310,14 +326,20 @@
     }
 
     async function ensureIndexStatus(force) {
-        if (!force && S.index && Date.now() - S.indexAt < 60000) return S.index;
+        const epoch = _rootEpoch;
+        const root = _rootKey;
+        if (!force && S.index && S.indexRoot === root && Date.now() - S.indexAt < 60000) return S.index;
+        let next;
         try {
-            S.index = await H().kbStatus();
-            S.indexAt = Date.now();
+            next = await H().kbStatus();
         } catch (e) {
-            S.index = { status: 'unknown', error: String((e && e.message) || e) };
-            S.indexAt = Date.now();
+            next = { status: 'unknown', error: String((e && e.message) || e) };
         }
+        // 请求返回时如果已经切换了知识库，这个状态属于旧库，直接丢弃。
+        if (epoch !== _rootEpoch || root !== _rootKey) return S.index;
+        S.index = next;
+        S.indexAt = Date.now();
+        S.indexRoot = root;
         return S.index;
     }
 
@@ -764,6 +786,24 @@
             }
         });
 
+        // 键盘：文件头部可聚焦，Enter 直接打开；命中数量按钮使用原生 button 的 Enter/Space 点击。
+        results.addEventListener('keydown', (e) => {
+            if (e.key !== 'Enter' || !e.target || !e.target.closest) return;
+            if (e.target.closest('[data-gs-more]')) return;
+            const head = e.target.closest('[data-gs-open]');
+            if (head && e.target === head) {
+                e.preventDefault();
+                openPath(head.getAttribute('data-gs-open') || '');
+                return;
+            }
+            const row = e.target.closest('.gs-file-head[data-gs-row]');
+            if (row && e.target === row) {
+                e.preventDefault();
+                const key = row.getAttribute('data-gs-row') || '';
+                openRow(findRow(key));
+            }
+        });
+
         S.shell.meta.addEventListener('click', (e) => {
             const btn = e.target.closest('[data-gs-act]');
             if (!btn) return;
@@ -1152,13 +1192,13 @@
   </span>
 </div></div>` : '';
         return `<div class="gs-file gs-file-cross${sel}" data-gs-file="${esc(it.key)}">
-  <div class="gs-file-head" data-gs-row="${esc(it.key)}">
+  <div class="gs-file-head" data-gs-row="${esc(it.key)}" tabindex="0" title="单击预览，双击或按 Enter 打开">
     <span class="gs-file-ico gs-ico-other">${esc(d.icon)}</span>
     <span class="gs-file-main">
-      <span class="gs-file-name">${markOrigin(it.title, S.q)}</span>
-      <span class="gs-file-sub"><span>${esc(it.sub || '')}</span></span>
+      <span class="gs-file-name" title="${esc(it.title)}">${markOrigin(it.title, S.q)}</span>
+      <span class="gs-file-sub"><span class="gs-file-path" title="${esc(it.sub || '')}">${esc(it.sub || '')}</span></span>
+      <span class="gs-file-badges"><span class="gs-badge">${esc(d.label)}</span></span>
     </span>
-    <span class="gs-file-badges"><span class="gs-badge">${esc(d.label)}</span></span>
   </div>
   ${hitHtml}
 </div>`;
@@ -1256,23 +1296,27 @@
     function cardHtml(g) {
         const key = g.path + '#name';
         const sel = (S.sel === g.path + '#file' || (S.sel && S.sel.startsWith(g.path + '#'))) ? ' sel' : '';
-        const shown = S.expanded.has(g.path) ? g.hits : g.hits.slice(0, 3);
-        const badges = [];
-        if (g.hits.length) badges.push('<span class="gs-badge gs-badge-hit">' + g.hits.length + ' 处</span>');
-        if (g.nameHit) badges.push('<span class="gs-badge">文件名</span>');
+        const expanded = S.expanded.has(g.path);
+        const shown = expanded ? g.hits : g.hits.slice(0, 3);
+        const hitBadge = g.hits.length
+            ? (g.hits.length > 3
+                ? `<button type="button" class="gs-badge gs-badge-hit gs-badge-toggle" data-gs-more="${esc(g.path)}" aria-expanded="${expanded}" title="${expanded ? '收起命中片段' : '展开全部命中片段'}">${g.hits.length} 处</button>`
+                : `<span class="gs-badge gs-badge-hit">${g.hits.length} 处</span>`)
+            : '';
+        const nameBadge = g.nameHit ? '<span class="gs-badge">文件名</span>' : '';
         const chLabel = { dense: '语义', bm25: 'BM25', symbol: '符号', exact: '精确' };
         const chBadges = [...g.channels].filter((c) => chLabel[c]).slice(0, 3)
-            .map((c) => '<span class="gs-badge">' + chLabel[c] + '</span>').join('');
+            .map((c) => '<span class="gs-badge gs-badge-ch gs-badge-ch-' + c + '">' + chLabel[c] + '</span>').join('');
         const timeUnknown = (g.mtime === 0 && S.filters.time !== 'any') ? '<span class="gs-badge gs-badge-warn">时间未知</span>' : '';
 
         let html = `<div class="gs-file${sel}" data-gs-file="${esc(g.path)}">
-  <div class="gs-file-head" data-gs-open="${esc(g.path)}">
+  <div class="gs-file-head" data-gs-open="${esc(g.path)}" tabindex="0" title="单击预览，双击或按 Enter 打开">
     <span class="gs-file-ico ${TYPE_CLS[g.type] || 'gs-ico-other'}">${esc(TYPE_ICON[g.type] || '·')}</span>
     <span class="gs-file-main">
-      <span class="gs-file-name">${markOrigin(g.name, S.q)}</span>
-      <span class="gs-file-sub"><span>${esc(g.path)}</span>${g.size ? '<span>' + fmtSize(g.size) + '</span>' : ''}${g.mtime ? '<span>' + fmtTime(g.mtime) + '</span>' : ''}</span>
+      <span class="gs-file-name" title="${esc(g.name)}">${markOrigin(g.name, S.q)}</span>
+      <span class="gs-file-sub"><span class="gs-file-path" title="${esc(g.path)}">${esc(g.path)}</span>${g.size ? '<span class="gs-file-meta">' + fmtSize(g.size) + '</span>' : ''}${g.mtime ? '<span class="gs-file-meta">' + fmtTime(g.mtime) + '</span>' : ''}</span>
+      <span class="gs-file-badges">${hitBadge}${chBadges}${timeUnknown}${nameBadge}</span>
     </span>
-    <span class="gs-file-badges">${chBadges}${timeUnknown}${badges.join('')}</span>
   </div>`;
 
         if (shown.length) {
@@ -1516,16 +1560,20 @@ ${body}
     // ─────────────────────────── 索引建立 ───────────────────────────
     async function startIndexing() {
         if (S.buildingIndex) return;
+        const epoch = _rootEpoch;
         S.buildingIndex = true;
         renderStatus();
         try {
             const result = await H().kbIndex((percent, message) => {
+                if (epoch !== _rootEpoch) return;
                 const bar = document.getElementById('gs-bar');
                 const txt = document.getElementById('gs-bar-text');
                 if (bar) bar.style.width = (percent || 0) + '%';
                 if (txt) txt.textContent = message || '';
             });
+            if (epoch !== _rootEpoch) return;
             await ensureIndexStatus(true);
+            if (epoch !== _rootEpoch) return;
             try {
                 if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
                     const files = Number(result && result.file_count) || 0;
@@ -1536,6 +1584,7 @@ ${body}
             H().notify('✓ 索引已建立', 'success', 1800);
             if (S.q.trim()) scheduleHybrid(true);
         } catch (e) {
+            if (epoch !== _rootEpoch) return;
             try {
                 if (typeof recordNonFileOperation === 'function' && typeof OPERATION_TYPES !== 'undefined') {
                     recordNonFileOperation(
@@ -1547,17 +1596,19 @@ ${body}
             } catch (recordError) { /* 操作记录失败不影响索引 */ }
             H().notify('✗ 建立索引失败: ' + ((e && (e.message || e)) + ''), 'error', 4000);
         } finally {
-            S.buildingIndex = false;
-            rebuildResults();
-            renderAll();
+            if (epoch === _rootEpoch) {
+                S.buildingIndex = false;
+                rebuildResults();
+                renderAll();
+            }
         }
     }
 
     // ─────────────────────────── 最近搜索 ───────────────────────────
-    function loadRecent() {
+    function loadRecent(rootOverride) {
         let key = '';
         try {
-            key = recentKey();
+            key = rootOverride == null ? recentKey() : (RECENT_KEY_PREFIX + normalizeRootKey(rootOverride));
             const raw = localStorage.getItem(key);
             const arr = raw ? JSON.parse(raw) : [];
             S.recent = Array.isArray(arr)
@@ -1593,12 +1644,78 @@ ${body}
         }, 900);
     }
 
+    /**
+     * 知识库切换：取消/作废上一个库所有在途请求、清空输入与页面数据。
+     * 保留最近搜索的“按库隔离”语义，改为载入新库自己的 recent。
+     */
+    function resetForRoot(rootPath) {
+        _rootEpoch++;
+        _rootKey = normalizeRootKey(rootPath == null ? currentRootKey() : rootPath);
+
+        // 让旧库尚未返回的 L1 / L2 / L4 响应全部失效，并停掉防抖定时器。
+        S.seq++;
+        _hybridReqSeq++;
+        S.crossSeq++;
+        clearTimeout(_hybridTimer); _hybridTimer = null;
+        clearTimeout(_crossTimer); _crossTimer = null;
+        clearTimeout(_recentTimer); _recentTimer = null;
+
+        S.q = '';
+        S.mode = 'auto';
+        S.view = 'grouped';
+        S.sort = 'relevance';
+        S.filters = { type: '', channel: '', dir: '', tag: '', time: 'any' };
+        S.ignoreIntent = false;
+        S.cross = false;
+        S.name = [];
+        S.hits = [];
+        S.groups = [];
+        S.flat = [];
+        S.applied = null;
+        S.status = 'idle';
+        S.errorMsg = '';
+        S.hybridError = '';
+        S.hybridPending = false;
+        S.sel = '';
+        S.timings = { l1: 0, l2: 0 };
+        S.index = null;
+        S.indexAt = 0;
+        S.indexRoot = '';
+        S.buildingIndex = false;
+        S.recent = [];
+        S.recentLoadedKey = null;
+        S.expanded.clear();
+        S.page = 1;
+        S.flatPage = 1;
+        S.unknownTime = 0;
+        S.crossRows = null;
+        S.crossLoading = false;
+        S.crossShown = CROSS_PAGE;
+        S.baseGroups = [];
+
+        if (S.shell && S.shell.input) S.shell.input.value = '';
+        if (S.shell && S.shell.clear) S.shell.clear.style.display = 'none';
+        loadRecent(_rootKey);
+        renderAll();
+    }
+
+    /** 供 main.html 的 setCurrentRootPath() 在切库时调用。 */
+    function onRootChanged(rootPath) {
+        const nextRoot = normalizeRootKey(rootPath == null ? currentRootKey() : rootPath);
+        if (nextRoot === _rootKey) return;
+        resetForRoot(nextRoot);
+    }
+
     // ─────────────────────────── 入口 ───────────────────────────
     async function openGlobalSearch(query) {
         if (!H() || !H().showSearchView) {
             console.warn('[global-search] 宿主桥缺失，无法打开搜索页');
             return;
         }
+        const rootAtOpen = currentRootKey();
+        // 双保险：即使切库发生在模块加载前、或 setCurrentRootPath 的钩子没赶上，
+        // 进入搜索页时也一定清掉上一个库的输入与结果。
+        if (_rootKey !== rootAtOpen) resetForRoot(rootAtOpen);
         await H().showSearchView();
         if (!S.shell) buildShell();
         loadRecent();
@@ -1626,6 +1743,7 @@ ${body}
     window.openGlobalSearch = openGlobalSearch;
     window.mdgoSearch = {
         open: openGlobalSearch,
+        onRootChanged: onRootChanged,
         recent: () => {
             let key = '';
             try { key = recentKey(); } catch (e) { /* 忽略 */ }

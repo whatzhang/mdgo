@@ -2200,7 +2200,7 @@ iframe {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 10px;
+    padding: 0 6px;
     font-size: 0.75rem;
     font-weight: 500;
     font-family: var(--font-family);
@@ -4944,8 +4944,8 @@ summary:hover .file-item-more-btn {
     position: relative;
     width: auto;
     height: auto;
-    max-width: 500px;
-    max-height: 60%;
+    max-width: 45%;
+    max-height: 70%;
     width: 90%;
     background: var(--color-bg);
     border-radius: 12px;
@@ -17761,4 +17761,8 @@ body {
     color: var(--t3);
     font-size: 12px;
     line-height: 1.55;
+}
+.whiteboard-save-directory-tree > details{
+    max-height: 25rem;
+    overflow-y: auto;
 }

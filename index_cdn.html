@@ -24336,9 +24336,9 @@
             const tabSize = model.getOptions().tabSize || 4;
             container.querySelector('#status-indent').textContent = `空格: ${tabSize}`;
             const position = editor.getPosition();
-            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber}, 列: ${position.column}`;
+            container.querySelector('#status-cursor').textContent = `行 ${position.lineNumber}, 列 ${position.column}`;
             editor.onDidChangeCursorPosition((e) => {
-                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber}, 列: ${e.position.column}`;
+                container.querySelector('#status-cursor').textContent = `行 ${e.position.lineNumber}, 列 ${e.position.column}`;
             });
             editor.onDidChangeCursorSelection((e) => {
                 const selection = editor.getSelection();
