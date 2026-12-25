@@ -1,4 +1,4 @@
-/* ===== Agent 管理模块样式（模块标杆：css_js/modules/agent.css） =====
+/* ===== Agent 管理模块样式（模块标杆：css_js/modules/css/ai/agent.css） =====
  * 职责：Agent（RAG 模式）专属样式：模式标识、工具调用轨迹卡片、
  *       RAG 消息来源（引用溯源）、RAG 检索参数设置弹窗。
  * 依赖：必须在 index.html 主 <style> 之后加载（使用其 CSS 变量）。

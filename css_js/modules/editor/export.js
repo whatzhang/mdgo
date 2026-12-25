@@ -72,7 +72,7 @@
             // 顺序：正文样式 → Markdown 业务样式 → 公式样式 → 代码高亮
             for (const p of [
                 'css_js/cdn/github-markdown-light.min.css',
-                'css_js/modules/markdown.css',
+                'css_js/modules/css/documents/markdown.css',
                 'css_js/cdn/katex.min.css',
                 'css_js/cdn/atom-one-dark.min.css'
             ]) {

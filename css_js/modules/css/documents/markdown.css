@@ -1,5 +1,5 @@
 /**
- * ===== Markdown 业务样式（css_js/modules/markdown.css） =====
+ * ===== Markdown 业务样式（css_js/modules/css/documents/markdown.css） =====
  *
  * 【职责】从 main.html 内联 <style> 抽取的 Markdown 渲染/编辑样式（P0-7 分期落地）：
  *   1. Obsidian 语法样式（.ob-*：双链/嵌入/callout/标签/块引用/脚注/数学块）

@@ -759,10 +759,11 @@
                 type: f.type || '',
                 color: f.color || '',
                 timestamp: f.viewTime,
-                action: f.action || ''
+                action: f.action || '',
+                isDir: f.isDir === true
             }));
             document.getElementById('editList').innerHTML = sortedByMtimeTop10.map(i =>
-                `<div class="activity-item" ondblclick="openFileFromPath('${i.path}')">
+                `<div class="activity-item" onclick="openFileFromPath('${i.path}')">
                     <div class="activity-time" style="width: auto;max-width: 2.5rem;" title="${formatTime(i.time)}">${timeAge(i.time)}</div>
                     <div class="activity-content">
                         <div class="activity-file" title="${i.path}">${i.name}</div>
@@ -770,7 +771,7 @@
                 </div>`
             ).join('');
             document.getElementById('viewRankList').innerHTML = topViewFiles.map(i =>
-                `<div class="activity-item" ondblclick="openFileFromPath('${i.path}')">
+                `<div class="activity-item" onclick="openFileFromPath('${i.path}')">
                     <div class="activity-time">${i.count}次</div>
                     <div class="activity-content">
                         <div class="activity-file" title="${i.path}">${i.name}</div>
@@ -781,7 +782,7 @@
                 // 文件操作可双击打开；非文件记录（搜索/AI/同步/索引/邮件等）只展示，不响应双击。
                 const canOpen = i.type === 'AI' || !!i.path;
                 const openAttr = canOpen
-                    ? ` ondblclick="openFileFromPathAndType(${escapeHtml(JSON.stringify(i.path || ''))},${escapeHtml(JSON.stringify(i.type || ''))},${Number(i.timestamp) || 0})"`
+                    ? ` onclick="openFileFromPathAndType(${escapeHtml(JSON.stringify(i.path || ''))},${escapeHtml(JSON.stringify(i.type || ''))},${Number(i.timestamp) || 0},${i.isDir ? 'true' : 'false'})"`
                     : '';
                 const tagColor = i.color ? escapeHtml(i.color) : '';
                 const typeLabel = escapeHtml(i.type || '');

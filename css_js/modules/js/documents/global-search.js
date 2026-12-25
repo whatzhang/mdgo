@@ -1,5 +1,5 @@
 /**
- * ===== 全局搜索页（css_js/modules/global-search.js）=====
+ * ===== 全局搜索页（css_js/modules/js/documents/global-search.js）=====
  *
  * 【定位】Tauri 桌面端（main.html）主内容区的独立视图，入口：
  *   1. 仪表盘工具栏第一格「全局搜索」（DASHBOARD_BUTTON）；

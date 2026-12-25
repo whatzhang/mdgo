@@ -1,5 +1,5 @@
 /**
- * ===== EPUB 阅读增强（css_js/modules/epub-anchor.js） =====
+ * ===== EPUB 阅读增强（css_js/modules/js/documents/epub-anchor.js） =====
  *
  * 【职责】三件与「后端 EPUB 富化通路」配套的前端能力，集中在本文件：
  *

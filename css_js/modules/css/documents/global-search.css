@@ -1,5 +1,5 @@
 /**
- * ===== 全局搜索页 + 反向链接面板样式（css_js/modules/global-search.css） =====
+ * ===== 全局搜索页 + 反向链接面板样式（css_js/modules/css/documents/global-search.css） =====
  *
  * 仅被 main.html（Tauri 桌面端）引用；浏览器模式（index.html / index_cdn.html）不引入。
  * 全部颜色/圆角/阴影取自 :root 变量，避免与既有工具页风格分叉。

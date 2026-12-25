@@ -2,7 +2,7 @@
  * Tauri GitHub 星标知识库适配层（P0）
  *
  * 封装 githubstars_* 命令（invoke），统一通过 window.__mdgoGithubStars 暴露，
- * 供 main.html「GitHub 星标知识库」页面（css_js/modules/githubstars.js）调用。
+ * 供 main.html「GitHub 星标知识库」页面（css_js/modules/js/workspace/githubstars.js）调用。
  *
  * 组织方式镜像 tauri/src/adapters/bookmark.js；差异点：
  * 非 Tauri 环境不整体跳过，而是每个方法返回 rejected Promise（不抛未捕获异常），

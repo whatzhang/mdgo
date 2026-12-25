@@ -1,5 +1,5 @@
 /**
- * ===== PPT 渲染引擎入口（css_js/modules/pptx-preview-engine.mjs） =====
+ * ===== PPT 渲染引擎入口（css_js/modules/js/documents/pptx-preview-engine.mjs） =====
  *
  * 【职责】只做静态 import，把 `pptx-vanilla-viewer` 及其依赖收敛到一个独立的 async chunk。
  * 【为什么单独一层】`pptx-preview.mjs` 在页面启动时就会加载；如果把库/样式写在它的顶层，

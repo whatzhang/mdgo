@@ -1,5 +1,5 @@
 /**
- * ===== PPT 只读预览（css_js/modules/pptx-preview.mjs） =====
+ * ===== PPT 只读预览（css_js/modules/js/documents/pptx-preview.mjs） =====
  *
  * 【职责】
  *   1. 按文件路径读取 .pptx/.pptm/.ppsx/.ppt，交给 pptx-vanilla-viewer 渲染；

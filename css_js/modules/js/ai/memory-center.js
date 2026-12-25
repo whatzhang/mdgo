@@ -5,7 +5,7 @@
  * - 所有数据通过 Tauri IPC 调用 commands/memory.rs，不直接操作存储。
  * - 视图容器由 main.html 提供；open() / cleanup() 与 toggleFile('memoryCenter') 对接。
  * - UI 复用 main.css 与现有模块（sync / githubstars / agent-schedule / email）的类；
- *   记忆中心局部视觉样式集中在 css_js/modules/memory-center.css，按容器 ID 隔离。
+ *   记忆中心局部视觉样式集中在 css_js/modules/css/ai/memory-center.css，按容器 ID 隔离。
  */
 (function () {
   'use strict';

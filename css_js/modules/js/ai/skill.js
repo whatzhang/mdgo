@@ -1,5 +1,5 @@
 /**
- * ===== Skill 管理模块（模块化标杆 · css_js/modules/skill.js） =====
+ * ===== Skill 管理模块（模块化标杆 · css_js/modules/js/ai/skill.js） =====
  *
  * 【职责】技能（Skill）管理面板：列表 / 搜索 / 作用域筛选 / 详情 / 新建 / 编辑 / 启停 / 删除。
  * 【入口】主页面视图路由 type='skill' → 调用全局函数 openSkillManager() 打开面板。

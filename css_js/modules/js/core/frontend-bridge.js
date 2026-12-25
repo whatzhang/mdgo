@@ -1,5 +1,5 @@
 /**
- * ===== 前端通信桥（模块标杆 · css_js/modules/frontend-bridge.js） =====
+ * ===== 前端通信桥（模块标杆 · css_js/modules/js/core/frontend-bridge.js） =====
  *
  * 【职责】FrontendBridge：Rust 工具闭包 → WebSocket 双向通道 → 前端业务 handler 的协议层。
  *        高可用设计：自动重连 + 不依赖就绪门控（超时由 Rust 侧兜底）。

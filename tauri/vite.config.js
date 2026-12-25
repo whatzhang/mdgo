@@ -40,7 +40,7 @@ export default defineConfig({
                     src: [
                         'css_js/**',
                         '!css_js/snipaste.png',
-                        '!css_js/modules/pptx-preview*.mjs',
+                        '!css_js/modules/js/documents/pptx-preview*.mjs',
                         '!index_cdn.html',
                         '!index.html',
                         '!css_js/cdn/isomorphic-git.min.js',

@@ -1,5 +1,5 @@
 /**
- * ===== 反向链接面板（css_js/modules/backlinks.js） =====
+ * ===== 反向链接面板（css_js/modules/js/documents/backlinks.js） =====
  *
  * 【定位】Tauri 桌面端（main.html）TOC 右下面板第 4 个 tab：显示"谁链接到了当前文档"。
  *   正向链接已由「Links列表」tab 提供，本模块只做反向链接（inbound）。

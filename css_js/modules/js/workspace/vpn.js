@@ -1,5 +1,5 @@
 /**
- * ===== VPN 视图（css_js/modules/vpn.js）=====
+ * ===== VPN 视图（css_js/modules/js/workspace/vpn.js）=====
  *
  * 【定位】mdgo 主内容区的原生独立视图（不是 iframe）：
  *   - 入口：仪表盘「VPN」按钮（main.html → toggleFile('vpn') → openVpnPage()）

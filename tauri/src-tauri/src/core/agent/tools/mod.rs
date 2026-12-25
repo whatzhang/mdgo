@@ -2904,7 +2904,7 @@ fn mark_agent_write() {
 }
 
 /// 通知前端知识库文件已被 Agent 写入：前端据此做**增量**文件树更新
-/// （监听 `agent:file-written`，见 css_js/modules/agent.js 与 main.html 的
+/// （监听 `agent:file-written`，见 css_js/modules/js/ai/agent.js 与 main.html 的
 /// `handleAgentFileWritten`）。
 ///
 /// 覆盖 write / edit / multi_edit 三个写文件工具的成功路径。载荷：

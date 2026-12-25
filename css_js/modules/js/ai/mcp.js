@@ -1,5 +1,5 @@
 /**
- * ===== MCP 管理模块（模块化标杆 · css_js/modules/mcp.js） =====
+ * ===== MCP 管理模块（模块化标杆 · css_js/modules/js/ai/mcp.js） =====
  *
  * 【职责】MCP 服务器管理面板：列表 / 搜索 / 状态筛选 / 详情 / 表单+JSON 双模式编辑 /
  *         连接 / 断开 / 重启 / 删除 / 工具清单 / 运行日志轮询。
@@ -14,7 +14,7 @@
  *   - currentRootPath       当前根目录路径（只读回退值）
  *   - escapeHtml()          安全转义
  *   - initMonacoEditor()/monaco     JSON 编辑模式用（Monaco 全局）
- * 【样式依赖】css_js/modules/skill.css（布局类同构复用）+ index.html 主样式 CSS 变量。
+ * 【样式依赖】css_js/modules/css/ai/skill.css（布局类同构复用）+ index.html 主样式 CSS 变量。
  * 【SOLID 说明】
  *   - S 单一职责：本文件只负责 MCP 管理的展示与交互。
  *   - O 开闭原则：新增传输类型/能力优先扩展 window.__mdgoMcp 适配层，模块主体保持稳定。

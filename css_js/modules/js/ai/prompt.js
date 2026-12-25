@@ -1,5 +1,5 @@
 /**
- * ===== Prompt 管理模块（css_js/modules/prompt.js） =====
+ * ===== Prompt 管理模块（css_js/modules/js/ai/prompt.js） =====
  *
  * 【职责】Prompt 模板管理面板：列表 / 搜索 / 作用域筛选 / 详情 / 新建 / 编辑 / 删除。
  * 【入口】主页面视图路由 type='prompt' → 调用全局函数 openPromptManager() 打开面板。

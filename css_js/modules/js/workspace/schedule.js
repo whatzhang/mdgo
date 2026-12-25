@@ -1,5 +1,5 @@
 /**
- * ===== 日程模块（css_js/modules/schedule.js） =====
+ * ===== 日程模块（css_js/modules/js/workspace/schedule.js） =====
  * 【职责】日程功能的前端展示层：ScheduleService 门面（IPC 调 Rust 引擎）+ 日历渲染 + 提醒 UI。
  * 【数据逻辑】全部在 Rust core::schedule（CRUD 校验 / Cron 展开 / 冲突 / 提醒判定与调度 / 农历节假日），
  *            前端只做展示；到点提醒由 Rust 调度器经 schedule:reminder 事件推送，本模块监听弹窗。

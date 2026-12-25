@@ -1,5 +1,5 @@
 /**
- * ===== Agent 管理模块（模块化标杆 · css_js/modules/agent.js） =====
+ * ===== Agent 管理模块（模块化标杆 · css_js/modules/js/ai/agent.js） =====
  *
  * 【职责】Agent（RAG 模式）独立业务逻辑：
  *   1. 工具调用轨迹可视化（agent:tool_call / agent:tool_result 事件 → 卡片渲染）
@@ -535,7 +535,7 @@ function handleAgentToolEvent(e, rid) {
 // 并紧随其后的 {role:'tool', tool_call_id, content:结果} 结果消息，
 // 使模型在后续轮次能看到自己此前调用过哪些工具、拿到什么结果。
 // 老数据（无 call_id 或 result 的记录）降级为普通文本消息，行为不变。
-// P1-1：实现已收敛到 css_js/modules/chat-history.js（window.chatHistory），
+// P1-1：实现已收敛到 css_js/modules/js/ai/chat-history.js（window.chatHistory），
 // 本函数保留为薄包装以兼容既有调用点。
 function expandToolHistory(chatMsgs) {
     return window.chatHistory.expandToolHistory(chatMsgs);
