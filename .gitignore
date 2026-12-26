@@ -9,6 +9,9 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+# PDF.js viewer's runtime bundles are required in source control.
+!pdfjs-viewer/build/
+!pdfjs-viewer/build/**
 develop-eggs/
 dist/
 downloads/

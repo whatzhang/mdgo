@@ -17698,8 +17698,8 @@ function _isSelectionInViewContext(sel, ctx) {
 
 // 选区变化处理（主文档和 iframe 共用）
 function _handleSelectionChangeCore() {
-    // PDF.js 查看器有自己的选区工具栏与几何锚点；Markdown/文本的选区工具栏必须让路。
-    if (window.__mdgoPdfViewerActive) { hideMarkdownSelectionToolbar(); return; }
+    // PDF 选区由 pdf-viewer.mjs 通过桥接刷新同一工具栏，主文档的选区事件不要误隐藏它。
+    if (window.__mdgoPdfViewerActive) return;
     clearTimeout(_selectionDebounceId);
     _selectionDebounceId = setTimeout(() => {
         if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
@@ -17724,7 +17724,7 @@ function _handleSelectionChangeCore() {
 
 // mouseup 处理（主文档和 iframe 共用）
 function _handleMouseUpCore(e) {
-    if (window.__mdgoPdfViewerActive) { hideMarkdownSelectionToolbar(); return; }
+    if (window.__mdgoPdfViewerActive) return;
     if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
     if (selectionToolbar.contains(e.target)) return;
     const ctx = _getSelectionContext();
@@ -17837,6 +17837,8 @@ function handleSelectColorPickerMouseLeave() {
 }
 
 function handleSelectToolMouseEnter(type) {
+    // PDF 的高亮/批注使用 PDF.js 原生编辑器，不使用 Markdown 的文字/背景配色。
+    if (window.__mdgoPdfViewerActive && (type === 'highlight' || type === 'annotation')) return;
     clearTimeout(selectHoverTimeout);
     selectColorPicker.classList.add('visible');
     selectedType = type;
@@ -18004,20 +18006,20 @@ const selectionToolBtns = [{
                 onclick="handleMarkdownToolbarAction('highlight')" onmouseenter="handleSelectToolMouseEnter('highlight')" onmouseleave="handleSelectToolMouseLeave()">
                 高亮
             </button>`,
-    ext: ['md']
+    ext: ['md', 'pdf']
 }, {
     id: 'selection-annotation-btn',
     html: `<button type="button" id="selection-annotation-btn" class="markdown-selection-btn"
                 onclick="handleMarkdownToolbarAction('annotation')" onmouseenter="handleSelectToolMouseEnter('annotation')" onmouseleave="handleSelectToolMouseLeave()">
                 标注
             </button>`,
-    ext: ['md']
+    ext: ['md', 'pdf']
 }, {
     id: 'selection-clear-btn',
     html: `<button type="button" id="selection-clear-btn" class="markdown-selection-btn" onclick="handleMarkdownToolbarAction('clear')">
                 清除
             </button>`,
-    ext: ['md']
+    ext: ['md', 'pdf']
 }, {
     id: 'selection-search-btn',
     html: `<button type="button" id="selection-search-btn" class="markdown-selection-btn"
@@ -18049,6 +18051,14 @@ function showMarkdownSelectionToolbar(range) {
         offsetTop = iframeRect.top;
         offsetLeft = iframeRect.left;
     }
+    if (window.__mdgoPdfViewerActive) {
+        const pdfFrame = document.getElementById('mdgo-pdf-official-viewer');
+        if (pdfFrame) {
+            const frameRect = pdfFrame.getBoundingClientRect();
+            offsetTop = frameRect.top;
+            offsetLeft = frameRect.left;
+        }
+    }
 
     selectionToolsBarBtns.innerHTML = '';
     let html = '';
@@ -18079,7 +18089,34 @@ async function hideMarkdownSelectionToolbar() {
     selectionToolbar.classList.remove('visible');
     markdownSelectionState = { range: null, text: '' };
 }
+// PDF 选区桥接：复用 Markdown 的同一套工具栏 DOM、定位、搜索与 AI 业务逻辑。
+window.MdgoPdfSelectionToolbar = {
+    show(range, text) {
+        if (!window.__mdgoPdfViewerActive || !range || !text) return;
+        markdownSelectionState = { range: range.cloneRange(), text };
+        showMarkdownSelectionToolbar(range);
+    },
+    hide() {
+        hideMarkdownSelectionToolbar();
+    },
+};
 async function handleMarkdownToolbarAction(action) {
+    if (window.__mdgoPdfViewerActive) {
+        if (!markdownSelectionState || !markdownSelectionState.text) {
+            hideMarkdownSelectionToolbar();
+            return;
+        }
+        if (action === 'highlight' || action === 'annotation' || action === 'clear') {
+            hideMarkdownSelectionToolbar();
+            try {
+                await window.MdPdfViewer?.runSelectionAction?.(action);
+            } catch (e) {
+                console.error('PDF 选区操作失败:', e);
+                showNotification('PDF 标注操作失败: ' + (e && e.message || e), 'error');
+            }
+        }
+        return;
+    }
     if (!currentFileHandle) return;
     if (!markdownSelectionState || !markdownSelectionState.text) {
         hideMarkdownSelectionToolbar();

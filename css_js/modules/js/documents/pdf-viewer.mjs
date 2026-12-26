@@ -26,9 +26,9 @@ const state = {
     doc: null,
     page: 1,
     openSeq: 0,
+    docRegistrationSeq: 0,
+    annotationBusy: false,
     selection: null,
-    selectionToolbar: null,
-    selectionStyle: null,
     boundWindow: null,
     pageListenerCleanup: null,
 };
@@ -112,12 +112,13 @@ function getSelectionInfo() {
         } catch (_) { /* ignore */ }
         if (!page) page = Number(app?.page) || Number(state.page) || 1;
         let rect = null;
+        let range = null;
         try {
-            const range = sel.rangeCount ? sel.getRangeAt(0) : null;
+            range = sel.rangeCount ? sel.getRangeAt(0) : null;
             const rects = range ? Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0) : [];
             rect = rects[rects.length - 1] || (range ? range.getBoundingClientRect() : null);
         } catch (_) { /* ignore */ }
-        return { text, page, rect };
+        return { text, page, rect, range: range ? range.cloneRange() : null };
     } catch (_) {
         return null;
     }
@@ -141,7 +142,7 @@ function getAgentContext() {
 }
 
 function hideSelectionToolbar() {
-    if (state.selectionToolbar) state.selectionToolbar.style.display = 'none';
+    try { window.MdgoPdfSelectionToolbar?.hide?.(); } catch (_) { /* ignore */ }
 }
 
 function refreshAssistantSelectionHint() {
@@ -153,36 +154,23 @@ function refreshAssistantSelectionHint() {
 }
 
 function updateSelectionToolbar() {
-    const toolbar = state.selectionToolbar;
-    if (!toolbar || !state.iframe) return;
+    if (!state.iframe || state.annotationBusy) {
+        hideSelectionToolbar();
+        return;
+    }
     if (state.isExternal) {
         state.selection = null;
         hideSelectionToolbar();
         return;
     }
     const sel = getSelectionInfo();
-    if (!sel) {
+    if (!sel || !sel.range) {
         state.selection = null;
         hideSelectionToolbar();
         return;
     }
-    state.selection = { text: sel.text, page: sel.page };
-    toolbar.style.display = 'flex';
-    const rect = sel.rect;
-    if (rect) {
-        const tw = toolbar.offsetWidth || 236;
-        const th = toolbar.offsetHeight || 32;
-        const win = state.iframe.contentWindow;
-        const vw = Number(win?.innerWidth) || 900;
-        const vh = Number(win?.innerHeight) || 600;
-        let left = rect.left + rect.width / 2 - tw / 2;
-        left = Math.max(8, Math.min(left, vw - tw - 8));
-        let top = rect.top - th - 8;
-        if (top < 8) top = rect.bottom + 8;
-        top = Math.max(8, Math.min(top, vh - th - 8));
-        toolbar.style.left = `${Math.round(left)}px`;
-        toolbar.style.top = `${Math.round(top)}px`;
-    }
+    state.selection = { text: sel.text, page: sel.page, range: sel.range };
+    try { window.MdgoPdfSelectionToolbar?.show?.(sel.range, sel.text); } catch (_) { /* ignore */ }
     refreshAssistantSelectionHint();
 }
 
@@ -199,76 +187,12 @@ function installSelectionToolbar() {
     if (!win || !doc || state.boundWindow === win) return;
     state.boundWindow = win;
 
+    // iframe 文档允许自身滚动会在选区/浮层变化时出现外层滚动条并挤压页面宽度；
+    // 真正的滚动只交给 PDF.js 内部的 #viewerContainer。
     const style = doc.createElement('style');
     style.id = 'mdgo-pdf-selection-style';
-    style.textContent = `
-      .mdgo-pdf-selection-toolbar { position:fixed; z-index:2147483646; display:none; align-items:center; gap:5px;
-        padding:5px; border-radius:8px; background:#0f172a; color:#fff; box-shadow:0 8px 24px rgba(15,23,42,.3);
-        font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size:12px; line-height:1.3; }
-      .mdgo-pdf-selection-toolbar button { border:1px solid rgba(255,255,255,.2); background:#fff; color:#1f2937;
-        border-radius:6px; padding:5px 9px; cursor:pointer; font:inherit; white-space:nowrap; }
-      .mdgo-pdf-selection-toolbar button:hover { background:#e8f0fe; color:#1d4ed8; }
-      .mdgo-pdf-selection-toolbar button.primary { background:#2563eb; border-color:#2563eb; color:#fff; }
-      .mdgo-pdf-selection-toolbar button.primary:hover { background:#1d4ed8; color:#fff; }
-    `;
+    style.textContent = 'html, body { overflow: hidden !important; }';
     doc.head.appendChild(style);
-    state.selectionStyle = style;
-
-    const toolbar = doc.createElement('div');
-    toolbar.className = 'mdgo-pdf-selection-toolbar';
-    toolbar.setAttribute('role', 'toolbar');
-    toolbar.setAttribute('aria-label', 'PDF 选区操作');
-    const mk = (act, label, cls) => {
-        const b = doc.createElement('button');
-        b.type = 'button';
-        b.dataset.mdgoPdfSelection = act;
-        if (cls) b.className = cls;
-        b.textContent = label;
-        toolbar.appendChild(b);
-    };
-    mk('ask', '问小助手');
-    mk('agent', '问主 Agent');
-    mk('copy', '复制');
-    toolbar.addEventListener('mousedown', e => e.preventDefault());
-    toolbar.addEventListener('click', async e => {
-        const btn = e.target.closest?.('button[data-mdgo-pdf-selection]');
-        if (!btn) return;
-        const sel = state.selection || getSelectionInfo();
-        if (!sel) { toast('没有可用的选区', 'info'); return; }
-        const act = btn.dataset.mdgoPdfSelection;
-        if (act === 'ask') {
-            try {
-                hideSelectionToolbar();
-                if (typeof window.openDocQA === 'function') await window.openDocQA(sel.text);
-            } catch (err) { console.warn('[mdgo-pdf] 打开文件小助手失败', err); }
-            return;
-        }
-        if (act === 'agent') {
-            const snapshot = getAgentContext();
-            hideSelectionToolbar();
-            try {
-                if (typeof window.openAiChat === 'function') await window.openAiChat();
-                const input = document.getElementById('chat-input');
-                if (input) {
-                    input.value = `关于当前 PDF 第 ${sel.page} 页的这段内容：\n> ${sel.text.replace(/\n/g, '\n> ')}\n\n`;
-                    input.focus();
-                    input.setSelectionRange(input.value.length, input.value.length);
-                    input.dispatchEvent(new Event('input', { bubbles: true }));
-                    if (snapshot) window.__mdgoCurrentPdfAgentContext = snapshot;
-                    toast('已填入主 Agent 输入框，发送后主 Agent 将自动绑定当前 PDF', 'info');
-                }
-            } catch (err) { toast('打开主 Agent 失败：' + (err?.message || err), 'error'); }
-            return;
-        }
-        if (act === 'copy') {
-            try {
-                await navigator.clipboard.writeText(sel.text);
-                toast('已复制', 'success');
-            } catch (_) { toast('复制失败', 'error'); }
-        }
-    });
-    doc.body.appendChild(toolbar);
-    state.selectionToolbar = toolbar;
     state.selection = null;
 
     let timer = 0;
@@ -279,6 +203,14 @@ function installSelectionToolbar() {
     doc.addEventListener('mouseup', () => setTimeout(schedule, 0), true);
     doc.addEventListener('keyup', schedule, true);
     doc.addEventListener('selectionchange', schedule, true);
+    doc.addEventListener('mousedown', hideSelectionToolbar, true);
+    // PDF 位于 iframe 中，主页面全局的 contextmenu 拦截不会作用于这里；
+    // 与 Markdown 保持一致，禁用浏览器默认右键菜单并保留当前选区工具栏。
+    doc.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        updateSelectionToolbar();
+    }, true);
     win.addEventListener('scroll', hideSelectionToolbar, true);
 
     // 通知文件小助手：当前页/选区已改变，刷新选区提示。
@@ -286,6 +218,7 @@ function installSelectionToolbar() {
         const app = getApp();
         const cleanup = app?.eventBus?.on?.('pagechanging', () => {
             state.page = currentPage();
+            state.selection = null;
             refreshAssistantSelectionHint();
             hideSelectionToolbar();
         });
@@ -293,6 +226,305 @@ function installSelectionToolbar() {
     } catch (_) { /* ignore */ }
 
     schedule();
+}
+
+/* ===== PDF.js 原生高亮 / 评论（标注） / 清除 ===== */
+
+const PDF_ANNOTATION_MODE = { NONE: 0, HIGHLIGHT: 9 };
+
+function getAnnotationManager() {
+    try {
+        return getApp()?.pdfViewer?._layerProperties?.annotationEditorUIManager || null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function listAnnotationEditors(uiManager) {
+    const app = getApp();
+    const count = Number(app?.pagesCount) || 0;
+    const editors = [];
+    if (!uiManager || typeof uiManager.getEditors !== 'function') return editors;
+    for (let pageIndex = 0; pageIndex < count; pageIndex++) {
+        try {
+            for (const editor of uiManager.getEditors(pageIndex)) editors.push(editor);
+        } catch (_) { /* ignore */ }
+    }
+    return editors;
+}
+
+function annotationEditorKey(editor) {
+    return String(editor?.uid ?? editor?.id ?? '');
+}
+
+function restorePdfSelection(snapshot) {
+    const win = state.iframe?.contentWindow;
+    const range = snapshot?.range;
+    if (!win || !range || !range.commonAncestorContainer?.isConnected) return false;
+    try {
+        const nextRange = range.cloneRange();
+        const selection = win.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(nextRange);
+        return !selection.isCollapsed;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function waitForPdfEditor(uiManager, beforeIds, timeoutMs = 2500) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        const editor = listAnnotationEditors(uiManager).find(item => !beforeIds.has(annotationEditorKey(item)));
+        if (editor) return editor;
+        await delay(30);
+    }
+    return null;
+}
+
+async function setPdfAnnotationMode(uiManager, mode, timeoutMs = 2000) {
+    if (uiManager?.getMode?.() === mode) return;
+    const app = getApp();
+    if (!app?.eventBus || !uiManager) throw new Error('PDF 标注组件不可用');
+    await new Promise((resolve, reject) => {
+        let settled = false;
+        let cleanup = null;
+        let timer = 0;
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            if (typeof cleanup === 'function') cleanup();
+            clearTimeout(timer);
+            if (error) reject(error);
+            else resolve();
+        };
+        try {
+            cleanup = app.eventBus.on?.('annotationeditormodechanged', (evt) => {
+                if (Number(evt?.mode) === mode) finish();
+            });
+        } catch (_) { /* ignore */ }
+        timer = setTimeout(() => {
+            finish(new Error(mode === PDF_ANNOTATION_MODE.HIGHLIGHT ? '无法进入 PDF 高亮模式' : '无法退出 PDF 高亮模式'));
+        }, timeoutMs);
+        app.eventBus.dispatch('switchannotationeditormode', { source: app, mode });
+    });
+}
+
+async function deletePdfEditor(uiManager, editor) {
+    try {
+        uiManager.unselectAll?.();
+        uiManager.setSelected(editor);
+        // setSelected() 会异步创建编辑工具条；立即 delete 会让其回调落在已移除的工具栏上。
+        await delay(320);
+        uiManager.delete();
+        await delay(40);
+        return true;
+    } catch (e) {
+        console.warn('[mdgo-pdf] 删除 PDF 标注失败', e);
+        return false;
+    }
+}
+
+function getPdfHighlightEditorsInSelection(uiManager, range) {
+    let rects = [];
+    try {
+        rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+    } catch (_) { /* ignore */ }
+    if (!rects.length) return [];
+    return listAnnotationEditors(uiManager).filter((editor) => {
+        const type = editor?.editorType;
+        if (type !== 'highlight' && type !== PDF_ANNOTATION_MODE.HIGHLIGHT) return false;
+        const divRect = editor?.div?.getBoundingClientRect?.();
+        if (!divRect || divRect.width <= 0 || divRect.height <= 0) return false;
+        return rects.some(r => r.left < divRect.right && r.right > divRect.left
+            && r.top < divRect.bottom && r.bottom > divRect.top);
+    });
+}
+
+function recordPdfAnnotationChange() {
+    try {
+        window.recordOperation?.(state.fileName, state.relPath, { key: '文本标注', color: '#6f25d7ff' });
+    } catch (_) { /* ignore */ }
+}
+
+async function persistPdfAnnotations() {
+    const app = getApp();
+    if (!app?.pdfDocument) throw new Error('PDF 文档未就绪');
+    if (!state.absPath) throw new Error('无法定位 PDF 源文件路径');
+    // 清空本会话新建的标注后 annotationStorage 会为空，此时 PDF.js 推荐直接取
+    // 原文档数据（saveDocument 会报警告）。原文件中的已有标注被清除时 storage 会
+    // 保留 deleted 记录，仍走 saveDocument 写增量更新。
+    const data = (app.pdfDocument.annotationStorage?.size || 0) === 0
+        ? await app.pdfDocument.getData()
+        : await app.pdfDocument.saveDocument();
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data || []);
+    if (!bytes.length) throw new Error('PDF 保存结果为空');
+    await tauriInvoke('write_file_binary', { path: state.absPath, content: Array.from(bytes) });
+    startPdfDocumentRegistration(state.openSeq);
+}
+
+async function addPdfHighlight(snapshot, serial, uiManager) {
+    if (!restorePdfSelection(snapshot)) throw new Error('选区已失效，请重新选择文本');
+    // 让恢复选区产生的 selectionchange 在当前 NONE 模式下完成；否则切到高亮模式时
+    // PDF.js 会把该选区当作“高亮工具下的新选择”自动落成一个普通高亮。
+    await delay(120);
+    if (serial !== state.openSeq) return false;
+    let modeChanged = false;
+    try {
+        await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.HIGHLIGHT);
+        modeChanged = true;
+        if (serial !== state.openSeq) return false;
+        // 进入编辑模式后 PDF.js 才会把原 PDF 已有的高亮反序列化为可编辑 editor；
+        // 新 editor 的基线要在模式切换完成之后再取。
+        const beforeIds = new Set(listAnnotationEditors(uiManager).map(annotationEditorKey));
+        uiManager.highlightSelection('mdgo_selection_toolbar');
+        const editor = await waitForPdfEditor(uiManager, beforeIds);
+        if (!editor) throw new Error('未能创建高亮');
+        await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE);
+        modeChanged = false;
+        await persistPdfAnnotations();
+        if (serial === state.openSeq) {
+            toast('✓ 高亮已添加', 'success');
+            recordPdfAnnotationChange();
+        }
+        return true;
+    } finally {
+        if (modeChanged && serial === state.openSeq) {
+            try { await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE); } catch (_) { /* ignore */ }
+        }
+    }
+}
+
+async function addPdfAnnotation(snapshot, serial, uiManager) {
+    if (!restorePdfSelection(snapshot)) throw new Error('选区已失效，请重新选择文本');
+    await delay(120);
+    if (serial !== state.openSeq) return false;
+    const doc = state.iframe?.contentDocument;
+    const dialog = doc?.getElementById('commentManagerDialog');
+    let dialogClosed = false;
+    const onDialogClosed = () => { dialogClosed = true; };
+    dialog?.addEventListener?.('close', onDialogClosed, { once: true });
+    let modeChanged = false;
+    try {
+        await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.HIGHLIGHT);
+        modeChanged = true;
+        if (serial !== state.openSeq) return false;
+        const beforeIds = new Set(listAnnotationEditors(uiManager).map(annotationEditorKey));
+        uiManager.commentSelection('mdgo_selection_toolbar');
+        const editor = await waitForPdfEditor(uiManager, beforeIds);
+        if (!editor) throw new Error('未能创建批注');
+        // 等待 PDF.js 原生评论弹窗打开（用户也可能很快按 Ctrl+Enter 保存并关闭）。
+        const start = Date.now();
+        while (!dialogClosed && !dialog?.open && Date.now() - start < 3000) {
+            if (serial !== state.openSeq) return false;
+            await delay(40);
+        }
+        if (serial !== state.openSeq) return false;
+        if (!dialogClosed && !dialog?.open) throw new Error('无法打开标注输入框');
+        while (!dialogClosed && dialog?.open && serial === state.openSeq) await delay(80);
+        dialog?.removeEventListener?.('close', onDialogClosed);
+        if (serial !== state.openSeq) return false;
+        await delay(80);
+        const commentText = String(editor.comment?.text || '').trim();
+        await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE);
+        modeChanged = false;
+        if (!commentText) {
+            // 与 Markdown 的输入弹窗行为一致：取消输入时不留下标记。
+            await deletePdfEditor(uiManager, editor);
+            return false;
+        }
+        await persistPdfAnnotations();
+        if (serial === state.openSeq) {
+            toast('✓ 批注已添加', 'success');
+            recordPdfAnnotationChange();
+        }
+        return true;
+    } finally {
+        dialog?.removeEventListener?.('close', onDialogClosed);
+        if (modeChanged && serial === state.openSeq) {
+            try { await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE); } catch (_) { /* ignore */ }
+        }
+    }
+}
+
+async function clearPdfAnnotations(snapshot, serial, uiManager) {
+    if (!restorePdfSelection(snapshot)) throw new Error('选区已失效，请重新选择文本');
+    await delay(100);
+    if (serial !== state.openSeq) return false;
+    let modeChanged = false;
+    try {
+        // 原 PDF 中已保存的高亮只有在 annotation editor 启用后才会变成 editor。
+        await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.HIGHLIGHT);
+        modeChanged = true;
+        if (serial !== state.openSeq) return false;
+        const matches = getPdfHighlightEditorsInSelection(uiManager, snapshot.range);
+        if (!matches.length) {
+            toast('所选文本中未发现可清除的标记', 'info');
+            return false;
+        }
+        let removed = 0;
+        for (const editor of matches) {
+            if (serial !== state.openSeq) return false;
+            const exists = listAnnotationEditors(uiManager).includes(editor);
+            if (exists && await deletePdfEditor(uiManager, editor)) removed++;
+        }
+        if (!removed) throw new Error('未能清除所选标注');
+        await persistPdfAnnotations();
+        if (serial === state.openSeq) {
+            toast(`✓ 已清除 ${removed} 处高亮/标注`, 'success');
+            recordPdfAnnotationChange();
+        }
+        return true;
+    } finally {
+        if (modeChanged && serial === state.openSeq) {
+            try { await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE); } catch (_) { /* ignore */ }
+        }
+    }
+}
+
+async function runSelectionAction(action) {
+    if (!window.__mdgoPdfViewerActive) return false;
+    if (!['highlight', 'annotation', 'clear'].includes(action)) return false;
+    if (state.annotationBusy) {
+        toast('正在保存 PDF 标注，请稍候…', 'info');
+        return false;
+    }
+    const snapshot = state.selection;
+    if (!snapshot?.text || !snapshot?.range) {
+        toast('选区已失效，请重新选择文本', 'error');
+        return false;
+    }
+    const uiManager = getAnnotationManager();
+    if (!uiManager) {
+        toast('PDF 标注组件不可用，请重新加载 PDF', 'error');
+        return false;
+    }
+    const serial = state.openSeq;
+    state.annotationBusy = true;
+    hideSelectionToolbar();
+    try {
+        if (action === 'highlight') return await addPdfHighlight(snapshot, serial, uiManager);
+        if (action === 'annotation') return await addPdfAnnotation(snapshot, serial, uiManager);
+        return await clearPdfAnnotations(snapshot, serial, uiManager);
+    } catch (e) {
+        console.error('[mdgo-pdf] PDF 标注操作失败', e);
+        toast('PDF 标注操作失败：' + (e?.message || e), 'error');
+        return false;
+    } finally {
+        if (serial === state.openSeq) {
+            try {
+                if (uiManager.getMode?.() !== PDF_ANNOTATION_MODE.NONE) {
+                    await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE);
+                }
+            } catch (_) { /* ignore */ }
+            state.annotationBusy = false;
+            state.selection = null;
+            try {
+                state.iframe?.contentWindow?.getSelection?.()?.removeAllRanges?.();
+            } catch (_) { /* ignore */ }
+            hideSelectionToolbar();
+        }
+    }
 }
 
 async function waitUntilReady(timeoutMs = 20000) {
@@ -344,7 +576,10 @@ function resetInitialViewerScroll() {
 
 async function closeViewerNow() {
     state.openSeq++;
+    state.docRegistrationSeq++;
+    state.annotationBusy = false;
     state.pageListenerCleanup = null;
+    try { window.MdgoPdfSelectionToolbar?.hide?.(); } catch (_) { /* ignore */ }
     try {
         const app = getApp();
         if (app && typeof app.close === 'function') try { await app.close(); } catch (_) { /* ignore */ }
@@ -362,8 +597,6 @@ async function closeViewerNow() {
     state.iframe = null;
     state.stage = null;
     state.loadingEl = null;
-    state.selectionToolbar = null;
-    state.selectionStyle = null;
     state.boundWindow = null;
     state.selection = null;
     state.doc = null;
@@ -380,6 +613,7 @@ function startPdfDocumentRegistration(serial) {
     if (state.isExternal || !state.relPath || !state.rootPath) return;
     const dirPath = state.rootPath;
     const relPath = state.relPath;
+    const registrationSerial = ++state.docRegistrationSeq;
     // 文档身份/引用元数据不参与首屏展示，后台登记，避免阻塞查看器加载。
     void (async () => {
         try {
@@ -393,7 +627,7 @@ function startPdfDocumentRegistration(serial) {
                     console.warn('[mdgo-pdf] 自动确认文档变更失败（不影响 PDF 查看）', e);
                 }
             }
-            if (serial !== state.openSeq) return;
+            if (serial !== state.openSeq || registrationSerial !== state.docRegistrationSeq) return;
             state.doc = doc;
             refreshAssistantSelectionHint();
         } catch (e) {
@@ -553,5 +787,6 @@ window.MdPdfViewer = {
     waitForFileName,
     gotoPage,
     getAgentContext,
+    runSelectionAction,
     isActive: () => !!window.__mdgoPdfViewerActive,
 };
