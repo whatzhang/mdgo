@@ -64,6 +64,9 @@ struct CachedPayload {
     /// `(page, byte_start, byte_end)`
     #[serde(default)]
     page_spans: Vec<(u32, usize, usize)>,
+    /// Word/Excel 结构定位区间；旧缓存缺省为空，不会恢复出伪造定位。
+    #[serde(default)]
+    locator_spans: Vec<crate::core::document::provenance::LocatorSpan>,
     /// 部分索引时被跳过的页（Q8）
     #[serde(default)]
     skipped_pages: Vec<u32>,
@@ -92,6 +95,7 @@ impl CachedPayload {
                 .iter()
                 .map(|s| (s.page, s.byte_start, s.byte_end))
                 .collect(),
+            locator_spans: src.locator_spans.clone(),
             skipped_pages: match &src.doc_status {
                 DocStatus::Indexed => Vec::new(),
                 DocStatus::PartiallyIndexed { skipped_pages } => skipped_pages.clone(),
@@ -123,6 +127,7 @@ impl CachedPayload {
                 .into_iter()
                 .map(|(page, byte_start, byte_end)| PageSpan { page, byte_start, byte_end })
                 .collect(),
+            locator_spans: self.locator_spans,
             converter,
             doc_status: if self.skipped_pages.is_empty() {
                 DocStatus::Indexed
@@ -380,6 +385,7 @@ mod tests {
             text: "第一页内容\n\n第二页内容".to_string(),
             page_count: Some(3),
             page_spans: vec![(1, 0, 12), (2, 14, 26)],
+            locator_spans: Vec::new(),
             skipped_pages: vec![3],
             diagnostics: vec![(3, "needs_ocr".to_string(), "该页无可提取文本".to_string())],
             warnings: vec!["版面较复杂".to_string()],
@@ -420,6 +426,7 @@ mod tests {
                 text: "t".into(),
                 page_count: None,
                 page_spans: vec![],
+                locator_spans: Vec::new(),
                 skipped_pages: vec![],
                 diagnostics: vec![],
                 warnings: vec![],

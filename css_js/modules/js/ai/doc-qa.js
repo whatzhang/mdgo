@@ -154,8 +154,9 @@
      *   || codeEditEnble（代码类 + html/htm + puml/plantuml + json/jsonl/yaml/yml/xml…，
      *      swagger 是 yaml/yml/json 的内容子集，被公式天然覆盖）
      *   || txt / csv / drawio / canvas / mmd / mm / opml
-     * 与 renderFile 的分发分支一一对应；PDF 由 PDF.js + 共享 PDF 工具层支持。
-     * 图片/Excel/Office/视频/excalidraw/raw 等仍不放行。
+     * 与 renderFile 的分发分支一一对应；PDF 由 PDF.js + 共享 PDF 工具层支持，
+     * Word/Excel 由只读查看器桥接选区上下文。
+     * 图片/旧版 Office/视频/excalidraw/raw 等仍不放行。
      * 注意传入的是相对路径：先取 basename，保证与 renderFile（按文件名判定）口径一致。
      */
     function docQaSupportedFile(path) {
@@ -166,23 +167,31 @@
             if (typeof isMarkdownDoc === 'function' && isMarkdownDoc(name)) return true;
             if (typeof codeEditEnble === 'function' && codeEditEnble(name)) return true;
         } catch (e) { /* 判定函数异常时退回扩展名白名单 */ }
-        if (/\.pdf$/i.test(name)) return true;
+        if (/\.(pdf|docx|docm|xls|xlsx|xlsm)$/i.test(name)) return true;
         return /\.(txt|csv|drawio|canvas|mmd|mm|opml)$/i.test(name);
     }
     function isPdfCurrentFile() {
         return /\.pdf$/i.test(String(state.file || ''));
     }
+    function isOfficeCurrentFile() {
+        return /\.(docx|docm|xls|xlsx|xlsm)$/i.test(String(state.file || ''));
+    }
+    function isViewerContextFile() {
+        return isPdfCurrentFile() || isOfficeCurrentFile();
+    }
     function currentPdfAgentContext() {
-        if (!isPdfCurrentFile()) return null;
         try {
-            const ctx = window.MdPdfViewer?.getAgentContext?.() || null;
+            const ctx = window.getCurrentViewerAgentContext?.()
+                || window.MdPdfViewer?.getAgentContext?.()
+                || null;
             if (!ctx) return null;
             const norm = (s) => String(s || '').replace(/\\/g, '/').replace(/^\.?\//, '');
             // 内容当前必须仍是 state.file 指向的那份 PDF；避免切换文件瞬间读到旧 viewer 的上下文。
             if (norm(ctx.relPath) !== norm(state.file)) return null;
             const snap = state.pdfSelSnapshot;
             if (!ctx.selection && snap
-                && snap.docId === ctx.docId && snap.versionId === ctx.versionId
+                && (!snap.docId || !ctx.docId || snap.docId === ctx.docId)
+                && (!snap.versionId || !ctx.versionId || snap.versionId === ctx.versionId)
                 && (!snap.relPath || norm(snap.relPath) === norm(ctx.relPath))) {
                 ctx.selection = snap;
             }
@@ -1045,7 +1054,7 @@
         }
         // 文件类型白名单（第二类入口）：非白名单类型不打开面板，右下角提示
         if (!docQaSupportedFile(rel)) {
-            showNotification('当前文件类型暂不支持小助手（支持 PDF/Markdown/文本/代码/HTML/CSV/思维导图/大纲等）', 'warning');
+            showNotification('当前文件类型暂不支持小助手（支持 PDF/Word/Excel/Markdown/文本/代码/HTML/CSV/思维导图/大纲等）', 'warning');
             return;
         }
         // 固定「关联当前文件」：始终以当前打开文件作为上下文
@@ -1054,7 +1063,7 @@
         state.file = rel;
         state.dirPath = currentRootPath;
         state.selText = (selectionText || '').trim();
-        if (isPdfCurrentFile()) {
+        if (isViewerContextFile()) {
             const ctx = currentPdfAgentContext();
             if (!state.selText && ctx?.selection?.text) state.selText = ctx.selection.text;
             state.pdfSelSnapshot = ctx?.selection
@@ -1363,8 +1372,8 @@
         if (!hint) return;
         if (state.file) {
             const selInfo = state.selText
-                ? (isPdfCurrentFile()
-                    ? `（PDF 选区：已携带 ${state.selText.length} 字与当前页上下文）`
+                ? (isViewerContextFile()
+                    ? `（查看器选区：已携带 ${state.selText.length} 字与当前位置上下文）`
                     : (state.selOffsets ? `（选区优先：已携带 ${state.selText.length} 字）` : `（已携带选区 ${state.selText.length} 字，未映射到行，按整篇）`))
                 : '';
             hint.textContent = `关联文件：${state.file}${selInfo}${state.sessionId ? '' : ''}`;
@@ -1397,7 +1406,7 @@
         const box = $('doc-qa-sel-actions');
         if (!box) return;
         box.innerHTML = '';
-        const canSel = !!(state.selText && (isPdfCurrentFile() || (state.selOffsets && state.selOffsets.end > state.selOffsets.start)));
+        const canSel = !!(state.selText && (isViewerContextFile() || (state.selOffsets && state.selOffsets.end > state.selOffsets.start)));
         box.style.display = canSel ? '' : 'none';
         if (!canSel) return;
         const tip = document.createElement('span');
@@ -1415,7 +1424,7 @@
     }
     function docQaSelQuick(kind) {
         if (!state.open || state.streaming) return;
-        if (!state.selText || (!isPdfCurrentFile() && (!state.selOffsets || state.selOffsets.end <= state.selOffsets.start))) {
+        if (!state.selText || (!isViewerContextFile() && (!state.selOffsets || state.selOffsets.end <= state.selOffsets.start))) {
             showNotification('当前选区未能定位到文档，请重新选择或使用整篇提问', 'warning');
             return;
         }
@@ -1559,7 +1568,7 @@
     initDocQaHelpTips();
 
     function refreshDocQaSelectionHint() {
-        if (!state.open || !isPdfCurrentFile()) return;
+        if (!state.open || !isViewerContextFile()) return;
         const ctx = currentPdfAgentContext();
         const nextSelection = ctx?.selection?.text || '';
         if (nextSelection) {
@@ -1568,6 +1577,16 @@
             state.selOffsets = null;
             state.pdfSelSnapshot = { ...ctx.selection, docId: ctx.docId, versionId: ctx.versionId, relPath: ctx.relPath };
         }
+        updateHint();
+        renderSelQuickChips();
+    }
+
+    /** 查看器卸载/同路径重载时清掉旧选区快照，避免跨版本带入过时选区。 */
+    function clearViewerSelectionSnapshot() {
+        if (!state.pdfSelSnapshot && !state.selText) return;
+        state.pdfSelSnapshot = null;
+        state.selText = '';
+        state.selOffsets = null;
         updateHint();
         renderSelQuickChips();
     }
@@ -1589,4 +1608,5 @@
     window.docQaFileSwitched = docQaFileSwitched;
     window.docQaCloseIfDockedOpen = docQaCloseIfDockedOpen;
     window.refreshDocQaSelectionHint = refreshDocQaSelectionHint;
+    window.docQaClearViewerSelection = clearViewerSelectionSnapshot;
 })();

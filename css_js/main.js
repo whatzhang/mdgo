@@ -747,6 +747,11 @@ const CONVERTED_DOC_EXT_SET = new Set(['doc', 'docx', 'docm', 'ppt', 'pps', 'pot
 // checkFileExt 拒），要支持得同时改注册表/索引/测试，属于独立扩展。
 const PPT_RENDER_ENABLED = true; // 回滚开关：false 时全部走文本预览
 const PPT_RENDER_EXT_SET = new Set(['pptx', 'pptm', 'ppsx', 'ppt']);
+// Word/Excel 只读查看器：只有结构化解析器覆盖的 OOXML 变体走原生查看器；
+// 旧版 .doc、.xlsb、.ods 等继续由 document_preview 文本兜底；.xls 由
+// SheetJS 在 Worker 中转换为临时 XLSX 后复用同一套 FortuneSheet 查看器。
+const WORD_RENDER_EXT_SET = new Set(['docx', 'docm']);
+const EXCEL_RENDER_EXT_SET = new Set(['xls', 'xlsx', 'xlsm']);
 const CODE_EXT_SET = new Set(['html', 'htm', 'xhtml', 'iml', 'ghostty', 'dockerfile', 'makefile', 'gnumakefile', 'groovy', 'js', 'jsx', 'ts', 'tsx', 'vue', 'css', 'scss', 'less', 'sass', 'py', 'java', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rust', 'rb', 'php', 'swift',
     'kt', 'scala', 'sh', 'bat', 'cmd', 'ps1', 'json', 'jsonl', 'xml', 'yaml', 'yml', 'toml', 'ini', 'conf', 'env', 'sql', 'rst', 'log', 'properties', 'gradle', 'gitignore', 'jsm', 'mjs',
     'cjs', 'tsm', 'mts', 'cts', 'svelte', 'astro', 'styl', 'pcss', 'postcss', 'graphql', 'gql', 'prisma', 'proto', 'thrift', 'idl', 'asm', 's', 'asmx', 'fs', 'fsx', 'fsi', 'fsscript',
@@ -1908,6 +1913,11 @@ async function renderFile(relativePath = '', fileSpan) {
         // 切文件先销毁旧 PDF 的选区/上下文，避免小助手误用上一份 PDF 的 agent context。
         try { await window.MdPdfViewer?.close?.(); } catch (_) { /* ignore */ }
     }
+    // 切文件先释放上一份 Word/Excel 的查看器、选区上下文和全局控件。
+    try { window.MdWordPreview?.destroy?.(); } catch (_) { /* ignore */ }
+    try { window.MdExcelPreview?.destroy?.(); } catch (_) { /* ignore */ }
+    window.__mdgoOfficeViewerActive = false;
+    window.__mdgoOfficeViewerKind = null;
     await switchToView(contentMain);
     // 打开新文件：先清掉上一个文件遗留的"待用真目录 / 转换类文档"标记。
     // 正常情况下 `generateTOC` 会消费并清空它们，但存在**提前返回、走不到 generateTOC**
@@ -1947,6 +1957,34 @@ async function renderFile(relativePath = '', fileSpan) {
         await renderPptxFile(relativePath);
         if (!currentExternalDoc) {
             recordView(relativePath, pptName);
+            _startBrowsingTimer(relativePath);
+        }
+        return;
+    }
+    if (WORD_RENDER_EXT_SET.has(getExt(relativePath).toLowerCase())) {
+        const wordName = basename(relativePath);
+        currentFileName = wordName;
+        await cleanupCommonIframe();
+        topRightBtnDisplay(wordName);
+        previewFileText = '';
+        originalContent = '';
+        await renderWordFile(relativePath);
+        if (!currentExternalDoc) {
+            recordView(relativePath, wordName);
+            _startBrowsingTimer(relativePath);
+        }
+        return;
+    }
+    if (EXCEL_RENDER_EXT_SET.has(getExt(relativePath).toLowerCase())) {
+        const excelName = basename(relativePath);
+        currentFileName = excelName;
+        await cleanupCommonIframe();
+        topRightBtnDisplay(excelName);
+        previewFileText = '';
+        originalContent = '';
+        await renderExcelWorkbook(relativePath);
+        if (!currentExternalDoc) {
+            recordView(relativePath, excelName);
             _startBrowsingTimer(relativePath);
         }
         return;
@@ -2014,8 +2052,6 @@ async function renderFile(relativePath = '', fileSpan) {
         await renderPDFFile(file);
     } else if (fileName.endsWith('.csv')) {
         await renderCSVFile(await getFileText());
-    } else if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
-        await renderExcelFile(file);
     } else if (fileName.endsWith('.canvas')) {
         await renderCanvasFile(await getFileText(), contentMain);
     } else if (fileName.endsWith('.excalidraw')) {
@@ -2158,6 +2194,10 @@ async function previewFile() {
     } else if (PPT_RENDER_ENABLED && PPT_RENDER_EXT_SET.has(getExt(fileName).toLowerCase())) {
         // 防御性：PPT 正常不可编辑，走不到这里；但两条分发链保持一致。
         await renderPptxFile(currentActiveItem ? currentActiveItem.dataset.filePath : '');
+    } else if (WORD_RENDER_EXT_SET.has(getExt(fileName).toLowerCase())) {
+        await renderWordFile(currentActiveItem ? currentActiveItem.dataset.filePath : '');
+    } else if (EXCEL_RENDER_EXT_SET.has(getExt(fileName).toLowerCase())) {
+        await renderExcelWorkbook(currentActiveItem ? currentActiveItem.dataset.filePath : '');
     } else if (CONVERTED_DOC_EXT_SET.has(getExt(fileName).toLowerCase())) {
         // Plan B v2 / Phase 2：第二条分发链必须同步（否则"编辑→预览"仍会乱码）
         await renderConvertedDocFile(currentActiveItem ? currentActiveItem.dataset.filePath : '');
@@ -2236,6 +2276,104 @@ async function renderPptxFile(relativePath = '') {
             await renderConvertedDocFile(relativePath);
         },
     });
+}
+
+/** Word/Excel 只读查看器的工具栏收敛到与 PPT 相同：不展示编辑入口。 */
+function setOfficeReadOnlyControls() {
+    setControlsState({
+        topControls: false,
+        commonToolControls: false,
+        editBtn: false, previewBtn: false, saveBtn: false,
+        copyBtn: false, livePreviewBtn: false, formatBtn: false,
+        mdImageBtn: false, mdHtmlBtn: false, mdPdfBtn: false, mdMindmapBtn: false,
+        demoBtn: false, demoPPTBtn: false,
+    });
+}
+
+function waitForOfficeViewer(globalName, timeout = 3000) {
+    return new Promise((resolve) => {
+        const started = Date.now();
+        const tick = () => {
+            if (window[globalName] && typeof window[globalName].mount === 'function') {
+                resolve(true);
+                return;
+            }
+            if (Date.now() - started >= timeout) {
+                resolve(false);
+                return;
+            }
+            setTimeout(tick, 40);
+        };
+        tick();
+    });
+}
+
+function officeViewerAbsPath(relativePath = '') {
+    if (currentExternalDoc?.path) return normalizePath(currentExternalDoc.path);
+    const rootPath = normalizePath(currentRootPath || '');
+    return relativePath ? normalizePath(joinPath(rootPath, relativePath)) : '';
+}
+
+/** Word 只读渲染入口：失败回退到已有 document_preview 文本预览。 */
+async function renderWordFile(relativePath = '') {
+    const fileName = basename(relativePath);
+    if (fileName) currentFileName = fileName;
+    await cleanupCommonIframe();
+    topRightBtnDisplay(fileName || currentFileName || '');
+    previewFileText = '';
+    originalContent = '';
+    setOfficeReadOnlyControls();
+    const absPath = officeViewerAbsPath(relativePath);
+    if (!absPath) {
+        contentMain.innerHTML = '<div class="mdgo-office-error">Word 打开失败：无法解析文件路径</div>';
+        return;
+    }
+    if (!window.MdWordPreview) await waitForOfficeViewer('MdWordPreview');
+    if (contentMain.style.display === 'none') return;
+    if (!window.MdWordPreview || typeof window.MdWordPreview.mount !== 'function') {
+        await renderConvertedDocFile(relativePath);
+        return;
+    }
+    try {
+        await window.MdWordPreview.mount({ container: contentMain, absPath, relPath: relativePath, fileName });
+    } catch (error) {
+        console.warn('[Word] 结构化只读渲染失败，回退文本预览:', error);
+        if (contentMain.style.display === 'none') return;
+        try { window.MdWordPreview.destroy?.(); } catch (_) { /* ignore */ }
+        showNotification('Word 版式渲染失败，已回退为文本预览', 'warning', 3500);
+        await renderConvertedDocFile(relativePath);
+    }
+}
+
+/** Excel 只读渲染入口：失败回退到已有 document_preview 文本预览。 */
+async function renderExcelWorkbook(relativePath = '') {
+    const fileName = basename(relativePath);
+    if (fileName) currentFileName = fileName;
+    await cleanupCommonIframe();
+    topRightBtnDisplay(fileName || currentFileName || '');
+    previewFileText = '';
+    originalContent = '';
+    setOfficeReadOnlyControls();
+    const absPath = officeViewerAbsPath(relativePath);
+    if (!absPath) {
+        contentMain.innerHTML = '<div class="mdgo-office-error">Excel 打开失败：无法解析文件路径</div>';
+        return;
+    }
+    if (!window.MdExcelPreview) await waitForOfficeViewer('MdExcelPreview');
+    if (contentMain.style.display === 'none') return;
+    if (!window.MdExcelPreview || typeof window.MdExcelPreview.mount !== 'function') {
+        await renderConvertedDocFile(relativePath);
+        return;
+    }
+    try {
+        await window.MdExcelPreview.mount({ container: contentMain, absPath, relPath: relativePath, fileName });
+    } catch (error) {
+        console.warn('[Excel] 只读表格渲染失败，回退文本预览:', error);
+        if (contentMain.style.display === 'none') return;
+        try { window.MdExcelPreview.destroy?.(); } catch (_) { /* ignore */ }
+        showNotification('Excel 只读表格渲染失败，已回退为文本预览', 'warning', 3500);
+        await renderConvertedDocFile(relativePath);
+    }
 }
 
 /**
@@ -3548,6 +3686,8 @@ async function destroyEverything(skipVpn, skipSync) {
         Promise.resolve(window.MdToolbox?.swagger?.destroy?.()),
         Promise.resolve(cleanupCommonIframe()),
         Promise.resolve().then(() => window.MdPptxPreview?.destroy?.()),
+        Promise.resolve().then(() => window.MdWordPreview?.destroy?.()),
+        Promise.resolve().then(() => window.MdExcelPreview?.destroy?.()),
         skipVpn ? Promise.resolve() : Promise.resolve(destroyVpnPage()),
         skipSync ? Promise.resolve() : Promise.resolve(destroySyncPage()),
         Promise.resolve(destroyGithubStarsPage()),
@@ -10140,55 +10280,6 @@ async function renderCSVFile(text) {
     setControlsState({ mdImageBtn: true });
 }
 
-async function renderExcelFile(file) {
-    try {
-        const arrayBuffer = await file.arrayBuffer();
-        const workbook = XLSX.read(arrayBuffer, { type: 'array' });
-        const sheetNames = workbook.SheetNames;
-        if (!sheetNames || sheetNames.length === 0) {
-            contentMain.innerHTML = '<div style="color:#cf222e; padding:20px;">❌ Excel 文件为空</div>';
-            return;
-        }
-        let html = `<div style="padding: 4px 0 0 8px;">
-                        <div style="margin-bottom: 10px;">
-                            <div style="margin-top: 2.5px; display: flex; gap: 8px; flex-wrap: wrap;">`;
-        sheetNames.forEach((sheetName, index) => {
-            const activeClass = index === 0 ? 'background-color: var(--color-primary); color: var(--color-text-white);' : 'background-color: var(--color-bg-secondary); color: var(--color-text);';
-            html += `<button
-                        class="excel-sheet-btn btn btn-sm"
-                        data-sheet="${index}"
-                        style="${activeClass}"
-                        onclick="switchExcelSheet(${index})">
-                        ${escapeHtml(sheetName)}
-                    </button>`;
-        });
-        html += `</div></div><div id="excel-sheet-container">`;
-        sheetNames.forEach((sheetName, index) => {
-            const displayStyle = index === 0 ? 'block' : 'none';
-            const sheet = workbook.Sheets[sheetName];
-            html += `<div id="excel-sheet-${index}" class="excel-sheet" style="display: ${displayStyle}; overflow-x: auto;padding-right: 7px;">`;
-            try {
-                html += XLSX.utils.sheet_to_html(sheet);
-                //删除掉尾部的空行 <tr><td id="sjs-A163"></td></tr>
-                html = html.replace(/<tr><td id="[^"]*"><\/td><\/tr>/g, '');
-            } catch (error) {
-                console.error('Excel渲染失败:', error);
-                html += `<div style="color:#cf222e; padding:20px;">❌ Excel渲染失败: ${escapeHtml(error.message)}</div>`;
-            }
-            html += '</div>';
-        });
-        html += '</div></div>';
-        contentMain.innerHTML = html;
-        window.currentExcelWorkbook = {
-            fileName: file.name,
-            sheetNames: sheetNames
-        };
-    } catch (error) {
-        console.error('Excel渲染失败:', error);
-        contentMain.innerHTML = `<div style="color:#cf222e; padding:20px;">❌ Excel渲染失败: ${escapeHtml(error.message)}</div>`;
-    }
-}
-
 function findAndMark() {
     if (!currentJsonTree) return;
     const modal = document.createElement('div');
@@ -10370,21 +10461,6 @@ function closeResultPanel() {
     const panel = document.getElementById('json-result-panel');
     panel.classList.remove('show');
     clearJsonHighlight();
-}
-
-function switchExcelSheet(index) {
-    document.querySelectorAll('.excel-sheet-btn').forEach((btn, i) => {
-        if (i === index) {
-            btn.style.backgroundColor = 'var(--color-primary)';
-            btn.style.color = 'white';
-        } else {
-            btn.style.backgroundColor = 'var(--color-bg-secondary)';
-            btn.style.color = 'var(--color-text)';
-        }
-    });
-    document.querySelectorAll('.excel-sheet').forEach((div, i) => {
-        div.style.display = i === index ? 'block' : 'none';
-    });
 }
 
 function analyzeSelectionMarkdownDOM(fragment) {
@@ -17700,6 +17776,8 @@ function _isSelectionInViewContext(sel, ctx) {
 function _handleSelectionChangeCore() {
     // PDF 选区由 pdf-viewer.mjs 通过桥接刷新同一工具栏，主文档的选区事件不要误隐藏它。
     if (window.__mdgoPdfViewerActive) return;
+    // Word/Excel 只读查看器自行管理选区工具栏与上下文。
+    if (window.__mdgoOfficeViewerActive) return;
     clearTimeout(_selectionDebounceId);
     _selectionDebounceId = setTimeout(() => {
         if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
@@ -17725,6 +17803,7 @@ function _handleSelectionChangeCore() {
 // mouseup 处理（主文档和 iframe 共用）
 function _handleMouseUpCore(e) {
     if (window.__mdgoPdfViewerActive) return;
+    if (window.__mdgoOfficeViewerActive) return;
     if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
     if (selectionToolbar.contains(e.target)) return;
     const ctx = _getSelectionContext();
@@ -18100,7 +18179,25 @@ window.MdgoPdfSelectionToolbar = {
         hideMarkdownSelectionToolbar();
     },
 };
+// Word 只读 DOM 选区复用同一套工具栏（只显示搜索/AI；不显示高亮/标注）。
+window.MdgoOfficeSelectionToolbar = {
+    show(range, text) {
+        if (!window.__mdgoOfficeViewerActive || !range || !text) return;
+        markdownSelectionState = { range: range.cloneRange(), text };
+        showMarkdownSelectionToolbar(range);
+    },
+    hide() {
+        hideMarkdownSelectionToolbar();
+    },
+};
 async function handleMarkdownToolbarAction(action) {
+    if (window.__mdgoOfficeViewerActive) {
+        // Office 只读：没有任何文字高亮/批注写回操作。
+        if (action === 'highlight' || action === 'annotation' || action === 'clear') {
+            hideMarkdownSelectionToolbar();
+        }
+        return;
+    }
     if (window.__mdgoPdfViewerActive) {
         if (!markdownSelectionState || !markdownSelectionState.text) {
             hideMarkdownSelectionToolbar();
@@ -25141,6 +25238,15 @@ function renderChatSources(container, sources) {
                 pageSpan.style.cssText = 'margin-left:6px;font-size:11px;color:#2563eb;font-weight:600;';
                 infoDiv.appendChild(pageSpan);
             }
+            const locatorLabel = describeSourceLocator(s.source && s.source.locator);
+            if (locatorLabel) {
+                const locatorSpan = document.createElement('span');
+                locatorSpan.className = 'source-locator-badge';
+                locatorSpan.textContent = locatorLabel;
+                locatorSpan.title = '索引时保存的结构位置；点击时先校验文件是否仍是原来那一份';
+                locatorSpan.style.cssText = 'margin-left:6px;font-size:11px;color:#1d4ed8;font-weight:600;';
+                infoDiv.appendChild(locatorSpan);
+            }
 
             // 解析 OPML 层级路径并显示为面包屑导航
             const pathJson = s.path_json;
@@ -25211,6 +25317,35 @@ function renderChatSources(container, sources) {
 
 // ─── 引用溯源：打开引用文档并定位/高亮到具体片段 ───
 
+/** 当前查看器的助手上下文（PDF/Word/Excel 只读查看器统一入口）。 */
+function getCurrentViewerAgentContext() {
+    try {
+        if (window.__mdgoOfficeViewerActive) {
+            if (window.__mdgoOfficeViewerKind === 'word') return window.MdWordPreview?.getAgentContext?.() || null;
+            if (window.__mdgoOfficeViewerKind === 'excel') return window.MdExcelPreview?.getAgentContext?.() || null;
+        }
+        return window.MdPdfViewer?.getAgentContext?.() || window.__mdgoCurrentPdfAgentContext || null;
+    } catch (_) {
+        return null;
+    }
+}
+window.getCurrentViewerAgentContext = getCurrentViewerAgentContext;
+
+/** 面向来源列表的短位置标签；不把封面/旧记录伪装成精确位置。 */
+function describeSourceLocator(locator) {
+    if (!locator) return '';
+    if (locator.kind === 'excel') {
+        return `${locator.sheet_name || '工作表'}!${locator.range || ''}`;
+    }
+    if (locator.kind === 'word') {
+        const path = Array.isArray(locator.heading_path) ? locator.heading_path : [];
+        const last = path.length ? path[path.length - 1] : '';
+        return last ? `Word · ${last}` : 'Word 正文';
+    }
+    return '';
+}
+window.describeSourceLocator = describeSourceLocator;
+
 /** 判断某个文档是否就是当前正在显示（渲染视图或编辑器）的文档 */
 function _isDocCurrentlyOpen(docName) {
     const target = String(docName || '').replace(/\\/g, '/').replace(/^\.?\//, '');
@@ -25234,6 +25369,22 @@ function _isDocCurrentlyOpen(docName) {
     return mainVisible || editVisible;
 }
 
+/** `openFileFromPath` 只触发树节点点击，不等待查看器 mount；引用定位前等当前 Office 视图真正激活。 */
+async function waitForOfficeViewerReady(ext, relPath, timeoutMs = 12000) {
+    const api = WORD_RENDER_EXT_SET.has(ext) ? window.MdWordPreview : window.MdExcelPreview;
+    const target = String(relPath || '').replace(/\\/g, '/').replace(/^\.?\//, '').toLowerCase();
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+        try {
+            const ctx = api?.getAgentContext?.();
+            const current = String(ctx?.relPath || '').replace(/\\/g, '/').replace(/^\.?\//, '').toLowerCase();
+            if (api?.isActive?.() && current === target) return true;
+        } catch (_) { /* viewer may still be mounting */ }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+}
+
 /**
  * 打开引用来源文档并定位到引用片段位置（引用溯源闭环）。
  * - 文档已经打开时**不再重新打开/重渲染**，直接在当前 DOM 上定位+高亮，
@@ -25249,8 +25400,10 @@ async function openSourceAndLocate(source) {
     let docName = source.doc_name || source.docName || '';
     // PDF 引用来自索引期出处快照：先校验当前文件与索引时是否仍是同一份字节。
     // 相同才跳页；不同/缺失/旧记录则只发右下角红色消息，不做改文后重定位。
-    const isPdfSource = getExt(docName).toLowerCase() === 'pdf';
-    if (sourceInfo && (sourceInfo.page != null || isPdfSource)) {
+    const sourceExt = getExt(docName).toLowerCase();
+    const isPdfSource = sourceExt === 'pdf';
+    const isOfficeSource = WORD_RENDER_EXT_SET.has(sourceExt) || EXCEL_RENDER_EXT_SET.has(sourceExt);
+    if (isPdfSource || isOfficeSource || (sourceInfo && (sourceInfo.page != null || sourceInfo.locator))) {
         try {
             const check = await window.__TAURI__.core.invoke('document_source_check', {
                 dirPath: currentRootPath,
@@ -25301,6 +25454,15 @@ async function openSourceAndLocate(source) {
             return false;
         }
     }
+    if (isOfficeSource) {
+        await waitForOfficeViewerReady(sourceExt, docName);
+        try {
+            return await locateInOpenedFile(source);
+        } catch (e) {
+            console.warn('Office 引用定位失败:', e);
+            return false;
+        }
+    }
     // 文件渲染为异步流程，延迟后等待渲染完成再定位
     return new Promise((resolve) => {
         setTimeout(async () => {
@@ -25336,6 +25498,22 @@ async function locateInOpenedFile(source) {
         }
         showNotification('已打开 PDF（未定位到精确位置，请手动查找）', 'info');
         return false;
+    }
+    if (WORD_RENDER_EXT_SET.has(ext)) {
+        if (window.MdWordPreview?.isActive?.()) {
+            const ok = await window.MdWordPreview.locate(source.source && source.source.locator);
+            if (ok) return true;
+            showNotification('已打开 Word（未定位到保存的段落位置，请手动查找）', 'info');
+            return false;
+        }
+    }
+    if (EXCEL_RENDER_EXT_SET.has(ext)) {
+        if (window.MdExcelPreview?.isActive?.()) {
+            const ok = await window.MdExcelPreview.locate(source.source && source.source.locator);
+            if (ok) return true;
+            showNotification('已打开 Excel（未定位到保存的工作表/单元格区域，请手动查找）', 'info');
+            return false;
+        }
     }
     // 大纲类文档：按层级路径定位节点
     if ((ext === 'opml' || ext === 'mm') && pathJson) {
@@ -26414,7 +26592,9 @@ async function sendLlmQuery(text) {
             dirPath: currentRootPath,
             sessionId: currentSessionId,
             includeMemory: isChatMemoryEnabledForSession(currentSessionId),
-            pdfContext: (window.MdPdfViewer?.getAgentContext?.() || window.__mdgoCurrentPdfAgentContext || null),
+            pdfContext: (window.getCurrentViewerAgentContext?.()
+                || window.MdPdfViewer?.getAgentContext?.()
+                || window.__mdgoCurrentPdfAgentContext || null),
         });
     } catch (err) {
         if (err.name !== 'AbortError' && !llmDone) {

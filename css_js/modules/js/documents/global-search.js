@@ -1409,6 +1409,10 @@ ${body}
         if (meta.mtime) badges.push('<span class="gs-badge">' + fmtTime(meta.mtime) + '</span>');
         if (row.symbol) badges.push('<span class="gs-badge">' + esc(row.symbol) + '</span>');
         if (row.source && row.source.page != null) badges.push('<span class="gs-badge">P' + esc(row.source.page) + '</span>');
+        if (row.source && row.source.locator) {
+            const locatorLabel = window.describeSourceLocator?.(row.source.locator) || '';
+            if (locatorLabel) badges.push('<span class="gs-badge">' + esc(locatorLabel) + '</span>');
+        }
         const tags = (row.tags || []).map((t) => '<span class="gs-badge">#' + esc(t) + '</span>').join('');
 
         const body = row.kind === 'name'
@@ -1544,7 +1548,13 @@ ${body}
         } catch (e) {
             located = false;
         }
-        const hasSourceCheck = !!(row.source && (row.source.page != null || String(row.ext || '').toLowerCase() === 'pdf'));
+        const hasSourceCheck = !!(row.source && (
+            row.source.page != null
+            || row.source.locator != null
+            || row.source.source_hash
+            || row.source.doc_id
+            || /^(pdf|docx|docm|xls|xlsx|xlsm)$/i.test(String(row.ext || ''))
+        ));
         if (!located && !hasSourceCheck) {
             // 宿主定位管线已负责"打开"；这里只补充提示，避免二次打开造成闪烁。
             // 文件不存在时宿主自身会给出错误提示，不会被静默吞掉。

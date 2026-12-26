@@ -36,6 +36,44 @@ export default defineConfig({
                 find: /^pdf-lib$/,
                 replacement: fileURLToPath(new URL('./node_modules/pdf-lib/dist/pdf-lib.esm.js', import.meta.url)),
             },
+            // Office 只读查看器：源码在仓库根目录、依赖装在 tauri/node_modules，
+            // 与 PDF/PPT 同样显式指向浏览器入口。
+            {
+                find: /^exceljs$/,
+                replacement: fileURLToPath(new URL('./node_modules/exceljs/dist/exceljs.min.js', import.meta.url)),
+            },
+            {
+                find: /^jszip$/,
+                replacement: fileURLToPath(new URL('./node_modules/jszip/dist/jszip.min.js', import.meta.url)),
+            },
+            {
+                find: /^xlsx$/,
+                replacement: fileURLToPath(new URL('./node_modules/xlsx/xlsx.mjs', import.meta.url)),
+            },
+            {
+                find: /^docx-preview$/,
+                replacement: fileURLToPath(new URL('./node_modules/docx-preview/dist/docx-preview.mjs', import.meta.url)),
+            },
+            {
+                find: /^react$/,
+                replacement: fileURLToPath(new URL('./node_modules/react/index.js', import.meta.url)),
+            },
+            {
+                find: /^react-dom\/client$/,
+                replacement: fileURLToPath(new URL('./node_modules/react-dom/client.js', import.meta.url)),
+            },
+            {
+                find: /^@fortune-sheet\/react$/,
+                replacement: fileURLToPath(new URL('./node_modules/@fortune-sheet/react/dist/index.esm.js', import.meta.url)),
+            },
+            {
+                find: /^@fortune-sheet\/react\/dist\/index\.css$/,
+                replacement: fileURLToPath(new URL('./node_modules/@fortune-sheet/react/dist/index.css', import.meta.url)),
+            },
+            {
+                find: /^@fortune-sheet\/core$/,
+                replacement: fileURLToPath(new URL('./node_modules/@fortune-sheet/core/dist/index.esm.js', import.meta.url)),
+            },
         ],
     },
     plugins: [
@@ -47,6 +85,7 @@ export default defineConfig({
                         '!css_js/snipaste.png',
                         '!css_js/modules/js/documents/pptx-preview*.mjs',
                         '!css_js/modules/js/documents/pdf-viewer*.mjs',
+                        '!css_js/modules/js/documents/office/**',
                         '!index_cdn.html',
                         '!index.html',
                         '!css_js/cdn/isomorphic-git.min.js',

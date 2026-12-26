@@ -75,7 +75,7 @@
 | `.html` | 渲染 HTML |
 | `.pdf` | 原生 PDF 查看器 |
 | `.csv` | 表格渲染 |
-| `.xlsx` / `.xls` | 原生表格（SheetJS） |
+| `.xlsx` / `.xlsm` / `.xls` | FortuneSheet 只读表格（ExcelJS；`.xls` 先经 Worker 内 SheetJS 转临时 XLSX） |
 | `.json` / `.opml` / `.mm` / `.drawio` / `.excalidraw` / `.puml` / `.canvas` / `.mmd` | 各自的专用渲染器 |
 | **19 个 anydoc 格式** | **后端转换预览**：把文件路径交给后端 → 后端用同一个 `DocumentLoader` 转换 → 前端按 Markdown 渲染 |
 | 图片 / 视频 / 原始格式 | 各自的查看器 |

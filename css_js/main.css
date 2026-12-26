@@ -858,7 +858,8 @@ body.dark #toc-link .toc-tag-bubble:hover {
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    /* 高于文档查看器内部滚动条：FortuneSheet 的 .luckysheet-scrollbars 为 1003。 */
+    z-index: 1004;
     transition: all 0.25s ease;
     box-shadow: -1px 0 4px rgba(0, 0, 0, 0.08);
     padding: 0;
@@ -911,7 +912,8 @@ body.dark #toc-link .toc-tag-bubble:hover {
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    /* 高于文档查看器内部滚动条：FortuneSheet 的 .luckysheet-scrollbars 为 1003。 */
+    z-index: 1004;
     transition: all 0.25s ease;
     box-shadow: -1px 0 4px rgba(0, 0, 0, 0.08);
     padding: 0;
@@ -16041,7 +16043,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .doc-qa-messages {
     flex: 1;
     overflow-y: auto;
-    padding: 0.25rem 0.5rem 0 0.5rem;
+    padding: 0.5rem 0.5rem 0 0.5rem;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;

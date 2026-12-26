@@ -18,8 +18,9 @@
     <link rel="stylesheet" href="./css_js/modules/css/documents/markdown.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
-    <link rel="stylesheet" href="./css_js/modules/css/documents/doc-search.css" />
-    <link rel="stylesheet" href="./css_js/modules/css/documents/export-menu.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/doc-search.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/export-menu.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/office-viewer.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -3284,5 +3285,8 @@
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/js/documents/pptx-preview.mjs"></script>
     <!-- PDF 页面：MDGO 只桥接官方 PDF.js viewer（全部工具栏/侧栏/官方批注由 viewer 提供） -->
-    <script type="module" src="./css_js/modules/js/documents/pdf-viewer.mjs"></script>
+<script type="module" src="./css_js/modules/js/documents/pdf-viewer.mjs"></script>
+<!-- Word/Excel 只读查看器：入口轻量，重型渲染依赖在打开文件时按需加载。 -->
+<script type="module" src="./css_js/modules/js/documents/office/word-preview.mjs"></script>
+<script type="module" src="./css_js/modules/js/documents/office/excel-preview.mjs"></script>
 </body>

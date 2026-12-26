@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>office viewer harness</title>
+  <link rel="stylesheet" href="/css_js/modules/css/documents/office-viewer.css" />
+  <link rel="stylesheet" href="/css_js/cdn/tippy.css" />
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; }
+    #host { width: 1360px; height: 860px; }
+  </style>
+  <!-- 与 main.html 同序：Tippy 先于 Monaco AMD loader，否则 UMD 会走 define 分支。 -->
+  <script src="/css_js/cdn/popperjs.js"></script>
+  <script src="/css_js/cdn/tippy.js@6.js"></script>
+  <!-- 与 main.html 一样加载 Monaco AMD loader，复现它的全局 define 对 UMD 依赖的影响。 -->
+  <script src="/css_js/cdn/monaco-editor-loader.js"></script>
+</head>
+<body>
+  <div id="host"></div>
+  <script>
+    window.__notifications = [];
+    window.showNotification = (message, type) => window.__notifications.push({ message, type });
+    window.__TAURI__ = {
+      core: {
+        invoke: async (cmd) => {
+          if (cmd === "get_file_meta") return { size: 1024 };
+          if (cmd === "read_file_binary") throw new Error("not used");
+          throw new Error("unexpected invoke: " + cmd);
+        },
+        convertFileSrc: (path) => {
+          const name = String(path).split(/[\\/]/).pop();
+          return "/tauri/src-tauri/tests/fixtures/office/" + name;
+        },
+      },
+    };
+  </script>
+  <script type="module" src="/css_js/modules/js/documents/office/word-preview.mjs"></script>
+  <script type="module" src="/css_js/modules/js/documents/office/excel-preview.mjs"></script>
+</body>
+</html>

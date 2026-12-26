@@ -160,8 +160,11 @@ impl ConverterInfo {
     /// 该字符串同时是转换缓存主键与 `kind_converters` 失效快照的一部分——改动即主动让旧结果失效。
     /// 依赖侧锁精确版本，正是为了让这个手写常量不可能被 `cargo update` 静默带偏。
     pub const PDF_INSPECTOR: Self = Self { id: "pdf-inspector", version: "1.19.0" };
-    /// Phase 2：anydoc（版本与 Cargo.toml 的精确锁定值 `=0.2.4` 同步）
-    pub const ANYDOC: Self = Self { id: "anydoc", version: "0.2.4" };
+    /// Phase 2/5：anydoc 0.2.4 及其兼容的结构化 Office 入口。
+    ///
+    /// 版本后缀让旧的纯文本 Office 转换缓存失效一次，否则旧索引会继续
+    /// 使用没有 `locator_spans` 的缓存，无法生成 Word/Excel 引用定位。
+    pub const ANYDOC: Self = Self { id: "anydoc", version: "0.2.4+office-structured1" };
     /// Phase 4：EPUB 富化通路（anydoc 出正文 + rbook 出真目录 + zip 内嵌图片导出）。
     ///
     /// **必须与 [`Self::ANYDOC`] 分开**：`label()` 是转换缓存主键（`id@version`）的组成部分
@@ -224,6 +227,8 @@ pub struct DocumentSource {
     pub source_kind: &'static str,
     /// 页码归属（Phase 1 起非空）
     pub page_spans: Vec<PageSpan>,
+    /// Word/Excel 的结构定位区间；旧转换器或无法结构化的格式为空。
+    pub locator_spans: Vec<crate::core::document::provenance::LocatorSpan>,
     pub converter: ConverterInfo,
     pub doc_status: DocStatus,
     pub page_diagnostics: Vec<PageDiagnostic>,
@@ -256,6 +261,7 @@ impl DocumentSource {
             frontmatter: kind.map(|k| k.caps.doc_like && k.form == DocumentForm::Markdown).unwrap_or(false),
             source_kind: kind.map(|k| k.caps.source_kind).unwrap_or("text"),
             page_spans: Vec::new(),
+            locator_spans: Vec::new(),
             converter: ConverterInfo::NATIVE,
             doc_status: DocStatus::Indexed,
             page_diagnostics: Vec::new(),
@@ -371,6 +377,7 @@ pub fn load_document_bytes(
                 frontmatter: false, // PDF 转换产物是 Markdown，但没有 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: pdf.page_spans,
+                locator_spans: Vec::new(),
                 converter: ConverterInfo::PDF_INSPECTOR,
                 doc_status: pdf.doc_status,
                 page_diagnostics: pdf.diagnostics,
@@ -380,7 +387,43 @@ pub fn load_document_bytes(
             });
         }
         Converter::AnyDoc => {
-            let text = convert_anydoc(bytes, rel_path, None)?;
+            let ext = filekind::ext_of(rel_path).unwrap_or("").to_ascii_lowercase();
+            let structured = match ext.as_str() {
+                "docx" | "docm" => Some(
+                    crate::core::document::word::extract_docx(bytes)
+                        .map(|out| (out.text, out.locator_spans, out.warnings)),
+                ),
+                "xlsx" | "xlsm" => Some(
+                    crate::core::document::excel::extract_xlsx(bytes)
+                        .map(|out| (out.text, out.locator_spans, out.warnings)),
+                ),
+                _ => None,
+            };
+            let (text, locator_spans, warnings) = match structured {
+                Some(Ok((text, locator_spans, warnings))) if !text.trim().is_empty() => {
+                    (text, locator_spans, warnings)
+                }
+                Some(Err(error)) => {
+                    log::debug!(
+                        "[loader] 结构化 Office 提取失败，回退 anydoc ({}): {}",
+                        rel_path,
+                        error.message()
+                    );
+                    let text = convert_anydoc(bytes, rel_path, None)?;
+                    (
+                        text,
+                        Vec::new(),
+                        vec![format!(
+                            "结构化定位提取失败，已回退纯文本（不能精确到段落/单元格）：{}",
+                            error.message()
+                        )],
+                    )
+                }
+                Some(Ok((_, _, _))) | None => {
+                    let text = convert_anydoc(bytes, rel_path, None)?;
+                    (text, Vec::new(), Vec::new())
+                }
+            };
             return Ok(DocumentSource {
                 rel_path: rel_path.to_string(),
                 source_hash: Some(source_hash),
@@ -391,10 +434,11 @@ pub fn load_document_bytes(
                 frontmatter: false, // Office 无 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: Vec::new(),
+                locator_spans,
                 converter: ConverterInfo::ANYDOC,
                 doc_status: DocStatus::Indexed,
                 page_diagnostics: Vec::new(),
-                warnings: Vec::new(),
+                warnings,
                 epub_toc: Vec::new(),
                 asset_root: None,
             });
@@ -412,6 +456,7 @@ pub fn load_document_bytes(
                 frontmatter: false, // EPUB 无 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: Vec::new(),
+                locator_spans: Vec::new(),
                 converter: ConverterInfo::EPUB,
                 doc_status: DocStatus::Indexed,
                 page_diagnostics: Vec::new(),
@@ -441,6 +486,7 @@ pub fn load_document_bytes(
         frontmatter: kind.caps.doc_like && kind.form == DocumentForm::Markdown,
         source_kind: kind.caps.source_kind,
         page_spans: Vec::new(),
+        locator_spans: Vec::new(),
         converter,
         doc_status: DocStatus::Indexed,
         page_diagnostics: Vec::new(),
@@ -927,7 +973,7 @@ mod tests {
     fn converter_label_is_id_at_version() {
         assert_eq!(ConverterInfo::NATIVE.label(), "native@1");
         assert_eq!(ConverterInfo::PDF_EXTRACT.label(), "pdf-extract@0.7");
-        assert_eq!(ConverterInfo::ANYDOC.label(), "anydoc@0.2.4");
+        assert_eq!(ConverterInfo::ANYDOC.label(), "anydoc@0.2.4+office-structured1");
         assert_eq!(format!("{}", ConverterInfo::PDF_INSPECTOR), "pdf-inspector@1.19.0");
     }
 
@@ -1041,7 +1087,7 @@ mod tests {
 
         assert_eq!(src.form, DocumentForm::Markdown, "anydoc 产物按 Markdown 形态分块");
         assert_eq!(src.converter, ConverterInfo::ANYDOC);
-        assert_eq!(src.converter.label(), "anydoc@0.2.4");
+        assert_eq!(src.converter.label(), "anydoc@0.2.4+office-structured1");
         assert_eq!(src.source_kind, "office");
         assert!(!src.frontmatter, "Office 不做 frontmatter 解析");
         assert!(
@@ -1056,7 +1102,7 @@ mod tests {
         let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
         assert!(!chunks.is_empty(), "应产出 chunk");
         assert_eq!(chunks[0].source_kind.as_deref(), Some("office"));
-        assert_eq!(chunks[0].converter.as_deref(), Some("anydoc@0.2.4"));
+        assert_eq!(chunks[0].converter.as_deref(), Some("anydoc@0.2.4+office-structured1"));
     }
 
     /// 损坏的 OOXML（不是合法 ZIP）→ 可解释错误，绝不 panic

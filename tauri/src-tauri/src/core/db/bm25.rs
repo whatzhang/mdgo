@@ -2020,6 +2020,7 @@ mod tests {
             doc_id: Some("doc-report".to_string()),
             source_hash: Some("abcdef0123456789".to_string()),
             page: Some(6),
+            locator: None,
         });
         idx.add_documents(&[doc]).expect("add");
         let hits = idx

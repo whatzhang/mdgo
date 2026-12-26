@@ -1160,7 +1160,9 @@ async function sendRagQuery(text) {
             includeMemory: typeof window.isChatMemoryEnabledForSession === 'function'
                 ? window.isChatMemoryEnabledForSession(ragSessionId)
                 : true,
-            pdfContext: (window.MdPdfViewer?.getAgentContext?.() || window.__mdgoCurrentPdfAgentContext || null),
+            pdfContext: (window.getCurrentViewerAgentContext?.()
+                || window.MdPdfViewer?.getAgentContext?.()
+                || window.__mdgoCurrentPdfAgentContext || null),
         });
     } catch (err) {
         console.error('[rag] invoke failed requestId=' + requestId + ' err=' + (err.message || err));

@@ -1,0 +1,133 @@
+/* Office 只读查看器的局部样式。不要设置全局 html/body。 */
+.mdgo-office-host {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    box-sizing: border-box;
+}
+
+.mdgo-office-loading,
+.mdgo-office-error {
+    display: grid;
+    place-items: center;
+    min-height: 240px;
+    padding: 28px;
+    color: #64748b;
+    font-size: 14px;
+    line-height: 1.7;
+    text-align: center;
+}
+
+.mdgo-office-error {
+    color: #b42318;
+}
+
+/* ── Word（docx-preview） ── */
+.mdgo-word-shell {
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    overscroll-behavior: contain;
+    background: #e9eef5;
+    box-sizing: border-box;
+}
+
+.mdgo-word-docx {
+    box-sizing: border-box;
+}
+
+.mdgo-word-docx .docx-wrapper {
+    padding: 24px 18px 44px !important;
+    background: transparent !important;
+    gap: 18px;
+}
+
+.mdgo-word-docx .docx-wrapper > section.docx {
+    box-shadow: 0 1px 8px rgba(15, 23, 42, 0.12);
+    margin-left: auto;
+    margin-right: auto;
+    /* docx-preview 默认给每个 section 加 margin-bottom:30px，而 wrapper 已用
+       gap:18px 控制页间距；不归零会出现 48px 的重复间距。 */
+    margin-bottom: 0;
+}
+
+.mdgo-word-docx img {
+    max-width: 100%;
+    height: auto;
+}
+
+.mdgo-word-located-target {
+    outline: 3px solid #2563eb !important;
+    outline-offset: 3px;
+    border-radius: 2px;
+    animation: mdgo-office-locate-pulse 0.8s ease-out 1;
+}
+
+@keyframes mdgo-office-locate-pulse {
+    from { background-color: rgba(37, 99, 235, 0.18); }
+    to { background-color: transparent; }
+}
+
+/* ── Excel（FortuneSheet 只读壳） ── */
+.excel-preview-root {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    background: #eef2f6;
+    color: #1f2937;
+    box-sizing: border-box;
+}
+
+.excel-preview-bar {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 10px;
+    border-bottom: 1px solid #dbe3ee;
+    color: #475569;
+    background: #f8fafc;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.excel-preview-bar strong {
+    color: #1d4ed8;
+    margin-right: 8px;
+}
+
+.excel-preview-host {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.excel-preview-host .fortune-container {
+    width: 100%;
+    height: 100%;
+}
+
+/* 只读壳：FortuneSheet 的工具区/公式栏/菜单永不显示。 */
+.excel-preview-root .fortune-toolbar,
+.excel-preview-root .fortune-fx-editor,
+.excel-preview-root .fortune-stat-area,
+.excel-preview-root .fortune-context-menu {
+    display: none !important;
+}
+
+/* allowEdit=false 时页签仍可能进入重命名输入态，样式层屏蔽其交互。 */
+.excel-preview-root .luckysheet-sheets-item-name,
+.excel-preview-root .luckysheet-sheets-item-function {
+    pointer-events: none !important;
+}
+
+.excel-preview-root .luckysheet-sheets-item-function {
+    display: none !important;
+}
+
+.excel-preview-root .luckysheet-cell-input {
+    caret-color: transparent;
+}

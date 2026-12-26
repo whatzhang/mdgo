@@ -11,20 +11,31 @@
     "tauri": "tauri",
     "clean:target": "cd src-tauri ; cargo clean",
     "build:target": "npm run build ; cd src-tauri ; cargo build",
-    "build:release": "npm run build ; cd src-tauri ; cargo build --release"
+    "build:release": "npm run build ; cd src-tauri ; cargo build --release",
+    "postinstall": "node scripts/patch-office-deps.mjs",
+    "test:office-ui": "node tests/office-viewer-ui.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",
     "esbuild": "^0.25.12",
+    "playwright-core": "^1.66.1",
     "vite": "^6",
     "vite-plugin-static-copy": "^4.1.1"
   },
   "dependencies": {
+    "@fortune-sheet/core": "1.0.4",
+    "@fortune-sheet/react": "1.0.4",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-fs": "^2.8.0",
     "@tauri-apps/plugin-store": "^2",
+    "docx-preview": "0.4.1",
+    "exceljs": "4.4.0",
+    "jszip": "3.10.2",
     "pdf-lib": "^1.17.1",
-    "pptx-vanilla-viewer": "4.8.0"
+    "pptx-vanilla-viewer": "4.8.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "xlsx": "0.18.5"
   }
 }
