@@ -12,6 +12,94 @@ use serde::{Deserialize, Serialize};
 use crate::core::db::lance::DocumentChunk;
 use crate::core::document::loader::DocumentSource;
 
+/// Word 中能够承载正文的 part/story 分类。当前结构化提取覆盖正文；
+/// 其他 story 经 anydoc 兜底时不会伪造此定位。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WordStory {
+    Body,
+    Header,
+    Footer,
+    Footnote,
+    Endnote,
+    Comment,
+}
+
+/// 索引期生成、同一文件版本内有效的结构位置。
+///
+/// 这些位置只在整份文件 SHA-256 相同的条件下使用；文件变化后不重锚。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DocumentLocator {
+    Word {
+        part: String,
+        story: WordStory,
+        heading_path: Vec<String>,
+        /// 正文块路径：段落 `[block]`；表格行 `[table_block, row]`。
+        block_path: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        para_id: Option<u32>,
+        quote: String,
+    },
+    Excel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet_id: Option<u32>,
+        sheet_name: String,
+        /// A1 区域（无 `$`，如 `B7:D15`）；由本次实际贡献的单元格矩形得到。
+        range: String,
+        /// 实际贡献内容的零基行列。
+        cells: Vec<(u32, u32)>,
+    },
+}
+
+impl DocumentLocator {
+    /// 用于来源聚合的稳定键；仅供同一次检索结果去重，不作为跨版本身份。
+    pub fn group_key(&self) -> String {
+        match self {
+            DocumentLocator::Word {
+                part,
+                story,
+                heading_path,
+                block_path,
+                para_id,
+                quote,
+            } => format!(
+                "word:{}:{:?}:{}:{}:{}:{}",
+                part,
+                story,
+                heading_path.join("\u{1f}"),
+                block_path
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("."),
+                para_id.map(|v| v.to_string()).unwrap_or_default(),
+                quote
+            ),
+            DocumentLocator::Excel {
+                sheet_id,
+                sheet_name,
+                range,
+                ..
+            } => format!(
+                "excel:{}:{}:{}",
+                sheet_id.map(|v| v.to_string()).unwrap_or_default(),
+                sheet_name,
+                range
+            ),
+        }
+    }
+}
+
+/// `DocumentSource.text` 中的一段与对应结构定位。字节范围是在拼接正文时
+/// 直接记录的，供分块完成后用文本窗口归因；不把定位当作永久身份。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocatorSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub locator: DocumentLocator,
+}
+
 /// 随 chunk / 检索结果 / 聊天来源传递的出处快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SourceInfo {
@@ -23,6 +111,9 @@ pub struct SourceInfo {
     /// PDF 的 1-based 页码；非 PDF 或无法可靠归因时为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
+    /// Word/Excel 等文档的结构定位；无法可靠归因或旧记录为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<DocumentLocator>,
 }
 
 impl SourceInfo {
@@ -47,16 +138,117 @@ pub fn attach_source_info(chunks: &mut [DocumentChunk], src: &DocumentSource) {
     } else {
         Some(PdfPageMatcher::from_source(src))
     };
+    let locators = if src.locator_spans.is_empty() {
+        None
+    } else {
+        Some(LocatorMatcher::from_source(src))
+    };
 
     for chunk in chunks {
         let page = pdf_pages
             .as_ref()
             .and_then(|matcher| matcher.page_for_text(&chunk.text));
+        let locator = locators
+            .as_ref()
+            .and_then(|matcher| matcher.locator_for_text(&chunk.text));
         chunk.source = Some(SourceInfo {
             doc_id: src.doc_id.clone(),
             source_hash: Some(source_hash.to_string()),
             page,
+            locator,
         });
+    }
+}
+
+/// 把 chunk 文本归到 `DocumentSource.locator_spans` 中最匹配的一段。
+/// 与 PDF 的页匹配同一思路：短窗口哈希 + 候选兜底，不把多段拼成一个定位。
+struct LocatorMatcher {
+    spans: Vec<LocatorSpan>,
+    normalized_spans: Vec<String>,
+    gram_spans: HashMap<u64, Vec<usize>>,
+}
+
+impl LocatorMatcher {
+    fn from_source(src: &DocumentSource) -> Self {
+        let mut spans = Vec::new();
+        let mut normalized_spans = Vec::new();
+        let mut gram_spans: HashMap<u64, Vec<usize>> = HashMap::new();
+        for span in &src.locator_spans {
+            let Some(text) = src.text.get(span.byte_start..span.byte_end) else {
+                continue;
+            };
+            let normalized = normalize_for_match(text);
+            if normalized.is_empty() {
+                continue;
+            }
+            let index = spans.len();
+            spans.push(span.clone());
+            normalized_spans.push(normalized.clone());
+            let boundaries: Vec<usize> = normalized.char_indices().map(|(i, _)| i).collect();
+            // 与 `match_windows` 的 24 字符查询窗口保持一致，否则哈希快路
+            // 永远不命中，所有请求都会退化成 spans × candidates 的线性扫描。
+            const GRAM_CHARS: usize = 24;
+            if boundaries.len() < GRAM_CHARS {
+                continue;
+            }
+            for i in 0..=boundaries.len() - GRAM_CHARS {
+                let end = boundaries
+                    .get(i + GRAM_CHARS)
+                    .copied()
+                    .unwrap_or(normalized.len());
+                let list = gram_spans
+                    .entry(hash_text(&normalized[boundaries[i]..end]))
+                    .or_default();
+                if list.last() != Some(&index) {
+                    list.push(index);
+                }
+            }
+        }
+        Self {
+            spans,
+            normalized_spans,
+            gram_spans,
+        }
+    }
+
+    fn locator_for_text(&self, text: &str) -> Option<DocumentLocator> {
+        let query = normalize_for_match(text);
+        if query.is_empty() || self.spans.is_empty() {
+            return None;
+        }
+        let candidates = match_candidates(text, &query);
+        let mut counts: HashMap<usize, u32> = HashMap::new();
+        for window in &candidates {
+            if let Some(indices) = self.gram_spans.get(&hash_text(window)) {
+                for index in indices {
+                    *counts.entry(*index).or_insert(0) += 1;
+                }
+            }
+        }
+        if let Some((index, _)) = counts.into_iter().max_by(|(a, count_a), (b, count_b)| {
+            count_a.cmp(count_b).then_with(|| b.cmp(a))
+        }) {
+            return self.spans.get(index).map(|span| span.locator.clone());
+        }
+        // 极短片段/极短块：按完整候选包含关系扫描。最靠前的块优先，避免
+        // 同名标题被总是归到最后一个。
+        let mut fallback_counts: HashMap<usize, u32> = HashMap::new();
+        for candidate in &candidates {
+            if candidate.chars().count() < 4 {
+                continue;
+            }
+            for (index, span_text) in self.normalized_spans.iter().enumerate() {
+                if span_text.contains(candidate) {
+                    *fallback_counts.entry(index).or_insert(0) += 1;
+                }
+            }
+        }
+        fallback_counts
+            .into_iter()
+            .max_by(|(a, count_a), (b, count_b)| {
+                count_a.cmp(count_b).then_with(|| b.cmp(a))
+            })
+            .and_then(|(index, _)| self.spans.get(index).map(|span| span.locator.clone()))
     }
 }
 
@@ -81,7 +273,7 @@ impl PdfPageMatcher {
             }
         }
         pages.sort_by_key(|(page, _)| *page);
-        const GRAM_CHARS: usize = 16;
+            const GRAM_CHARS: usize = 24;
         let mut gram_pages = HashMap::new();
         for (page, normalized) in &pages {
             let boundaries: Vec<usize> = normalized.char_indices().map(|(i, _)| i).collect();
@@ -297,5 +489,94 @@ mod tests {
             chunk.source.as_ref().and_then(|info| info.source_hash.as_deref())
                 == src.source_hash.as_deref()
         }));
+    }
+
+    #[test]
+    fn attaches_word_and_excel_locators_without_mixing_positions() {
+        let text = "# 第一章 销售\n\n## 明细\n\n| 名称 | 数值 |\n| --- | --- |\n| 甲 | 12 |\n";
+        let mut src = DocumentSource::for_test("demo.docx", text);
+        src.source_hash = Some("office-hash".to_string());
+        let word_locator = DocumentLocator::Word {
+            part: "word/document.xml".to_string(),
+            story: WordStory::Body,
+            heading_path: vec!["第一章 销售".to_string(), "明细".to_string()],
+            block_path: vec![2, 1],
+            para_id: None,
+            quote: "甲 | 12".to_string(),
+        };
+        let row_start = text.find("| 甲 | 12 |").unwrap();
+        src.locator_spans.push(LocatorSpan {
+            byte_start: row_start,
+            byte_end: text.len(),
+            locator: word_locator.clone(),
+        });
+        let mut chunks = crate::core::db::utils::build_document_chunks(
+            &src,
+            &[
+                crate::core::db::chunk_splitter::ChunkResult::plain(
+                    "第一章 销售\n\n## 明细".to_string(),
+                ),
+                crate::core::db::chunk_splitter::ChunkResult::plain(
+                    "| 甲 | 12 |".to_string(),
+                ),
+            ],
+        );
+        attach_source_info(&mut chunks, &src);
+        assert_eq!(
+            chunks[1].source.as_ref().and_then(|info| info.locator.as_ref()),
+            Some(&word_locator)
+        );
+        assert!(chunks[0].source.as_ref().and_then(|info| info.locator.as_ref()).is_none());
+
+        let excel = DocumentLocator::Excel {
+            sheet_id: Some(2),
+            sheet_name: "销售总览".to_string(),
+            range: "A4:H4".to_string(),
+            cells: vec![(3, 0), (3, 1)],
+        };
+        let key = excel.group_key();
+        assert!(key.starts_with("excel:2:销售总览:A4:H4"));
+    }
+
+    #[test]
+    fn office_fixture_chunks_get_structured_locators() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/office");
+        let xlsx = base.join("poc-workbook.xlsx");
+        if !xlsx.exists() {
+            return;
+        }
+        let src = crate::core::document::loader::load_document(&xlsx, "poc-workbook.xlsx")
+            .expect("XLSX fixture 应可装载");
+        assert_eq!(src.converter, crate::core::document::loader::ConverterInfo::ANYDOC);
+        assert!(!src.locator_spans.is_empty(), "Excel 应有结构定位区间");
+        let uppercase = crate::core::document::loader::load_document(&xlsx, "POC-WORKBOOK.XLSX")
+            .expect("大写扩展名也应走同一条转换路径");
+        assert!(!uppercase.locator_spans.is_empty(), "大写扩展名也必须生成 locator");
+        let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
+        let target = chunks
+            .iter()
+            .find(|chunk| chunk.text.contains("定位目标"))
+            .expect("分块应包含目标单元格文本");
+        match target.source.as_ref().and_then(|info| info.locator.as_ref()) {
+            Some(DocumentLocator::Excel { sheet_name, range, .. }) => {
+                assert_eq!(sheet_name, "明细数据");
+                assert!(range.contains("1200"), "定位应在 H1200 所在行: {range}");
+            }
+            other => panic!("目标 chunk 应带 Excel locator: {other:?}"),
+        }
+
+        let docx = base.join("poc-workbook.docx");
+        let src = crate::core::document::loader::load_document(&docx, "poc-workbook.docx")
+            .expect("DOCX fixture 应可装载");
+        assert!(!src.locator_spans.is_empty(), "Word 应有结构定位区间");
+        let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
+        assert!(chunks.iter().any(|chunk| {
+            matches!(
+                chunk.source.as_ref().and_then(|info| info.locator.as_ref()),
+                Some(DocumentLocator::Word { heading_path, .. })
+                    if heading_path.iter().any(|heading| heading.contains("第一章"))
+            )
+        }), "Word 正文 chunk 应能归到具体段落（小文档整篇一块时归到首个结构块）");
     }
 }

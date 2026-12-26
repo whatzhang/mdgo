@@ -248,6 +248,8 @@ tauri/src-tauri/logs/
 .reasonix/
 reasonix.toml
 .dsh-acl-recovery/
+.acl-recovery/
+.worktrees/
 
 # Intel macOS 打包时由 scripts/fetch-ort-intel-macos.sh 下载的 ORT 动态库
 tauri/src-tauri/resources/onnxruntime/

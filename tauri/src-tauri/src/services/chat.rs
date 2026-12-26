@@ -2155,6 +2155,7 @@ mod session_events_tests {
                 doc_id: Some("doc-report".to_string()),
                 source_hash: Some("abcdef".to_string()),
                 page: Some(4),
+                locator: None,
             }),
         };
         s.save_message_sources(&message.id, &[source]).expect("save sources");

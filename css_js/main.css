@@ -131,8 +131,8 @@ body {
 }
 
 *::-webkit-scrollbar {
-    width: 4px !important;
-    height: 4px !important;
+    width: 6px !important;
+    height: 6px !important;
 }
 
 *::-webkit-scrollbar-track {
@@ -321,6 +321,9 @@ button {
     overflow-y: auto;
     min-height: 0;
 }
+#tree::-webkit-scrollbar {
+    display: none;
+}
 
 #tree> :last-child {
     margin-bottom: 0;
@@ -421,6 +424,7 @@ details.search-hidden {
     position: absolute;
     top: 100%;
     right: 0;
+    box-sizing: border-box;
     background: var(--color-bg);
     border: 1px solid var(--color-border, #d0d7de);
     border-radius: 0.375rem;
@@ -447,6 +451,14 @@ details.search-hidden {
     opacity: 1;
     visibility: visible;
     transition-delay: 0s;
+}
+
+/* 空间不足时由 JS 向上翻转，避免面板在文件树底部被裁剪。 */
+.file-item-more-dropdown.drop-up {
+    top: auto;
+    bottom: 100%;
+    margin-top: 0;
+    margin-bottom: 0.125rem;
 }
 
 .file-item-marker {
@@ -858,7 +870,8 @@ body.dark #toc-link .toc-tag-bubble:hover {
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    /* 高于文档查看器内部滚动条：FortuneSheet 的 .luckysheet-scrollbars 为 1003。 */
+    z-index: 1004;
     transition: all 0.25s ease;
     box-shadow: -1px 0 4px rgba(0, 0, 0, 0.08);
     padding: 0;
@@ -911,7 +924,8 @@ body.dark #toc-link .toc-tag-bubble:hover {
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
+    /* 高于文档查看器内部滚动条：FortuneSheet 的 .luckysheet-scrollbars 为 1003。 */
+    z-index: 1004;
     transition: all 0.25s ease;
     box-shadow: -1px 0 4px rgba(0, 0, 0, 0.08);
     padding: 0;
@@ -3789,6 +3803,378 @@ summary:hover .file-item-more-btn {
     font-size: 12px;
     line-height: 1.4;
     color: #b45309;
+}
+
+/* ── 知识库大屏 · 上一次索引结果（全宽报告卡） ──
+   复用下方技能 / Function Tool / 子 Agent 执行统计的
+   .kbe-stats / .wide-kpis / .wide-kpi / .wide-grid / .wide-block / .wide-block-head
+   样式；这里只补本卡片专属的条带、原因分布与可滚动问题清单。 */
+.kbe-stats.kb-ir {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    min-width: 0;
+}
+
+.kbe-stats.kb-ir > .wide-kpis {
+    margin: 0;
+}
+
+/* 与上方四张小卡片、下方技能执行统计保持一致的整行间距。 */
+.kb-index-report-card {
+    margin-top: 0.5rem !important;
+}
+
+.kb-ir .chart-title.kb-ir-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.5rem 0.75rem;
+    flex-wrap: wrap;
+    min-width: 0;
+    margin-bottom: 0;
+    white-space: normal;
+    overflow: visible;
+}
+
+.kb-ir-title-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    min-width: 0;
+}
+
+.kb-ir-title-left > svg {
+    box-sizing: border-box;
+    flex-shrink: 0;
+    width: 1.375rem;
+    height: 1.375rem;
+    padding: 0.1875rem;
+    border-radius: 0.4375rem;
+    background: var(--kb-ico-bg, rgba(217, 119, 6, 0.12));
+    color: var(--kb-ico, #d97706);
+}
+
+#knowledge-main .kb-ir-header .kb-ir-title-left > svg {
+    margin-right: 0 !important;
+}
+
+.kb-ir-mode {
+    padding: 0.0625rem 0.4375rem;
+    border-radius: 999px;
+    color: #2563eb;
+    background: rgba(37, 99, 235, 0.09);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+.kb-ir-header .kb-health-state {
+    padding: 0.02rem 0.375rem;
+    font-size: 11px;
+}
+
+.kb-ir-header-meta {
+    flex-shrink: 0;
+    min-width: 0;
+    text-align: right;
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
+}
+
+.kb-ir-header-meta > div:first-child {
+    color: var(--t2);
+    font-weight: 500;
+}
+
+.kb-ir .wide-grid.kb-ir-insights--single {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.kb-ir .wide-grid.kb-ir-issue-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.kb-ir-stages {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
+    gap: 0.45rem 0.75rem;
+}
+
+.kb-ir-stage {
+    min-width: 0;
+}
+
+.kb-ir-stage-head {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin-bottom: 3px;
+    color: var(--t2);
+    font-size: 11px;
+    line-height: 1.4;
+    white-space: nowrap;
+}
+
+.kb-ir-stage-head > span:nth-child(2) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.kb-ir-stage-head > b {
+    margin-left: auto;
+    color: var(--t1);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.kb-ir-stage-dot {
+    flex: none;
+    width: 0.375rem;
+    height: 0.375rem;
+    border-radius: 50%;
+}
+
+.kb-ir-stage-track {
+    height: 0.375rem;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--color-border-light, #eee);
+}
+
+.kb-ir-stage-track > i {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    transition: width 0.4s;
+}
+
+.kb-ir-empty-note {
+    padding: 0.125rem 0;
+    color: var(--t3);
+    font-size: 11.5px;
+    line-height: 1.7;
+}
+
+.kb-ir-budget {
+    margin-top: 0.4rem !important;
+}
+
+.kb-ir-budget.is-bad {
+    color: #b91c1c !important;
+}
+
+.kb-ir-reason-bar {
+    display: flex;
+    gap: 2px;
+    height: 0.5rem;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--color-border-light, #eee);
+}
+
+.kb-ir-reason-bar > i {
+    display: block;
+    flex: none;
+    min-width: 2px;
+    height: 100%;
+}
+
+.kb-ir-reason-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.6rem;
+    margin-top: 0.375rem;
+    color: var(--t2);
+    font-size: 11.5px;
+    line-height: 1.65;
+}
+
+.kb-ir-reason-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.22rem;
+    min-width: 0;
+    white-space: nowrap;
+}
+
+.kb-ir-reason-chip > i {
+    flex: none;
+    width: 0.4rem;
+    height: 0.4rem;
+    border-radius: 50%;
+}
+
+.kb-ir-reason-chip > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.kb-ir-reason-chip > b {
+    color: var(--t1);
+    font-weight: 600;
+}
+
+.kb-ir-reason-chip > em {
+    color: var(--t3);
+    font-size: 10.5px;
+    font-style: normal;
+}
+
+.kb-ir-quiet {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-height: 2.75rem;
+}
+
+.kb-ir-quiet-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 1.6rem;
+    height: 1.6rem;
+    border-radius: 50%;
+    color: #15803d;
+    background: rgba(22, 163, 74, 0.12);
+    font-size: 0.9rem;
+    font-weight: 700;
+}
+
+.kb-ir-quiet-title {
+    color: var(--color-text);
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.kb-ir-quiet-desc {
+    margin-top: 1px;
+    color: var(--t3);
+    font-size: 11.5px;
+}
+
+.kb-ir-issue-col-title {
+    flex: none;
+    white-space: nowrap;
+}
+
+.kb-ir-issue-col--skipped .kb-ir-issue-col-title b {
+    color: #b45309;
+}
+
+.kb-ir-issue-col--partial .kb-ir-issue-col-title b {
+    color: #c2410c;
+}
+
+/* 列表内滚动：无论问题文件有多少，卡片高度都固定，不再撑开整页布局。 */
+.kb-ir-issue-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    max-height: 9.5rem;
+    min-height: 3.5rem;
+    overflow: auto;
+    padding-right: 3px;
+    box-sizing: border-box;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    outline: none;
+}
+
+.kb-ir-issue-scroll:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 1px;
+    border-radius: 4px;
+}
+
+.kb-ir-issue {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.4rem;
+    min-width: 0;
+    padding: 0.32rem 0.4rem;
+    border: 1px solid rgba(15, 23, 42, 0.05);
+    border-radius: 0.35rem;
+    background: var(--color-bg-secondary);
+}
+
+.kb-ir-issue-dot {
+    flex: none;
+    width: 0.4rem;
+    height: 0.4rem;
+    margin-top: 0.3rem;
+    border-radius: 50%;
+}
+
+.kb-ir-issue-body {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.kb-ir-issue-line {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-width: 0;
+}
+
+.kb-ir-issue-path {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--t1);
+    font-size: 11.5px;
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.kb-ir-issue-tag {
+    flex: none;
+    max-width: 7rem;
+    overflow: hidden;
+    padding: 0 0.3rem;
+    border-radius: 0.25rem;
+    font-size: 10.5px;
+    line-height: 1.55;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.kb-ir-issue-reason {
+    margin-top: 1px;
+    overflow: hidden;
+    color: var(--t3);
+    font-size: 11px;
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.kb-ir-issue-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 3.5rem;
+    padding: 0 0.25rem;
+    color: var(--t3);
+    font-size: 11.5px;
+}
+
+@media (max-width: 980px) {
+    .kb-ir .wide-grid.kb-ir-insights,
+    .kb-ir .wide-grid.kb-ir-issue-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .kb-ir-header-meta {
+        text-align: left;
+    }
 }
 
 .kb-type-bar {
@@ -15369,7 +15755,11 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .demo-mode .mind-jsmind-toolbar,
 .demo-mode .image-controls,
 .demo-mode #canvas-bottom-toolbar,
-.demo-mode #canvas-top-left-controls {
+.demo-mode #canvas-top-left-controls,
+.demo-mode .excel-preview-divider,
+.demo-mode .excel-preview-help ,
+.demo-mode #excel-preview-demo-btn,
+.demo-mode .excel-preview-zoom{
     display: none !important;
 }
 
@@ -16041,7 +16431,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .doc-qa-messages {
     flex: 1;
     overflow-y: auto;
-    padding: 0.25rem 0.5rem 0 0.5rem;
+    padding: 0.5rem 0.5rem 0 0.5rem;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;

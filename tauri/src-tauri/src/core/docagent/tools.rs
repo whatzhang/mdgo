@@ -642,11 +642,30 @@ impl Tool for DocEditTool {
 
 /// 构造宿主 A 工具注册表（绑定到「当前关联文件」，模型无法指定路径）：
 /// 三个只读取文工具 + 一个路径绑定的写回工具（doc_edit，写操作经审批门）。
+pub fn doc_read_tool_instances(dir: &str, rel: &str) -> Vec<Arc<dyn Tool>> {
+    vec![
+        Arc::new(DocOutlineTool { dir: dir.to_string(), rel: rel.to_string() }),
+        Arc::new(DocSearchTool { dir: dir.to_string(), rel: rel.to_string() }),
+        Arc::new(DocReadSectionTool { dir: dir.to_string(), rel: rel.to_string() }),
+    ]
+}
+
+/// Word/Excel 只读查看器上下文只允许使用这三种取证工具，绝不注册 doc_edit。
+pub fn doc_read_only_file_tools(dir: &str, rel: &str) -> Arc<dyn ToolRegistry> {
+    let mut reg = HashMapToolRegistry::new();
+    for tool in doc_read_tool_instances(dir, rel) {
+        reg.register(tool);
+    }
+    Arc::new(reg)
+}
+
+/// 构造宿主 A 可编辑文档工具注册表（绑定到当前关联文件）：
+/// 三个只读取文工具 + 一个路径绑定的写回工具（doc_edit，写操作经审批门）。
 pub fn doc_file_tools(dir: &str, rel: &str, app: &tauri::AppHandle) -> Arc<dyn ToolRegistry> {
     let mut reg = HashMapToolRegistry::new();
-    reg.register(Arc::new(DocOutlineTool { dir: dir.to_string(), rel: rel.to_string() }));
-    reg.register(Arc::new(DocSearchTool { dir: dir.to_string(), rel: rel.to_string() }));
-    reg.register(Arc::new(DocReadSectionTool { dir: dir.to_string(), rel: rel.to_string() }));
+    for tool in doc_read_tool_instances(dir, rel) {
+        reg.register(tool);
+    }
     reg.register(Arc::new(DocEditTool::new(dir, rel, app.clone())));
     Arc::new(reg)
 }

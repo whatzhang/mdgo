@@ -80,6 +80,51 @@
     return !!(host && host.style.display !== 'none');
   }
 
+  /* ───────────────────── 通知按当前知识库隔离 ───────────────────── */
+
+  /** 归一化知识库目录：忽略分隔符、尾部斜杠、扩展路径前缀与大小写差异。 */
+  function normalizeLibraryPath(value) {
+    let s = String(value == null ? '' : value).trim();
+    if (!s) return '';
+    const isWindowsPath = /^[a-zA-Z]:/.test(s) || s.includes('\\');
+    s = s.replace(/^\\\\\?\\/, '').replace(/[\\/]+$/, '').replace(/\\/g, '/');
+    return isWindowsPath ? s.toLowerCase() : s;
+  }
+
+  /** 这条运行记录是否属于「当前正在使用的知识库」。 */
+  function runBelongsToCurrentLibrary(run) {
+    const current = normalizeLibraryPath(typeof currentRootPath === 'string' ? currentRootPath : '');
+    const runDir = normalizeLibraryPath(run && run.dir_path);
+    return !!current && !!runDir && current === runDir;
+  }
+
+  /** 切库后撤下不属于当前知识库的定时 Agent 通知卡片（任务本身仍按全局调度执行）。 */
+  function pruneAgentRunNotifications() {
+    for (let i = richNotifHandles.length - 1; i >= 0; i--) {
+      const handle = richNotifHandles[i];
+      const el = handle && handle.el;
+      if (!el) {
+        richNotifHandles.splice(i, 1);
+        continue;
+      }
+      const dirPath = (el.dataset && el.dataset.dirPath) || '';
+      if (!runBelongsToCurrentLibrary({ dir_path: dirPath })) {
+        try {
+          if (typeof handle.dismiss === 'function') handle.dismiss();
+          else el.remove();
+        } catch (_) { /* ignore */ }
+        richNotifHandles.splice(i, 1);
+      }
+    }
+    const dock = document.getElementById('as-notif-dock');
+    if (dock) {
+      Array.from(dock.children).forEach((el) => {
+        const dirPath = (el.dataset && el.dataset.dirPath) || '';
+        if (!runBelongsToCurrentLibrary({ dir_path: dirPath })) el.remove();
+      });
+    }
+  }
+
   function closeMailOverlayIfOpen() {
     try {
       const mail = document.getElementById('mail-app');
@@ -1261,9 +1306,13 @@
 
   function pushAgentRunNotification(run) {
     if (!run || !run.id) return;
+    // 应用内消息提示按当前知识库隔离：别的库的任务仍在后台全局执行，
+    // 但它的通知不能出现在当前库的界面上。
+    if (!runBelongsToCurrentLibrary(run)) return;
     const card = document.createElement('div');
     card.className = `as-toast-card ${statusClass(run.status)}`;
     card.dataset.runId = run.id;
+    card.dataset.dirPath = run.dir_path || '';
     card.setAttribute('role', 'status');
     const icon = AS_TOAST_ICONS[run.status] || AS_TOAST_ICONS.info;
     const summary = run.result_summary || run.error_message || '任务已结束';
@@ -1423,7 +1472,8 @@
       });
       await window.__TAURI__.event.listen('agent_schedule:run_finished', (ev) => {
         const run = (ev && ev.payload) || null;
-        if (run) pushAgentRunNotification(run);
+        // 只弹当前知识库的任务通知，其它库的执行结果不能串到当前库界面。
+        if (run && runBelongsToCurrentLibrary(run)) pushAgentRunNotification(run);
         schedulePageRefresh();
       });
     } catch (e) {
@@ -1431,6 +1481,12 @@
       console.warn('[agent-schedule] bind events failed:', e);
     }
   }
+
+  // 当前知识库切换后：撤下上一个库遗留的定时任务通知卡片，并按新库刷新数据。
+  window.addEventListener('mdgo:library-changed', () => {
+    pruneAgentRunNotifications();
+    schedulePageRefresh();
+  });
 
   // 页面从未打开时也要接住后台运行完成通知；Tauri 事件通道晚就绪时短暂重试。
   (function bindWhenReady(attempt) {

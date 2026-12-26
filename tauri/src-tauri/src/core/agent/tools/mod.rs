@@ -5377,7 +5377,7 @@ mod document_read_tests {
         let out = format_document_output("fmt.rtf", &src, 0);
         let (head, body) = out.split_once("\n\n").expect("元信息与正文之间应有空行");
         assert!(head.starts_with("[文档] fmt.rtf"), "实际：{head}");
-        assert!(head.contains("转换器=anydoc@0.2.4"), "实际：{head}");
+        assert!(head.contains("转换器=anydoc@0.2.4+office-structured1"), "实际：{head}");
         assert!(head.contains("来源类型=office"), "实际：{head}");
         assert!(head.contains("形态=markdown"), "实际：{head}");
         // RTF 无页码 provenance → 不该出现页数

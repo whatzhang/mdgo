@@ -1,0 +1,334 @@
+/* Office 只读查看器的局部样式。不要设置全局 html/body。 */
+.mdgo-office-host {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    box-sizing: border-box;
+}
+
+.mdgo-office-loading,
+.mdgo-office-error {
+    display: grid;
+    place-items: center;
+    min-height: 240px;
+    padding: 28px;
+    color: #64748b;
+    font-size: 14px;
+    line-height: 1.7;
+    text-align: center;
+}
+
+.mdgo-office-error {
+    color: #b42318;
+}
+
+/* ── Word（docx-preview） ── */
+.mdgo-word-shell {
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    overscroll-behavior: contain;
+    background: #e9eef5;
+    box-sizing: border-box;
+}
+
+.mdgo-word-docx {
+    box-sizing: border-box;
+}
+
+.mdgo-word-docx .docx-wrapper {
+    padding: 24px 18px 44px !important;
+    background: transparent !important;
+    gap: 18px;
+}
+
+.mdgo-word-docx .docx-wrapper > section.docx {
+    box-shadow: 0 1px 8px rgba(15, 23, 42, 0.12);
+    margin-left: auto;
+    margin-right: auto;
+    /* docx-preview 默认给每个 section 加 margin-bottom:30px，而 wrapper 已用
+       gap:18px 控制页间距；不归零会出现 48px 的重复间距。 */
+    margin-bottom: 0;
+}
+
+.mdgo-word-docx img {
+    max-width: 100%;
+    height: auto;
+}
+
+.mdgo-word-located-target {
+    outline: 3px solid #2563eb !important;
+    outline-offset: 3px;
+    border-radius: 2px;
+    animation: mdgo-office-locate-pulse 0.8s ease-out 1;
+}
+
+@keyframes mdgo-office-locate-pulse {
+    from { background-color: rgba(37, 99, 235, 0.18); }
+    to { background-color: transparent; }
+}
+
+/* ── Excel（FortuneSheet 只读壳） ── */
+.excel-preview-root {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    background: #eef2f6;
+    color: #1f2937;
+    box-sizing: border-box;
+}
+
+.excel-preview-bar {
+    position: relative;
+    z-index: 9998;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+    min-height: 42px;
+    padding: 5px 12px;
+    border-bottom: 1px solid #dbe3ee;
+    color: #475569;
+    background: linear-gradient(180deg, #fbfdff 0%, #f1f5f9 100%);
+    font-size: 12px;
+    line-height: 1.5;
+    box-sizing: border-box;
+}
+
+/* 顶部 header 里的工作表切换页签（原 FortuneSheet 底部 SheetTab 已关闭）。 */
+.excel-preview-sheets {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 2px;
+    overflow-x: auto;
+    border-radius: 10px;
+    background: rgba(148, 163, 184, 0.14);
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+    scrollbar-width: none;
+}
+
+.excel-preview-sheets::-webkit-scrollbar {
+    display: none;
+}
+
+.excel-preview-sheet-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    height: 26px;
+    max-width: 220px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: #5b6b82;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.excel-preview-sheet-tab:hover {
+    background: rgba(255, 255, 255, 0.62);
+    color: #1e293b;
+}
+
+.excel-preview-sheet-tab.active {
+    background: #ffffff;
+    color: #1d4ed8;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(148, 163, 184, 0.28) inset;
+}
+
+.excel-preview-sheet-tab:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: -1px;
+}
+
+.excel-preview-sheet-icon {
+    flex: none;
+    opacity: 0.7;
+}
+
+.excel-preview-sheet-tab.active .excel-preview-sheet-icon {
+    opacity: 1;
+}
+
+.excel-preview-sheet-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.excel-preview-zoom {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    height: 28px;
+    margin-left: auto;
+    padding: 0 2px;
+    border: 1px solid #dbe3ee;
+    border-radius: 8px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    box-sizing: border-box;
+}
+
+.excel-preview-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: #64748b;
+    font-family: inherit;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.excel-preview-zoom-btn:hover:not(:disabled) {
+    background: #eef2f7;
+    color: #1e293b;
+}
+
+.excel-preview-zoom-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+}
+
+.excel-preview-zoom-btn:focus-visible,
+.excel-preview-zoom-ratio:focus-visible,
+.excel-preview-zoom-option:focus-visible {
+    outline: 2px solid #93c5fd;
+    outline-offset: -1px;
+}
+
+.excel-preview-zoom-ratio {
+    min-width: 46px;
+    height: 22px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: #334155;
+    font-family: inherit;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+}
+
+.excel-preview-zoom-ratio:hover {
+    background: #eef2f7;
+}
+
+.excel-preview-zoom-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 96px;
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 4px;
+    border: 1px solid #dbe3ee;
+    border-radius: 10px;
+    background: #ffffff;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+}
+
+.excel-preview-zoom-menu[hidden] {
+    display: none;
+}
+
+.excel-preview-zoom-option {
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: #334155;
+    font-family: inherit;
+    font-size: 12px;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.excel-preview-zoom-option:hover {
+    background: #f1f5f9;
+}
+
+.excel-preview-zoom-option.current {
+    background: #eff6ff;
+    color: #1d4ed8;
+    font-weight: 600;
+}
+
+.excel-preview-divider {
+    flex: none;
+    width: 1px;
+    height: 18px;
+    background: #d7e0ec;
+}
+
+.excel-preview-bar .excel-preview-help {
+    flex: none;
+    margin: 0 2px;
+}
+
+.excel-preview-demo {
+    flex: none;
+}
+
+.excel-preview-host {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.excel-preview-host .fortune-container {
+    width: 100%;
+    height: 100%;
+}
+
+/* 只读壳：FortuneSheet 的工具区/公式栏/菜单永不显示。 */
+.excel-preview-root .fortune-toolbar,
+.excel-preview-root .fortune-fx-editor,
+.excel-preview-root .fortune-stat-area,
+.excel-preview-root .fortune-context-menu {
+    display: none !important;
+}
+
+/* allowEdit=false 时页签仍可能进入重命名输入态，样式层屏蔽其交互。 */
+.excel-preview-root .luckysheet-sheets-item-name,
+.excel-preview-root .luckysheet-sheets-item-function {
+    pointer-events: none !important;
+}
+
+.excel-preview-root .luckysheet-sheets-item-function {
+    display: none !important;
+}
+
+.excel-preview-root .luckysheet-cell-input {
+    caret-color: transparent;
+}

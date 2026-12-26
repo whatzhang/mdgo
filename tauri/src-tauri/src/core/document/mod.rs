@@ -14,6 +14,7 @@
 
 pub mod chunk_engine;
 pub mod epub;
+pub mod excel;
 pub mod filekind;
 pub mod html_ast;
 pub mod html_clean;
@@ -25,6 +26,7 @@ pub mod provenance;
 pub mod text_sanitizer;
 pub mod text_split;
 pub mod token_budget;
+pub mod word;
 
 pub use parser::MarkdownParser;
 pub use markdown::ComrakMarkdownParser;

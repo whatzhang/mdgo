@@ -1389,6 +1389,7 @@ mod tests {
                 doc_id: Some("doc-table".to_string()),
                 source_hash: Some("hash-table".to_string()),
                 page: Some(2),
+                locator: None,
             }),
         }
     }

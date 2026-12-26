@@ -18,8 +18,9 @@
     <link rel="stylesheet" href="./css_js/modules/css/documents/markdown.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-toolbar.css" />
     <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
-    <link rel="stylesheet" href="./css_js/modules/css/documents/doc-search.css" />
-    <link rel="stylesheet" href="./css_js/modules/css/documents/export-menu.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/doc-search.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/export-menu.css" />
+<link rel="stylesheet" href="./css_js/modules/css/documents/office-viewer.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
     <link rel="stylesheet" href="./css_js/cdn/jsmind.css" media="print" onload="this.media='all'" />
@@ -2952,6 +2953,13 @@
                                         <div id="kb-ai-trend" class="kb-mini-chart"></div>
                                     </div>
                                 </div>
+                                <!-- 索引结果：最近一次索引的指标/耗时/问题分布与问题文件（全宽报告行） -->
+                                <div class="chart-card kb-index-report-card" id="kb-index-report-card"
+                                    style="margin-bottom: 0.25rem; display: none;">
+                                    <div class="activity-column">
+                                        <div id="kb-index-report" class="kbe-stats kb-ir"></div>
+                                    </div>
+                                </div>
                             </div>
                             <!-- 技能执行统计（独立于知识库索引状态，始终展示） -->
                             <div class="chart-card" style="margin-bottom: 0.25rem;">
@@ -3284,5 +3292,8 @@
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/js/documents/pptx-preview.mjs"></script>
     <!-- PDF 页面：MDGO 只桥接官方 PDF.js viewer（全部工具栏/侧栏/官方批注由 viewer 提供） -->
-    <script type="module" src="./css_js/modules/js/documents/pdf-viewer.mjs"></script>
+<script type="module" src="./css_js/modules/js/documents/pdf-viewer.mjs"></script>
+<!-- Word/Excel 只读查看器：入口轻量，重型渲染依赖在打开文件时按需加载。 -->
+<script type="module" src="./css_js/modules/js/documents/office/word-preview.mjs"></script>
+<script type="module" src="./css_js/modules/js/documents/office/excel-preview.mjs"></script>
 </body>

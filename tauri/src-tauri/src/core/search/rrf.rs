@@ -281,6 +281,7 @@ mod tests {
                 doc_id: Some("doc-1".to_string()),
                 source_hash: Some("hash-1".to_string()),
                 page: Some(page),
+                locator: None,
             }),
         }
     }
