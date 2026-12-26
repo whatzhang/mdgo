@@ -558,7 +558,7 @@ fn identifier_query_tokens(raw_query: &str) -> Vec<String> {
 /// 必须对每个知识库执行一次全量重建（`kb_index`），否则新旧主键混存
 /// （LanceDB 按 doc_name 先删后写不去重旧 id）。
 /// BM25 索引 **schema 版本**（字段结构变更时递增）。
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 /// BM25 **分词器版本**（analyzer 规则变更时递增）。
 ///
 /// 演进：
@@ -688,9 +688,6 @@ fn write_schema_marker(dir: &Path) -> Result<(), String> {
 
 /// 索引字段句柄（一次解析，写入时复用，避免每次 `get_field`）。
 struct Fields {
-    chunk_id: Field,
-    doc_id: Field,
-    version_id: Field,
     doc_name: Field,
     file_path: Field,
     chunk_index: Field,
@@ -708,9 +705,6 @@ impl Fields {
     fn from_schema(schema: &Schema) -> Self {
         let f = |name: &str| schema.get_field(name).expect("BM25 schema 字段缺失");
         Self {
-            chunk_id: f("chunk_id"),
-            doc_id: f("doc_id"),
-            version_id: f("version_id"),
             doc_name: f("doc_name"),
             file_path: f("file_path"),
             chunk_index: f("chunk_index"),
@@ -842,9 +836,6 @@ type GroupClauses = (Vec<(Occur, Box<dyn Query>)>, usize);
 impl Bm25Index {
     fn schema() -> Schema {
         let mut builder = Schema::builder();
-        builder.add_text_field("chunk_id", STRING | STORED);
-        builder.add_text_field("doc_id", STRING | STORED);
-        builder.add_text_field("version_id", STRING | STORED);
         // 完整相对路径：doc_name 保持 STRING（delete_document 依赖整串 term 精确删除），
         // file_path 为分词字段（标识符分词，下划线整体匹配）用于路径模糊检索
         builder.add_text_field("doc_name", STRING | STORED);
@@ -1120,9 +1111,6 @@ impl Bm25Index {
         let tags = chunk.tags.as_deref().unwrap_or("");
         writer
             .add_document(doc!(
-                fields.chunk_id => chunk.id.as_str(),
-                fields.doc_id => chunk.doc_id.as_deref().unwrap_or(""),
-                fields.version_id => chunk.version_id.as_deref().unwrap_or(""),
                 fields.doc_name => chunk.doc_name.as_str(),
                 fields.file_path => chunk.doc_name.as_str(),
                 fields.chunk_index => chunk.chunk_index as u64,
@@ -1738,9 +1726,6 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
         let symbol_kind_field = schema.get_field("symbol_kind").unwrap();
         let chunk_type_field = schema.get_field("chunk_type").unwrap();
         let tags_field = schema.get_field("tags").unwrap();
-        let chunk_id_field = schema.get_field("chunk_id").unwrap();
-        let doc_id_field = schema.get_field("doc_id").unwrap();
-        let version_id_field = schema.get_field("version_id").unwrap();
 
         let collector = TopDocs::with_limit(top_k as usize).order_by_score();
         let top_docs = searcher
@@ -1795,29 +1780,10 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            let chunk_id = doc
-                .get_first(chunk_id_field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let doc_id = doc
-                .get_first(doc_id_field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            let version_id = doc
-                .get_first(version_id_field)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-
             raw_scores.push(*score as f32);
             hits.push(SearchHit {
                 text,
                 doc_name,
-                doc_id,
-                version_id,
-                chunk_id,
                 chunk_index,
                 score: 0.0, // 占位，第二遍归一化后填入
                 score_vec: 0.0,
@@ -1831,9 +1797,6 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
                 // Phase 0C：BM25 schema 不存 provenance（省索引体积）；融合时以向量路为准
                 source_kind: None,
                 converter: None,
-                page_start: None,
-                page_end: None,
-                source_spans: None,
                 // 同上：BM25 schema 不存表头列名（表头本就在 text 中，BM25 已可命中列名）
                 table_headers: None,
                 score_rerank: None,
@@ -2012,8 +1975,6 @@ mod tests {
     fn chunk(id: &str, doc_name: &str, idx: u32, text: &str) -> DocumentChunk {
         DocumentChunk {
             id: id.to_string(),
-            doc_id: None,
-            version_id: None,
             doc_name: doc_name.to_string(),
             chunk_index: idx,
             text: text.to_string(),
@@ -2026,9 +1987,6 @@ mod tests {
             chunk_type: None,
             source_kind: None,
             converter: None,
-            page_start: None,
-            page_end: None,
-            source_spans: None,
             table_headers: None,
             doc_title: None,
             tags: None,
@@ -2848,10 +2806,10 @@ mod tests {
         );
 
         // 归因：只改 analyzer → 只报 analyzer
-        let old = "schema=6;analyzer=1;dict=1";
+        let old = format!("schema={SCHEMA_VERSION};analyzer=1;dict=1");
         let new = index_version();
         assert_eq!(
-            changed_components(old, &new),
+            changed_components(&old, &new),
             vec!["analyzer"],
             "analyzer 升级应只归因到 analyzer"
         );
@@ -3065,18 +3023,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn provenance_fields_round_trip_through_bm25() {
-        let dir = tempfile::tempdir().expect("创建临时目录失败");
-        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("创建失败");
-        let mut c = chunk("chunk-provenance-1", "notes.pdf", 0, "索引来源标识 roundtrip");
-        c.doc_id = Some("doc-provenance".to_string());
-        c.version_id = Some("ver-provenance".to_string());
-        idx.add_documents(&[c]).expect("写入失败");
-        let hits = idx.search_with_plan("索引来源标识", 10, 0.6).expect("检索失败");
-        let hit = hits.iter().find(|h| h.doc_name == "notes.pdf").expect("应命中");
-        assert_eq!(hit.chunk_id.as_deref(), Some("chunk-provenance-1"));
-        assert_eq!(hit.doc_id.as_deref(), Some("doc-provenance"));
-        assert_eq!(hit.version_id.as_deref(), Some("ver-provenance"));
-    }
 }

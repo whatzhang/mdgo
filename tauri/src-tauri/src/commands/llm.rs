@@ -63,17 +63,6 @@ pub struct RagSource {
     /// 代码符号类型（仅代码文件有值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_kind: Option<String>,
-    /// PDF 命中页码范围（1-based，仅可提供 provenance 的命中）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_start: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page_end: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub doc_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chunk_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -270,22 +259,11 @@ fn resolve_skill_bases(app: &AppHandle, dir_path: &str) -> Vec<(String, String)>
     bases
 }
 
-/// 引用来源去重键：有页码 provenance 的命中按单条命中保留（doc + page range + quote），
-/// 以便 Citation 的 quote 与 page 精确对应；无页码来源仍按文档去重。
 fn rag_source_key(s: &RagSource) -> String {
-    match s.page_start {
-        Some(p) => format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
-            s.doc_name,
-            p,
-            s.page_end.unwrap_or(p),
-            s.text
-        ),
-        None => s.doc_name.clone(),
-    }
+    s.doc_name.clone()
 }
 
-/// 将检索命中构建为引用来源列表（无页码来源按 doc_name 去重；有页码来源保留每条命中）。
+/// 将检索命中构建为引用来源列表（按 doc_name 去重）。
 ///
 /// 预检索与 kb_search / code_lookup 工具命中共用此逻辑，保证引用格式一致。
 fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
@@ -302,11 +280,6 @@ fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
             path_json,
             symbol_name: hit.symbol_name.clone(),
             symbol_kind: hit.symbol_kind.clone(),
-            page_start: hit.page_start,
-            page_end: hit.page_end,
-            doc_id: hit.doc_id.clone(),
-            version_id: hit.version_id.clone(),
-            chunk_id: hit.chunk_id.clone(),
         };
         match source_dedup.entry(rag_source_key(&source)) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -319,21 +292,6 @@ fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
                 // 取最高分
                 if score > existing.score {
                     existing.score = score;
-                }
-                if let Some(p) = hit.page_start {
-                    existing.page_start = Some(existing.page_start.map(|x| x.min(p)).unwrap_or(p));
-                }
-                if let Some(p) = hit.page_end {
-                    existing.page_end = Some(existing.page_end.map(|x| x.max(p)).unwrap_or(p));
-                }
-                if existing.doc_id.is_none() {
-                    existing.doc_id = hit.doc_id.clone();
-                }
-                if existing.version_id.is_none() {
-                    existing.version_id = hit.version_id.clone();
-                }
-                if existing.chunk_id.is_none() {
-                    existing.chunk_id = hit.chunk_id.clone();
                 }
                 // 合并 path_json（OPML/FreeMind 路径追加）
                 if let Some(ref pj) = source.path_json {
@@ -389,15 +347,6 @@ async fn merge_search_sink(
                 }
                 if s.score > existing.score {
                     existing.score = s.score;
-                }
-                if existing.doc_id.is_none() {
-                    existing.doc_id = s.doc_id.clone();
-                }
-                if existing.version_id.is_none() {
-                    existing.version_id = s.version_id.clone();
-                }
-                if existing.chunk_id.is_none() {
-                    existing.chunk_id = s.chunk_id.clone();
                 }
                 if let Some(ref pj) = s.path_json {
                     match existing.path_json {
@@ -3152,14 +3101,12 @@ pub async fn doc_agent_query(
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("pdf"))
         .unwrap_or(false);
-    let pdf_evidence_sink = crate::core::pdfkb::assistant_tools::new_evidence_sink();
     if is_pdf {
-        agent.set_tools(crate::core::pdfkb::assistant_tools::pdf_file_tools_with_evidence(
+        agent.set_tools(crate::core::pdfkb::assistant_tools::pdf_file_tools(
             &dir_path,
             &file_path,
             &app,
             pdf_context.clone().unwrap_or_else(|| serde_json::json!({})),
-            pdf_evidence_sink.clone(),
         ));
     } else {
         agent.set_tools(crate::core::docagent::tools::doc_file_tools(
@@ -3233,24 +3180,6 @@ pub async fn doc_agent_query(
             },
         )
         .await;
-
-    if is_pdf {
-        let evidence = pdf_evidence_sink
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        if !evidence.is_empty() {
-            let _ = app.emit(
-                "pdf:assistant-evidence",
-                serde_json::json!({
-                    "request_id": request_id.clone(),
-                    "session_id": session_id.clone(),
-                    "file_path": file_path.clone(),
-                    "evidence": evidence,
-                }),
-            );
-        }
-    }
 
     // 事件溯源写路径（doc 会话与 chat/rag 同库）
     if let (Some(sid), Ok(store)) = (session_id.as_deref(), state.get_chat_store(&dir_path)) {

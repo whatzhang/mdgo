@@ -198,26 +198,6 @@ pub struct PageSpan {
     pub byte_end: usize,
 }
 
-/// 行区间 → 页码映射（**构造产物**）。
-///
-/// 与 [`PageSpan`] 的区别：字节区间供前端/缓存定位，**行区间供 AST 节点归属**
-/// （`NodeMetadata.start_line/end_line` 就是行号，方案 §4.3）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineSpan {
-    /// 1-based，半开区间 `[line_start, line_end)`
-    pub line_start: usize,
-    pub line_end: usize,
-    /// 1-indexed
-    pub page: u32,
-}
-
-impl LineSpan {
-    /// 该行是否落在本区间
-    pub fn contains_line(&self, line: usize) -> bool {
-        line >= self.line_start && line < self.line_end
-    }
-}
-
 /// 装载结果：内容 + 形态 + provenance 载体 + 诊断。
 ///
 /// `#[allow(dead_code)]`：`source_kind`/`converter` 在 Phase 0C 落库；
@@ -237,8 +217,6 @@ pub struct DocumentSource {
     pub source_kind: &'static str,
     /// 页码归属（Phase 1 起非空）
     pub page_spans: Vec<PageSpan>,
-    /// 行区间 → 页码（Phase 1 起非空；供 AST 节点归属）
-    pub line_page_map: Vec<LineSpan>,
     pub converter: ConverterInfo,
     pub doc_status: DocStatus,
     pub page_diagnostics: Vec<PageDiagnostic>,
@@ -268,7 +246,6 @@ impl DocumentSource {
             frontmatter: kind.map(|k| k.caps.doc_like && k.form == DocumentForm::Markdown).unwrap_or(false),
             source_kind: kind.map(|k| k.caps.source_kind).unwrap_or("text"),
             page_spans: Vec::new(),
-            line_page_map: Vec::new(),
             converter: ConverterInfo::NATIVE,
             doc_status: DocStatus::Indexed,
             page_diagnostics: Vec::new(),
@@ -380,7 +357,6 @@ pub fn load_document_bytes(
                 frontmatter: false, // PDF 转换产物是 Markdown，但没有 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: pdf.page_spans,
-                line_page_map: pdf.line_page_map,
                 converter: ConverterInfo::PDF_INSPECTOR,
                 doc_status: pdf.doc_status,
                 page_diagnostics: pdf.diagnostics,
@@ -398,7 +374,6 @@ pub fn load_document_bytes(
                 frontmatter: false, // Office 无 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: Vec::new(),
-                line_page_map: Vec::new(),
                 converter: ConverterInfo::ANYDOC,
                 doc_status: DocStatus::Indexed,
                 page_diagnostics: Vec::new(),
@@ -417,7 +392,6 @@ pub fn load_document_bytes(
                 frontmatter: false, // EPUB 无 frontmatter 概念
                 source_kind: kind.caps.source_kind,
                 page_spans: Vec::new(),
-                line_page_map: Vec::new(),
                 converter: ConverterInfo::EPUB,
                 doc_status: DocStatus::Indexed,
                 page_diagnostics: Vec::new(),
@@ -444,7 +418,6 @@ pub fn load_document_bytes(
         frontmatter: kind.caps.doc_like && kind.form == DocumentForm::Markdown,
         source_kind: kind.caps.source_kind,
         page_spans: Vec::new(),
-        line_page_map: Vec::new(),
         converter,
         doc_status: DocStatus::Indexed,
         page_diagnostics: Vec::new(),
@@ -464,7 +437,6 @@ pub fn load_document_bytes(
 struct PdfOutcome {
     text: String,
     page_spans: Vec<PageSpan>,
-    line_page_map: Vec<LineSpan>,
     doc_status: DocStatus,
     diagnostics: Vec<PageDiagnostic>,
     warnings: Vec<String>,
@@ -477,7 +449,7 @@ struct PdfOutcome {
 ///   省掉一次全量提取；
 /// - **逐页提取**（`extract_pages_markdown_mem`）：页码口径按方案 §3.2 表归一——
 ///   入参 `pages` 与返回 `PageMarkdown.page` 都是 **0-indexed**，对外统一 **+1**；
-/// - **拼接 + 记账**：`page_spans`/`line_page_map` 由拼接过程**构造**（方案 §4.3），
+/// - **拼接 + 记账**：`page_spans` 由拼接过程**构造**（方案 §4.3），
 ///   不是从 markdown 反查 PDF；
 /// - **部分索引**（Q8）：可提取页入库，需 OCR 的页写入 `PartiallyIndexed`，
 ///   不做"任一页需 OCR 就整篇拒绝"（上游 anydoc 的语义对个人知识库过于严格）。
@@ -524,11 +496,8 @@ fn assemble_pdf_pages(
 ) -> Result<PdfOutcome, SkipReason> {
     let mut text = String::new();
     let mut page_spans: Vec<PageSpan> = Vec::new();
-    let mut line_page_map: Vec<LineSpan> = Vec::new();
     let mut diagnostics: Vec<PageDiagnostic> = Vec::new();
     let mut skipped_pages: Vec<u32> = Vec::new();
-    // 1-based 行游标（半开区间语义：下一行文本将落在 cur_line）
-    let mut cur_line: usize = 1;
 
     for pm in pages {
         let page_1 = pm.page + 1;
@@ -548,30 +517,15 @@ fn assemble_pdf_pages(
         let body = pm.markdown.trim_end();
         if !text.is_empty() {
             // 页间分隔：追加 "\n\n"。
-            //
-            // ⚠ 只 +1 行，不是 +2：上一页正文经 `trim_end` 后**不带尾换行**，因此
-            // 第一个 '\n' 只是"结束上一页最后一行"（不产生新行），只有第二个 '\n'
-            // 才真正多出一行。故下一页正文首行 = 上一页 `line_end` + 1。
-            // （曾误写成 +2：每跨一页多算 1 行，第 N 页偏移 +(N−1)，页码引用系统性错位。）
             text.push_str("\n\n");
-            cur_line += 1;
         }
         let byte_start = text.len();
-        let line_start = cur_line;
         text.push_str(body);
-        // body 含 N 个 '\n' ⇒ 占 N+1 行
-        let line_end = line_start + body.matches('\n').count() + 1;
-        cur_line = line_end;
 
         page_spans.push(PageSpan {
             page: page_1,
             byte_start,
             byte_end: text.len(),
-        });
-        line_page_map.push(LineSpan {
-            line_start,
-            line_end,
-            page: page_1,
         });
     }
 
@@ -587,7 +541,6 @@ fn assemble_pdf_pages(
     Ok(PdfOutcome {
         text,
         page_spans,
-        line_page_map,
         doc_status: if skipped_pages.is_empty() {
             DocStatus::Indexed
         } else {
@@ -788,27 +741,6 @@ mod tests {
         }
     }
 
-    /// **与实现无关**的真值：由正文 + 字节偏移反推某页占用的真实行区间。
-    ///
-    /// 为什么不直接断言"下一页 line_start == 上一页 line_end + k"：那种写法只是把
-    /// 实现里的游标算术**抄一遍**，实现错了测试就跟着错（本文件曾因此把 `+2` 的
-    /// off-by-one 固化成"契约"）。这里改为从 `text` 自身数换行符，与 `assemble_pdf_pages`
-    /// 的游标完全解耦。
-    ///
-    /// 约定：1-based 半开区间 `[line_start, line_end)`，行号 = 该行之前出现过的换行数 + 1。
-    fn true_line_span(text: &str, byte_start: usize, byte_end: usize) -> (usize, usize) {
-        let nl = |b: usize| text[..b].matches('\n').count();
-        // 首行 = 起始字节之前的换行数 + 1
-        let start = nl(byte_start) + 1;
-        // 正文以非换行符结尾（trim_end）⇒ 该页占用的行数 = 页内换行数 + 1，
-        // 折算成"结束行"即 `byte_end` 之前换行数 + 2
-        let end = nl(byte_end) + 2;
-        (start, end)
-    }
-
-    /// 页码归属正确率（§8.4 第一层硬指标）：行区间必须与正文**逐页对齐**。
-    ///
-    /// 同时覆盖字节侧（gap 恰为 "\n\n"）与行号侧（真值比对），后者是本测试的重点。
     #[test]
     fn pdf_assembly_builds_exact_page_spans() {
         let pages = vec![
@@ -820,50 +752,19 @@ mod tests {
         assert_eq!(out.doc_status, DocStatus::Indexed);
         assert!(out.diagnostics.is_empty());
         assert_eq!(out.page_spans.len(), 3);
-        assert_eq!(out.line_page_map.len(), 3);
-
-        // 逐页：字节区间内容非空、不跨页，且行区间必须等于由正文反推的真值
-        for (i, (span, ls)) in out.page_spans.iter().zip(out.line_page_map.iter()).enumerate() {
-            assert_eq!(span.page, (i + 1) as u32, "页码必须 1-indexed 且递增");
+        for (i, span) in out.page_spans.iter().enumerate() {
+            assert_eq!(span.page, (i + 1) as u32);
             let slice = &out.text[span.byte_start..span.byte_end];
-            assert_eq!(slice, pages[i].markdown.trim_end(), "字节区间必须精确覆盖该页正文");
-
-            let (want_start, want_end) = true_line_span(&out.text, span.byte_start, span.byte_end);
-            assert_eq!(
-                (ls.line_start, ls.line_end),
-                (want_start, want_end),
-                "第 {} 页行区间错位：实现给出 [{},{})，按正文真值应为 [{},{})",
-                span.page,
-                ls.line_start,
-                ls.line_end,
-                want_start,
-                want_end
-            );
-            // 行区间取出的文本必须等于该页正文（把行号换成字符串再比一次，最直观）
-            let by_lines: Vec<&str> = out
-                .text
-                .lines()
-                .skip(ls.line_start - 1)
-                .take(ls.line_end - ls.line_start)
-                .collect();
-            assert_eq!(
-                by_lines.join("\n"),
-                slice,
-                "第 {} 页行区间取出的文本与该页正文不一致（行号漂移）",
-                span.page
-            );
+            assert_eq!(slice, pages[i].markdown.trim_end());
         }
-        // 相邻页区间之间恰好是 2 个分隔换行
         for w in out.page_spans.windows(2) {
             let gap = &out.text[w[0].byte_end..w[1].byte_start];
             assert_eq!(gap, "\n\n", "页间分隔必须是两个换行");
         }
-        assert_eq!(out.line_page_map[0].line_start, 1, "首页必须从第 1 行开始");
     }
 
-    /// Q8 关键分支：**部分页需 OCR** 时必须 PartiallyIndexed 并列出页码，
-    /// 而不是"任一页需 OCR 就整篇拒绝"（上游 anydoc 的严格语义）。
-    /// 真实样本难以构造（要么全是文本页、要么整篇扫描件），故在此直接覆盖。
+
+
     #[test]
     fn pdf_assembly_partially_indexes_when_some_pages_need_ocr() {
         let pages = vec![
@@ -872,42 +773,21 @@ mod tests {
             page_md(2, "P3 body", false),
         ];
         let out = assemble_pdf_pages(&pages, 3).expect("有可提取页就不应整篇拒绝");
-
         assert_eq!(
             out.doc_status,
             DocStatus::PartiallyIndexed { skipped_pages: vec![2] },
             "第 2 页需 OCR，必须记为 PartiallyIndexed 且页码 1-indexed"
         );
-        assert_eq!(out.page_spans.len(), 2, "只应产出可提取页的页区间");
-        assert_eq!(
-            out.page_spans.iter().map(|s| s.page).collect::<Vec<_>>(),
-            vec![1, 3],
-            "跳过页不得产生页区间，但后续页页码必须保持原始页码"
-        );
-        assert!(!out.text.contains("P2"), "被跳过页的内容不得混入正文");
+        assert_eq!(out.page_spans.len(), 2);
+        assert_eq!(out.page_spans.iter().map(|s| s.page).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(!out.text.contains("P2"));
         assert_eq!(out.diagnostics.len(), 1);
         assert_eq!(out.diagnostics[0].page, 2);
         assert_eq!(out.diagnostics[0].code, "needs_ocr");
         assert_eq!(out.diagnostics[0].detail, "扫描件");
-
-        // 跳过页不得让后续页的行号错位：仍按正文真值逐页校验
-        for (span, ls) in out.page_spans.iter().zip(out.line_page_map.iter()) {
-            let (want_start, want_end) = true_line_span(&out.text, span.byte_start, span.byte_end);
-            assert_eq!(
-                (ls.line_start, ls.line_end),
-                (want_start, want_end),
-                "跳过第 2 页后第 {} 页行区间错位",
-                span.page
-            );
-            let by_lines: Vec<&str> = out
-                .text
-                .lines()
-                .skip(ls.line_start - 1)
-                .take(ls.line_end - ls.line_start)
-                .collect();
-            assert_eq!(by_lines.join("\n"), &out.text[span.byte_start..span.byte_end]);
-        }
     }
+
+
 
     /// 一页都提不出来 → 报「整篇需 OCR」而非 EmptyContent
     /// （后者会误导用户去查文件是否损坏）。
@@ -1038,14 +918,11 @@ mod tests {
         assert_eq!(src.converter.label(), "pdf-inspector@1.19.0");
         assert!(src.text.contains("Hello mdgo PDF"), "正文应含提取文本: {:?}", src.text);
 
-        // provenance：字节区间与行区间**都由拼接构造**，且页号为对外 1-indexed
+        // 页区间由拼接构造，页号为对外 1-indexed；供 PDF 按页读取工具使用
         assert_eq!(src.page_spans.len(), 1, "单页 PDF 应有 1 个字节区间");
         assert_eq!(src.page_spans[0].page, 1, "对外页号必须 1-indexed");
         assert_eq!(src.page_spans[0].byte_start, 0);
         assert_eq!(src.page_spans[0].byte_end, src.text.len());
-        assert_eq!(src.line_page_map.len(), 1);
-        assert!(src.line_page_map[0].contains_line(1), "第 1 行应落在第 1 页区间");
-        assert!(!src.line_page_map[0].contains_line(0), "行号 1-based，0 不属于任何页");
 
         assert_eq!(src.doc_status, DocStatus::Indexed);
         assert!(src.page_diagnostics.is_empty());
@@ -1086,59 +963,32 @@ mod tests {
         }
     }
 
-    /// **Phase 1 端到端**：PDF → 装载 → 分块，chunk 必须携带页码 provenance。
-    ///
-    /// 这是「跨页语义 chunk + page provenance」的验收点：分块走 Markdown AST 引擎
-    /// （form=Markdown），页码来自 loader 构造的行→页映射，二者在同一 chunk 上汇合。
     #[test]
-    fn pdf_chunks_carry_page_provenance() {
-        let bytes = minimal_pdf("Hello mdgo PDF provenance");
+    fn pdf_chunks_keep_source_kind_and_converter() {
+        let bytes = minimal_pdf("Hello mdgo PDF source kind");
         let p = write_tmp("phase1-chunks.pdf", &bytes);
         let src = load_document(&p, "docs/phase1-chunks.pdf").expect("装载");
-        assert_eq!(src.form, DocumentForm::Markdown);
-        assert!(!src.line_page_map.is_empty(), "loader 应构造行→页映射");
-
         let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
-        assert!(!chunks.is_empty(), "PDF 应产出 chunk");
-
-        // `chunk_document` 直接返回落库结构（DocumentChunk），因此这里同时验证
-        // ① 页码 provenance ② 索引侧字段（source_kind / converter）都已就位
+        assert!(!chunks.is_empty());
         for c in &chunks {
-            assert_eq!(
-                c.page_start,
-                Some(1),
-                "单页 PDF 的每个 chunk 都应归属第 1 页；实际 {:?}（type={:?}）",
-                c.page_start,
-                c.chunk_type
-            );
-            assert_eq!(c.page_end, Some(1));
-            let spans = c.source_spans.as_deref().unwrap_or("");
-            assert!(
-                spans.contains("\"page\":1"),
-                "chunk 应带页归属明细: {:?}",
-                spans
-            );
-            // provenance 不得污染正文
-            assert!(!c.text.contains("line_start"), "provenance 不应进入 chunk 正文");
             assert_eq!(c.source_kind.as_deref(), Some("pdf"));
             assert_eq!(c.converter.as_deref(), Some("pdf-inspector@1.19.0"));
         }
     }
 
-    /// 非分页来源（txt）不得出现页码（避免把行号误当页号）
+
+
     #[test]
-    fn non_paginated_source_has_no_pages() {
+    fn non_paginated_source_has_no_page_spans() {
         let text = "# 标题\n\n正文段落内容足够长以产出 chunk。\n";
         let p = write_tmp("phase1-plain.md", text.as_bytes());
         let src = load_document(&p, "docs/phase1-plain.md").expect("装载");
-        assert!(src.line_page_map.is_empty(), "md 无页信息");
+        assert!(src.page_spans.is_empty(), "md 无页信息");
         let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
         assert!(!chunks.is_empty());
-        assert!(
-            chunks.iter().all(|c| c.page_start.is_none() && c.page_end.is_none()),
-            "非分页来源不应有页码"
-        );
     }
+
+
 
     // ─── Phase 2：Office/ODF/RTF/EPUB（anydoc）端到端 ───
 
@@ -1163,13 +1013,11 @@ mod tests {
             src.text
         );
         assert!(src.page_spans.is_empty(), "Office 无页 provenance（slide 非目标 R1）");
-        assert!(src.line_page_map.is_empty());
         assert_eq!(src.doc_status, DocStatus::Indexed);
 
         // 索引侧：走同一个 chunk_document，源类型/转换器身份必须落库
         let chunks = crate::core::pipeline::chunk_document(&src, 448, 56, None);
         assert!(!chunks.is_empty(), "应产出 chunk");
-        assert!(chunks.iter().all(|c| c.page_start.is_none() && c.page_end.is_none()));
         assert_eq!(chunks[0].source_kind.as_deref(), Some("office"));
         assert_eq!(chunks[0].converter.as_deref(), Some("anydoc@0.2.4"));
     }

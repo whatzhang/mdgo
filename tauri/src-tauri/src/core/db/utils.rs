@@ -800,8 +800,6 @@ pub fn build_document_chunks(src: &DocumentSource, chunks: &[ChunkResult]) -> Ve
             h.write_str(&tags_json);
             DocumentChunk {
                 id: format!("{}#{}", rel_path, h.finish_hex()),
-                doc_id: None,
-                version_id: None,
                 doc_name: rel_path.to_string(),
                 chunk_index: i as u32,
                 text: r.text.clone(),
@@ -814,10 +812,6 @@ pub fn build_document_chunks(src: &DocumentSource, chunks: &[ChunkResult]) -> Ve
                 chunk_type: r.chunk_type.clone(),
                 source_kind: Some(source_kind.to_string()),
                 converter: Some(converter_label.clone()),
-                // Phase 1：页码 provenance 直接透传（非分页来源为 None）
-                page_start: r.page_start,
-                page_end: r.page_end,
-                source_spans: r.source_spans.clone(),
                 // §4.7 / R3：表头列名透传（非表格块为 None）
                 table_headers: r.table_headers.clone(),
                 doc_title: r.doc_title.clone(),

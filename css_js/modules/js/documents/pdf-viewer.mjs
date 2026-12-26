@@ -347,10 +347,12 @@ function recordPdfAnnotationChange() {
     } catch (_) { /* ignore */ }
 }
 
-async function persistPdfAnnotations() {
+async function persistPdfAnnotations(serial = state.openSeq) {
+    if (serial !== state.openSeq) throw new Error('PDF 已切换，已取消保存');
     const app = getApp();
     if (!app?.pdfDocument) throw new Error('PDF 文档未就绪');
-    if (!state.absPath) throw new Error('无法定位 PDF 源文件路径');
+    const absPath = state.absPath;
+    if (!absPath) throw new Error('无法定位 PDF 源文件路径');
     // 清空本会话新建的标注后 annotationStorage 会为空，此时 PDF.js 推荐直接取
     // 原文档数据（saveDocument 会报警告）。原文件中的已有标注被清除时 storage 会
     // 保留 deleted 记录，仍走 saveDocument 写增量更新。
@@ -359,8 +361,13 @@ async function persistPdfAnnotations() {
         : await app.pdfDocument.saveDocument();
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data || []);
     if (!bytes.length) throw new Error('PDF 保存结果为空');
-    await tauriInvoke('write_file_binary', { path: state.absPath, content: Array.from(bytes) });
-    startPdfDocumentRegistration(state.openSeq);
+    // saveDocument 期间用户可能切换文件：不能拿旧文档的字节写回新文件的路径。
+    if (serial !== state.openSeq || state.absPath !== absPath) {
+        throw new Error('PDF 已切换，已取消保存');
+    }
+    await tauriInvoke('write_file_binary', { path: absPath, content: Array.from(bytes) });
+    if (serial !== state.openSeq) return;
+    await startPdfDocumentRegistration(serial);
 }
 
 async function addPdfHighlight(snapshot, serial, uiManager) {
@@ -382,7 +389,7 @@ async function addPdfHighlight(snapshot, serial, uiManager) {
         if (!editor) throw new Error('未能创建高亮');
         await setPdfAnnotationMode(uiManager, PDF_ANNOTATION_MODE.NONE);
         modeChanged = false;
-        await persistPdfAnnotations();
+        await persistPdfAnnotations(serial);
         if (serial === state.openSeq) {
             toast('✓ 高亮已添加', 'success');
             recordPdfAnnotationChange();
@@ -433,7 +440,7 @@ async function addPdfAnnotation(snapshot, serial, uiManager) {
             await deletePdfEditor(uiManager, editor);
             return false;
         }
-        await persistPdfAnnotations();
+        await persistPdfAnnotations(serial);
         if (serial === state.openSeq) {
             toast('✓ 批注已添加', 'success');
             recordPdfAnnotationChange();
@@ -469,7 +476,7 @@ async function clearPdfAnnotations(snapshot, serial, uiManager) {
             if (exists && await deletePdfEditor(uiManager, editor)) removed++;
         }
         if (!removed) throw new Error('未能清除所选标注');
-        await persistPdfAnnotations();
+        await persistPdfAnnotations(serial);
         if (serial === state.openSeq) {
             toast(`✓ 已清除 ${removed} 处高亮/标注`, 'success');
             recordPdfAnnotationChange();
@@ -507,6 +514,7 @@ async function runSelectionAction(action) {
         if (action === 'annotation') return await addPdfAnnotation(snapshot, serial, uiManager);
         return await clearPdfAnnotations(snapshot, serial, uiManager);
     } catch (e) {
+        if (serial !== state.openSeq) return false;
         console.error('[mdgo-pdf] PDF 标注操作失败', e);
         toast('PDF 标注操作失败：' + (e?.message || e), 'error');
         return false;
@@ -609,31 +617,29 @@ async function closeViewerNow() {
     window.__mdgoCurrentPdfAgentContext = null;
 }
 
-function startPdfDocumentRegistration(serial) {
+async function startPdfDocumentRegistration(serial) {
     if (state.isExternal || !state.relPath || !state.rootPath) return;
     const dirPath = state.rootPath;
     const relPath = state.relPath;
     const registrationSerial = ++state.docRegistrationSeq;
-    // 文档身份/引用元数据不参与首屏展示，后台登记，避免阻塞查看器加载。
-    void (async () => {
-        try {
-            let opened = await tauriInvoke('pdf_document_open', { dirPath, relPath });
-            let doc = opened?.document || null;
-            if (opened?.pending_change) {
-                try {
-                    const applied = await tauriInvoke('pdf_document_apply_change', { dirPath, relPath });
-                    if (applied?.document) doc = applied.document;
-                } catch (e) {
-                    console.warn('[mdgo-pdf] 自动确认文档变更失败（不影响 PDF 查看）', e);
-                }
+    // 打开时只做后台登记，不阻塞首屏；标注保存后会等待它完成，确保随后马上向小助手提问时版本已同步。
+    try {
+        let opened = await tauriInvoke('pdf_document_open', { dirPath, relPath });
+        let doc = opened?.document || null;
+        if (opened?.pending_change) {
+            try {
+                const applied = await tauriInvoke('pdf_document_apply_change', { dirPath, relPath });
+                if (applied?.document) doc = applied.document;
+            } catch (e) {
+                console.warn('[mdgo-pdf] 自动确认文档变更失败（不影响 PDF 查看）', e);
             }
-            if (serial !== state.openSeq || registrationSerial !== state.docRegistrationSeq) return;
-            state.doc = doc;
-            refreshAssistantSelectionHint();
-        } catch (e) {
-            console.warn('[mdgo-pdf] 文档注册失败（不阻断官方 PDF 查看）', e);
         }
-    })();
+        if (serial !== state.openSeq || registrationSerial !== state.docRegistrationSeq) return;
+        state.doc = doc;
+        refreshAssistantSelectionHint();
+    } catch (e) {
+        console.warn('[mdgo-pdf] 文档注册失败（不阻断官方 PDF 查看）', e);
+    }
 }
 
 async function openViewer(args = {}) {
@@ -664,8 +670,8 @@ async function openViewer(args = {}) {
     state.stage = stage;
     state.loadingEl = loading;
 
-    // 文件小助手 Citations 依赖文档身份；内部 PDF 打开时后台登记，不阻塞首屏。
-    startPdfDocumentRegistration(serial);
+    // PDF 小助手的变更校验与按页读取依赖文档身份；打开时后台登记，不阻塞首屏。
+    void startPdfDocumentRegistration(serial);
 
     let fileUrl = '';
     const assetUrl = typeof args.assetUrl === 'string' ? args.assetUrl.trim() : '';

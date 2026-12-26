@@ -5269,11 +5269,11 @@ button.hasPopupMenu {
   --image-hover-shadow:
     0 0.375px 1.5px 0 light-dark(rgb(0 0 0 / 0.05), rgb(0 0 0 / 0.2)),
     0 0 0 1px light-dark(rgb(21 20 26 / 0.1), rgb(251 251 254 / 0.1)),
-    0 0 0 var(--image-border-width) var(--image-hover-border-color),
+    0 0 0 2px var(--image-hover-border-color),
     0 3px 12px 0 light-dark(rgb(0 0 0 / 0.1), rgb(0 0 0 / 0.4));
   --image-current-shadow:
     0 0.375px 1.5px 0 light-dark(rgb(0 0 0 / 0.05), rgb(0 0 0 / 0.2)),
-    0 0 0 var(--image-border-width) var(--image-current-border-color),
+    0 0 0 2px var(--image-current-border-color),
     0 3px 12px 0 light-dark(rgb(0 0 0 / 0.1), rgb(0 0 0 / 0.4));
   --image-dragging-placeholder-bg: light-dark(
     rgb(0 98 250 / 0.08),
@@ -6469,7 +6469,7 @@ button.hasPopupMenu {
 }
 
 .pdfPresentationMode .pdfViewer .page {
-  margin: 0 16px;
+  margin: 0 auto;
   border: none;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
 }

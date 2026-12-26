@@ -233,10 +233,6 @@
                 ch,
                 exact,
                 score: typeof h.score_rerank === 'number' ? h.score_rerank : (Number(h.score) || 0),
-                pageStart: h.page_start || 0,
-                page: h.page_start
-                    ? (h.page_end && h.page_end !== h.page_start ? h.page_start + '-' + h.page_end : String(h.page_start))
-                    : '',
                 symbol: h.symbol_name || '',
                 symbolKind: h.symbol_kind || '',
                 chunkType: h.chunk_type || '',
@@ -1323,13 +1319,12 @@
             html += '<div class="gs-hits">';
             for (const h of shown) {
                 const hk = rowKey(h);
-                const page = h.page ? '<span class="gs-ch">P' + esc(h.page) + '</span>' : '';
                 const sym = h.symbol ? '<span class="gs-ch gs-ch-symbol">' + esc(h.symbol) + (h.symbolKind ? ' · ' + esc(h.symbolKind) : '') + '</span>' : '';
                 const tagHtml = h.tags.slice(0, 3).map((t) => '<span class="gs-ch">#' + esc(t) + '</span>').join('');
                 html += `<div class="gs-hit${S.sel === hk ? ' sel' : ''}" data-gs-row="${esc(hk)}">
   <span class="gs-hit-body">
     <span class="gs-snippet">${markOrigin(snippetOf(h.text), S.q)}</span>
-    <span class="gs-hit-tags">${chBadgesOf(h)}${page}${sym}${tagHtml}</span>
+    <span class="gs-hit-tags">${chBadgesOf(h)}${sym}${tagHtml}</span>
   </span>
 </div>`;
             }
@@ -1411,7 +1406,6 @@ ${body}
         badges.push('<span class="gs-badge">' + esc(ext || '?') + '</span>');
         if (meta.size) badges.push('<span class="gs-badge">' + fmtSize(meta.size) + '</span>');
         if (meta.mtime) badges.push('<span class="gs-badge">' + fmtTime(meta.mtime) + '</span>');
-        if (row.page) badges.push('<span class="gs-badge">第 ' + esc(row.page) + ' 页</span>');
         if (row.symbol) badges.push('<span class="gs-badge">' + esc(row.symbol) + '</span>');
         const tags = (row.tags || []).map((t) => '<span class="gs-badge">#' + esc(t) + '</span>').join('');
 
@@ -1540,7 +1534,6 @@ ${body}
             doc_name: row.path,
             text: row.kind === 'hit' ? row.text : '',
             path_json: row.pathJson || undefined,
-            page: row.pageStart || undefined,
         };
         let located = false;
         try {

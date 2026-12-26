@@ -65,23 +65,6 @@ struct PreparedFile {
     skip_code: &'static str,
 }
 
-/// 为 PDF/Markdown 的 chunks 填充文档身份与版本 provenance。
-/// 失败不阻断索引（只记日志），但 chunk 会以 NULL doc_id/version_id 落库，后续可由回填修复。
-fn attach_document_identity(dir_path: &str, rel: &str, chunks: &mut [DocumentChunk]) {
-    if !matches!(crate::core::pdfkb::kind_of(rel), "pdf" | "markdown") {
-        return;
-    }
-    match crate::core::pdfkb::ensure_document_identity_for_index(dir_path, rel) {
-        Ok((doc_id, version_id)) => {
-            for c in chunks {
-                c.doc_id = Some(doc_id.clone());
-                c.version_id = Some(version_id.clone());
-            }
-        }
-        Err(e) => log::warn!("[indexer] 文档身份登记失败 {}: {}", rel, e),
-    }
-}
-
 /// 生产阶段单文件：装载（转换缓存优先）→ 分类 → 分块。
 ///
 /// 抽成独立函数是为了让它能在**专用 rayon 池**里并行执行（PDF/Office 转换各自
@@ -116,8 +99,7 @@ fn prepare_file_for_batch(
             };
         }
     };
-    let mut chunks = pipeline::chunk_document(&src, chunk_size, chunk_overlap, html);
-    attach_document_identity(dir_path, &rel, &mut chunks);
+    let chunks = pipeline::chunk_document(&src, chunk_size, chunk_overlap, html);
     PreparedFile {
         rel,
         file_type,
@@ -2063,9 +2045,8 @@ impl Indexer {
         };
         let html_matcher = html_render_matcher(dir_path);
         let cfg = self.config_store.read();
-        let mut doc_chunks = pipeline::chunk_document(&src, cfg.chunk_size, cfg.chunk_overlap, html_matcher.as_ref());
+        let doc_chunks = pipeline::chunk_document(&src, cfg.chunk_size, cfg.chunk_overlap, html_matcher.as_ref());
         drop(cfg);
-        attach_document_identity(dir_path, rel_path, &mut doc_chunks);
         if doc_chunks.is_empty() {
             // 文件变空（或内容被清洗后不可索引）：旧行必须删除，否则库里残留
             // "磁盘上已不存在的内容"；清单同步记录 0 chunk，下一次对账不会重复处理。
@@ -2234,9 +2215,8 @@ impl Indexer {
                         continue;
                     }
                 };
-                let mut doc_chunks =
+                let doc_chunks =
                     pipeline::chunk_document(&src, chunk_size, chunk_overlap, html_matcher.as_ref());
-                attach_document_identity(dir_path, &rel, &mut doc_chunks);
                 if doc_chunks.is_empty() {
                     continue;
                 }
@@ -3763,9 +3743,8 @@ impl Indexer {
                     continue;
                 }
             };
-            let mut doc_chunks =
+            let doc_chunks =
                 pipeline::chunk_document(&src, config.chunk_size, config.chunk_overlap, html_matcher.as_ref());
-            attach_document_identity(dir_path, rel, &mut doc_chunks);
             if doc_chunks.is_empty() {
                 continue;
             }
@@ -4139,8 +4118,6 @@ impl Indexer {
                 let i = start_from + offset; // 全局序号，保证 chunk_index 与消息一一对应
                 DocumentChunk {
                     id: format!("chat:{}:{}", session_id, i),
-                    doc_id: None,
-                    version_id: None,
                     doc_name: session_id.to_string(),
                     chunk_index: i as u32,
                     text: format!("[{}] {}", msg.role, msg.content),
@@ -4155,9 +4132,6 @@ impl Indexer {
                     // 标为 "chat" 以免被按类型失效逻辑误判为某个文件 kind
                     source_kind: Some("chat".to_string()),
                     converter: Some("native@1".to_string()),
-                    page_start: None,
-                    page_end: None,
-                    source_spans: None,
                     table_headers: None,
                     doc_title: None,
                     tags: None,
@@ -4573,8 +4547,7 @@ impl Indexer {
                     continue;
                 }
             };
-            let mut doc_chunks = pipeline::chunk_document(&src, cfg.chunk_size, cfg.chunk_overlap, html_matcher.as_ref());
-            attach_document_identity(dir_path, &rel, &mut doc_chunks);
+            let doc_chunks = pipeline::chunk_document(&src, cfg.chunk_size, cfg.chunk_overlap, html_matcher.as_ref());
             if doc_chunks.is_empty() {
                 continue;
             }
@@ -5941,9 +5914,6 @@ mod filter_tests {
         SearchHit {
             text: String::new(),
             doc_name: doc.to_string(),
-            doc_id: None,
-            version_id: None,
-            chunk_id: None,
             chunk_index: 0,
             score: 0.0,
             score_vec: 0.0,
@@ -5955,9 +5925,6 @@ mod filter_tests {
             chunk_type: None,
             source_kind: None,
             converter: None,
-            page_start: None,
-            page_end: None,
-            source_spans: None,
             table_headers: None,
             tags: None,
             score_rerank: None,

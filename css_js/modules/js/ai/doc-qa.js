@@ -964,25 +964,6 @@
         }
     }
 
-    async function saveAssistantCitations(messageId, answer, evidence, dirPath, filePath) {
-        if (!messageId || !Array.isArray(evidence) || !evidence.length) return;
-        if (state.dirPath !== dirPath || state.file !== filePath) {
-            console.warn('[doc-qa] 文件已切换，跳过旧请求的 PDF Citations 保存:', filePath);
-            return;
-        }
-        try {
-            await invoke('pdf_assistant_citations_save', {
-                dirPath,
-                relPath: filePath,
-                conversationId: await ensureSession(),
-                messageId,
-                answer: answer || '',
-                evidence,
-            });
-        } catch (e) {
-            console.warn('[doc-qa] PDF 小助手 Citations 保存失败:', e);
-        }
-    }
     async function refreshSessionPick() {
         const sel = $('doc-qa-session-pick');
         if (!sel) return;
@@ -1167,7 +1148,6 @@
         const streamingBody = pendingBody || pushRender('assistant', '', true);
         let buffer = '';
         let done = false;
-        let pdfEvidence = [];
         let errorMsg = '';
         let finalRendered = false; // 终态渲染是否已发起（在发起处置位，避免 done 与 finally 竞态重复渲染）
         let errorNotified = false; // 错误提示去重（llm:error / 调用异常 / 兜底 三处只提示一次）
@@ -1220,19 +1200,13 @@
                         state.messages.push({ role: 'assistant', content: buffer });
                         state.messages = trimLocal(state.messages);
                         setWrapContent(streamingBody, buffer);
-                        const saved = await persistMsg('assistant', buffer);
-                        if (saved && saved.id) {
-                            await saveAssistantCitations(saved.id, buffer, pdfEvidence, requestDirPath, requestFilePath);
-                        }
+                        await persistMsg('assistant', buffer);
                     }
                 }),
                 listen('llm:error', (p) => {
                     done = true;
                     errorMsg = (p && p.message) || 'LLM 请求失败';
                     notifyError(errorMsg);
-                }),
-                listen('pdf:assistant-evidence', (p) => {
-                    if (Array.isArray(p.evidence)) pdfEvidence = p.evidence;
                 }),
             ]);
         } catch (e) {
@@ -1285,10 +1259,7 @@
                     // 停止/中断：已生成的部分同样走终态收尾（收起加载态 + 渲染 + 挂操作区）
                     await finishAssistantAnswer(streamingBody, buffer);
                     setWrapContent(streamingBody, buffer);
-                    const saved = await persistMsg('assistant', buffer);
-                    if (saved && saved.id) {
-                        await saveAssistantCitations(saved.id, buffer, pdfEvidence, requestDirPath, requestFilePath);
-                    }
+                    await persistMsg('assistant', buffer);
                 }
             }
             // 兜底：无论 done 来源（llm:done / llm:error / 停止 / 断联），

@@ -472,46 +472,17 @@ pub async fn chat_messages_delete(
 
 #[tauri::command]
 pub async fn chat_message_sources_save(
-    app: AppHandle,
     state: tauri::State<'_, AppState>,
     dir_path: String,
     message_id: String,
     sources: Vec<ChatMessageSource>,
 ) -> Result<(), String> {
     let store = state.get_chat_store(&dir_path)?;
-    let dir_for_ingest = dir_path.clone();
-    let message_id_for_emit = message_id.clone();
-    let inserted = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-        crate::core::db::with_busy_retry(3, || store.save_message_sources(&message_id, &sources))?;
-        // 同步 PDF Citations：绑定真实 conversation_id（chat session id）+ message_id。
-        // 非 PDF / 无页码来源会跳过；这里失败不应阻断普通对话来源保存。
-        let mut inserted = 0usize;
-        match store.message_session_id(&message_id) {
-            Ok(Some(conversation_id)) => {
-                match crate::core::pdfkb::sync_citations_from_sources(
-                    &dir_for_ingest,
-                    &conversation_id,
-                    &message_id,
-                    &sources,
-                ) {
-                    Ok(n) => inserted = n,
-                    Err(e) => log::warn!("[chat_message_sources_save] 同步 PDF Citation 失败 message={} err={}", message_id, e),
-                }
-            }
-            Ok(None) => {}
-            Err(e) => log::warn!("[chat_message_sources_save] 查询会话失败 message={} err={}", message_id, e),
-        }
-        Ok(inserted)
+    tokio::task::spawn_blocking(move || {
+        crate::core::db::with_busy_retry(3, || store.save_message_sources(&message_id, &sources))
     })
     .await
-    .map_err(|e| format!("任务执行失败: {}", e))??;
-    if inserted > 0 {
-        let _ = app.emit(
-            "pdf:citations-changed",
-            serde_json::json!({ "messageId": message_id_for_emit, "inserted": inserted }),
-        );
-    }
-    Ok(())
+    .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
 #[tauri::command]
@@ -522,15 +493,10 @@ pub async fn chat_messages_sources(
 ) -> Result<std::collections::HashMap<String, Vec<ChatMessageSource>>, String> {
     let store = state.get_chat_store(&dir_path)?;
     tokio::task::spawn_blocking(move || {
-        let sources = store.get_messages_sources(&message_ids)?;
-        // 历史聊天首次加载时幂等回填 PDF Citations；失败不阻断聊天历史读取。
-        if let Err(e) = crate::core::pdfkb::backfill_citations_from_chat_sources(&dir_path, None) {
-            log::warn!("[chat_messages_sources] 回填历史 PDF Citations 失败: {}", e);
-        }
-        Ok::<_, String>(sources)
+        store.get_messages_sources(&message_ids)
     })
-        .await
-        .map_err(|e| format!("任务执行失败: {}", e))?
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
 /// 主动索引当前会话。

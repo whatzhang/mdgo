@@ -315,36 +315,7 @@ pub fn chunk_document(
     } else {
         chunk_splitter_factory().get_splitter(ext)
     };
-    // Phase 1：页 provenance 注入守卫。
-    //
-    // 上面的 frontmatter 剥离 / HTML 清洗会改变文本行号（`cleaned != content`），
-    // 此时 loader 构造的「行 → 页」映射会**系统性错位**，因此只在文本**逐字节未变**时注入。
-    // PDF 转换产物不走这两步（`is_md = false`，`cleaned` 与 `content` 是同一个切片），
-    // 故恒成立；Markdown 家族虽然可能通过长度比较，但它们的 `line_page_map` 恒为空。
-    // 这条守卫把"变换"与"provenance 映射"绑定在一起，避免未来新增预处理时静默错页。
-    //
-    // 用 `cleaned == content`（内容相等）而非 `len() == len()`（长度相等）：长度相等是
-    // 前者的**弱化代理**，等长替换（如标签被替换成同长文本）会骗过它从而错页；正文已在
-    // 内存中，一次 memcmp 的代价相对转换本身可忽略。
-    //
-    // ⚠ 第二道预检：上面的 frontmatter 剥离只是**本函数内**的变换；分块器内部
-    // （`document::markdown::ComrakMarkdownParser::parse`）还会再做两步——
-    //   · `\r\n → \n` 归一：**不改变行数**，而页映射是行号制，故安全；
-    //   · `strip_frontmatter`：会**删掉开头若干行** → 行号整体前移 → 静默错页。
-    // 触发条件极窄（PDF 转换产物首行恰为 `---` 且前 50 行内出现 `键: 值`），但后果是
-    // 页码系统性偏移且无任何报错，所以这里用**同一个判定函数**预检：只有当剥离结果与
-    // 输入逐字节一致（= 未发生剥离）时才注入页映射。
-    let page_map: &[crate::core::document::loader::LineSpan] =
-        if !src.line_page_map.is_empty()
-            && cleaned == content
-            && crate::core::document::markdown::parse_frontmatter(cleaned).1 == cleaned
-        {
-            &src.line_page_map
-        } else {
-            &[]
-        };
-    // 默认实现忽略 pages（非分页格式行为不变）
-    let chunks = splitter.split_with_pages(cleaned, chunk_size, chunk_overlap, page_map);
+    let chunks = splitter.split(cleaned, chunk_size, chunk_overlap);
     if chunks.is_empty() {
         return Vec::new();
     }

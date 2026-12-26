@@ -1,7 +1,7 @@
 //! Plan B v2 端到端**验收 harness**（方案 §8.4 两层指标）。
 //!
 //! 与 `#[cfg(test)]` 单测的区别：单测用合成数据锁**契约**，本 harness 用**真实样本**
-//! 验证「注册表在册 → 真的能转出内容 → 真的能分块 → 页码 provenance 真的对得上」。
+//! 验证「注册表在册 → 真的能转出内容 → 真的能分块 → PDF 页区间可读」。
 //! 两者互补：合成夹具保证可复现，真实样本才能暴露解析器在真实文件上的行为。
 //!
 //! **只在设置了 `MDGO_ACCEPT_DIR` 时运行**——真实样本（几十 MB 的 docx/pptx/pdf）
@@ -106,7 +106,6 @@ struct Row {
     pages: usize,
     chunks: usize,
     heading_path_rate: f64,
-    page_covered: usize,
     mojibake: f64,
     extra: String,
 }
@@ -157,7 +156,6 @@ fn acceptance_real_samples() {
                     pages: 0,
                     chunks: 0,
                     heading_path_rate: 0.0,
-                    page_covered: 0,
                     mojibake: 0.0,
                     extra: reason.message(),
                 });
@@ -165,7 +163,6 @@ fn acceptance_real_samples() {
             Ok(src) => {
                 let chunks = chunk_document(&src, CHUNK_SIZE, CHUNK_OVERLAP, None);
                 let with_path = chunks.iter().filter(|c| c.path_json.as_deref().is_some_and(|s| !s.is_empty())).count();
-                let page_covered = chunks.iter().filter(|c| c.page_start.is_some()).count();
                 let mk = mojibake_ratio(&src.text);
 
                 // ── 断言 1：转换器 / 失效粒度键必须与注册表能力位一致 ──
@@ -197,51 +194,17 @@ fn acceptance_real_samples() {
                             rel
                         );
                         assert_eq!(src.source_kind, "pdf", "{} 的 source_kind 应为 pdf", rel);
-                        // ── 断言 2：PDF 必须有页 provenance（Phase 1 的核心交付）──
+                        // ── 断言 2：PDF 抽取结果必须保留按页字节区间，供 PDF 小助手按页读取 ──
                         assert!(
                             !src.page_spans.is_empty(),
-                            "{} 抽取成功却没有 page_spans（页码 provenance 是 Phase 1 核心交付）",
+                            "{} 抽取成功却没有 page_spans（PDF 按页读取工具无法工作）",
                             rel
                         );
-                        // 并且必须**真的流到 chunk 上**。下面的 `if let (Some,Some)` 边界断言
-                        // 在"一个块都没带页码"时会**空过**，所以这里显式要求覆盖率非零——
-                        // 这正是 §8.4「定位可用性：命中块给出正确页码」的判据。
-                        assert!(
-                            page_covered > 0,
-                            "{} 有 {} 个页区间，却没有任何 chunk 带 page_start —— \
-                             行→页映射没有送达分块器（变换守卫或注入链断了）",
-                            rel,
-                            src.page_spans.len()
-                        );
-                        // ── 断言 2b：行→页映射必须与正文真值逐页对齐 ──
-                        // 只查"页码落在 1..N 内"是**自洽性**检查，系统性错位的映射照样通过。
-                        // 这里用 `page_spans` 的字节区间反推每页真实行区间（不依赖游标算术），
-                        // 再与 `line_page_map` 比对 —— 这是唯一能抓住行号漂移的独立判据。
-                        for (span, ls) in src.page_spans.iter().zip(src.line_page_map.iter()) {
-                            let nl = |b: usize| src.text[..b].matches('\n').count();
-                            let want_start = nl(span.byte_start) + 1;
-                            let want_end = nl(span.byte_end.min(src.text.len())) + 2;
-                            assert_eq!(
-                                (ls.line_start, ls.line_end),
-                                (want_start, want_end),
-                                "{} 第 {} 页行区间错位：实现 [{},{}) vs 正文真值 [{},{})",
-                                rel,
-                                span.page,
-                                ls.line_start,
-                                ls.line_end,
-                                want_start,
-                                want_end
-                            );
-                            let by_lines: Vec<&str> = src
-                                .text
-                                .lines()
-                                .skip(ls.line_start.saturating_sub(1))
-                                .take(ls.line_end.saturating_sub(ls.line_start))
-                                .collect();
-                            assert_eq!(
-                                by_lines.join("\n"),
-                                src.text[span.byte_start..span.byte_end],
-                                "{} 第 {} 页行区间取出的文本与该页正文不符（行号漂移）",
+                        for span in &src.page_spans {
+                            assert!(span.page >= 1, "{} 页码必须 1-indexed", rel);
+                            assert!(
+                                span.byte_start < span.byte_end && span.byte_end <= src.text.len(),
+                                "{} 第 {} 页字节区间越界",
                                 rel,
                                 span.page
                             );
@@ -258,24 +221,9 @@ fn acceptance_real_samples() {
                     mk * 100.0
                 );
 
-                // ── 断言 4：分块产物必须存在且页码自洽 ──
+                // ── 断言 4：有正文时必须有分块产物 ──
                 if !src.text.trim().is_empty() {
                     assert!(!chunks.is_empty(), "{} 有正文却分不出任何 chunk", rel);
-                }
-                let page_count = src.page_spans.len() as u32;
-                for c in &chunks {
-                    if let (Some(s), Some(e)) = (c.page_start, c.page_end) {
-                        assert!(s <= e, "{} chunk#{} page_start({}) > page_end({})", rel, c.chunk_index, s, e);
-                        assert!(
-                            e <= page_count,
-                            "{} chunk#{} page_end({}) 超出总页数({})",
-                            rel,
-                            c.chunk_index,
-                            e,
-                            page_count
-                        );
-                        assert!(s >= 1, "{} chunk#{} 页码非 1-indexed: {}", rel, c.chunk_index, s);
-                    }
                 }
                 total_chunks += chunks.len();
 
@@ -321,7 +269,6 @@ fn acceptance_real_samples() {
                     } else {
                         with_path as f64 / chunks.len() as f64
                     },
-                    page_covered,
                     mojibake: mk,
                     extra,
                 });
@@ -332,12 +279,12 @@ fn acceptance_real_samples() {
     // ── 报告 ──
     println!("\n================ Plan B v2 真实样本验收 ================");
     println!(
-        "{:<34} {:>9} {:>18} {:>9} {:>7} {:>7} {:>5} {:>4} {:>6} {:>7} {:>6} {:>6} {}",
-        "rel", "bytes", "converter", "source_kind", "form", "chars", "head", "pg", "chunk", "hpath%", "pcover", "mk%", "status"
+        "{:<34} {:>9} {:>18} {:>9} {:>7} {:>7} {:>5} {:>4} {:>6} {:>7} {:>6} {}",
+        "rel", "bytes", "converter", "source_kind", "form", "chars", "head", "pg", "chunk", "hpath%", "mk%", "status"
     );
     for r in &rows {
         println!(
-            "{:<34} {:>9} {:>18} {:>9} {:>7} {:>7} {:>5} {:>4} {:>6} {:>7.1} {:>6} {:>6.2} {}",
+            "{:<34} {:>9} {:>18} {:>9} {:>7} {:>7} {:>5} {:>4} {:>6} {:>7.1} {:>6.2} {}",
             r.rel,
             r.bytes,
             if r.converter.is_empty() { r.outcome.as_str() } else { r.converter.as_str() },
@@ -348,7 +295,6 @@ fn acceptance_real_samples() {
             r.pages,
             r.chunks,
             r.heading_path_rate * 100.0,
-            r.page_covered,
             r.mojibake * 100.0,
             r.extra
         );

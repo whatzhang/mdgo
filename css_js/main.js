@@ -23902,11 +23902,6 @@ async function savePartialAssistantMessage(sessionIdOverride) {
                     score: s.score || 0,
                     snippet: s.text || '',
                     path_json: s.path_json || '',
-                    page_start: s.page_start || null,
-                    page_end: s.page_end || null,
-                    doc_id: s.doc_id || null,
-                    version_id: s.version_id || null,
-                    chunk_id: s.chunk_id || null,
                 }));
                 await window.__TAURI__.core.invoke('chat_message_sources_save', {
                     dirPath: currentRootPath,
@@ -25128,16 +25123,6 @@ function renderChatSources(container, sources) {
             const nameSpan = document.createElement('span');
             nameSpan.textContent = path;
             infoDiv.appendChild(nameSpan);
-            if (s.page_start) {
-                const pageSpan = document.createElement('span');
-                pageSpan.className = 'source-page-badge';
-                pageSpan.textContent = s.page_end && s.page_end !== s.page_start
-                    ? `P${s.page_start}–${s.page_end}` : `P${s.page_start}`;
-                pageSpan.title = 'PDF 页码（点击来源可定位）';
-                pageSpan.style.cssText = 'margin-left:6px;font-size:11px;color:#2563eb;font-weight:600;';
-                infoDiv.appendChild(pageSpan);
-            }
-
             // 代码符号（code_lookup 命中）：显示符号名与类型徽标
             if (s.symbol_name) {
                 const symSpan = document.createElement('span');
@@ -25265,7 +25250,7 @@ async function openSourceAndLocate(source) {
     if (getExt(docName).toLowerCase() === 'pdf' && window.MdPdfViewer?.locate) {
         try {
             return await window.MdPdfViewer.locate({
-                page: source.page_start || source.page || 1,
+                page: source.page || 1,
                 quote: (source.snippet || source.text || '').trim(),
                 fileName: docName,
             });
@@ -25301,7 +25286,7 @@ async function locateInOpenedFile(source) {
     if (ext === 'pdf') {
         if (window.MdPdfViewer?.locate) {
             const ok = await window.MdPdfViewer.locate({
-                page: source.page || source.page_start || 1,
+                page: source.page || 1,
                 quote: snippet,
                 fileName: docName,
             });

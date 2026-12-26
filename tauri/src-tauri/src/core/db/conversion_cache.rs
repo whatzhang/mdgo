@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 
 use crate::core::document::filekind::{self, Converter};
 use crate::core::document::loader::{
-    self, ConverterInfo, DocStatus, DocumentSource, LineSpan, PageDiagnostic, PageSpan, SkipReason,
+    self, ConverterInfo, DocStatus, DocumentSource, PageDiagnostic, PageSpan, SkipReason,
 };
 
 /// 缓存最大条目数（PDF Markdown 体积远大于向量，取比 embedding 缓存更保守的值）
@@ -61,9 +61,6 @@ struct CachedPayload {
     /// `(page, byte_start, byte_end)`
     #[serde(default)]
     page_spans: Vec<(u32, usize, usize)>,
-    /// `(line_start, line_end, page)`
-    #[serde(default)]
-    line_page_map: Vec<(usize, usize, u32)>,
     /// 部分索引时被跳过的页（Q8）
     #[serde(default)]
     skipped_pages: Vec<u32>,
@@ -90,11 +87,6 @@ impl CachedPayload {
                 .page_spans
                 .iter()
                 .map(|s| (s.page, s.byte_start, s.byte_end))
-                .collect(),
-            line_page_map: src
-                .line_page_map
-                .iter()
-                .map(|s| (s.line_start, s.line_end, s.page))
                 .collect(),
             skipped_pages: match &src.doc_status {
                 DocStatus::Indexed => Vec::new(),
@@ -123,11 +115,6 @@ impl CachedPayload {
                 .page_spans
                 .into_iter()
                 .map(|(page, byte_start, byte_end)| PageSpan { page, byte_start, byte_end })
-                .collect(),
-            line_page_map: self
-                .line_page_map
-                .into_iter()
-                .map(|(line_start, line_end, page)| LineSpan { line_start, line_end, page })
                 .collect(),
             converter,
             doc_status: if self.skipped_pages.is_empty() {
@@ -382,7 +369,6 @@ mod tests {
         let payload = CachedPayload {
             text: "第一页内容\n\n第二页内容".to_string(),
             page_spans: vec![(1, 0, 12), (2, 14, 26)],
-            line_page_map: vec![(1, 2, 1), (3, 4, 2)],
             skipped_pages: vec![3],
             diagnostics: vec![(3, "needs_ocr".to_string(), "该页无可提取文本".to_string())],
             warnings: vec!["版面较复杂".to_string()],
@@ -398,8 +384,6 @@ mod tests {
         assert_eq!(src.text, payload.text);
         assert_eq!(src.page_spans.len(), 2);
         assert_eq!(src.page_spans[1].page, 2, "页号必须保持 1-indexed");
-        assert_eq!(src.line_page_map.len(), 2);
-        assert!(src.line_page_map[0].contains_line(1));
         assert_eq!(
             src.doc_status,
             DocStatus::PartiallyIndexed { skipped_pages: vec![3] },
@@ -423,7 +407,6 @@ mod tests {
             &CachedPayload {
                 text: "t".into(),
                 page_spans: vec![],
-                line_page_map: vec![],
                 skipped_pages: vec![],
                 diagnostics: vec![],
                 warnings: vec![],

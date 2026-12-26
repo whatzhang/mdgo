@@ -267,7 +267,7 @@ fn asset_url(file_name: &str) -> String {
 /// **alt 文本（真正的检索价值）完整保留**，AST 形态与 `chunk_type` 也不变。
 ///
 /// 注意这只作用于**索引侧文本**；预览渲染用的是原始 `src.text`，图片照常显示。
-/// 行/字节偏移会变化，但 EPUB 的 `page_spans`/`line_page_map` 恒为空，
+/// 行/字节偏移会变化，但 EPUB 的 `page_spans` 恒为空，
 /// 不存在页归属错位风险（与 `html_clean` 对 Markdown 的清洗同一道理）。
 pub fn strip_image_destinations(md: &str) -> String {
     if !md.contains("](") {

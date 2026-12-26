@@ -16014,6 +16014,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .doc-qa-msg-actions {
     display: flex;
     gap: 6px;
+    margin-top: 4px;
 }
 
 .doc-qa-msg-btn {
@@ -16040,7 +16041,7 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 .doc-qa-messages {
     flex: 1;
     overflow-y: auto;
-    padding: 0.25rem 0.5rem;
+    padding: 0.25rem 0.5rem 0 0.5rem;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
@@ -16063,7 +16064,6 @@ jmnodes.theme-self jmnode.jmnode-color-g {
 
 .doc-qa-msg.assistant {
     align-self: stretch;
-    padding: 0.5rem 0;
     color: var(--color-text);
 }
 

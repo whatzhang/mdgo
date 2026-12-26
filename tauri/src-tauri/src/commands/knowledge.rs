@@ -169,7 +169,6 @@ pub async fn kb_index(
         state.indexer.record_index_failure(&dir_path, e);
     } else {
         state.indexer.clear_index_failure(&dir_path);
-        mark_provenance_migration_done(&dir_path);
     }
     // 无论成功失败都恢复 watcher（先记录结果，避免 watcher 立即增量覆盖错误态）
     state.watcher.resume();
@@ -377,61 +376,7 @@ pub async fn kb_search_v2(
 #[tauri::command]
 pub async fn kb_status(app: AppHandle, dir_path: String) -> Result<KbStatus, String> {
     let state = app.state::<AppState>();
-    let status = state.indexer.status(&dir_path).await?;
-    // v0.4 索引 provenance（doc_id/version_id/chunk_id）：旧索引首次被打开时自动后台全量重建一次。
-    // 只在已有索引且不处于构建中时触发；结果写入迁移标记，幂等不重复。
-    let marker = provenance_marker_path(&dir_path);
-    if !marker.exists()
-        && !status.building
-        && (status.indexed_at > 0 || status.file_count > 0 || status.chunk_count > 0)
-    {
-        static IN_FLIGHT: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashSet<String>>,
-        > = std::sync::OnceLock::new();
-        let set = IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        let should_start = set
-            .lock()
-            .map(|mut guard| guard.insert(dir_path.clone()))
-            .unwrap_or(false);
-        if should_start {
-            let indexer = state.indexer.clone();
-            let dir_for_migration = dir_path.clone();
-            tauri::async_runtime::spawn(async move {
-                log::info!(
-                    "[migration] 开始后台重建旧索引 provenance: {}",
-                    dir_for_migration
-                );
-                match indexer.index_all(&dir_for_migration, |_, _| {}).await {
-                    Ok(_) => mark_provenance_migration_done(&dir_for_migration),
-                    Err(e) => log::warn!(
-                        "[migration] 旧索引 provenance 重建失败，下次打开重试 ({}): {}",
-                        dir_for_migration,
-                        e
-                    ),
-                }
-                if let Some(set) = IN_FLIGHT.get() {
-                    if let Ok(mut guard) = set.lock() {
-                        guard.remove(&dir_for_migration);
-                    }
-                }
-            });
-        }
-    }
-    Ok(status)
-}
-
-fn provenance_marker_path(dir_path: &str) -> std::path::PathBuf {
-    std::path::Path::new(dir_path)
-        .join(".mdgo")
-        .join("index-provenance-v1.done")
-}
-
-fn mark_provenance_migration_done(dir_path: &str) {
-    let marker = provenance_marker_path(dir_path);
-    if let Some(parent) = marker.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(marker, b"v1");
+    state.indexer.status(&dir_path).await
 }
 
 /// 清除索引

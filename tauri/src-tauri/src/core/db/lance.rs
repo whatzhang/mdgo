@@ -31,7 +31,7 @@ pub(crate) fn escape_sql_string(s: &str) -> String {
 ///
 /// 前四列为**必需列**（主键与写入契约）；其余为可空元数据列，随版本演进追加：
 /// `sentence_window` / `symbol_*` / `tags` / `source_kind` / `converter` / 页码 /
-/// `source_spans` / `table_headers`。
+/// `table_headers` 等。
 fn chunk_fields() -> Vec<Field> {
     vec![
         Field::new("id", DataType::Utf8, false),
@@ -49,15 +49,8 @@ fn chunk_fields() -> Vec<Field> {
         // Plan B v2 / 0C：版本失效粒度（source_kind）与转换器身份（converter）
         Field::new("source_kind", DataType::Utf8, true),
         Field::new("converter", DataType::Utf8, true),
-        // Plan B v2 / Phase 1：页码 provenance（分页来源）
-        Field::new("page_start", DataType::UInt32, true),
-        Field::new("page_end", DataType::UInt32, true),
-        Field::new("source_spans", DataType::Utf8, true),
         // Plan B v2 / §4.7（决策 R3）：表格表头列名（JSON 数组字符串）
         Field::new("table_headers", DataType::Utf8, true),
-        // 文档身份与版本 provenance（可选：PDF/Markdown 等已登记文档有值）
-        Field::new("doc_id", DataType::Utf8, true),
-        Field::new("version_id", DataType::Utf8, true),
     ]
 }
 
@@ -76,12 +69,6 @@ fn vector_field(dim: i32) -> Field {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DocumentChunk {
     pub id: String,
-    /// 独立文档身份（PDF/Markdown 索引阶段登记后填充）；其他文件可为 None。
-    #[serde(default)]
-    pub doc_id: Option<String>,
-    /// 生成该 chunk 时对应的文档版本元数据 id。
-    #[serde(default)]
-    pub version_id: Option<String>,
     pub doc_name: String,
     pub chunk_index: u32,
     pub text: String,
@@ -107,13 +94,6 @@ pub struct DocumentChunk {
     /// **转换器身份** `id@version`（如 `pdf-inspector@1.19.0` / `anydoc@0.2.4` / `native@1`）。
     /// 与 `source_kind` 一起构成"索引里实际用了哪个转换器"的事实记录。
     pub converter: Option<String>,
-    /// **页码 provenance**（Plan B v2 / Phase 1）：起始页（1-indexed）。
-    /// 仅分页来源（如 PDF）有值；**不是分块边界**——跨页 chunk 会 `page_end > page_start`。
-    pub page_start: Option<u32>,
-    /// 结束页（1-indexed）；单页 chunk 与 `page_start` 相同
-    pub page_end: Option<u32>,
-    /// 成员行区间的页归属明细（JSON：`[{"page":1,"line_start":10,"line_end":24}]`）
-    pub source_spans: Option<String>,
     /// **表格表头列名**（JSON 数组，Plan B v2 §4.7 / 决策 R3）；非表格块为 `None`。
     /// 只进 metadata，**不进 `embedding_text`**。
     pub table_headers: Option<String>,
@@ -136,15 +116,6 @@ pub enum QuerySource {
 pub struct SearchHit {
     pub text: String,
     pub doc_name: String,
-    /// 独立文档身份；非 PDF/Markdown 或旧索引行可为 None。
-    #[serde(default)]
-    pub doc_id: Option<String>,
-    /// 生成该命中的文档版本元数据 id。
-    #[serde(default)]
-    pub version_id: Option<String>,
-    /// 稳定的 chunk 身份（== DocumentChunk.id；不再混用名为 doc_id 的字段）。
-    #[serde(default)]
-    pub chunk_id: Option<String>,
     pub chunk_index: u32,
     pub score: f32,
     pub score_vec: f32,
@@ -165,15 +136,6 @@ pub struct SearchHit {
     /// 转换器身份 `id@version`（Phase 0C）
     #[serde(default)]
     pub converter: Option<String>,
-    /// 起始页（1-indexed；Phase 1，仅分页来源有值）
-    #[serde(default)]
-    pub page_start: Option<u32>,
-    /// 结束页（1-indexed；单页与 page_start 相同）
-    #[serde(default)]
-    pub page_end: Option<u32>,
-    /// 页归属明细 JSON（Phase 1）
-    #[serde(default)]
-    pub source_spans: Option<String>,
     /// 表格表头列名 JSON 数组（§4.7 / R3）；非表格块为 None
     #[serde(default)]
     pub table_headers: Option<String>,
@@ -191,9 +153,6 @@ pub struct SearchHit {
 /// 代码符号条目缓存（search_symbols 内存过滤用，避免每次查询全表 LIKE 扫描）
 #[derive(Debug, Clone)]
 struct SymbolEntry {
-    chunk_id: Option<String>,
-    doc_id: Option<String>,
-    version_id: Option<String>,
     text: String,
     doc_name: String,
     chunk_index: u32,
@@ -206,10 +165,6 @@ struct SymbolEntry {
     source_kind: Option<String>,
     /// Phase 0C：转换器身份
     converter: Option<String>,
-    /// Phase 1：页码 provenance
-    page_start: Option<u32>,
-    page_end: Option<u32>,
-    source_spans: Option<String>,
     /// §4.7 / R3：表格表头列名
     table_headers: Option<String>,
     /// 🟠 M9：文档标签（JSON 数组字符串），供融合后标签过滤
@@ -561,12 +516,7 @@ impl LanceStore {
         let mut tags_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut source_kind_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut converter_arr: Vec<Option<&str>> = Vec::with_capacity(n);
-        let mut page_start_arr: Vec<Option<u32>> = Vec::with_capacity(n);
-        let mut page_end_arr: Vec<Option<u32>> = Vec::with_capacity(n);
-        let mut source_spans_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut table_headers_arr: Vec<Option<&str>> = Vec::with_capacity(n);
-        let mut doc_id_arr: Vec<Option<&str>> = Vec::with_capacity(n);
-        let mut version_id_arr: Vec<Option<&str>> = Vec::with_capacity(n);
 
         for chunk in chunks {
             id_arr.push(chunk.id.as_str());
@@ -582,12 +532,7 @@ impl LanceStore {
             tags_arr.push(chunk.tags.as_deref());
             source_kind_arr.push(chunk.source_kind.as_deref());
             converter_arr.push(chunk.converter.as_deref());
-            page_start_arr.push(chunk.page_start);
-            page_end_arr.push(chunk.page_end);
-            source_spans_arr.push(chunk.source_spans.as_deref());
             table_headers_arr.push(chunk.table_headers.as_deref());
-            doc_id_arr.push(chunk.doc_id.as_deref());
-            version_id_arr.push(chunk.version_id.as_deref());
         }
 
         let vector_arrays: Vec<Option<Vec<Option<f32>>>> = vectors
@@ -621,12 +566,7 @@ impl LanceStore {
                 Arc::new(StringArray::from(tags_arr)),
                 Arc::new(StringArray::from(source_kind_arr)),
                 Arc::new(StringArray::from(converter_arr)),
-                Arc::new(UInt32Array::from(page_start_arr)),
-                Arc::new(UInt32Array::from(page_end_arr)),
-                Arc::new(StringArray::from(source_spans_arr)),
                 Arc::new(StringArray::from(table_headers_arr)),
-                Arc::new(StringArray::from(doc_id_arr)),
-                Arc::new(StringArray::from(version_id_arr)),
                 Arc::new(vector_arr),
             ],
         )
@@ -818,28 +758,9 @@ impl LanceStore {
             let converter_col = batch
                 .column_by_name("converter")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            // Phase 1：旧表无这三列 → None
-            let page_start_col = batch
-                .column_by_name("page_start")
-                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>());
-            let page_end_col = batch
-                .column_by_name("page_end")
-                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>());
-            let source_spans_col = batch
-                .column_by_name("source_spans")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
             // §4.7 / R3：旧表无该列 → None（与上面三列同一"缺列即 None"策略）
             let table_headers_col = batch
                 .column_by_name("table_headers")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let ids_col = batch
-                .column_by_name("id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let doc_ids_col = batch
-                .column_by_name("doc_id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let version_ids_col = batch
-                .column_by_name("version_id")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
@@ -869,33 +790,12 @@ impl LanceStore {
                 let converter_val = converter_col.and_then(|arr| {
                     if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                 });
-                let page_start_val = page_start_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i)) }
-                });
-                let page_end_val = page_end_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i)) }
-                });
-                let source_spans_val = source_spans_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                });
                 let table_headers_val = table_headers_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                });
-                let chunk_id_val = ids_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                });
-                let doc_id_val = doc_ids_col.and_then(|arr| {
-                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                });
-                let version_id_val = version_ids_col.and_then(|arr| {
                     if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                 });
                 hits.push(SearchHit {
                     text: texts.value(i).to_string(),
                     doc_name: doc_names.value(i).to_string(),
-                    doc_id: doc_id_val,
-                    version_id: version_id_val,
-                    chunk_id: chunk_id_val,
                     chunk_index: chunk_idxs.value(i),
                     score: score.max(0.0),
                     score_vec: score.max(0.0),
@@ -908,9 +808,6 @@ impl LanceStore {
                     tags: tags_val,
                     source_kind: source_kind_val,
                     converter: converter_val,
-                    page_start: page_start_val,
-                    page_end: page_end_val,
-                    source_spans: source_spans_val,
                     table_headers: table_headers_val,
                     score_rerank: None,
                     query_sources: Vec::new(),
@@ -966,9 +863,6 @@ impl LanceStore {
                 SearchHit {
                     text: e.text.clone(),
                     doc_name: e.doc_name.clone(),
-                    doc_id: e.doc_id.clone(),
-                    version_id: e.version_id.clone(),
-                    chunk_id: e.chunk_id.clone(),
                     chunk_index: e.chunk_index,
                     score: 0.0,
                     score_vec: 0.0,
@@ -981,9 +875,6 @@ impl LanceStore {
                     tags: e.tags.clone(),
                     source_kind: e.source_kind.clone(),
                     converter: e.converter.clone(),
-                    page_start: e.page_start,
-                    page_end: e.page_end,
-                    source_spans: e.source_spans.clone(),
                     table_headers: e.table_headers.clone(),
                     score_rerank: None,
                     query_sources: Vec::new(),
@@ -1037,13 +928,7 @@ impl LanceStore {
                 "tags",
                 "source_kind",
                 "converter",
-                "page_start",
-                "page_end",
-                "source_spans",
                 "table_headers",
-                "id",
-                "doc_id",
-                "version_id",
             ]))
             .execute()
             .await
@@ -1093,26 +978,8 @@ impl LanceStore {
             let converter_col = batch
                 .column_by_name("converter")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let page_start_col = batch
-                .column_by_name("page_start")
-                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>());
-            let page_end_col = batch
-                .column_by_name("page_end")
-                .and_then(|c| c.as_any().downcast_ref::<UInt32Array>());
-            let source_spans_col = batch
-                .column_by_name("source_spans")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
             let table_headers_col = batch
                 .column_by_name("table_headers")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let ids_col = batch
-                .column_by_name("id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let doc_ids_col = batch
-                .column_by_name("doc_id")
-                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
-            let version_ids_col = batch
-                .column_by_name("version_id")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
@@ -1120,15 +987,6 @@ impl LanceStore {
                     continue;
                 }
                 entries.push(SymbolEntry {
-                    chunk_id: ids_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                    }),
-                    doc_id: doc_ids_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                    }),
-                    version_id: version_ids_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                    }),
                     text: texts.value(i).to_string(),
                     doc_name: doc_names.value(i).to_string(),
                     chunk_index: chunk_idxs.value(i),
@@ -1152,15 +1010,6 @@ impl LanceStore {
                         if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                     }),
                     converter: converter_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
-                    }),
-                    page_start: page_start_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i)) }
-                    }),
-                    page_end: page_end_col.and_then(|arr| {
-                        if arr.is_null(i) { None } else { Some(arr.value(i)) }
-                    }),
-                    source_spans: source_spans_col.and_then(|arr| {
                         if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                     }),
                     table_headers: table_headers_col.and_then(|arr| {
@@ -1492,8 +1341,6 @@ mod tests {
     fn sample_chunk(id: &str) -> DocumentChunk {
         DocumentChunk {
             id: id.to_string(),
-            doc_id: Some("doc_roundtrip".to_string()),
-            version_id: Some("ver_roundtrip".to_string()),
             doc_name: "表.md".to_string(),
             chunk_index: 0,
             text: "| Postcode | Sales_Rep_Name |\n|---|---|\n| 2121 | Jane |".to_string(),
@@ -1506,9 +1353,6 @@ mod tests {
             chunk_type: Some("table".to_string()),
             source_kind: Some("markdown".to_string()),
             converter: Some("native@1".to_string()),
-            page_start: Some(2),
-            page_end: Some(3),
-            source_spans: Some(r#"[{"page":2,"line_start":1,"line_end":3}]"#.to_string()),
             table_headers: Some(r#"["Postcode","Sales_Rep_Name"]"#.to_string()),
             doc_title: None,
             tags: None,
@@ -1566,27 +1410,10 @@ mod tests {
         assert_eq!(s("source_kind").as_deref(), Some("markdown"), "source_kind 列串位");
         assert_eq!(s("converter").as_deref(), Some("native@1"), "converter 列串位");
         assert_eq!(
-            s("source_spans").as_deref(),
-            Some(r#"[{"page":2,"line_start":1,"line_end":3}]"#),
-            "source_spans 列串位"
-        );
-        assert_eq!(
             s("table_headers").as_deref(),
             Some(r#"["Postcode","Sales_Rep_Name"]"#),
             "table_headers 列串位（§4.7 / R3）"
         );
-        assert_eq!(s("doc_id").as_deref(), Some("doc_roundtrip"), "doc_id 列串位");
-        assert_eq!(s("version_id").as_deref(), Some("ver_roundtrip"), "version_id 列串位");
-
-        let u = |col: &str| -> Option<u32> {
-            batch
-                .column_by_name(col)
-                .and_then(|c| c.as_any().downcast_ref::<arrow_array::UInt32Array>())
-                .map(|a| a.value(0))
-        };
-        assert_eq!(u("page_start"), Some(2), "page_start 列串位");
-        assert_eq!(u("page_end"), Some(3), "page_end 列串位");
-
         // vector 列必须仍在最后且维度正确（数组顺序与 schema 对齐的最终凭据）
         let vec_col = batch.column_by_name("vector").expect("vector 列存在");
         assert_eq!(
@@ -1734,9 +1561,6 @@ mod tests {
             "tags",
             "source_kind",
             "converter",
-            "page_start",
-            "page_end",
-            "source_spans",
             "table_headers",
         ] {
             assert!(

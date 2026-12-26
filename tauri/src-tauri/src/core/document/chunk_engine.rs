@@ -29,15 +29,6 @@ pub struct Chunk {
     pub path: Vec<String>,
     /// 分块类型（paragraph/code/table/list/quote/section 等）
     pub chunk_type: String,
-    /// **源码行区间**（1-based 闭区间，来自成员块的 `NodeMetadata`）。
-    ///
-    /// Phase 1 provenance：`db::chunk_splitter` 用「行 → 页」映射把它翻译成
-    /// `page_start/page_end`（方案 §4.4）。**区间只做溯源，不参与分块语义**——
-    /// chunk 边界仍完全由语义分组决定，因此可以跨页。
-    ///
-    /// `(0, 0)` 表示无源码行来源（保留给未来的合成 chunk）。
-    pub line_start: usize,
-    pub line_end: usize,
     /// **表格表头列名**（JSON 数组字符串，Plan B v2 §4.7 / 决策 R3）。
     ///
     /// 仅当 `chunk_type == "table"` 且正文里能找到 GFM 表格时非空。**只进 metadata，
@@ -47,18 +38,11 @@ pub struct Chunk {
     pub table_headers: Option<String>,
 }
 
-/// 分组用的块条目：块类型 + 正文 + **源码行区间**。
-///
-/// 改造前这里是 `(String, String)`，行区间在收集时被丢弃，导致 provenance 无法
-/// 从 AST 传播到 chunk（Phase 1 的卡点）。本结构只**多携带**行区间，
-/// 不改变任何分组/切分决策。
+/// 分组用的块条目：块类型 + 正文。
 #[derive(Debug, Clone)]
 struct BlockEntry {
     kind: String,
     text: String,
-    /// 1-based 闭区间
-    line_start: usize,
-    line_end: usize,
 }
 
 impl BlockEntry {
@@ -66,8 +50,6 @@ impl BlockEntry {
         Self {
             kind: node.node_type.as_str().to_string(),
             text: node.content.clone(),
-            line_start: node.metadata.start_line,
-            line_end: node.metadata.end_line,
         }
     }
 
@@ -76,26 +58,6 @@ impl BlockEntry {
         Self {
             kind: kind.to_string(),
             text: text.to_string(),
-            line_start: 1,
-            line_end: 1,
-        }
-    }
-
-    /// 成员块行区间并集（空集合返回 `(0, 0)`）
-    fn union_lines(entries: &[BlockEntry]) -> (usize, usize) {
-        let mut start = usize::MAX;
-        let mut end = 0usize;
-        for e in entries {
-            if e.line_start == 0 && e.line_end == 0 {
-                continue;
-            }
-            start = start.min(e.line_start);
-            end = end.max(e.line_end);
-        }
-        if start == usize::MAX {
-            (0, 0)
-        } else {
-            (start, end)
         }
     }
 }
@@ -208,9 +170,6 @@ impl SemanticChunkEngine {
                         embedding_text: emb,
                         path: path.to_vec(),
                         chunk_type: "heading".to_string(),
-                        // heading 导航 chunk 的溯源 = 该标题节点自身的行区间
-                        line_start: node.metadata.start_line,
-                        line_end: node.metadata.end_line,
                         table_headers: None,
                     });
                     *heading_chunks += 1;
@@ -295,7 +254,6 @@ impl SemanticChunkEngine {
                 &embed_prefix,
                 body,
                 &chunk_type,
-                BlockEntry::union_lines(&blocks),
             ));
             return;
         }
@@ -319,7 +277,6 @@ impl SemanticChunkEngine {
                 &embed_prefix,
                 body,
                 &chunk_type,
-                BlockEntry::union_lines(&blocks),
             ));
             return;
         }
@@ -365,14 +322,12 @@ impl SemanticChunkEngine {
                 let pieces = self.split_oversize_block(&block, available);
                 let last_piece_tail = pieces.last().cloned().unwrap_or_default();
                 for piece in pieces {
-                    // 每个分片继承源块的行区间（分片是块内二次切分，provenance 相同）
                     out.push(self.make_chunk(
                         path,
                         &context_prefix,
                         &embed_prefix,
                         piece,
                         &chunk_type,
-                        (block.line_start, block.line_end),
                     ));
                 }
                 // 后续组沿用最后一片的尾部（保持连续性）
@@ -481,7 +436,6 @@ impl SemanticChunkEngine {
             embed_prefix,
             body_for_chunk,
             chunk_type,
-            BlockEntry::union_lines(group),
         ));
         *prev_tail = tail_chars(&body, overlap_chars);
         group.clear();
@@ -552,7 +506,6 @@ impl SemanticChunkEngine {
         embed_prefix: &str,
         body: String,
         chunk_type: &str,
-        lines: (usize, usize),
     ) -> Chunk {
         let context_text = if context_prefix.is_empty() {
             body.clone()
@@ -576,8 +529,6 @@ impl SemanticChunkEngine {
             embedding_text,
             path: path.to_vec(),
             chunk_type: chunk_type.to_string(),
-            line_start: lines.0,
-            line_end: lines.1,
             // 只有表格块才提取；且只挂在 metadata 上（`embedding_text` 已在上面定稿，
             // 刻意不掺入表头词——见字段注释与 §8.1 `table_headers_metadata` 的断言要求）
             table_headers: if chunk_type == "table" {
