@@ -1904,6 +1904,10 @@ async function renderFile(relativePath = '', fileSpan) {
     // 面板左上角路径停留在旧文件（本 bug 的成因）。
     if (!currentExternalDoc && typeof docQaFileSwitched === 'function') setTimeout(docQaFileSwitched, 0);
     if (!currentExternalDoc) safeLocalStorageSet(LAST_FILE_KEY, relativePath);
+    if (window.__mdgoPdfViewerActive) {
+        // 切文件先销毁旧 PDF 的选区/上下文，避免小助手误用上一份 PDF 的 agent context。
+        try { await window.MdPdfViewer?.close?.(); } catch (_) { /* ignore */ }
+    }
     await switchToView(contentMain);
     // 打开新文件：先清掉上一个文件遗留的"待用真目录 / 转换类文档"标记。
     // 正常情况下 `generateTOC` 会消费并清空它们，但存在**提前返回、走不到 generateTOC**
@@ -10049,38 +10053,62 @@ async function renderTextFile(text) {
                 ">${escapedText}</pre>`;
 }
 
-// 当前 PDF 的 blob URL（供检索结果"跳到第 N 页"复用，不重新解析文件）
-let _currentPdfUrl = '';
-
-async function renderPDFFile(file, page) {
-    const arrayBuffer = await file.arrayBuffer();
-    const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
-    const pdfUrl = URL.createObjectURL(blob);
-    currentObjectUrls.push(pdfUrl);
-    _currentPdfUrl = pdfUrl;
-    contentMain.innerHTML = ` <iframe id="pdf-viewer-frame"
-                    src="${pdfUrl}${pdfPageFragment(page)}"
-                    style="width: 100%; height: calc(100vh - 20px); border: none;"
-                ></iframe> `;
-}
-
-/** Chromium 内置 PDF 阅读器支持 `#page=N` 片段；非法页号忽略。 */
-function pdfPageFragment(page) {
-    const n = Number(page);
-    return Number.isInteger(n) && n > 0 ? `#page=${n}` : '';
-}
-
 /**
- * 已打开 PDF 时跳到指定页（不重新加载文件，避免闪烁）。
- * 返回是否定位成功：非 PDF 视图或页号非法时返回 false，由调用方回落。
+ * PDF.js 查看器入口。
+ * 生产 Tauri 优先走 convertFileSrc 生成的本地 asset URL，由 viewer 直接读取；
+ * 浏览器开发模式或 asset URL 不可用时，才降级为 `file`/Blob 数据。
  */
-function gotoPdfPage(page) {
-    const frame = document.getElementById('pdf-viewer-frame');
-    if (!frame || !_currentPdfUrl) return false;
-    const frag = pdfPageFragment(page);
-    if (!frag) return false;
-    frame.src = _currentPdfUrl + frag;
-    return true;
+async function renderPDFFile(file) {
+    setControlsState({ demoBtn: false });
+    contentMain.classList.add('mdgo-pdf-host');
+    contentMain.scrollTop = 0;
+    contentMain.innerHTML = `<div class="mdgo-pdf-loading" role="status" aria-live="polite">
+        <span class="mdgo-pdf-spinner" aria-hidden="true"></span>
+        <span>正在加载中…</span>
+    </div>`;
+    const relPath = currentExternalDoc ? '' : (window.__mdgoCurrentRelativePath || '');
+    const absPath = currentExternalDoc?.path
+        ? normalizePath(currentExternalDoc.path)
+        : joinPath(normalizePath(currentRootPath), normalizePath(relPath));
+    const assetUrl = getAssetUrl(absPath) || '';
+    // 经典脚本可能先于 module 入口执行；等待 PDF.js 查看器注册，最多 3 秒。
+    for (let i = 0; i < 60 && !window.MdPdfViewer; i++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const api = window.MdPdfViewer;
+    if (!api || typeof api.open !== 'function') {
+        contentMain.classList.remove('mdgo-pdf-host');
+        contentMain.innerHTML = '<div style="padding:24px;color:#b42318;">PDF.js 查看器模块尚未加载，请重新打开应用或检查构建产物。</div>';
+        return;
+    }
+    try {
+        await api.open({
+            relPath,
+            absPath,
+            rootPath: currentRootPath,
+            fileName: currentFileName || (file && file.name) || relPath || 'PDF',
+            isExternal: !!currentExternalDoc,
+            assetUrl,
+            fallbackFile: file || null,
+        });
+    } catch (e) {
+        console.error('[PDF] 打开失败:', e);
+        try { await api.close?.(); } catch (_) { /* ignore */ }
+        contentMain.classList.remove('mdgo-pdf-host');
+        contentMain.innerHTML = `<div style="padding:24px;color:#b42318;">PDF 打开失败：${escapeHtml(String(e && e.message || e))}</div>`;
+    }
+}
+
+/** PDF.js 查看器页跳转；返回是否定位成功，由引用定位调用方决定是否继续文本兜底。 */
+async function gotoPdfPage(page) {
+    const api = window.MdPdfViewer;
+    if (!api || typeof api.isActive !== 'function' || !api.isActive()) return false;
+    try {
+        if (typeof api.waitUntilReady === 'function') await api.waitUntilReady();
+        return !!api.gotoPage(page);
+    } catch (_) {
+        return false;
+    }
 }
 
 async function renderCSVFile(text) {
@@ -12740,9 +12768,18 @@ async function updateLastFileKey(oldPath, newPath) {
 async function readMarkers() {
     if (_markersMap !== null) return Object.fromEntries(_markersMap);
     try {
-        const fh = await getFileHandleByDirHandle(await getDataDir(), INDEX_MARKERS_FILE);
+        // 标记索引按 JSON 对象存储；缺失时创建，空文件写入 "{}"，避免后续按文件读取报错。
+        const fh = await getFileHandleByDirHandle(await getDataDir(), INDEX_MARKERS_FILE, { create: true });
         const text = await getFileContent(fh);
-        const data = text.trim() ? JSON.parse(text) : {};
+        if (!text.trim()) {
+            await writeFileHandle(fh, '{}');
+            _markersMap = new Map();
+            return {};
+        }
+        const data = JSON.parse(text);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            throw new Error('标记数据格式无效，应为 JSON 对象');
+        }
         _markersMap = new Map(Object.entries(data));
         return data;
     } catch (e) {
@@ -12754,15 +12791,16 @@ async function readMarkers() {
 
 let _markersWriteLock = Promise.resolve();
 async function writeMarkers(data) {
-    if (isEmpty(data)) return;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    const payload = data instanceof Map ? Object.fromEntries(data) : data;
     // 串行化写入，防止读-改-写竞态条件
     const prev = _markersWriteLock;
     let resolve;
     _markersWriteLock = new Promise(r => { resolve = r; });
     await prev;
     try {
-        await writeFileByDirHandle(await getDataDir(), INDEX_MARKERS_FILE, JSON.stringify(data));
-        _markersMap = data instanceof Map ? data : new Map(Object.entries(data));
+        await writeFileByDirHandle(await getDataDir(), INDEX_MARKERS_FILE, JSON.stringify(payload));
+        _markersMap = new Map(Object.entries(payload));
     } catch (e) {
         _markersMap = new Map();
         console.error('写入标记数据失败:', e);
@@ -17660,6 +17698,8 @@ function _isSelectionInViewContext(sel, ctx) {
 
 // 选区变化处理（主文档和 iframe 共用）
 function _handleSelectionChangeCore() {
+    // PDF.js 查看器有自己的选区工具栏与几何锚点；Markdown/文本的选区工具栏必须让路。
+    if (window.__mdgoPdfViewerActive) { hideMarkdownSelectionToolbar(); return; }
     clearTimeout(_selectionDebounceId);
     _selectionDebounceId = setTimeout(() => {
         if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
@@ -17684,6 +17724,7 @@ function _handleSelectionChangeCore() {
 
 // mouseup 处理（主文档和 iframe 共用）
 function _handleMouseUpCore(e) {
+    if (window.__mdgoPdfViewerActive) { hideMarkdownSelectionToolbar(); return; }
     if (!isSelectViewActive()) { hideMarkdownSelectionToolbar(); return; }
     if (selectionToolbar.contains(e.target)) return;
     const ctx = _getSelectionContext();
@@ -23824,6 +23865,11 @@ async function savePartialAssistantMessage(sessionIdOverride) {
                     score: s.score || 0,
                     snippet: s.text || '',
                     path_json: s.path_json || '',
+                    page_start: s.page_start || null,
+                    page_end: s.page_end || null,
+                    doc_id: s.doc_id || null,
+                    version_id: s.version_id || null,
+                    chunk_id: s.chunk_id || null,
                 }));
                 await window.__TAURI__.core.invoke('chat_message_sources_save', {
                     dirPath: currentRootPath,
@@ -25045,6 +25091,15 @@ function renderChatSources(container, sources) {
             const nameSpan = document.createElement('span');
             nameSpan.textContent = path;
             infoDiv.appendChild(nameSpan);
+            if (s.page_start) {
+                const pageSpan = document.createElement('span');
+                pageSpan.className = 'source-page-badge';
+                pageSpan.textContent = s.page_end && s.page_end !== s.page_start
+                    ? `P${s.page_start}–${s.page_end}` : `P${s.page_start}`;
+                pageSpan.title = 'PDF 页码（点击来源可定位）';
+                pageSpan.style.cssText = 'margin-left:6px;font-size:11px;color:#2563eb;font-weight:600;';
+                infoDiv.appendChild(pageSpan);
+            }
 
             // 代码符号（code_lookup 命中）：显示符号名与类型徽标
             if (s.symbol_name) {
@@ -25169,6 +25224,19 @@ async function openSourceAndLocate(source) {
         }
     }
     await openFileFromPath(docName);
+    // PDF.js 查看器自带 ready promise；不再依赖固定 150ms 猜加载完成。
+    if (getExt(docName).toLowerCase() === 'pdf' && window.MdPdfViewer?.locate) {
+        try {
+            return await window.MdPdfViewer.locate({
+                page: source.page_start || source.page || 1,
+                quote: (source.snippet || source.text || '').trim(),
+                fileName: docName,
+            });
+        } catch (e) {
+            console.warn('PDF 引用定位失败:', e);
+            return false;
+        }
+    }
     // 文件渲染为异步流程，延迟后等待渲染完成再定位
     return new Promise((resolve) => {
         setTimeout(async () => {
@@ -25192,9 +25260,18 @@ async function locateInOpenedFile(source) {
     const snippet = (source.snippet || source.text || '').trim();
     const pathJson = source.path_json;
     const ext = getExt(docName).toLowerCase();
-    // PDF：页码由后端索引给出（page_start），优先按页定位；失败时继续走文本兜底。
-    if (ext === 'pdf' && source.page && gotoPdfPage(source.page)) {
-        return true;
+    // PDF：PDF.js 查看器已就绪时按页 + 原文片段定位；不再有 150ms 固定延时。
+    if (ext === 'pdf') {
+        if (window.MdPdfViewer?.locate) {
+            const ok = await window.MdPdfViewer.locate({
+                page: source.page || source.page_start || 1,
+                quote: snippet,
+                fileName: docName,
+            });
+            if (ok) return true;
+        }
+        showNotification('已打开 PDF（未定位到精确位置，请手动查找）', 'info');
+        return false;
     }
     // 大纲类文档：按层级路径定位节点
     if ((ext === 'opml' || ext === 'mm') && pathJson) {
@@ -26273,6 +26350,7 @@ async function sendLlmQuery(text) {
             dirPath: currentRootPath,
             sessionId: currentSessionId,
             includeMemory: isChatMemoryEnabledForSession(currentSessionId),
+            pdfContext: (window.MdPdfViewer?.getAgentContext?.() || window.__mdgoCurrentPdfAgentContext || null),
         });
     } catch (err) {
         if (err.name !== 'AbortError' && !llmDone) {

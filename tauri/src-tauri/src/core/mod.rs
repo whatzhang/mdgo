@@ -28,6 +28,7 @@ pub mod sync;
 
 pub mod chat_types;
 pub mod docagent;
+pub mod pdfkb;
 /// 进程级共享 HTTP 客户端（连接池复用；见模块注释）。
 pub mod http;
 /// ONNX Runtime 共享层（Environment / Session 构建 / 显存闸门 / 可恢复降级）。

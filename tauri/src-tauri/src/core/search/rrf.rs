@@ -42,6 +42,9 @@ impl Default for RrfConfig {
 /// 融合中间条目（按 doc_name + chunk_index 合并各路贡献）。
 #[derive(Default)]
 struct Entry {
+    doc_id: Option<String>,
+    version_id: Option<String>,
+    chunk_id: Option<String>,
     rrf_score: f32,
     score_vec: f32,
     score_bm25: f32,
@@ -97,6 +100,9 @@ fn accumulate(
                 entry.page_end = entry.page_end.or(hit.page_end);
                 entry.source_spans = entry.source_spans.clone().or(hit.source_spans);
                 entry.table_headers = entry.table_headers.clone().or(hit.table_headers);
+                entry.doc_id = entry.doc_id.clone().or(hit.doc_id);
+                entry.version_id = entry.version_id.clone().or(hit.version_id);
+                entry.chunk_id = entry.chunk_id.clone().or(hit.chunk_id);
             }
             FuseField::Bm25 => {
                 entry.score_bm25 = entry.score_bm25.max(hit.score_bm25.max(hit.score));
@@ -136,6 +142,15 @@ fn accumulate(
                 }
                 if entry.table_headers.is_none() {
                     entry.table_headers = hit.table_headers;
+                }
+                if entry.doc_id.is_none() {
+                    entry.doc_id = hit.doc_id;
+                }
+                if entry.version_id.is_none() {
+                    entry.version_id = hit.version_id;
+                }
+                if entry.chunk_id.is_none() {
+                    entry.chunk_id = hit.chunk_id;
                 }
             }
             // 符号路：携带符号证据（symbol_name/symbol_kind）供下游保留与展示；
@@ -178,6 +193,15 @@ fn accumulate(
                 }
                 if entry.table_headers.is_none() {
                     entry.table_headers = hit.table_headers;
+                }
+                if entry.doc_id.is_none() {
+                    entry.doc_id = hit.doc_id;
+                }
+                if entry.version_id.is_none() {
+                    entry.version_id = hit.version_id;
+                }
+                if entry.chunk_id.is_none() {
+                    entry.chunk_id = hit.chunk_id;
                 }
             }
         }
@@ -242,6 +266,9 @@ pub fn rrf_fuse(
         .map(|(doc_name, chunk_index, e)| SearchHit {
             text: e.text,
             doc_name,
+            doc_id: e.doc_id,
+            version_id: e.version_id,
+            chunk_id: e.chunk_id,
             chunk_index,
             score: (e.rrf_score * norm).clamp(0.0, 1.0),
             score_vec: e.score_vec.clamp(0.0, 1.0),

@@ -169,6 +169,11 @@ impl ChatStore {
                 score REAL NOT NULL DEFAULT 0,
                 snippet TEXT NOT NULL DEFAULT '',
                 path_json TEXT DEFAULT '',
+                page_start INTEGER,
+                page_end INTEGER,
+                doc_id TEXT,
+                version_id TEXT,
+                chunk_id TEXT,
                 FOREIGN KEY (message_id) REFERENCES chat_messages(id) ON DELETE CASCADE
             );
 
@@ -251,6 +256,19 @@ impl ChatStore {
         if !has_path_json {
             conn.execute_batch("ALTER TABLE chat_message_sources ADD COLUMN path_json TEXT DEFAULT ''")
                 .map_err(|e| format!("添加 path_json 列失败: {}", e))?;
+        }
+        // 兼容旧表：PDF 检索来源的页码 provenance（1-based）
+        for col in ["page_start", "page_end", "doc_id", "version_id", "chunk_id"] {
+            let has_col: bool = conn
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('chat_message_sources') WHERE name=?1")
+                .and_then(|mut stmt| stmt.query_row(rusqlite::params![col], |row| row.get::<_, i32>(0)))
+                .map(|count| count > 0)
+                .unwrap_or(false);
+            if !has_col {
+                let typ = if matches!(col, "page_start" | "page_end") { "INTEGER" } else { "TEXT" };
+                conn.execute_batch(&format!("ALTER TABLE chat_message_sources ADD COLUMN {col} {typ}"))
+                    .map_err(|e| format!("添加 {col} 列失败: {}", e))?;
+            }
         }
 
         // 兼容旧表：添加 tool_calls 列（如果不存在）
@@ -979,7 +997,7 @@ impl ChatStore {
             for (old_msg_id, new_msg_id) in &id_map {
                 let mut src_stmt = conn
                     .prepare_cached(
-                        "SELECT doc_name, score, snippet, path_json
+                        "SELECT doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id
                          FROM chat_message_sources WHERE message_id = ?1",
                     )
                     .map_err(|e| format!("查询引用来源失败: {}", e))?;
@@ -990,22 +1008,32 @@ impl ChatStore {
                             row.get::<_, f32>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, Option<i64>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, Option<String>>(8)?,
                         ))
                     })
                     .map_err(|e| format!("查询引用来源失败: {}", e))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
-                for (doc_name, score, snippet, path_json) in sources {
+                for (doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id) in sources {
                     conn.execute(
-                        "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         rusqlite::params![
                             Uuid::new_v4().to_string(),
                             new_msg_id,
                             doc_name,
                             score,
                             snippet,
-                            path_json.unwrap_or_default()
+                            path_json.unwrap_or_default(),
+                            page_start,
+                            page_end,
+                            doc_id,
+                            version_id,
+                            chunk_id
                         ],
                     )
                     .map_err(|e| format!("复制引用来源失败: {}", e))?;
@@ -1368,6 +1396,18 @@ impl ChatStore {
 
     /// 保存消息的引用来源（Agent 模式）
     /// 先删除该 message_id 下已有的 sources，再插入新的，保证幂等。
+    pub fn message_session_id(&self, message_id: &str) -> Result<Option<String>, String> {
+        self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT session_id FROM chat_messages WHERE id = ?1",
+                rusqlite::params![message_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询消息所属会话失败: {}", e))
+        })
+    }
+
     pub fn save_message_sources(
         &self,
         message_id: &str,
@@ -1386,8 +1426,8 @@ impl ChatStore {
 
             for src in sources {
                 conn.execute(
-                    "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![src.id, message_id, src.doc_name, src.score, src.snippet, src.path_json.as_deref().unwrap_or("")],
+                    "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    rusqlite::params![src.id, message_id, src.doc_name, src.score, src.snippet, src.path_json.as_deref().unwrap_or(""), src.page_start, src.page_end, src.doc_id, src.version_id, src.chunk_id],
                 )
                 .map_err(|e| format!("保存引用来源失败: {}", e))?;
             }
@@ -1400,7 +1440,7 @@ impl ChatStore {
         self.pool.with_read(|conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT id, message_id, doc_name, score, snippet, path_json FROM chat_message_sources WHERE message_id = ?1 ORDER BY score DESC",
+                    "SELECT id, message_id, doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id FROM chat_message_sources WHERE message_id = ?1 ORDER BY score DESC",
                 )
                 .map_err(|e| format!("查询引用来源失败: {}", e))?;
 
@@ -1420,6 +1460,11 @@ impl ChatStore {
                         score,
                         snippet,
                         path_json: if path_json.is_empty() { None } else { Some(path_json) },
+                        page_start: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                        page_end: row.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                        doc_id: row.get::<_, Option<String>>(8)?,
+                        version_id: row.get::<_, Option<String>>(9)?,
+                        chunk_id: row.get::<_, Option<String>>(10)?,
                     })
                 })
                 .map_err(|e| format!("查询引用来源失败: {}", e))?
@@ -1439,7 +1484,7 @@ impl ChatStore {
         // 构建占位符
         let placeholders: Vec<String> = message_ids.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect();
         let sql = format!(
-            "SELECT id, message_id, doc_name, score, snippet, path_json FROM chat_message_sources WHERE message_id IN ({}) ORDER BY score DESC",
+            "SELECT id, message_id, doc_name, score, snippet, path_json, page_start, page_end, doc_id, version_id, chunk_id FROM chat_message_sources WHERE message_id IN ({}) ORDER BY score DESC",
             placeholders.join(",")
         );
 
@@ -1466,6 +1511,11 @@ impl ChatStore {
                         score,
                         snippet,
                         path_json: if path_json.is_empty() { None } else { Some(path_json) },
+                        page_start: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                        page_end: row.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                        doc_id: row.get::<_, Option<String>>(8)?,
+                        version_id: row.get::<_, Option<String>>(9)?,
+                        chunk_id: row.get::<_, Option<String>>(10)?,
                     })
                 })
                 .map_err(|e| format!("查询引用来源失败: {}", e))?;

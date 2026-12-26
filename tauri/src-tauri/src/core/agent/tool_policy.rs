@@ -45,6 +45,10 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "mail_search",
     "mail_get",
     "mail_related_docs",
+    // PDF 查看器绑定的只读工具（人工批注/文档 Link 工具已删除）。
+    "pdf_get_current_context",
+    "pdf_get_page",
+    "pdf_search",
     "goal_status",
     // 以下只影响当前 Agent 激活态或向用户提问，不修改用户数据。
     "activate_skill",
@@ -139,5 +143,16 @@ mod tests {
         assert!(is_read_only_call_allowed("read", &json!({})));
         assert!(is_read_only_call_allowed("subagent_list", &json!({})));
         assert!(is_read_only_call_allowed("ask_user_question", &json!({})));
+    }
+
+    #[test]
+    fn readonly_allows_pdf_read_tools() {
+        for tool in [
+            "pdf_get_current_context",
+            "pdf_get_page",
+            "pdf_search",
+        ] {
+            assert!(is_read_only_call_allowed(tool, &json!({})), "{tool} 应允许只读");
+        }
     }
 }

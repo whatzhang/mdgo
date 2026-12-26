@@ -18,6 +18,8 @@ struct FileEvent {
     is_remove: bool,
     /// 目录事件（新建/删除目录）仅通知前端刷新，不参与索引
     is_dir: bool,
+    /// 同一 notify Rename 事件中的旧相对路径（仅在 new path 事件上携带）
+    rename_from: Option<String>,
     timestamp: Instant,
 }
 
@@ -206,9 +208,28 @@ impl WatcherService {
             }
 
             let is_remove = matches!(event.kind, EventKind::Remove(_));
+            let is_rename_event = matches!(
+                event.kind,
+                EventKind::Modify(notify::event::ModifyKind::Name(_))
+            );
 
             for event_path in &event.paths {
                 let abs_path = event_path.to_string_lossy().to_string();
+                let mut rename_from_abs: Option<String> = None;
+                if is_rename_event && event.paths.len() >= 2 {
+                    // notify 的 rename 同时给出旧/新路径；只发新路径事件并附带旧路径，
+                    // 旧路径不再作为独立 Remove 事件（否则会误判为真实删除）。
+                    if !event_path.exists() {
+                        continue;
+                    }
+                    if let Some(old_path) = event
+                        .paths
+                        .iter()
+                        .find(|p| *p != event_path && !p.exists())
+                    {
+                        rename_from_abs = Some(old_path.to_string_lossy().to_string());
+                    }
+                }
 
                 // 目录事件判断：
                 // - 新建/删除目录按事件变体（Create/Remove 的 Folder）
@@ -245,11 +266,20 @@ impl WatcherService {
                 if !ignore.allows_path(&rel, is_dir) {
                     continue;
                 }
+                let rename_from = rename_from_abs.and_then(|old_abs| {
+                    let old_rel = old_abs.strip_prefix(&watch_dir)?.replace('\\', "/");
+                    if old_rel.contains(".mdgo") || !ignore.allows_path(&old_rel, false) {
+                        None
+                    } else {
+                        Some(old_rel)
+                    }
+                });
 
                 let _ = notify_tx.send(FileEvent {
                     rel_path: rel,
                     is_remove,
                     is_dir,
+                    rename_from,
                     timestamp: Instant::now(),
                 });
             }
@@ -611,8 +641,8 @@ async fn run_debounce_loop(
     let burst_quiet = Duration::from_millis(1500);
     let burst_max_wait = Duration::from_secs(60);
 
-    // 待处理事件表：rel_path → (最后一次时间戳, 是否为 Remove, 是否为目录)
-    let mut pending: HashMap<String, (Instant, bool, bool)> = HashMap::new();
+    // 待处理事件表：rel_path → (最后一次时间戳, 是否为 Remove, 是否为目录, rename 来源)
+    let mut pending: HashMap<String, (Instant, bool, bool, Option<String>)> = HashMap::new();
     // 最近一条事件到达时间 / 当前突发起始时间
     let mut last_event_at: Option<Instant> = None;
     let mut burst_since: Option<Instant> = None;
@@ -630,13 +660,13 @@ async fn run_debounce_loop(
                 }
                 last_event_at = Some(now);
                 match pending.get(&event.rel_path) {
-                    Some((existing_time, _, _)) if *existing_time > event.timestamp => {
+                    Some((existing_time, _, _, _)) if *existing_time > event.timestamp => {
                         // 旧事件，保留现有的
                     }
                     _ => {
                         pending.insert(
                             event.rel_path,
-                            (event.timestamp, event.is_remove, event.is_dir),
+                            (event.timestamp, event.is_remove, event.is_dir, event.rename_from),
                         );
                     }
                 }
@@ -686,11 +716,11 @@ async fn run_debounce_loop(
                 }
 
                 // 定时检查：找出已达到静默期的事件
-                let mut to_process: Vec<(String, bool, bool)> = Vec::new();
+                let mut to_process: Vec<(String, bool, bool, Option<String>)> = Vec::new();
 
-                pending.retain(|path, (time, is_remove, is_dir)| {
+                pending.retain(|path, (time, is_remove, is_dir, rename_from)| {
                     if now.duration_since(*time) >= debounce_delay {
-                        to_process.push((path.clone(), *is_remove, *is_dir));
+                        to_process.push((path.clone(), *is_remove, *is_dir, rename_from.clone()));
                         false
                     } else {
                         true
@@ -705,7 +735,7 @@ async fn run_debounce_loop(
                 let mut removes: Vec<String> = Vec::new();
                 let mut modifies: Vec<(String, String)> = Vec::new();
                 let mut dir_changes: Vec<String> = Vec::new();
-                for (path, is_remove, is_dir) in &to_process {
+                for (path, is_remove, is_dir, _) in &to_process {
                     if *is_dir {
                         dir_changes.push(path.clone());
                         continue;
@@ -718,9 +748,72 @@ async fn run_debounce_loop(
                     }
                 }
 
+                // 同一 notify Rename 事件：旧/新路径哈希一致才认作重命名，保留 doc_id；
+                // 复制/另存不携带 rename_from，不会误合并为新旧同一文档。
+                let mut rename_pairs: Vec<(String, String)> = Vec::new();
+                let mut renamed_sources: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut renamed_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for (path, is_remove, is_dir, rename_from) in &to_process {
+                    if *is_dir || *is_remove {
+                        continue;
+                    }
+                    let Some(old) = rename_from.as_ref() else { continue; };
+                    let abs_path = format!("{}/{}", dir_path, path);
+                    let Ok((new_hash, _)) = utils::hash_file_sha256(Path::new(&abs_path)) else {
+                        removes.push(old.clone());
+                        continue;
+                    };
+                    let old_hash = crate::core::pdfkb::current_file_hash_for_path(&dir_path, old);
+                    if old_hash.as_deref() != Some(new_hash.as_str()) {
+                        removes.push(old.clone());
+                        continue;
+                    }
+                    match crate::core::pdfkb::rename_document_path(&dir_path, old, path) {
+                        Ok(Some(_doc_id)) => {
+                            rename_pairs.push((old.clone(), path.clone()));
+                            renamed_sources.insert(old.clone());
+                            renamed_targets.insert(path.clone());
+                        }
+                        Ok(None) => removes.push(old.clone()),
+                        Err(e) => {
+                            log::warn!("[watcher] 重命名保留 doc_id 失败 ({} -> {}): {}", old, path, e);
+                            removes.push(old.clone());
+                        }
+                    }
+                }
+                if !rename_pairs.is_empty() {
+                    removes.retain(|p| !renamed_sources.contains(p));
+                    modifies.retain(|(p, _)| !renamed_targets.contains(p));
+                }
+                // 平台兼容兜底：部分平台把 rename 拆成 From/To 两个独立事件（没有配对信息）。
+                // 同一防抖批次中，旧路径删除 + 新路径出现且内容哈希一致，也视为重命名保留 doc_id。
+                if !removes.is_empty() && !modifies.is_empty() {
+                    let old_candidates = removes.clone();
+                    for old in old_candidates {
+                        let Some(old_hash) = crate::core::pdfkb::current_file_hash_for_path(&dir_path, &old) else {
+                            continue;
+                        };
+                        let matched_idx = modifies.iter().position(|(_, abs_path)| {
+                            utils::hash_file_sha256(Path::new(abs_path))
+                                .map(|(hash, _)| hash == old_hash)
+                                .unwrap_or(false)
+                        });
+                        let Some(idx) = matched_idx else { continue; };
+                        let (new_path, _) = modifies[idx].clone();
+                        match crate::core::pdfkb::rename_document_path(&dir_path, &old, &new_path) {
+                            Ok(Some(_doc_id)) => {
+                                rename_pairs.push((old.clone(), new_path.clone()));
+                                removes.retain(|p| p != &old);
+                                modifies.remove(idx);
+                            }
+                            Ok(None) | Err(_) => { /* 保持常规删除/新增路径 */ }
+                        }
+                    }
+                }
+
                 // 外部编辑可能绕过 Agent 写路径：watcher 看到变更后同步失效只读/文档解析缓存，
                 // 避免“磁盘已变、read/read_section 仍返回旧内容”（文件列表缓存在本轮末尾统一失效）。
-                for (path, _, _) in &to_process {
+                for (path, _, _, _) in &to_process {
                     crate::core::agent::tools::invalidate_read_caches_for_path(&dir_path, path);
                 }
 
@@ -735,14 +828,32 @@ async fn run_debounce_loop(
                         to_process.len()
                     );
                     let now2 = std::time::Instant::now();
-                    for (path, is_remove, is_dir) in to_process {
-                        pending.insert(path, (now2, is_remove, is_dir));
+                    for (path, is_remove, is_dir, rename_from) in to_process {
+                        pending.insert(path, (now2, is_remove, is_dir, rename_from));
                     }
                     continue;
                 } else {
                     // 收集本次实际发生变更的相对路径（含目录事件），防抖合并后统一通知前端刷新
                     let mut changed_paths: Vec<String> = dir_changes;
+                    for (old, new) in &rename_pairs {
+                        // 即使索引开关关闭，也要通知文件树刷新旧/新两个路径。
+                        changed_paths.push(old.clone());
+                        changed_paths.push(new.clone());
+                    }
                     if indexing_enabled.load(Ordering::Acquire) {
+                        // 重命名：清掉旧路径的索引行，新路径走常规批量索引；
+                        // pdfkb 路径已在上方切到同一 doc_id。
+                        for (old, new) in &rename_pairs {
+                            log::info!("[watcher] 处理重命名: {} -> {}", old, new);
+                            if let Err(e) = indexer.remove_file(&dir_path, old).await {
+                                log::error!("[watcher] 重命名旧索引清理失败 ({} -> {}): {}", old, new, e);
+                                on_error(&format!("重命名旧索引清理失败 ({}): {}", old, e));
+                            }
+                            let abs_path = format!("{}/{}", dir_path, new);
+                            if Path::new(&abs_path).exists() {
+                                modifies.push((new.clone(), abs_path));
+                            }
+                        }
                         // 删除事件逐个处理（无 Embedding 开销）
                         for path in &removes {
                             log::info!("[watcher] 处理删除: {}", path);
@@ -772,9 +883,15 @@ async fn run_debounce_loop(
                         changed_paths.extend(
                             to_process
                                 .iter()
-                                .filter(|(_, _, is_dir)| !is_dir)
-                                .map(|(p, _, _)| p.clone()),
+                                .filter(|(_, _, is_dir, _)| !is_dir)
+                            .map(|(p, _, _, _)| p.clone()),
                         );
+                    }
+                    // 只有实际删除/移出（已排除 rename 配对）才把文档来源置为 unavailable。
+                    for path in &removes {
+                        if let Err(e) = crate::core::pdfkb::mark_path_unavailable(&dir_path, path) {
+                            log::warn!("[watcher] 标记文档不可用失败 ({}): {}", path, e);
+                        }
                     }
                     if !changed_paths.is_empty() {
                         on_changed(&changed_paths);

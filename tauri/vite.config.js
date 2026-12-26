@@ -31,6 +31,11 @@ export default defineConfig({
                 find: /^pptx-vanilla-viewer$/,
                 replacement: fileURLToPath(new URL('./node_modules/pptx-vanilla-viewer/dist/index.js', import.meta.url)),
             },
+            // PDF.js：仓库源码在上一级目录，依赖仍装在 tauri/node_modules。
+            {
+                find: /^pdf-lib$/,
+                replacement: fileURLToPath(new URL('./node_modules/pdf-lib/dist/pdf-lib.esm.js', import.meta.url)),
+            },
         ],
     },
     plugins: [
@@ -41,12 +46,17 @@ export default defineConfig({
                         'css_js/**',
                         '!css_js/snipaste.png',
                         '!css_js/modules/js/documents/pptx-preview*.mjs',
+                        '!css_js/modules/js/documents/pdf-viewer*.mjs',
                         '!index_cdn.html',
                         '!index.html',
                         '!css_js/cdn/isomorphic-git.min.js',
                         '!docs/**',
                         '!retrieval_eval/**',
                     ],
+                    dest: '.',
+                },
+                {
+                    src: 'pdfjs-viewer/**',
                     dest: '.',
                 },
             ],

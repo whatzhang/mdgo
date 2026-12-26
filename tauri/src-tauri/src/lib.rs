@@ -562,6 +562,10 @@ pub fn run() {
     let tray_ok_for_close = tray_ok.clone();
 
     let builder = tauri::Builder::default()
+        // 受限 PDF 资源：URL 只携带 doc_id，由后端在当前知识库内解析并支持 Range/206。
+        .register_uri_scheme_protocol("mdgo-pdf", |ctx, request| {
+            crate::core::pdfkb::protocol::handle_pdf_protocol(ctx.app_handle(), &request)
+        })
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             // 已运行实例收到第二次启动：文件参数转交唯一主实例，不能启动第二个窗口。
             let files: Vec<std::path::PathBuf> = argv
@@ -1098,6 +1102,11 @@ pub fn run() {
             // 文档预览（Phase 0B：与索引共用 DocumentLoader）
             commands::doc::document_preview,
             commands::llm::doc_agent_query,
+            commands::pdfkb::pdf_document_open,
+            commands::pdfkb::pdf_document_apply_change,
+            commands::pdfkb::pdf_citations_create,
+            commands::pdfkb::pdf_citations_list,
+            commands::pdfkb::pdf_assistant_citations_save,
             // LLM 命令
             commands::llm::agent_query,
             commands::llm::agent_steer,

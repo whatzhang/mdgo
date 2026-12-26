@@ -174,6 +174,8 @@ pub const SKILL_GATED_VISIBLE_TOOLS: &[&str] = &[
     // 邮件（P0）：账号/列表/检索/详情/关联/发送/存草稿/沉淀
     "mail_accounts", "mail_list", "mail_search", "mail_get",
     "mail_related_docs", "mail_send", "mail_save_draft", "mail_save_to_kb",
+    // PDF：打开查看器时由共享 PDF Agent 工具层自动注册；读写均需遵循同一白名单。
+    "pdf_get_current_context", "pdf_get_page", "pdf_search",
 ];
 
 // ─── Action Claim Guard（P0-3）声明表 ───

@@ -47,6 +47,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "goal_create", "goal_status", "goal_complete", "workflow_run", "self_review",
     "remember", "forget", "search_memory", "update_memory", "todo_write", "ask_user_question",
     "ai_usage", "agent_schedule",
+    "pdf_get_current_context", "pdf_get_page", "pdf_search",
 ];
 
 /// 工具展示名（与前端 fallback 一致；Tauri 模式下前端以此清单为准）

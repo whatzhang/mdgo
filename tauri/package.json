@@ -24,6 +24,7 @@
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-fs": "^2.8.0",
     "@tauri-apps/plugin-store": "^2",
+    "pdf-lib": "^1.17.1",
     "pptx-vanilla-viewer": "4.8.0"
   }
 }

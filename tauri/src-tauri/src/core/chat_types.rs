@@ -106,4 +106,15 @@ pub struct ChatMessageSource {
     pub snippet: String,
     /// OPML 节点路径 JSON 数组（仅 OPML 文件有值）
     pub path_json: Option<String>,
+    /// PDF 检索命中页码（1-based；仅 PDF provenance 可用时存在）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
 }

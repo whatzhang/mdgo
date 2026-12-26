@@ -1001,7 +1001,7 @@
                 return shown + more;
             };
 
-            let html = '<div style="margin-top:0.625rem;padding-top:0.5rem;border-top:1px dashed var(--border);font-size:12px;">';
+            let html = '<div style="margin-top:0.125rem;border-top:1px dashed var(--border);font-size:12px;">';
 
             if (skipped.length) {
                 html += `<div style="font-weight:600;color:#b45309;margin-bottom:0.125rem;">`

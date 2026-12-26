@@ -1,4 +1,4 @@
-﻿use arrow_array::{
+use arrow_array::{
     Array, FixedSizeListArray, Float32Array, RecordBatch, StringArray, UInt32Array,
     types::Float32Type,
 };
@@ -55,6 +55,9 @@ fn chunk_fields() -> Vec<Field> {
         Field::new("source_spans", DataType::Utf8, true),
         // Plan B v2 / §4.7（决策 R3）：表格表头列名（JSON 数组字符串）
         Field::new("table_headers", DataType::Utf8, true),
+        // 文档身份与版本 provenance（可选：PDF/Markdown 等已登记文档有值）
+        Field::new("doc_id", DataType::Utf8, true),
+        Field::new("version_id", DataType::Utf8, true),
     ]
 }
 
@@ -73,6 +76,12 @@ fn vector_field(dim: i32) -> Field {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DocumentChunk {
     pub id: String,
+    /// 独立文档身份（PDF/Markdown 索引阶段登记后填充）；其他文件可为 None。
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    /// 生成该 chunk 时对应的文档版本元数据 id。
+    #[serde(default)]
+    pub version_id: Option<String>,
     pub doc_name: String,
     pub chunk_index: u32,
     pub text: String,
@@ -127,6 +136,15 @@ pub enum QuerySource {
 pub struct SearchHit {
     pub text: String,
     pub doc_name: String,
+    /// 独立文档身份；非 PDF/Markdown 或旧索引行可为 None。
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    /// 生成该命中的文档版本元数据 id。
+    #[serde(default)]
+    pub version_id: Option<String>,
+    /// 稳定的 chunk 身份（== DocumentChunk.id；不再混用名为 doc_id 的字段）。
+    #[serde(default)]
+    pub chunk_id: Option<String>,
     pub chunk_index: u32,
     pub score: f32,
     pub score_vec: f32,
@@ -173,6 +191,9 @@ pub struct SearchHit {
 /// 代码符号条目缓存（search_symbols 内存过滤用，避免每次查询全表 LIKE 扫描）
 #[derive(Debug, Clone)]
 struct SymbolEntry {
+    chunk_id: Option<String>,
+    doc_id: Option<String>,
+    version_id: Option<String>,
     text: String,
     doc_name: String,
     chunk_index: u32,
@@ -544,6 +565,8 @@ impl LanceStore {
         let mut page_end_arr: Vec<Option<u32>> = Vec::with_capacity(n);
         let mut source_spans_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut table_headers_arr: Vec<Option<&str>> = Vec::with_capacity(n);
+        let mut doc_id_arr: Vec<Option<&str>> = Vec::with_capacity(n);
+        let mut version_id_arr: Vec<Option<&str>> = Vec::with_capacity(n);
 
         for chunk in chunks {
             id_arr.push(chunk.id.as_str());
@@ -563,6 +586,8 @@ impl LanceStore {
             page_end_arr.push(chunk.page_end);
             source_spans_arr.push(chunk.source_spans.as_deref());
             table_headers_arr.push(chunk.table_headers.as_deref());
+            doc_id_arr.push(chunk.doc_id.as_deref());
+            version_id_arr.push(chunk.version_id.as_deref());
         }
 
         let vector_arrays: Vec<Option<Vec<Option<f32>>>> = vectors
@@ -600,6 +625,8 @@ impl LanceStore {
                 Arc::new(UInt32Array::from(page_end_arr)),
                 Arc::new(StringArray::from(source_spans_arr)),
                 Arc::new(StringArray::from(table_headers_arr)),
+                Arc::new(StringArray::from(doc_id_arr)),
+                Arc::new(StringArray::from(version_id_arr)),
                 Arc::new(vector_arr),
             ],
         )
@@ -805,6 +832,15 @@ impl LanceStore {
             let table_headers_col = batch
                 .column_by_name("table_headers")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let ids_col = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let doc_ids_col = batch
+                .column_by_name("doc_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let version_ids_col = batch
+                .column_by_name("version_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
                 let dist = distances.value(i);
@@ -845,9 +881,21 @@ impl LanceStore {
                 let table_headers_val = table_headers_col.and_then(|arr| {
                     if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                 });
+                let chunk_id_val = ids_col.and_then(|arr| {
+                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                });
+                let doc_id_val = doc_ids_col.and_then(|arr| {
+                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                });
+                let version_id_val = version_ids_col.and_then(|arr| {
+                    if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                });
                 hits.push(SearchHit {
                     text: texts.value(i).to_string(),
                     doc_name: doc_names.value(i).to_string(),
+                    doc_id: doc_id_val,
+                    version_id: version_id_val,
+                    chunk_id: chunk_id_val,
                     chunk_index: chunk_idxs.value(i),
                     score: score.max(0.0),
                     score_vec: score.max(0.0),
@@ -918,6 +966,9 @@ impl LanceStore {
                 SearchHit {
                     text: e.text.clone(),
                     doc_name: e.doc_name.clone(),
+                    doc_id: e.doc_id.clone(),
+                    version_id: e.version_id.clone(),
+                    chunk_id: e.chunk_id.clone(),
                     chunk_index: e.chunk_index,
                     score: 0.0,
                     score_vec: 0.0,
@@ -990,6 +1041,9 @@ impl LanceStore {
                 "page_end",
                 "source_spans",
                 "table_headers",
+                "id",
+                "doc_id",
+                "version_id",
             ]))
             .execute()
             .await
@@ -1051,12 +1105,30 @@ impl LanceStore {
             let table_headers_col = batch
                 .column_by_name("table_headers")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let ids_col = batch
+                .column_by_name("id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let doc_ids_col = batch
+                .column_by_name("doc_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let version_ids_col = batch
+                .column_by_name("version_id")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
                 if symbol_names.is_null(i) {
                     continue;
                 }
                 entries.push(SymbolEntry {
+                    chunk_id: ids_col.and_then(|arr| {
+                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                    }),
+                    doc_id: doc_ids_col.and_then(|arr| {
+                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                    }),
+                    version_id: version_ids_col.and_then(|arr| {
+                        if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
+                    }),
                     text: texts.value(i).to_string(),
                     doc_name: doc_names.value(i).to_string(),
                     chunk_index: chunk_idxs.value(i),
@@ -1420,6 +1492,8 @@ mod tests {
     fn sample_chunk(id: &str) -> DocumentChunk {
         DocumentChunk {
             id: id.to_string(),
+            doc_id: Some("doc_roundtrip".to_string()),
+            version_id: Some("ver_roundtrip".to_string()),
             doc_name: "表.md".to_string(),
             chunk_index: 0,
             text: "| Postcode | Sales_Rep_Name |\n|---|---|\n| 2121 | Jane |".to_string(),
@@ -1501,6 +1575,8 @@ mod tests {
             Some(r#"["Postcode","Sales_Rep_Name"]"#),
             "table_headers 列串位（§4.7 / R3）"
         );
+        assert_eq!(s("doc_id").as_deref(), Some("doc_roundtrip"), "doc_id 列串位");
+        assert_eq!(s("version_id").as_deref(), Some("ver_roundtrip"), "version_id 列串位");
 
         let u = |col: &str| -> Option<u32> {
             batch

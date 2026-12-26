@@ -800,6 +800,8 @@ pub fn build_document_chunks(src: &DocumentSource, chunks: &[ChunkResult]) -> Ve
             h.write_str(&tags_json);
             DocumentChunk {
                 id: format!("{}#{}", rel_path, h.finish_hex()),
+                doc_id: None,
+                version_id: None,
                 doc_name: rel_path.to_string(),
                 chunk_index: i as u32,
                 text: r.text.clone(),

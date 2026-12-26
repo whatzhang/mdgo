@@ -1010,6 +1010,11 @@ async function sendRagQuery(text) {
                                 score: s.score || 0,
                                 snippet: s.text || '',
                                 path_json: s.path_json || '',
+                                page_start: s.page_start || null,
+                                page_end: s.page_end || null,
+                                doc_id: s.doc_id || null,
+                                version_id: s.version_id || null,
+                                chunk_id: s.chunk_id || null,
                             }));
                             await window.__TAURI__.core.invoke('chat_message_sources_save', {
                                 dirPath: currentRootPath,
@@ -1159,6 +1164,7 @@ async function sendRagQuery(text) {
             includeMemory: typeof window.isChatMemoryEnabledForSession === 'function'
                 ? window.isChatMemoryEnabledForSession(ragSessionId)
                 : true,
+            pdfContext: (window.MdPdfViewer?.getAgentContext?.() || window.__mdgoCurrentPdfAgentContext || null),
         });
     } catch (err) {
         console.error('[rag] invoke failed requestId=' + requestId + ' err=' + (err.message || err));

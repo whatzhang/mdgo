@@ -30,6 +30,7 @@ pub mod memory;
 pub mod model_catalog;
 pub mod open_url;
 pub mod plan;
+pub mod pdfkb;
 pub mod provider;
 pub mod plantuml;
 pub mod prompt;

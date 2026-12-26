@@ -499,6 +499,9 @@ mod tests {
         SearchHit {
             text: text.to_string(),
             doc_name: "doc.md".to_string(),
+            doc_id: None,
+            version_id: None,
+            chunk_id: None,
             chunk_index,
             score,
             score_vec: 0.0,

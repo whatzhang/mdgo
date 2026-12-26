@@ -213,6 +213,17 @@ pub fn write_file_atomic(path: String, content: String) -> Result<(), String> {
 }
 
 /// 删除文件或目录（同时清理知识库索引：LanceDB 向量 + BM25 倒排索引）
+fn kb_relative_path(kb_dir: &str, abs_path: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(kb_dir)
+        .or_else(|_| std::fs::canonicalize(Path::new(kb_dir)))
+        .unwrap_or_else(|_| PathBuf::from(kb_dir));
+    abs_path
+        .strip_prefix(&root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+}
+
 #[tauri::command]
 pub async fn delete(app: AppHandle, path: String) -> Result<(), String> {
     if !is_path_safe(Path::new(&path)) {
@@ -244,6 +255,15 @@ pub async fn delete(app: AppHandle, path: String) -> Result<(), String> {
         for rel in &pending {
             if let Err(e) = state.indexer.remove_file(&dir, rel).await {
                 log::error!("[fs] 清理删除文件的索引失败 ({}): {}", rel, e);
+            }
+            if let Err(e) = crate::core::pdfkb::mark_path_unavailable(&dir, rel) {
+                log::warn!("[fs] 标记删除文件不可用失败 ({}): {}", rel, e);
+            }
+        }
+        // 未进入索引但已由查看器/工具登记过的 PDF/Markdown 也要停用，不能只看 pending 列表。
+        if let Some(prefix) = kb_relative_path(&dir, &canon) {
+            if let Err(e) = crate::core::pdfkb::mark_paths_unavailable_under(&dir, &prefix) {
+                log::warn!("[fs] 标记删除路径下文档不可用失败 ({}): {}", prefix, e);
             }
         }
     }
@@ -362,6 +382,14 @@ async fn remove_dir_with_index(app: &AppHandle, root: &str, abs_path: &Path) -> 
     for rel in &pending {
         if let Err(e) = state.indexer.remove_file(root, rel).await {
             log::error!("[fs] 清理删除目录的索引失败 ({}): {}", rel, e);
+        }
+        if let Err(e) = crate::core::pdfkb::mark_path_unavailable(root, rel) {
+            log::warn!("[fs] 标记删除目录文件不可用失败 ({}): {}", rel, e);
+        }
+    }
+    if let Some(prefix) = kb_relative_path(root, abs_path) {
+        if let Err(e) = crate::core::pdfkb::mark_paths_unavailable_under(root, &prefix) {
+            log::warn!("[fs] 标记删除目录路径下文档不可用失败 ({}): {}", prefix, e);
         }
     }
     Ok(())

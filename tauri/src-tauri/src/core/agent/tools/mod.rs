@@ -1345,6 +1345,9 @@ async fn push_kb_source(cfg: &KbSearchConfig, doc_name: &str, snippet: &str) {
     let hit = SearchHit {
         text,
         doc_name: doc_name.to_string(),
+        doc_id: None,
+        version_id: None,
+        chunk_id: None,
         chunk_index: 0,
         score: 0.0,
         score_vec: 0.0,
