@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use crate::core::db::lance::SearchHit;
+use crate::core::document::provenance::SourceInfo;
 
 /// RRF 融合配置。
 #[derive(Debug, Clone)]
@@ -59,6 +60,9 @@ struct Entry {
     converter: Option<String>,
     /// §4.7 / R3：表格表头列名（向量路提供）
     table_headers: Option<String>,
+    /// 索引期出处；多路命中时必须来自同一 chunk，冲突则宁可不带。
+    source: Option<SourceInfo>,
+    source_conflict: bool,
 }
 
 /// 将单路 hits 的排名贡献累加到融合表。
@@ -73,6 +77,7 @@ fn accumulate(
 ) {
     for (rank, hit) in hits.into_iter().enumerate() {
         let key = (hit.doc_name.clone(), hit.chunk_index);
+        let incoming_source = hit.source.clone();
         let entry = map.entry(key).or_default();
         entry.rrf_score += weight / (k as f32 + (rank as u32 + 1) as f32);
         match field {
@@ -156,6 +161,18 @@ fn accumulate(
                 }
             }
         }
+        if !entry.source_conflict {
+            match (&entry.source, incoming_source) {
+                (None, incoming) => entry.source = incoming,
+                (Some(existing), Some(incoming)) if existing != &incoming => {
+                    // 同一路径/序号却给出来源不同的出处，说明上游索引不一致；
+                    // 宁可丢失出处，也不把两个位置拼成一个“精确引用”。
+                    entry.source = None;
+                    entry.source_conflict = true;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -232,6 +249,60 @@ pub fn rrf_fuse(
             table_headers: e.table_headers,
             score_rerank: None,
             query_sources: Vec::new(),
+            source: e.source,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(doc: &str, chunk_index: u32, score: f32, page: Option<u32>) -> SearchHit {
+        SearchHit {
+            text: "text".to_string(),
+            doc_name: doc.to_string(),
+            chunk_index,
+            score,
+            score_vec: score,
+            score_bm25: score,
+            path_json: None,
+            sentence_window: None,
+            symbol_name: None,
+            symbol_kind: None,
+            chunk_type: None,
+            source_kind: Some("pdf".to_string()),
+            converter: Some("pdf-inspector@1.19.0".to_string()),
+            table_headers: None,
+            tags: None,
+            score_rerank: None,
+            query_sources: Vec::new(),
+            source: page.map(|page| SourceInfo {
+                doc_id: Some("doc-1".to_string()),
+                source_hash: Some("hash-1".to_string()),
+                page: Some(page),
+            }),
+        }
+    }
+
+    #[test]
+    fn rrf_keeps_source_for_single_path_and_merged_hits() {
+        let vec_hits = vec![hit("report.pdf", 0, 0.9, Some(4))];
+        let bm25_hits = vec![hit("report.pdf", 0, 0.8, Some(4))];
+        let out = rrf_fuse(vec_hits, bm25_hits, Vec::new(), &RrfConfig::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source.as_ref().and_then(|s| s.page), Some(4));
+
+        let bm25_only = vec![hit("report.pdf", 1, 0.8, Some(7))];
+        let out = rrf_fuse(Vec::new(), bm25_only, Vec::new(), &RrfConfig::default());
+        assert_eq!(out[0].source.as_ref().and_then(|s| s.page), Some(7));
+    }
+
+    #[test]
+    fn rrf_drops_conflicting_provenance_instead_of_mixing_it() {
+        let vec_hits = vec![hit("report.pdf", 0, 0.9, Some(4))];
+        let bm25_hits = vec![hit("report.pdf", 0, 0.8, Some(9))];
+        let out = rrf_fuse(vec_hits, bm25_hits, Vec::new(), &RrfConfig::default());
+        assert!(out[0].source.is_none());
+    }
 }

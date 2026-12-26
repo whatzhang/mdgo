@@ -237,6 +237,7 @@
                 symbolKind: h.symbol_kind || '',
                 chunkType: h.chunk_type || '',
                 tags: parseTagList(h.tags),
+                source: h.source || null,
             });
         }
         return out;
@@ -1407,6 +1408,7 @@ ${body}
         if (meta.size) badges.push('<span class="gs-badge">' + fmtSize(meta.size) + '</span>');
         if (meta.mtime) badges.push('<span class="gs-badge">' + fmtTime(meta.mtime) + '</span>');
         if (row.symbol) badges.push('<span class="gs-badge">' + esc(row.symbol) + '</span>');
+        if (row.source && row.source.page != null) badges.push('<span class="gs-badge">P' + esc(row.source.page) + '</span>');
         const tags = (row.tags || []).map((t) => '<span class="gs-badge">#' + esc(t) + '</span>').join('');
 
         const body = row.kind === 'name'
@@ -1534,6 +1536,7 @@ ${body}
             doc_name: row.path,
             text: row.kind === 'hit' ? row.text : '',
             path_json: row.pathJson || undefined,
+            source: row.source || null,
         };
         let located = false;
         try {
@@ -1541,7 +1544,8 @@ ${body}
         } catch (e) {
             located = false;
         }
-        if (!located) {
+        const hasSourceCheck = !!(row.source && (row.source.page != null || String(row.ext || '').toLowerCase() === 'pdf'));
+        if (!located && !hasSourceCheck) {
             // 宿主定位管线已负责"打开"；这里只补充提示，避免二次打开造成闪烁。
             // 文件不存在时宿主自身会给出错误提示，不会被静默吞掉。
             H().notify('已打开文件（未定位到精确位置，请手动查找）', 'info', 2600);

@@ -514,6 +514,7 @@ mod tests {
             table_headers: None,
             score_rerank: None,
             query_sources: Vec::new(),
+            source: None,
         }
     }
 

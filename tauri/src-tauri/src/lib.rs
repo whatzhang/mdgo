@@ -1104,6 +1104,7 @@ pub fn run() {
             commands::llm::doc_agent_query,
             commands::pdfkb::pdf_document_open,
             commands::pdfkb::pdf_document_apply_change,
+            commands::pdfkb::document_source_check,
             // LLM 命令
             commands::llm::agent_query,
             commands::llm::agent_steer,

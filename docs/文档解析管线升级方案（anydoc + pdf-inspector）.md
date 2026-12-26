@@ -1,5 +1,7 @@
 # 文档解析管线升级方案 v2（Plan B v2：anydoc + pdf-inspector）
 
+> **后续状态说明（2026-12-26）**：本文是 Plan B v2 的设计与历史落地记录。此后提交 `a30754e` 移除了 `page_start/page_end/source_spans`、`citations`、`document_page_fingerprints`；当前来源链改为轻量的 `SourceInfo { doc_id, source_hash, page }`，不再做改文后重锚，也不恢复旧表。本文涉及 chunk 平面页码字段、引用状态的段落都是历史方案，不再是现行实现口径；以 `PDF 来源快照与引用定位实施归档.md` 和 `文档解析与索引管线（Plan B v2）功能说明.md` 为准。
+
 > 状态：**待评审 v2**（v1 已评审，本版按评审意见修订契约层；仍不含已落地代码）
 > 目标版本：v1.1
 > 影响面：`core/pipeline.rs`、`core/indexer.rs`、`core/document/*`、`core/db/*`、`core/config.rs`、`core/types.rs`、`commands/*`、`tauri/src-tauri/Cargo.toml`、`main.html`

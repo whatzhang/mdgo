@@ -1360,6 +1360,7 @@ async fn push_kb_source(cfg: &KbSearchConfig, doc_name: &str, snippet: &str) {
         table_headers: None,
         score_rerank: None,
         query_sources: Vec::new(),
+        source: None,
     };
     let mut guard = cfg.search_sink.lock().await;
     guard.push((hit, 0.0));

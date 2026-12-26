@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::core::db::utils::get_local_embedding_dimension;
+use crate::core::document::provenance::SourceInfo;
 
 pub(crate) fn escape_sql_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -51,6 +52,8 @@ fn chunk_fields() -> Vec<Field> {
         Field::new("converter", DataType::Utf8, true),
         // Plan B v2 / §4.7（决策 R3）：表格表头列名（JSON 数组字符串）
         Field::new("table_headers", DataType::Utf8, true),
+        // 索引时的轻量出处快照：doc_id / source_hash / page（JSON 对象）
+        Field::new("source_json", DataType::Utf8, true),
     ]
 }
 
@@ -101,6 +104,9 @@ pub struct DocumentChunk {
     pub doc_title: Option<String>,
     /// 文档标签（P0-1：frontmatter tags+aliases 的 JSON 数组字符串；BM25 tags 字段，不落 LanceDB 列）
     pub tags: Option<String>,
+    /// 索引期出处信息；旧索引行可为 None。
+    #[serde(default)]
+    pub source: Option<SourceInfo>,
 }
 
 /// 命中来源查询（P1 预检索优化器：跨查询一致性统计）。
@@ -148,6 +154,9 @@ pub struct SearchHit {
     /// 其他路径（kb_search 工具/索引管线）为空。`#[serde(default)]` 保证兼容。
     #[serde(default)]
     pub query_sources: Vec<QuerySource>,
+    /// 索引期出处信息；仅新索引行可提供，不能从文件名/序号补造。
+    #[serde(default)]
+    pub source: Option<SourceInfo>,
 }
 
 /// 代码符号条目缓存（search_symbols 内存过滤用，避免每次查询全表 LIKE 扫描）
@@ -517,8 +526,18 @@ impl LanceStore {
         let mut source_kind_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut converter_arr: Vec<Option<&str>> = Vec::with_capacity(n);
         let mut table_headers_arr: Vec<Option<&str>> = Vec::with_capacity(n);
+        let source_json_owned: Vec<Option<String>> = chunks
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .source
+                    .as_ref()
+                    .and_then(|source| serde_json::to_string(source).ok())
+            })
+            .collect();
+        let mut source_json_arr: Vec<Option<&str>> = Vec::with_capacity(n);
 
-        for chunk in chunks {
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
             id_arr.push(chunk.id.as_str());
             text_arr.push(chunk.text.as_str());
             doc_name_arr.push(chunk.doc_name.as_str());
@@ -533,6 +552,7 @@ impl LanceStore {
             source_kind_arr.push(chunk.source_kind.as_deref());
             converter_arr.push(chunk.converter.as_deref());
             table_headers_arr.push(chunk.table_headers.as_deref());
+            source_json_arr.push(source_json_owned[chunk_index].as_deref());
         }
 
         let vector_arrays: Vec<Option<Vec<Option<f32>>>> = vectors
@@ -567,6 +587,7 @@ impl LanceStore {
                 Arc::new(StringArray::from(source_kind_arr)),
                 Arc::new(StringArray::from(converter_arr)),
                 Arc::new(StringArray::from(table_headers_arr)),
+                Arc::new(StringArray::from(source_json_arr)),
                 Arc::new(vector_arr),
             ],
         )
@@ -762,6 +783,9 @@ impl LanceStore {
             let table_headers_col = batch
                 .column_by_name("table_headers")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let source_json_col = batch
+                .column_by_name("source_json")
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>());
 
             for i in 0..batch.num_rows() {
                 let dist = distances.value(i);
@@ -793,6 +817,9 @@ impl LanceStore {
                 let table_headers_val = table_headers_col.and_then(|arr| {
                     if arr.is_null(i) { None } else { Some(arr.value(i).to_string()) }
                 });
+                let source_val = source_json_col
+                    .filter(|arr| !arr.is_null(i))
+                    .and_then(|arr| serde_json::from_str::<SourceInfo>(arr.value(i)).ok());
                 hits.push(SearchHit {
                     text: texts.value(i).to_string(),
                     doc_name: doc_names.value(i).to_string(),
@@ -811,6 +838,7 @@ impl LanceStore {
                     table_headers: table_headers_val,
                     score_rerank: None,
                     query_sources: Vec::new(),
+                    source: source_val,
                 });
             }
         }
@@ -878,6 +906,7 @@ impl LanceStore {
                     table_headers: e.table_headers.clone(),
                     score_rerank: None,
                     query_sources: Vec::new(),
+                    source: None,
                 },
                 quality,
             ));
@@ -1356,6 +1385,11 @@ mod tests {
             table_headers: Some(r#"["Postcode","Sales_Rep_Name"]"#.to_string()),
             doc_title: None,
             tags: None,
+            source: Some(crate::core::document::provenance::SourceInfo {
+                doc_id: Some("doc-table".to_string()),
+                source_hash: Some("hash-table".to_string()),
+                page: Some(2),
+            }),
         }
     }
 
@@ -1413,6 +1447,23 @@ mod tests {
             s("table_headers").as_deref(),
             Some(r#"["Postcode","Sales_Rep_Name"]"#),
             "table_headers 列串位（§4.7 / R3）"
+        );
+        let source_json = s("source_json").expect("source_json 列应存在");
+        let source: crate::core::document::provenance::SourceInfo =
+            serde_json::from_str(&source_json).expect("source_json 应是合法输出");
+        assert_eq!(source.page, Some(2));
+        assert_eq!(source.doc_id.as_deref(), Some("doc-table"));
+
+        let hits = store
+            .search_vectors(&vec![0.01f32; dim], 5)
+            .await
+            .expect("向量检索应返回结果");
+        assert_eq!(
+            hits.first()
+                .and_then(|hit| hit.source.as_ref())
+                .and_then(|source| source.page),
+            Some(2),
+            "向量检索返回的 SearchHit 必须带回 source_json"
         );
         // vector 列必须仍在最后且维度正确（数组顺序与 schema 对齐的最终凭据）
         let vec_col = batch.column_by_name("vector").expect("vector 列存在");

@@ -63,6 +63,9 @@ pub struct RagSource {
     /// 代码符号类型（仅代码文件有值）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_kind: Option<String>,
+    /// 索引期出处快照；旧来源或无法可靠归因的命中没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::core::document::provenance::SourceInfo>,
 }
 
 #[derive(Clone, Serialize)]
@@ -260,10 +263,16 @@ fn resolve_skill_bases(app: &AppHandle, dir_path: &str) -> Vec<(String, String)>
 }
 
 fn rag_source_key(s: &RagSource) -> String {
-    s.doc_name.clone()
+    // 同一文档的不同 PDF 页不能合并成一个引用项：合并文本后只能保留一个
+    // 页码，就会让点击行为产生歧义。按“文档 + 页”聚合；无页码来源
+    // （Markdown/代码/旧索引）仍按文档聚合。
+    match s.source.as_ref().and_then(|info| info.page) {
+        Some(page) => format!("{}#page={page}", s.doc_name),
+        None => s.doc_name.clone(),
+    }
 }
 
-/// 将检索命中构建为引用来源列表（按 doc_name 去重）。
+/// 将检索命中构建为引用来源列表（按“文档 + PDF 页”去重；无页码按文档）。
 ///
 /// 预检索与 kb_search / code_lookup 工具命中共用此逻辑，保证引用格式一致。
 fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
@@ -280,6 +289,7 @@ fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
             path_json,
             symbol_name: hit.symbol_name.clone(),
             symbol_kind: hit.symbol_kind.clone(),
+            source: hit.source.clone(),
         };
         match source_dedup.entry(rag_source_key(&source)) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -292,6 +302,11 @@ fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
                 // 取最高分
                 if score > existing.score {
                     existing.score = score;
+                    if source.source.is_some() {
+                        existing.source = source.source.clone();
+                    }
+                } else if existing.source.is_none() && source.source.is_some() {
+                    existing.source = source.source.clone();
                 }
                 // 合并 path_json（OPML/FreeMind 路径追加）
                 if let Some(ref pj) = source.path_json {
@@ -318,7 +333,7 @@ fn build_sources(selected: &[(SearchHit, f32)]) -> Vec<RagSource> {
     sources
 }
 
-/// 合并 kb_search / code_lookup 工具的检索命中到引用来源（按 doc_name 去重、保留最高分）。
+/// 合并 kb_search / code_lookup 工具的检索命中到引用来源（同键保留最高分）。
 ///
 /// 请求期间 Agent 调用的检索工具命中累积在 `search_sink`，rag:done 发射前
 /// 与预检索来源合并，保证 LLM 驱动的检索同样出现在前端"引用"列表。
@@ -347,6 +362,11 @@ async fn merge_search_sink(
                 }
                 if s.score > existing.score {
                     existing.score = s.score;
+                    if s.source.is_some() {
+                        existing.source = s.source.clone();
+                    }
+                } else if existing.source.is_none() && s.source.is_some() {
+                    existing.source = s.source.clone();
                 }
                 if let Some(ref pj) = s.path_json {
                     match existing.path_json {
@@ -4280,5 +4300,56 @@ mod anti_hallucination_tests {
         seed_session_from_messages(&mut s, &[chat_msg("user", "q"), tool]);
         let history = s.derive_history();
         assert_eq!(history.len(), 1); // 仅 user；孤儿 tool 结果被剔除
+    }
+}
+
+#[cfg(test)]
+mod p0_rag_source_tests {
+    use super::*;
+
+    fn hit(page: u32, text: &str) -> SearchHit {
+        SearchHit {
+            text: text.to_string(),
+            doc_name: "report.pdf".to_string(),
+            chunk_index: page,
+            score: 0.5,
+            score_vec: 0.0,
+            score_bm25: 0.0,
+            path_json: None,
+            sentence_window: None,
+            symbol_name: None,
+            symbol_kind: None,
+            chunk_type: None,
+            tags: None,
+            source_kind: Some("pdf".to_string()),
+            converter: None,
+            table_headers: None,
+            score_rerank: None,
+            query_sources: Vec::new(),
+            source: Some(crate::core::document::provenance::SourceInfo {
+                doc_id: Some("doc-report".to_string()),
+                source_hash: Some("hash-report".to_string()),
+                page: Some(page),
+            }),
+        }
+    }
+
+    #[test]
+    fn citation_sources_do_not_merge_different_pdf_pages() {
+        let selected = vec![
+            (hit(1, "第一页"), 0.9),
+            (hit(2, "第二页"), 0.8),
+            (hit(1, "第一页的另一块"), 0.7),
+        ];
+        let sources = build_sources(&selected);
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().any(|s| {
+            s.source.as_ref().and_then(|info| info.page) == Some(1)
+                && s.text.contains("第一页")
+        }));
+        assert!(sources.iter().any(|s| {
+            s.source.as_ref().and_then(|info| info.page) == Some(2)
+                && s.text.contains("第二页")
+        }));
     }
 }

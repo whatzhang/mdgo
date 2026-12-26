@@ -23902,6 +23902,7 @@ async function savePartialAssistantMessage(sessionIdOverride) {
                     score: s.score || 0,
                     snippet: s.text || '',
                     path_json: s.path_json || '',
+                    source: s.source || null,
                 }));
                 await window.__TAURI__.core.invoke('chat_message_sources_save', {
                     dirPath: currentRootPath,
@@ -25131,6 +25132,15 @@ function renderChatSources(container, sources) {
                 symSpan.title = '代码符号: ' + s.symbol_name;
                 infoDiv.appendChild(symSpan);
             }
+            const sourcePage = Number(s.source && s.source.page);
+            if (s.source && Number.isInteger(sourcePage) && sourcePage > 0) {
+                const pageSpan = document.createElement('span');
+                pageSpan.className = 'source-page-badge';
+                pageSpan.textContent = 'P' + sourcePage;
+                pageSpan.title = '索引时的 PDF 页码；点击时先校验文件是否仍是原来那一份';
+                pageSpan.style.cssText = 'margin-left:6px;font-size:11px;color:#2563eb;font-weight:600;';
+                infoDiv.appendChild(pageSpan);
+            }
 
             // 解析 OPML 层级路径并显示为面包屑导航
             const pathJson = s.path_json;
@@ -25234,7 +25244,39 @@ function _isDocCurrentlyOpen(docName) {
  * @returns {Promise<boolean>} 是否定位命中
  */
 async function openSourceAndLocate(source) {
-    const docName = source.doc_name || source.docName || '';
+    source = source || {};
+    const sourceInfo = source.source || null;
+    let docName = source.doc_name || source.docName || '';
+    // PDF 引用来自索引期出处快照：先校验当前文件与索引时是否仍是同一份字节。
+    // 相同才跳页；不同/缺失/旧记录则只发右下角红色消息，不做改文后重定位。
+    const isPdfSource = getExt(docName).toLowerCase() === 'pdf';
+    if (sourceInfo && (sourceInfo.page != null || isPdfSource)) {
+        try {
+            const check = await window.__TAURI__.core.invoke('document_source_check', {
+                dirPath: currentRootPath,
+                docId: sourceInfo.doc_id || null,
+                fallbackRelPath: docName || null,
+                expectedHash: sourceInfo.source_hash || null,
+            });
+            if (check && check.status === 'unchanged' && check.rel_path) {
+                docName = check.rel_path;
+                source = Object.assign({}, source, { doc_name: docName });
+            } else {
+                if (check && check.status === 'changed') {
+                    showNotification('文档已修改，无法定位到原引用位置', 'error', 4500);
+                } else if (check && check.status === 'missing') {
+                    showNotification('文档不存在或已被移动，无法定位到原引用位置', 'error', 4500);
+                } else {
+                    showNotification('这条引用没有保存出处信息，无法确认文档是否变化', 'error', 4500);
+                }
+                return false;
+            }
+        } catch (e) {
+            console.warn('引用出处校验失败:', e);
+            showNotification('引用校验失败，无法定位到原引用位置', 'error', 4500);
+            return false;
+        }
+    }
     if (!docName) return false;
     // 已在当前文档：就地定位，避免「打开 → 重渲染 → 再定位」的两次闪烁
     if (_isDocCurrentlyOpen(docName)) {
@@ -25250,7 +25292,7 @@ async function openSourceAndLocate(source) {
     if (getExt(docName).toLowerCase() === 'pdf' && window.MdPdfViewer?.locate) {
         try {
             return await window.MdPdfViewer.locate({
-                page: source.page || 1,
+                page: (sourceInfo && sourceInfo.page) || source.page || 1,
                 quote: (source.snippet || source.text || '').trim(),
                 fileName: docName,
             });
@@ -25286,7 +25328,7 @@ async function locateInOpenedFile(source) {
     if (ext === 'pdf') {
         if (window.MdPdfViewer?.locate) {
             const ok = await window.MdPdfViewer.locate({
-                page: source.page || 1,
+                page: (source.source && source.source.page) || source.page || 1,
                 quote: snippet,
                 fileName: docName,
             });

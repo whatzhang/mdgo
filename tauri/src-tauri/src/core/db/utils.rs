@@ -816,6 +816,7 @@ pub fn build_document_chunks(src: &DocumentSource, chunks: &[ChunkResult]) -> Ve
                 table_headers: r.table_headers.clone(),
                 doc_title: r.doc_title.clone(),
                 tags: r.tags.as_ref().map(|t| serde_json::to_string(t).unwrap_or_default()),
+                source: None,
             }
         })
         .collect()

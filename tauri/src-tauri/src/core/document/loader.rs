@@ -207,6 +207,13 @@ pub struct PageSpan {
 pub struct DocumentSource {
     /// 相对路径（与 `DocumentChunk.doc_name` 一致）
     pub rel_path: String,
+    /// 实际读取并解析的源字节 SHA-256；由加载器在字节路径上写入。
+    /// 旧缓存/测试构造可以为 `None`，调用方不得补造。
+    pub source_hash: Option<String>,
+    /// 索引时登记的稳定文档身份；仅索引加载路径填充。
+    pub doc_id: Option<String>,
+    /// PDF 的实际总页数（含被跳过/需 OCR 的末页）；非 PDF 为 None。
+    pub page_count: Option<u32>,
     /// 正文（Phase 1 起为转换后的 Markdown；本阶段为原始文本）
     pub text: String,
     /// 决定分块策略的形态（来自注册表）
@@ -241,6 +248,9 @@ impl DocumentSource {
         let kind = filekind::lookup(rel_path);
         Self {
             rel_path: rel_path.to_string(),
+            source_hash: None,
+            doc_id: None,
+            page_count: None,
             text: text.to_string(),
             form: kind.map(|k| k.form).unwrap_or(DocumentForm::Plain),
             frontmatter: kind.map(|k| k.caps.doc_like && k.form == DocumentForm::Markdown).unwrap_or(false),
@@ -307,6 +317,7 @@ pub fn load_document_bytes(
     rel_path: &str,
     bytes: &[u8],
 ) -> Result<DocumentSource, SkipReason> {
+    let source_hash = sha256_hex(bytes);
     let kind = filekind::lookup(rel_path).ok_or_else(|| SkipReason::Unsupported {
         ext: filekind::ext_of(rel_path).unwrap_or("").to_string(),
     })?;
@@ -352,6 +363,9 @@ pub fn load_document_bytes(
             let pdf = convert_pdf_inspector(bytes)?;
             return Ok(DocumentSource {
                 rel_path: rel_path.to_string(),
+                source_hash: Some(source_hash),
+                doc_id: None,
+                page_count: Some(pdf.page_count),
                 text: pdf.text,
                 form: kind.form,
                 frontmatter: false, // PDF 转换产物是 Markdown，但没有 frontmatter 概念
@@ -369,6 +383,9 @@ pub fn load_document_bytes(
             let text = convert_anydoc(bytes, rel_path, None)?;
             return Ok(DocumentSource {
                 rel_path: rel_path.to_string(),
+                source_hash: Some(source_hash),
+                doc_id: None,
+                page_count: None,
                 text,
                 form: kind.form,
                 frontmatter: false, // Office 无 frontmatter 概念
@@ -387,6 +404,9 @@ pub fn load_document_bytes(
             let (text, toc, asset_root, warnings) = convert_epub(bytes, rel_path, abs_path)?;
             return Ok(DocumentSource {
                 rel_path: rel_path.to_string(),
+                source_hash: Some(source_hash),
+                doc_id: None,
+                page_count: None,
                 text,
                 form: kind.form,
                 frontmatter: false, // EPUB 无 frontmatter 概念
@@ -411,6 +431,9 @@ pub fn load_document_bytes(
 
     Ok(DocumentSource {
         rel_path: rel_path.to_string(),
+        source_hash: Some(source_hash),
+        doc_id: None,
+        page_count: None,
         text,
         form: kind.form,
         // frontmatter 解析仅对 Markdown 家族中登记为 `doc_like` 的扩展名生效
@@ -427,6 +450,18 @@ pub fn load_document_bytes(
     })
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// Phase 0A/0B 过渡：旧 `pdf-extract` 分支已随依赖移除（Phase 1 起 pdf-inspector 为唯一后端）。
 /// 保留 `Converter::LegacyPdf` 枚举值只为兼容 `IndexMeta.kind_converters` 的历史快照。
 
@@ -436,6 +471,7 @@ pub fn load_document_bytes(
 #[derive(Debug)]
 struct PdfOutcome {
     text: String,
+    page_count: u32,
     page_spans: Vec<PageSpan>,
     doc_status: DocStatus,
     diagnostics: Vec<PageDiagnostic>,
@@ -540,6 +576,7 @@ fn assemble_pdf_pages(
 
     Ok(PdfOutcome {
         text,
+        page_count,
         page_spans,
         doc_status: if skipped_pages.is_empty() {
             DocStatus::Indexed

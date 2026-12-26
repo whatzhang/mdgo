@@ -106,4 +106,7 @@ pub struct ChatMessageSource {
     pub snippet: String,
     /// OPML 节点路径 JSON 数组（仅 OPML 文件有值）
     pub path_json: Option<String>,
+    /// 索引期出处快照；旧记录没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::core::document::provenance::SourceInfo>,
 }

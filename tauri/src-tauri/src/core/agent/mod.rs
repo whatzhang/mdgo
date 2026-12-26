@@ -497,6 +497,7 @@ pub async fn kb_search(
             serde_json::json!({
                 "doc_name": hit.doc_name,
                 "score": score,
+                "source": hit.source,
             })
         }).collect::<Vec<_>>(),
     });
@@ -552,6 +553,7 @@ pub async fn code_search(
                 "doc_name": h.doc_name,
                 "symbol_name": h.symbol_name,
                 "symbol_kind": h.symbol_kind,
+                "source": h.source,
             })
         }).collect::<Vec<_>>(),
     });

@@ -558,7 +558,7 @@ fn identifier_query_tokens(raw_query: &str) -> Vec<String> {
 /// 必须对每个知识库执行一次全量重建（`kb_index`），否则新旧主键混存
 /// （LanceDB 按 doc_name 先删后写不去重旧 id）。
 /// BM25 索引 **schema 版本**（字段结构变更时递增）。
-const SCHEMA_VERSION: &str = "7";
+const SCHEMA_VERSION: &str = "8";
 /// BM25 **分词器版本**（analyzer 规则变更时递增）。
 ///
 /// 演进：
@@ -699,6 +699,7 @@ struct Fields {
     symbol_name: Field,
     symbol_kind: Field,
     chunk_type: Field,
+    source_json: Field,
 }
 
 impl Fields {
@@ -716,6 +717,7 @@ impl Fields {
             symbol_name: f("symbol_name"),
             symbol_kind: f("symbol_kind"),
             chunk_type: f("chunk_type"),
+            source_json: f("source_json"),
         }
     }
 }
@@ -902,6 +904,8 @@ impl Bm25Index {
         builder.add_text_field("symbol_kind", STORED);
         // 分块类型（仅存储，供前端/未来 GraphRAG 使用）
         builder.add_text_field("chunk_type", STORED);
+        // 索引期出处（仅存储；检索结果原样带回）
+        builder.add_text_field("source_json", STORED);
         builder.build()
     }
 
@@ -1109,6 +1113,11 @@ impl Bm25Index {
             .unwrap_or_else(|| file_title(&chunk.doc_name));
         // P0-1：tags 字段（frontmatter tags + aliases，JSON 数组字符串）
         let tags = chunk.tags.as_deref().unwrap_or("");
+        let source_json = chunk
+            .source
+            .as_ref()
+            .and_then(|source| serde_json::to_string(source).ok())
+            .unwrap_or_default();
         writer
             .add_document(doc!(
                 fields.doc_name => chunk.doc_name.as_str(),
@@ -1122,6 +1131,7 @@ impl Bm25Index {
                 fields.symbol_name => chunk.symbol_name.as_deref().unwrap_or(""),
                 fields.symbol_kind => chunk.symbol_kind.as_deref().unwrap_or(""),
                 fields.chunk_type => chunk.chunk_type.as_deref().unwrap_or(""),
+                fields.source_json => source_json.as_str(),
             ))
             .map(|_| ())
             .map_err(|e| format!("添加文档到 BM25 失败: {}", e))
@@ -1726,6 +1736,7 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
         let symbol_kind_field = schema.get_field("symbol_kind").unwrap();
         let chunk_type_field = schema.get_field("chunk_type").unwrap();
         let tags_field = schema.get_field("tags").unwrap();
+        let source_json_field = schema.get_field("source_json").unwrap();
 
         let collector = TopDocs::with_limit(top_k as usize).order_by_score();
         let top_docs = searcher
@@ -1780,6 +1791,11 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
+            let source = doc
+                .get_first(source_json_field)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| serde_json::from_str::<crate::core::document::provenance::SourceInfo>(s).ok());
             raw_scores.push(*score as f32);
             hits.push(SearchHit {
                 text,
@@ -1801,6 +1817,7 @@ fn build_phrase_clause(raw_query: &str, schema: &tantivy::schema::Schema) -> Opt
                 table_headers: None,
                 score_rerank: None,
                 query_sources: Vec::new(),
+                source,
             });
         }
 
@@ -1990,7 +2007,29 @@ mod tests {
             table_headers: None,
             doc_title: None,
             tags: None,
+            source: None,
         }
+    }
+
+    #[test]
+    fn source_snapshot_survives_bm25_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let idx = Bm25Index::create(&dir.path().to_string_lossy()).expect("create bm25");
+        let mut doc = chunk("c1", "report.pdf", 0, "年度收入同比增长，这是独特检索词。");
+        doc.source = Some(crate::core::document::provenance::SourceInfo {
+            doc_id: Some("doc-report".to_string()),
+            source_hash: Some("abcdef0123456789".to_string()),
+            page: Some(6),
+        });
+        idx.add_documents(&[doc]).expect("add");
+        let hits = idx
+            .search_with_plan("独特检索词", 5, 0.6)
+            .expect("search");
+        assert_eq!(hits.len(), 1);
+        let source = hits[0].source.as_ref().expect("source should be stored");
+        assert_eq!(source.doc_id.as_deref(), Some("doc-report"));
+        assert_eq!(source.source_hash.as_deref(), Some("abcdef0123456789"));
+        assert_eq!(source.page, Some(6));
     }
 
     /// P1 回归：`delete_document` 必须返回**真实删除的文档（chunk）数**，

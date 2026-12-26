@@ -54,6 +54,21 @@ pub struct OpenDocumentResult {
     pub pending_change: Option<PendingChange>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceCheckStatus {
+    Unchanged,
+    Changed,
+    Missing,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceCheckResult {
+    pub status: SourceCheckStatus,
+    pub rel_path: Option<String>,
+}
+
 // ─────────────────────────── 连接与 Schema ───────────────────────────
 
 fn now_ms() -> i64 {
@@ -73,16 +88,6 @@ fn open_db(dir_path: &str) -> Result<Connection, String> {
         .map_err(|e| format!("设置数据库超时失败: {e}"))?;
     let _ = conn.execute_batch("PRAGMA journal_mode=WAL;");
     conn.execute_batch(SCHEMA).map_err(|e| format!("初始化 PDF 知识表失败: {e}"))?;
-    // v0.5.2：人工批注、Markdown Annotation Adapter、文档 Link 三个子系统已整体删除。
-    // 按用户确认的“直接删除表和数据”，每次打开知识库数据库时清理旧版本遗留表。
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS pdf_annotations;
-         DROP TABLE IF EXISTS kb_links;
-         DROP TABLE IF EXISTS markdown_annotation_index;
-         DROP TABLE IF EXISTS citations;
-         DROP TABLE IF EXISTS document_page_fingerprints;",
-    )
-    .map_err(|e| format!("清理已废弃 PDF 派生表失败: {e}"))?;
     Ok(conn)
 }
 
@@ -292,8 +297,26 @@ fn insert_new_document(
 ) -> Result<DocumentRecord, String> {
     let kind = kind_of(rel_path);
     let info = extracted_info(abs, rel_path, kind);
-    let content_fp = info.content_fingerprint.clone();
-    let page_count = info.page_count;
+    insert_new_document_with_info(
+        conn,
+        rel_path,
+        kind,
+        file_hash,
+        file_size,
+        info.content_fingerprint,
+        info.page_count,
+    )
+}
+
+fn insert_new_document_with_info(
+    conn: &mut Connection,
+    rel_path: &str,
+    kind: &str,
+    file_hash: &str,
+    file_size: u64,
+    content_fp: Option<String>,
+    page_count: Option<u32>,
+) -> Result<DocumentRecord, String> {
     let now = now_ms();
     let doc_id = format!("doc_{}", Uuid::new_v4());
     let version_id = format!("ver_{}", Uuid::new_v4());
@@ -352,6 +375,85 @@ fn insert_new_document(
         file_size: Some(file_size),
         updated_at: now,
     })
+}
+
+/// 索引路径登记源文件：一次解析的结果已经拿到，不再为了写元数据重复抽取。
+/// 文件内容未变时复用原 `doc_id/version_id`；内容变化时生成/复用新版本。
+pub fn ensure_document_for_index(
+    dir_path: &str,
+    rel_path: &str,
+    file_hash: &str,
+    file_size: u64,
+    text: &str,
+    page_count: Option<u32>,
+) -> Result<DocumentRecord, String> {
+    let (_root, rel, _abs) = resolve_file(dir_path, rel_path)?;
+    let content_fp = Some(sha256_hex(normalize_text(text).as_bytes()));
+    let mut conn = open_db(dir_path)?;
+
+    let Some(existing) = document_by_path(&conn, &rel)? else {
+        let kind = kind_of(&rel);
+        return insert_new_document_with_info(
+            &mut conn,
+            &rel,
+            kind,
+            file_hash,
+            file_size,
+            content_fp,
+            page_count,
+        );
+    };
+    if existing.current_file_hash == file_hash {
+        return Ok(existing);
+    }
+
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| format!("开启事务失败: {e}"))?;
+    let existing_version_id: Option<String> = tx
+        .query_row(
+            "SELECT version_id FROM document_versions WHERE doc_id = ?1 AND file_hash = ?2",
+            params![existing.doc_id, file_hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("查询历史版本失败: {e}"))?;
+    let new_version_id = if let Some(version_id) = existing_version_id {
+        version_id
+    } else {
+        let version_id = format!("ver_{}", Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO document_versions (version_id, doc_id, file_hash, content_fingerprint,
+                                            page_count, file_size, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                version_id,
+                existing.doc_id,
+                file_hash,
+                content_fp.as_deref(),
+                page_count.map(|v| v as i64),
+                file_size as i64,
+                now
+            ],
+        )
+        .map_err(|e| format!("写入文档版本失败: {e}"))?;
+        version_id
+    };
+    tx.execute(
+        "UPDATE documents SET current_version_id = ?1, current_file_hash = ?2,
+                              current_content_fingerprint = ?3, updated_at = ?4
+         WHERE doc_id = ?5",
+        params![
+            new_version_id,
+            file_hash,
+            content_fp.as_deref(),
+            now,
+            existing.doc_id
+        ],
+    )
+    .map_err(|e| format!("更新文档当前版本失败: {e}"))?;
+    tx.commit().map_err(|e| format!("提交文档登记失败: {e}"))?;
+    document_by_path(&conn, &rel)?
+        .ok_or_else(|| "登记索引文档后记录丢失".to_string())
 }
 
 /// 打开/登记文档并检测变化；检测到变化时只返回 pending_change，不改变当前版本。
@@ -636,6 +738,69 @@ pub fn resolve_doc_for_protocol(dir_path: &str, doc_id: &str) -> Result<PathBuf,
     Ok(abs)
 }
 
+/// 按稳定 doc_id 找当前路径；找不到或其已删除时返回 `Ok(None)`。
+pub fn current_rel_path_by_doc_id(dir_path: &str, doc_id: &str) -> Result<Option<String>, String> {
+    if doc_id.trim().is_empty() || doc_id.len() > 128 {
+        return Ok(None);
+    }
+    let conn = open_db(dir_path)?;
+    conn.query_row(
+        "SELECT p.rel_path FROM documents d
+         JOIN document_paths p ON p.doc_id = d.doc_id AND p.is_current = 1
+         WHERE d.doc_id = ?1 AND d.deleted_at IS NULL
+         LIMIT 1",
+        params![doc_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("查询文档路径失败: {e}"))
+}
+
+/// 点击引用时的轻量校验：只比较索引时保存的源文件哈希与当前真实文件哈希。
+/// 不读取历史版本，不做改文后重定位。
+pub fn check_source_snapshot(
+    dir_path: &str,
+    doc_id: Option<&str>,
+    fallback_rel_path: Option<&str>,
+    expected_hash: Option<&str>,
+) -> Result<SourceCheckResult, String> {
+    let Some(expected_hash) = expected_hash.filter(|value| !value.is_empty()) else {
+        return Ok(SourceCheckResult {
+            status: SourceCheckStatus::Unverified,
+            rel_path: None,
+        });
+    };
+
+    let resolved = if let Some(doc_id) = doc_id.filter(|value| !value.is_empty()) {
+        match current_rel_path_by_doc_id(dir_path, doc_id)? {
+            Some(rel) => resolve_file(dir_path, &rel).ok().map(|(_, rel, abs)| (rel, abs)),
+            None => None,
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        let rel = fallback_rel_path?;
+        resolve_file(dir_path, rel).ok().map(|(_, rel, abs)| (rel, abs))
+    });
+
+    let Some((rel, abs)) = resolved else {
+        return Ok(SourceCheckResult {
+            status: SourceCheckStatus::Missing,
+            rel_path: None,
+        });
+    };
+    let (current_hash, _) = hash_file_sha256(&abs)?;
+    Ok(SourceCheckResult {
+        status: if current_hash == expected_hash {
+            SourceCheckStatus::Unchanged
+        } else {
+            SourceCheckStatus::Changed
+        },
+        rel_path: Some(rel),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +879,43 @@ mod tests {
         mark_path_unavailable(&r, "renamed.md").unwrap();
         let conn = open_db(&r).unwrap();
         assert!(document_by_path(&conn, "renamed.md").unwrap().is_none());
+    }
+
+    #[test]
+    fn index_snapshot_check_uses_bytes_and_survives_rename() {
+        let d = kb_dir();
+        let r = root(&d);
+        let path = d.path().join("note.md");
+        std::fs::write(&path, "# Note\nhello world").unwrap();
+        let (hash, size) = hash_file_sha256(&path).unwrap();
+        let doc = ensure_document_for_index(&r, "note.md", &hash, size, "# Note\nhello world", None)
+            .unwrap();
+        assert_eq!(doc.current_file_hash, hash);
+
+        let unchanged = check_source_snapshot(&r, Some(&doc.doc_id), Some("note.md"), Some(&hash))
+            .unwrap();
+        assert_eq!(unchanged.status, SourceCheckStatus::Unchanged);
+
+        std::fs::rename(&path, d.path().join("renamed.md")).unwrap();
+        rename_document_path(&r, "note.md", "renamed.md").unwrap();
+        let renamed = check_source_snapshot(&r, Some(&doc.doc_id), Some("note.md"), Some(&hash))
+            .unwrap();
+        assert_eq!(renamed.status, SourceCheckStatus::Unchanged);
+        assert_eq!(renamed.rel_path.as_deref(), Some("renamed.md"));
+
+        std::fs::write(d.path().join("renamed.md"), "# Note\nchanged").unwrap();
+        let changed = check_source_snapshot(&r, Some(&doc.doc_id), Some("renamed.md"), Some(&hash))
+            .unwrap();
+        assert_eq!(changed.status, SourceCheckStatus::Changed);
+
+        std::fs::remove_file(d.path().join("renamed.md")).unwrap();
+        mark_path_unavailable(&r, "renamed.md").unwrap();
+        let missing = check_source_snapshot(&r, Some(&doc.doc_id), Some("renamed.md"), Some(&hash))
+            .unwrap();
+        assert_eq!(missing.status, SourceCheckStatus::Missing);
+
+        let unverified = check_source_snapshot(&r, Some(&doc.doc_id), Some("renamed.md"), None)
+            .unwrap();
+        assert_eq!(unverified.status, SourceCheckStatus::Unverified);
     }
 }

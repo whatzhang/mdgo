@@ -555,7 +555,7 @@ fn load_with_cache(
     abs: &Path,
     rel: &str,
 ) -> Result<pipeline::DocumentSource, pipeline::SkipReason> {
-    let src = match crate::core::db::conversion_cache::ConversionCache::open_shared(&utils::get_cache_dir(dir_path)) {
+    let mut src = match crate::core::db::conversion_cache::ConversionCache::open_shared(&utils::get_cache_dir(dir_path)) {
         Ok(cache) => cache.load_or_convert(abs, rel),
         Err(e) => {
             log::debug!("[indexer] 转换缓存不可用（回退直接装载）: {}", e);
@@ -570,6 +570,26 @@ fn load_with_cache(
         &src.doc_status
     {
         pipeline::record_partial(rel, skipped_pages, src.page_spans.len() as u32, &src);
+    }
+    // 索引与源文件登记共用同一份已解析快照。后续点击引用时，source_hash
+    // 对应的就是这批 chunk 真正解析过的字节。
+    if let Some(source_hash) = src.source_hash.as_deref() {
+        let file_size = std::fs::metadata(abs).map(|meta| meta.len()).unwrap_or(0);
+        let page_count = src
+            .page_count
+            .or_else(|| src.page_spans.iter().map(|span| span.page).max());
+        let doc = crate::core::pdfkb::ensure_document_for_index(
+            dir_path,
+            rel,
+            source_hash,
+            file_size,
+            &src.text,
+            page_count,
+        )
+        .map_err(|e| pipeline::SkipReason::Io {
+            detail: format!("登记索引文档失败: {e}"),
+        })?;
+        src.doc_id = Some(doc.doc_id);
     }
     Ok(src)
 }
@@ -4135,6 +4155,7 @@ impl Indexer {
                     table_headers: None,
                     doc_title: None,
                     tags: None,
+                    source: None,
                 }
             })
             .collect();
@@ -5929,6 +5950,7 @@ mod filter_tests {
             tags: None,
             score_rerank: None,
             query_sources: Vec::new(),
+            source: None,
         }
     }
 
@@ -6444,5 +6466,36 @@ mod index_failure_tests {
         assert!(meta.last_error.is_empty());
         assert_eq!(meta.last_error_at, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod p0_source_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_pdf_chunks_carry_registered_identity_hash_and_page() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../retrieval_eval/corpus_general/report/季度研究报告.pdf");
+        if !fixture.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_string_lossy().to_string();
+        let abs = dir.path().join("fixture.pdf");
+        std::fs::copy(&fixture, &abs).expect("copy fixture");
+        let src = load_with_cache(&root, &abs, "fixture.pdf").expect("load with cache");
+        let doc_id = src.doc_id.clone().expect("doc_id should be registered");
+        let source_hash = src.source_hash.clone().expect("source hash");
+        assert_eq!(source_hash.len(), 64);
+        let chunks = pipeline::chunk_document(&src, 448, 56, None);
+        assert!(chunks
+            .iter()
+            .filter_map(|chunk| chunk.source.as_ref())
+            .any(|source| {
+                source.doc_id.as_deref() == Some(doc_id.as_str())
+                    && source.source_hash.as_deref() == Some(source_hash.as_str())
+                    && source.page.is_some()
+            }));
     }
 }

@@ -58,6 +58,9 @@ const OPTIONS_HASH: &str = "default";
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct CachedPayload {
     text: String,
+    /// PDF 实际总页数；旧缓存无此字段时由页面跨度最大值兜底。
+    #[serde(default)]
+    page_count: Option<u32>,
     /// `(page, byte_start, byte_end)`
     #[serde(default)]
     page_spans: Vec<(u32, usize, usize)>,
@@ -83,6 +86,7 @@ impl CachedPayload {
     fn from_source(src: &DocumentSource) -> Self {
         Self {
             text: src.text.clone(),
+            page_count: src.page_count,
             page_spans: src
                 .page_spans
                 .iter()
@@ -107,6 +111,9 @@ impl CachedPayload {
     fn into_source(self, rel_path: &str, kind: &filekind::FileKind, converter: ConverterInfo) -> DocumentSource {
         DocumentSource {
             rel_path: rel_path.to_string(),
+            source_hash: None,
+            doc_id: None,
+            page_count: self.page_count.or_else(|| self.page_spans.iter().map(|(page, _, _)| *page).max()),
             text: self.text,
             form: kind.form,
             frontmatter: kind.caps.doc_like && kind.form == filekind::DocumentForm::Markdown,
@@ -296,7 +303,10 @@ impl ConversionCache {
             };
             if assets_ok {
                 log::debug!("[conversion_cache] 命中: {} ({})", rel_path, converter);
-                return Ok(payload.into_source(rel_path, kind, converter));
+                let mut src = payload.into_source(rel_path, kind, converter);
+                // 缓存键里已经有同一份字节的哈希；旧缓存 payload 不单独存这个字段。
+                src.source_hash = Some(key.0.clone());
+                return Ok(src);
             }
             log::warn!(
                 "[conversion_cache] epub 图片目录已不存在，忽略缓存重新转换: {} ({:?})",
@@ -368,6 +378,7 @@ mod tests {
 
         let payload = CachedPayload {
             text: "第一页内容\n\n第二页内容".to_string(),
+            page_count: Some(3),
             page_spans: vec![(1, 0, 12), (2, 14, 26)],
             skipped_pages: vec![3],
             diagnostics: vec![(3, "needs_ocr".to_string(), "该页无可提取文本".to_string())],
@@ -393,6 +404,7 @@ mod tests {
         assert_eq!(src.page_diagnostics[0].code, "needs_ocr");
         assert_eq!(src.converter, ConverterInfo::PDF_INSPECTOR);
         assert_eq!(src.source_kind, "pdf");
+        assert_eq!(src.page_count, Some(3));
         assert_eq!(src.form, filekind::DocumentForm::Markdown);
     }
 
@@ -406,6 +418,7 @@ mod tests {
             &key,
             &CachedPayload {
                 text: "t".into(),
+                page_count: None,
                 page_spans: vec![],
                 skipped_pages: vec![],
                 diagnostics: vec![],

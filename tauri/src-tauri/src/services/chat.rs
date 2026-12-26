@@ -9,6 +9,11 @@ use uuid::Uuid;
 use crate::core::db::pool::DbPool;
 use crate::core::{ChatMessage, ChatMessageSource, ChatSession, ChatSessionSearchResult};
 
+fn source_from_json(raw: Option<String>) -> Option<crate::core::document::provenance::SourceInfo> {
+    raw.filter(|value| !value.trim().is_empty())
+        .and_then(|value| serde_json::from_str(&value).ok())
+}
+
 /// ── O4 测量：SQLite 写路径统计 ──
 /// 原子计数 + 按操作类型的累计耗时，每 50 次写 dump 一次日志，
 /// 用于评估「会话写入批量化」是否值得实施（writes_per_agent_request / p95 延迟）。
@@ -169,6 +174,7 @@ impl ChatStore {
                 score REAL NOT NULL DEFAULT 0,
                 snippet TEXT NOT NULL DEFAULT '',
                 path_json TEXT DEFAULT '',
+                source_json TEXT DEFAULT '',
                 FOREIGN KEY (message_id) REFERENCES chat_messages(id) ON DELETE CASCADE
             );
 
@@ -248,6 +254,16 @@ impl ChatStore {
             .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i32>(0)))
             .map(|count| count > 0)
             .unwrap_or(false);
+        // 兼容旧表：索引期出处快照（JSON）。旧行保持空字符串，读侧得到 None。
+        let has_source_json: bool = conn
+            .prepare("SELECT COUNT(*) FROM pragma_table_info('chat_message_sources') WHERE name='source_json'")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i32>(0)))
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        if !has_source_json {
+            conn.execute_batch("ALTER TABLE chat_message_sources ADD COLUMN source_json TEXT DEFAULT ''")
+                .map_err(|e| format!("add source_json column failed: {}", e))?;
+        }
         if !has_path_json {
             conn.execute_batch("ALTER TABLE chat_message_sources ADD COLUMN path_json TEXT DEFAULT ''")
                 .map_err(|e| format!("添加 path_json 列失败: {}", e))?;
@@ -978,7 +994,7 @@ impl ChatStore {
             for (old_msg_id, new_msg_id) in &id_map {
                 let mut src_stmt = conn
                     .prepare_cached(
-                        "SELECT doc_name, score, snippet, path_json
+                        "SELECT doc_name, score, snippet, path_json, source_json
                          FROM chat_message_sources WHERE message_id = ?1",
                     )
                     .map_err(|e| format!("查询引用来源失败: {}", e))?;
@@ -989,22 +1005,24 @@ impl ChatStore {
                             row.get::<_, f32>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
                         ))
                     })
                     .map_err(|e| format!("查询引用来源失败: {}", e))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
-                for (doc_name, score, snippet, path_json) in sources {
+                for (doc_name, score, snippet, path_json, source_json) in sources {
                     conn.execute(
-                        "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json, source_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                         rusqlite::params![
                             Uuid::new_v4().to_string(),
                             new_msg_id,
                             doc_name,
                             score,
                             snippet,
-                            path_json.unwrap_or_default()
+                            path_json.unwrap_or_default(),
+                            source_json.unwrap_or_default()
                         ],
                     )
                     .map_err(|e| format!("复制引用来源失败: {}", e))?;
@@ -1384,9 +1402,14 @@ impl ChatStore {
             .map_err(|e| format!("清理旧引用来源失败: {}", e))?;
 
             for src in sources {
+                let source_json = src
+                    .source
+                    .as_ref()
+                    .and_then(|source| serde_json::to_string(source).ok())
+                    .unwrap_or_default();
                 conn.execute(
-                    "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![src.id, message_id, src.doc_name, src.score, src.snippet, src.path_json.as_deref().unwrap_or("")],
+                    "INSERT INTO chat_message_sources (id, message_id, doc_name, score, snippet, path_json, source_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![src.id, message_id, src.doc_name, src.score, src.snippet, src.path_json.as_deref().unwrap_or(""), source_json],
                 )
                 .map_err(|e| format!("保存引用来源失败: {}", e))?;
             }
@@ -1399,7 +1422,7 @@ impl ChatStore {
         self.pool.with_read(|conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT id, message_id, doc_name, score, snippet, path_json FROM chat_message_sources WHERE message_id = ?1 ORDER BY score DESC",
+                    "SELECT id, message_id, doc_name, score, snippet, path_json, source_json FROM chat_message_sources WHERE message_id = ?1 ORDER BY score DESC",
                 )
                 .map_err(|e| format!("查询引用来源失败: {}", e))?;
 
@@ -1411,6 +1434,7 @@ impl ChatStore {
                     let score: f32 = row.get(3)?;
                     let snippet: String = row.get(4)?;
                     let path_json: String = row.get(5)?;
+                    let source_json: Option<String> = row.get(6)?;
 
                     Ok(ChatMessageSource {
                         id,
@@ -1419,6 +1443,7 @@ impl ChatStore {
                         score,
                         snippet,
                         path_json: if path_json.is_empty() { None } else { Some(path_json) },
+                        source: source_from_json(source_json),
                     })
                 })
                 .map_err(|e| format!("查询引用来源失败: {}", e))?
@@ -1438,7 +1463,7 @@ impl ChatStore {
         // 构建占位符
         let placeholders: Vec<String> = message_ids.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect();
         let sql = format!(
-            "SELECT id, message_id, doc_name, score, snippet, path_json FROM chat_message_sources WHERE message_id IN ({}) ORDER BY score DESC",
+            "SELECT id, message_id, doc_name, score, snippet, path_json, source_json FROM chat_message_sources WHERE message_id IN ({}) ORDER BY score DESC",
             placeholders.join(",")
         );
 
@@ -1458,6 +1483,7 @@ impl ChatStore {
                     let score: f32 = row.get(3)?;
                     let snippet: String = row.get(4)?;
                     let path_json: String = row.get(5)?;
+                    let source_json: Option<String> = row.get(6)?;
                     Ok(ChatMessageSource {
                         id,
                         message_id,
@@ -1465,6 +1491,7 @@ impl ChatStore {
                         score,
                         snippet,
                         path_json: if path_json.is_empty() { None } else { Some(path_json) },
+                        source: source_from_json(source_json),
                     })
                 })
                 .map_err(|e| format!("查询引用来源失败: {}", e))?;
@@ -2108,6 +2135,72 @@ mod session_events_tests {
         assert_eq!(loaded[0], (0, events[0].1.clone()));
         assert_eq!(loaded[3].0, 3);
         assert!(matches!(&loaded[3].1, SessionEvent::TurnEnd { .. }));
+    }
+
+    #[test]
+    fn message_source_snapshot_survives_round_trip() {
+        let (s, _dir) = store();
+        let (session, _) = s.create_session("来源回环", "regular").expect("create session");
+        let message = s
+            .save_message(&session.id, "assistant", "answer", 0, None, None)
+            .expect("save message");
+        let source = ChatMessageSource {
+            id: "source-1".to_string(),
+            message_id: message.id.clone(),
+            doc_name: "report.pdf".to_string(),
+            score: 0.8,
+            snippet: "cited text".to_string(),
+            path_json: None,
+            source: Some(crate::core::document::provenance::SourceInfo {
+                doc_id: Some("doc-report".to_string()),
+                source_hash: Some("abcdef".to_string()),
+                page: Some(4),
+            }),
+        };
+        s.save_message_sources(&message.id, &[source]).expect("save sources");
+
+        let loaded = s.get_message_sources(&message.id).expect("load sources");
+        assert_eq!(loaded.len(), 1);
+        let info = loaded[0].source.as_ref().expect("source snapshot");
+        assert_eq!(info.doc_id.as_deref(), Some("doc-report"));
+        assert_eq!(info.source_hash.as_deref(), Some("abcdef"));
+        assert_eq!(info.page, Some(4));
+
+        let many = s
+            .get_messages_sources(&[message.id.clone()])
+            .expect("load messages sources");
+        assert_eq!(many[&message.id][0].source.as_ref().and_then(|s| s.page), Some(4));
+    }
+
+    #[test]
+    fn legacy_message_sources_table_gets_source_json_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mdgo.db");
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE chat_message_sources (
+                    id TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL,
+                    doc_name TEXT NOT NULL,
+                    score REAL NOT NULL DEFAULT 0,
+                    snippet TEXT NOT NULL DEFAULT '',
+                    path_json TEXT DEFAULT ''
+                );",
+            )
+            .expect("create legacy table");
+        }
+        let store = ChatStore::new(dir.path().to_str().unwrap()).expect("migrate chat db");
+        drop(store);
+        let conn = Connection::open(&db_path).expect("reopen");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('chat_message_sources') WHERE name='source_json'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("inspect columns");
+        assert_eq!(count, 1);
     }
 
     #[test]

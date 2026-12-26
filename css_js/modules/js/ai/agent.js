@@ -1010,6 +1010,7 @@ async function sendRagQuery(text) {
                                 score: s.score || 0,
                                 snippet: s.text || '',
                                 path_json: s.path_json || '',
+                                source: s.source || null,
                             }));
                             await window.__TAURI__.core.invoke('chat_message_sources_save', {
                                 dirPath: currentRootPath,

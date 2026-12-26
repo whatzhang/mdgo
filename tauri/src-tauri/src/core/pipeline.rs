@@ -357,7 +357,11 @@ pub fn chunk_document(
         }
     }
 
-    utils::build_document_chunks(src, &validated)
+    let mut chunks = utils::build_document_chunks(src, &validated);
+    // 必须在 token budget 重切完成后补出处：验证器重切时复制的是无出处的
+    // chunk 模板，提前挂位置会产生多份错误/重复页码。
+    crate::core::document::provenance::attach_source_info(&mut chunks, src);
+    chunks
 }
 
 /// embedding_stage：批量向量化。
