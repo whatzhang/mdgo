@@ -50,8 +50,12 @@ pub async fn render_svg(encoded: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| {
-            log::warn!("[plantuml] 请求失败 err={}", e);
-            format!("请求 plantuml.com 失败: {}", e)
+            // reqwest::Error 的 Display 会附带完整 URL，URL 内是编码后的图文本；
+            // 错误日志与外传错误串都必须去掉 URL，只保留超时/连接阶段信息。
+            let timed_out = e.is_timeout();
+            let safe = e.without_url().to_string();
+            log::warn!("[plantuml] 请求失败 timeout={} err={}", timed_out, safe);
+            format!("请求 plantuml.com 失败: {}", safe)
         })?;
 
     let status = resp.status();

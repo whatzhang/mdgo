@@ -32,6 +32,7 @@
 
     // Promise 链：保证所有写操作串行执行，且可追踪完成状态
     let _saveChain = Promise.resolve();
+    let _persistError = null;
 
     function _reportPersistFailure(stage, error) {
         console.warn('[TauriStore] ' + stage + ':', error);
@@ -48,7 +49,19 @@
                 const store = await _getStore();
                 await store.save();
             })
-            .catch((e) => _reportPersistFailure('持久化失败', e));
+            .catch((e) => { _persistError = e; _reportPersistFailure('持久化失败', e); });
+    }
+
+    // set/delete 必须和 save 进入同一条队列：否则 flush 可能只等到旧 save，
+    // 在 store.set 尚未落盘前就返回成功。
+    function _enqueueStoreWrite(stage, operation) {
+        _saveChain = _saveChain
+            .then(async () => {
+                const store = await _getStore();
+                await operation(store);
+                await store.save();
+            })
+            .catch((e) => { _persistError = e; _reportPersistFailure(stage, e); });
     }
 
     /**
@@ -88,6 +101,11 @@
         // 再额外执行一次 save 兜底（处理链上刚追加但尚未开始的 save）
         _scheduleSave();
         await _saveChain;
+        if (_persistError) {
+            const error = _persistError;
+            _persistError = null;
+            throw error;
+        }
     };
 
     const syncStorageHandler = {
@@ -98,49 +116,24 @@
             if (prop === 'setItem') {
                 return (key, value) => {
                     memStorage[key] = String(value);
-                    _getStore()
-                        .then(async (store) => {
-                            try {
-                                await store.set(key, String(value));
-                                _scheduleSave();
-                            } catch (e) {
-                _reportPersistFailure('set 失败', e);
-                            }
-                        })
-                        .catch((e) => console.warn('[TauriStore] setItem 获取 Store 失败:', e));
+                    _enqueueStoreWrite('set 失败', (store) => store.set(key, String(value)));
                 };
             }
             if (prop === 'removeItem') {
                 return (key) => {
                     delete memStorage[key];
-                    _getStore()
-                        .then(async (store) => {
-                            try {
-                                await store.delete(key);
-                                _scheduleSave();
-                            } catch (e) {
-                                console.warn('[TauriStore] delete 失败:', e);
-                            }
-                        })
-                        .catch((e) => console.warn('[TauriStore] removeItem 获取 Store 失败:', e));
+                    _enqueueStoreWrite('delete 失败', (store) => store.delete(key));
                 };
             }
             if (prop === 'clear') {
                 return () => {
                     Object.keys(memStorage).forEach((k) => delete memStorage[k]);
-                    _getStore()
-                        .then(async (store) => {
-                            try {
-                                const keys = await store.keys();
-                                for (const key of keys) {
-                                    await store.delete(key);
-                                }
-                                _scheduleSave();
-                            } catch (e) {
-                                console.warn('[TauriStore] clear 失败:', e);
-                            }
-                        })
-                        .catch((e) => console.warn('[TauriStore] clear 获取 Store 失败:', e));
+                    _enqueueStoreWrite('clear 失败', async (store) => {
+                        const keys = await store.keys();
+                        for (const key of keys) {
+                            await store.delete(key);
+                        }
+                    });
                 };
             }
             if (prop === 'length') {

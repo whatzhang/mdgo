@@ -11,6 +11,7 @@ const MAX_SECRET_BYTES: usize = 16 * 1024;
 
 fn validate_profile_id(profile_id: &str) -> Result<(), String> {
     if profile_id.is_empty()
+        || profile_id == ACTIVE_LLM_ID
         || profile_id.chars().count() > MAX_PROFILE_ID_CHARS
         || !profile_id
             .chars()
@@ -79,7 +80,7 @@ mod tests {
 
     #[test]
     fn profile_id_rejects_path_like_or_empty_values() {
-        for bad in ["", "../x", "a/b", "a\\b", "a:b", "含中文", "a b"] {
+        for bad in ["", ACTIVE_LLM_ID, "../x", "a/b", "a\\b", "a:b", "含中文", "a b"] {
             assert!(validate_profile_id(bad).is_err(), "应拒绝 {bad:?}");
         }
         for ok in ["profile-1712345678901-a1b2c3", "p1", "P._-9"] {

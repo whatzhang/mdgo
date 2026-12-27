@@ -74,7 +74,35 @@ fn build() -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .tcp_keepalive(TCP_KEEPALIVE);
+        .tcp_keepalive(TCP_KEEPALIVE)
+        // 凭据请求不能跟随 HTTPS → 明文 HTTP（或非 HTTP(S)）的重定向，否则安全校验会被绕开。
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("重定向次数过多");
+            }
+            let target = attempt.url();
+            // 仅允许同源重定向。跨域 HTTPS 也可能携带自定义 x-api-key，
+            // reqwest 不会像 Authorization 一样自动剥离它，因此必须整体拒绝。
+            let same_origin = attempt
+                .previous()
+                .first()
+                .map(|origin| origin.origin() == target.origin())
+                .unwrap_or(false);
+            let host = target.host_str().unwrap_or("");
+            let loopback_http = target.scheme() == "http"
+                && (host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .map(|ip| ip.is_loopback())
+                        .unwrap_or(false));
+            if same_origin && (target.scheme() == "https" || loopback_http) {
+                attempt.follow()
+            } else {
+                attempt.error("拒绝跨域或降级重定向，避免 API Key 被转发")
+            }
+        }));
     // 测试环境禁用系统代理：本机回环 mock 服务（127.0.0.1）若走系统代理（Clash 等）
     // 会被代理返回 502，导致 HTTP 往返测试与机器环境耦合、时好时坏。
     // 生产环境保持系统代理（部分用户的 LLM 端点需要代理才能访问）。

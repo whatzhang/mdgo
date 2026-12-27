@@ -18,6 +18,8 @@ const STORE_FILE: &str = "app_settings.json";
 /// 空配置（表现为 401 / "LLM 未配置"）。把配置落盘并在启动时加载，才能让
 /// "上次保存过的配置"在重启后继续生效，不再依赖前端的同步时机。
 const LLM_CONFIG_FILE: &str = "llm_config.json";
+/// 模型配置跨 keyring / 全局文件 / 工作区 / 内存的事务串行锁。
+static LLM_CONFIG_TX_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 读取所有配置（返回 key-value Map）
 ///
@@ -95,6 +97,7 @@ pub async fn kb_update_llm_config(
     // 模型上下文窗口长度（token；0/缺失 = 未配置，压缩预算回退固定值）
     context_length: Option<u32>,
 ) -> Result<(), String> {
+    let _tx_guard = LLM_CONFIG_TX_LOCK.lock().await;
     crate::core::http::validate_model_base_url(&endpoint)?;
     if model.trim().is_empty() {
         return Err("模型名称不能为空".to_string());
@@ -235,15 +238,43 @@ pub async fn llm_clear_active_config(
     state: State<'_, AppState>,
     dir_path: Option<String>,
 ) -> Result<(), String> {
+    let _tx_guard = LLM_CONFIG_TX_LOCK.lock().await;
+    let previous_cfg = state
+        .llm_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    // 删除前先保留可回滚的旧值；读都读不到时不要把唯一凭据删掉再报错。
+    let previous_secret = crate::core::secrets::get_active_llm_secret()?;
+    let restore = |reason: String| -> String {
+        match previous_secret.as_deref() {
+            Some(old_key) => {
+                if let Err(e) = crate::core::secrets::set_active_llm_secret(old_key) {
+                    log::error!("[config] 撤销模型配置失败后恢复旧密钥失败: {e}");
+                }
+            }
+            None => {
+                if let Err(e) = crate::core::secrets::delete_active_llm_secret() {
+                    log::error!("[config] 撤销模型配置失败后清理新密钥失败: {e}");
+                }
+            }
+        }
+        if let Err(e) = persist_llm_config(&app, &previous_cfg) {
+            log::error!("[config] 撤销模型配置失败后恢复旧全局配置失败: {e}");
+        }
+        reason
+    };
     crate::core::secrets::delete_active_llm_secret()?;
     let cleared = crate::LlmConfig::default();
-    persist_llm_config(&app, &cleared)?;
+    if let Err(e) = persist_llm_config(&app, &cleared) {
+        return Err(restore(format!("清空全局模型配置失败: {e}")));
+    }
     if let Some(dir) = dir_path.filter(|d| !d.trim().is_empty()) {
         let path = std::path::Path::new(&dir)
             .join(".mdgo")
             .join("setting.json");
         if path.exists() {
-            config_io::update_json_object(&path, |obj| {
+            if let Err(e) = config_io::update_json_object(&path, |obj| {
                 for key in [
                     "localLlmEndpoint",
                     "localLlmModel",
@@ -259,7 +290,9 @@ pub async fn llm_clear_active_config(
                 }
                 config_io::migrate_workspace(obj);
                 Ok(())
-            })?;
+            }) {
+                return Err(restore(format!("清空知识库模型配置失败: {e}")));
+            }
         }
     }
     *state.llm_config.write().unwrap_or_else(|e| e.into_inner()) = cleared;
@@ -405,16 +438,29 @@ fn apply_rag_to_config(cfg: &mut IndexerConfig, rag: &Value) -> bool {
 
 /// 把工作区的 `rag` 快照应用到内存配置。RAG 按用户审批选择为“仅当前知识库”：
 /// 缺少 `rag`（新库/旧库）时必须回到代码默认值，绝不沿用上一个知识库的状态。
-fn apply_rag_setting(state: &AppState, rag: Option<&Value>) -> bool {
-    let was_enabled = state.config_store.read().reranker_enabled;
+/// 为应用一份工作区 RAG 快照准备配置：检索参数从默认开始，运行态字段原样保留。
+fn new_rag_config_preserving_runtime(previous: &IndexerConfig) -> IndexerConfig {
     let mut cfg = IndexerConfig::default();
+    // 这些字段不属于 RAG 设置、也不是按知识库保存的检索参数。重置 RAG 默认值时必须
+    // 保留当前运行状态，不能把代码索引开关、黑名单等一起清回默认。
+    cfg.dir_blacklist = previous.dir_blacklist.clone();
+    cfg.file_blacklist = previous.file_blacklist.clone();
+    cfg.recall_pool_scale = previous.recall_pool_scale;
+    cfg.index_code_files = previous.index_code_files;
+    cfg
+}
+
+fn apply_rag_setting(state: &AppState, rag: Option<&Value>) -> bool {
+    let previous = state.config_store.read().clone();
+    let was_enabled = previous.reranker_enabled;
+    let mut cfg = new_rag_config_preserving_runtime(&previous);
     let parsed = match rag {
         Some(v) => apply_rag_to_config(&mut cfg, v),
         None => true,
     };
     if !parsed {
         // 解析失败：保持默认值而不是沿用上一个库或部分脏值。
-        cfg = IndexerConfig::default();
+        cfg = new_rag_config_preserving_runtime(&previous);
     }
     let turned_off = was_enabled && !cfg.reranker_enabled;
     state.config_store.update(cfg);
@@ -585,6 +631,14 @@ pub(crate) fn load_persisted_llm_config(app: &AppHandle) -> Option<LlmConfig> {
         max_tokens,
         context_length,
     };
+    // 旧版本可能持久化过非回环明文 HTTP。启动恢复时同样执行当前安全约束，
+    // 不能绕过表单/保存入口直接把历史不安全端点重新用于携带密钥的请求。
+    if !cfg.endpoint.is_empty() {
+        if let Err(e) = crate::core::http::validate_model_base_url(&cfg.endpoint) {
+            log::error!("[config] 忽略历史模型端点（安全校验未通过）: {e}");
+            cfg.endpoint.clear();
+        }
+    }
     let legacy_key = get("apiKey");
     match crate::core::secrets::get_active_llm_secret() {
         Ok(Some(key)) => {
@@ -767,6 +821,23 @@ pub async fn kb_load_setting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rag_reset_preserves_unrelated_runtime_configuration() {
+        let mut previous = crate::core::IndexerConfig::default();
+        previous.dir_blacklist = vec!["node_modules".into()];
+        previous.file_blacklist = vec!["*.tmp".into()];
+        previous.recall_pool_scale = 1.75;
+        previous.index_code_files = true;
+        previous.top_k = 50;
+        previous.reranker_enabled = true;
+        let next = super::new_rag_config_preserving_runtime(&previous);
+        assert_eq!(next.dir_blacklist, previous.dir_blacklist);
+        assert_eq!(next.file_blacklist, previous.file_blacklist);
+        assert_eq!(next.recall_pool_scale, 1.75);
+        assert!(next.index_code_files, "RAG 重置不能关闭代码索引");
+        assert_eq!(next.top_k, crate::core::IndexerConfig::default().top_k);
+        assert!(!next.reranker_enabled);
+    }
 
     /// RAG 设置段：camelCase 解析 + 缺字段容忍（前端只提交自己编辑过的键）
     #[test]

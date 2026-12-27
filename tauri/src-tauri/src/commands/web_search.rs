@@ -100,7 +100,7 @@ pub fn web_search_config_set(
     api_key: Option<String>,
     max_results: Option<usize>,
 ) -> Result<WebSearchConfigDto, String> {
-    let mut cfg = search_providers::load_config();
+    let mut cfg = search_providers::load_config_for_update()?;
     cfg.enabled = enabled;
 
     // provider 解析（空串 → None）

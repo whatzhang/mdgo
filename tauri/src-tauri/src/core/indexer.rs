@@ -2772,8 +2772,8 @@ impl Indexer {
         if matches!(&effective_exts, Some(v) if v.is_empty()) {
             // 意图白名单与用户类型筛选无交集：直接返回空（带着 meta 让前端解释原因）。
             log::info!(
-                "[indexer] [混合检索] 类型筛选与查询意图无交集，返回空: query='{}' intent={:?}",
-                query,
+                "[indexer] [混合检索] 类型筛选与查询意图无交集，返回空: query_chars={} intent={:?}",
+                query.chars().count(),
                 plan.intent
             );
             let mut t = crate::core::types::RetrievalTimings::default();
@@ -2918,8 +2918,8 @@ impl Indexer {
         }
         timings.symbol_ms = symbol_start.elapsed().as_millis() as u64;
         log::info!(
-            "[indexer] [混合检索] query='{}' intent={:?} vec_hits={} bm25_hits={} symbol_hits={}",
-            query,
+            "[indexer] [混合检索] query_chars={} intent={:?} vec_hits={} bm25_hits={} symbol_hits={}",
+            query.chars().count(),
             plan.intent,
             vec_hits.len(),
             bm25_hits.len(),
@@ -4251,10 +4251,10 @@ impl Indexer {
         let query_string_clone = query_string.clone();
         let query_embedding = tokio::task::spawn_blocking(move || utils::call_embedding_query(&query_string_clone))
             .await
-            .map_err(|e| format!("Embedding 任务执行失败: query={}, {}", query_string, e))??;
+            .map_err(|e| format!("Embedding 任务执行失败: query_chars={}, {}", query_string.chars().count(), e))??;
         let query_vec = query_embedding
             .first()
-            .ok_or_else(|| format!("查询向量为空: {}", query_string))?;
+            .ok_or_else(|| format!("查询向量为空: query_chars={}", query_string.chars().count()))?;
 
         // 2. 向量检索（chat_vectors 表）
         let store = self.get_chat_lance_store(dir_path).await;

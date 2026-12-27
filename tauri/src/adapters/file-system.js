@@ -21,6 +21,13 @@
     const PATH_SPLIT_RE = /[/\\]/;
     const SLASH = '/';
 
+    function _normalizeFsPath(value) {
+        const s = String(value == null ? '' : value);
+        if (/^[\\/]{2}\?[\\/]UNC[\\/]/i.test(s)) return '\\\\' + s.slice(8);
+        if (/^[\\/]{2}\?[\\/]/.test(s)) return s.slice(4);
+        return s;
+    }
+
     function _basename(path) {
         return path.split(PATH_SPLIT_RE).pop() || '/';
     }
@@ -55,7 +62,7 @@
     // =====================================================
     class TauriFileHandle {
         constructor(filePath, grantToken = null) {
-            this._path = filePath;
+            this._path = _normalizeFsPath(filePath);
             this._grantToken = grantToken;
             this.name = _basename(filePath);
             this.kind = 'file';
@@ -161,7 +168,7 @@
     // =====================================================
     class TauriWritableStream {
         constructor(filePath, grantToken = null) {
-            this._path = filePath;
+            this._path = _normalizeFsPath(filePath);
             this._grantToken = grantToken;
             this._position = 0;
             this._buffer = null;
@@ -297,7 +304,7 @@
     // =====================================================
     class TauriDirectoryHandle {
         constructor(dirPath, grantToken = null) {
-            this._path = dirPath.replace(/[/\\]+$/, '');
+            this._path = _normalizeFsPath(dirPath).replace(/[/\\]+$/, '');
             this._grantToken = grantToken;
             this.name = _basename(this._path);
             this.kind = 'directory';

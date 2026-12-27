@@ -65,9 +65,43 @@ pub fn set_workspace_root(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn clear_workspace_root() {
+/// 停止当前库但保留刚刚由原生选择器签发、即将用于启动新库的那枚授权。
+pub fn clear_workspace_root_keeping(grant_token: Option<&str>) {
     *WORKSPACE_ROOT.write().unwrap_or_else(|e| e.into_inner()) = None;
-    GRANTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+    match grant_token {
+        Some(token) => grants.retain(|key, _| key == token),
+        None => grants.clear(),
+    }
+}
+
+/// 把原生目录选择器签发的授权（或后端已记住的上一个用户选择）升级为当前知识库根。
+/// 不能直接信任渲染层传来的路径，否则任意 IPC 调用都能把根改到用户目录。
+pub fn authorize_workspace_root(
+    raw: &str,
+    grant_token: Option<&str>,
+    approved_persisted: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path = canonical_existing(Path::new(raw))?;
+    if !path.is_dir() {
+        return Err("知识库路径必须是目录".to_string());
+    }
+    if let Some(token) = grant_token.filter(|t| !t.trim().is_empty()) {
+        let grants = GRANTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(grant) = grants.get(token) {
+            if grant.is_dir && grant.writable && within(&path, &grant.path) {
+                return Ok(path);
+            }
+        }
+    }
+    if let Some(approved) = approved_persisted {
+        if let Ok(approved) = canonical_existing(approved) {
+            if path == approved {
+                return Ok(path);
+            }
+        }
+    }
+    Err("尚未授权打开该知识库目录；请通过应用左上角的目录选择器重新选择".to_string())
 }
 
 /// 记录用户实际拖入窗口的路径（只读）。仅在有界会话内有效，路径上限防内存膨胀。
@@ -163,7 +197,7 @@ pub fn issue_grant(path: &Path, writable: bool) -> Result<(String, PathBuf), Str
         Grant {
             path: canon.clone(),
             is_dir,
-            writable: writable || is_dir,
+            writable,
         },
     );
     Ok((token, canon))
@@ -208,5 +242,45 @@ mod tests {
         assert!(authorize(allowed.to_str().unwrap(), Access::Read, Some(&token)).is_ok());
         assert!(authorize(sibling.to_str().unwrap(), Access::Read, Some(&token)).is_err());
         assert!(authorize(allowed.to_str().unwrap(), Access::Write, Some(&token)).is_err());
+    }
+
+    #[test]
+    fn read_only_directory_grant_covers_reads_but_never_writes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        set_workspace_root(root.path().to_str().unwrap()).unwrap();
+        let picked_dir = outside.path().join("picked");
+        let nested = picked_dir.join("nested.txt");
+        std::fs::create_dir_all(&picked_dir).unwrap();
+        std::fs::write(&nested, "read only").unwrap();
+        let (read_token, _) = issue_grant(&picked_dir, false).unwrap();
+
+        assert!(authorize(nested.to_str().unwrap(), Access::Read, Some(&read_token)).is_ok());
+        assert!(
+            authorize(nested.to_str().unwrap(), Access::Write, Some(&read_token)).is_err(),
+            "只读目录授权不能借目录身份升级为写权限"
+        );
+        assert!(authorize(picked_dir.to_str().unwrap(), Access::Write, Some(&read_token)).is_err());
+
+        let (write_token, _) = issue_grant(&picked_dir, true).unwrap();
+        assert!(authorize(nested.to_str().unwrap(), Access::Write, Some(&write_token)).is_ok());
+    }
+
+    #[test]
+    fn workspace_root_requires_writable_native_grant_or_persisted_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let raw = dir.path().to_str().unwrap();
+        assert!(authorize_workspace_root(raw, None, None).is_err(), "不能信任渲染层自报目录");
+
+        let (read_token, _) = issue_grant(dir.path(), false).unwrap();
+        assert!(authorize_workspace_root(raw, Some(&read_token), None).is_err());
+
+        let (write_token, _) = issue_grant(dir.path(), true).unwrap();
+        assert!(authorize_workspace_root(raw, Some(&write_token), None).is_ok());
+        assert!(authorize_workspace_root(other.path().to_str().unwrap(), Some(&write_token), None).is_err());
+        assert!(authorize_workspace_root(raw, None, Some(dir.path())).is_ok());
+        assert!(authorize_workspace_root(other.path().to_str().unwrap(), None, Some(dir.path())).is_err());
     }
 }

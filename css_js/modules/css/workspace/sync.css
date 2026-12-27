@@ -901,6 +901,27 @@
     min-height: 420px;
     padding: 30px;
 }
+/* 空状态页面：占满页头下方的主内容区并居中。用 auto 外边距而非仅 justify-content，
+   窗口过矮时不会把内容顶部裁到不可滚动区域。普通同步页面不命中:has，布局不受影响。 */
+.sync-view .sync-page:has(> .sync-tab-body > .sync-empty-page) {
+    display: flex;
+    flex-direction: column;
+}
+.sync-view .sync-page:has(> .sync-tab-body > .sync-empty-page) > .sync-tab-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+.sync-view .sync-page:has(> .sync-tab-body > .sync-empty-page) > .sync-tab-body > .sync-empty-page {
+    flex: 1 1 auto;
+    min-height: 0;
+    align-items: center;
+    justify-content: flex-start;
+}
+.sync-view .sync-page:has(> .sync-tab-body > .sync-empty-page) .sync-empty-card {
+    margin: auto;
+}
 .sync-view .sync-empty-card {
     max-width: 460px;
     text-align: center;
@@ -919,7 +940,7 @@
 .sync-view .sync-empty-card h2 {
     margin: 0 0 7px;
     color: #263445;
-    font-size: 22px;
+    font-size: 18px;
     letter-spacing: -.4px;
 }
 .sync-view .sync-empty-card p {

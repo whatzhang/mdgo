@@ -55,7 +55,7 @@ fn sanitize_backup(value: &mut Value) {
     if let Some(obj) = value.as_object_mut() {
         // 备份不能成为“迁移后仍遗留明文凭据”的地方。只移除已知敏感字段，
         // 不改变业务的非敏感历史值。
-        for key in ["apiKey", "localLlmToken", "access_token", "refresh_token"] {
+        for key in ["apiKey", "localLlmToken", "access_token", "refresh_token", "keys"] {
             obj.remove(key);
         }
     }
@@ -159,16 +159,16 @@ fn read_locked(path: &Path) -> Result<Map<String, Value>, String> {
             ));
         }
     };
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "配置文件顶层必须是 JSON 对象".to_string())
-        .and_then(|obj| {
-            if obj.is_empty() && !raw.trim().is_empty() && raw.trim() != "{}" {
-                // 不是对象的情况上面已拒绝；空对象本身合法。
-            }
-            Ok(obj)
-        })
+    match value.as_object().cloned() {
+        Some(obj) => Ok(obj),
+        None => {
+            let q = quarantine_corrupt_locked(path, &raw, "顶层不是 JSON 对象")?;
+            Err(format!(
+                "配置文件顶层必须是 JSON 对象，已隔离到 {}",
+                q.display()
+            ))
+        }
+    }
 }
 
 /// 读取配置对象（不自动恢复损坏；由调用方把 Err 展示给用户）。
@@ -259,6 +259,27 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
         assert!(quarantined);
+        fs::write(&path, "[]").unwrap();
+        assert!(read_json_object(&path).unwrap_err().contains("顶层必须"));
+        assert!(!path.exists(), "非对象 JSON 也必须隔离而不是反复卡住读取");
+    }
+
+    #[test]
+    fn legacy_web_search_keys_are_not_copied_into_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("web_search.json");
+        fs::write(
+            &path,
+            r#"{"enabled":true,"provider":"brave","keys":{"brave":"search-secret"}}"#,
+        )
+        .unwrap();
+        let mut migrated = Map::new();
+        migrated.insert("enabled".into(), json!(true));
+        migrated.insert("provider".into(), json!("brave"));
+        write_json_object(&path, &migrated).unwrap();
+        let backup = fs::read_to_string(path.with_extension("json.bak")).unwrap();
+        assert!(!backup.contains("search-secret"));
+        assert!(!backup.contains("\"keys\""));
     }
 
     #[test]

@@ -1355,7 +1355,6 @@ const PAGE_SHELL = `
                     <strong>重复文件 ≠ 可以直接删除</strong>
                     <p>内容哈希一致只代表内容相同。若不同副本分别被不同文档引用，必须先合并引用路径、确认文档解析正常，再把冗余副本移入回收站。</p>
                 </div>
-                <span class="am-chip blue">P1 增强能力预览</span>
             </div>
             <div class="am-mini-metrics">
                 <div class="am-mini-metric"><span>重复文件组</span><b>${dup.groups} 组</b></div>
@@ -1755,7 +1754,7 @@ const PAGE_SHELL = `
 
     function renderStatusView() {
         if (state.loading) {
-            return `<div class="am-main-inner"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
+            return `<div class="am-main-inner am-loading-center"><div class="ftd-card am-card am-blank-state" style="background: inherit;boarder: none; box-shadow: none;">
                 <div class="am-blank-icon">${icon('refresh', 28, 'am-spin')}</div>
                 <h2>正在分析知识库附件…</h2>
                 <p>并行读取 mdgo_assets、解析文档引用、校验失效引用与重复文件。</p> 
@@ -1784,6 +1783,9 @@ const PAGE_SHELL = `
         const main = document.getElementById('mainView');
         const content = document.getElementById('pageContent');
         if (!main || !content) return;
+        // 加载态占满导航栏下方的整个主内容区并水平/垂直居中；切回正常页面立即移除，
+        // 避免影响列表页的滚动和普通空状态布局。
+        main.classList.toggle('am-loading-active', !!state.loading);
         const top = options.resetScroll ? 0 : main.scrollTop;
         let html = '';
         // 附件事体为空但仍有失效引用/路径变更/清理记录时，也要允许进入各页（否则失效引用永远看不到）。

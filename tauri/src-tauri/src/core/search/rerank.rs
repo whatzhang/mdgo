@@ -468,8 +468,8 @@ impl LocalBgeReranker {
         });
 
         log::info!(
-            "[reranker] query='{}' candidates={} 通过阈值({})={}（融合α={}）",
-            query,
+            "[reranker] query_chars={} candidates={} 通过阈值({})={}（融合α={}）",
+            query.chars().count(),
             candidates.len(),
             min_score,
             reranked.len(),

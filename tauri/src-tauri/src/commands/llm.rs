@@ -1769,8 +1769,8 @@ pub async fn agent_query(
             .and_then(|e| e.ok())
             .and_then(|v| v.into_iter().next());
             log::info!(
-                "[agent_query] [1]: 原始查询向量化 query={} 耗时={:?} success={}",
-                &q_orig, embed_start.elapsed(), embedding.is_some()
+                "[agent_query] [1]: 原始查询向量化 query_chars={} 耗时={:?} success={}",
+                q_orig.chars().count(), embed_start.elapsed(), embedding.is_some()
             );
             match embedding {
                 Some(vec) => {
@@ -1781,8 +1781,8 @@ pub async fn agent_query(
                         .await
                         .unwrap_or_default();
                     log::info!(
-                        "[agent_query] [1]: 原始查询召回完成 query={} 命中 {} 条 耗时={:?}",
-                        &q_orig, hits.len(), start.elapsed()
+                        "[agent_query] [1]: 原始查询召回完成 query_chars={} 命中 {} 条 耗时={:?}",
+                        q_orig.chars().count(), hits.len(), start.elapsed()
                     );
                     (hits, Some(vec))
                 }
@@ -1968,8 +1968,8 @@ pub async fn agent_query(
                         .await
                         .unwrap_or_default();
                     log::info!(
-                        "[agent_query] [2]: 扩展查询混合检索， query={} 命中 {} 条文档耗时={:?}",
-                        &q, hits.len(), start.elapsed()
+                        "[agent_query] [2]: 扩展查询混合检索， query_chars={} 命中 {} 条文档耗时={:?}",
+                        q.chars().count(), hits.len(), start.elapsed()
                     );
                     (idx, hits)
                 }

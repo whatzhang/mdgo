@@ -234,6 +234,11 @@ impl ApprovalPolicy for AllowAllPolicy {
 /// 查询当前权限模式（前端按钮初始化显示）。
 #[tauri::command]
 pub fn approval_get_mode(state: State<'_, AppState>) -> String {
+    // 规则损坏时实际策略是只读保护；必须让 UI 看到真实生效状态，不能继续显示
+    // 之前保存的 allow-all / ask。修复 approval.yaml 后下次查询自动恢复正常模式。
+    if load_rules_or_error().is_err() {
+        return "invalid-rules".to_string();
+    }
     state
         .approval_mode
         .read()

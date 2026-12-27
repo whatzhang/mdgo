@@ -154,22 +154,11 @@ fn load_secret(p: SearchProvider) -> Result<Option<String>, String> {
     }
 }
 
-/// 读取配置（文件缺失/损坏 → 默认禁用，不阻断启动）。API key 只从系统凭据库读取；
-/// 旧 `web_search.json` 内的 keys 在成功迁入 keyring 后从文件清除。
-pub fn load_config() -> WebSearchConfig {
+fn load_config_inner(strict_keyring: bool) -> Result<WebSearchConfig, String> {
     let path = default_config_path();
-    let raw_obj = match crate::core::config_io::read_json_object(&path) {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("[web_search] 配置读取失败，使用默认禁用配置: {e}");
-            return WebSearchConfig::default();
-        }
-    };
+    let raw_obj = crate::core::config_io::read_json_object(&path)?;
     let mut cfg: WebSearchConfig = serde_json::from_value(serde_json::Value::Object(raw_obj))
-        .unwrap_or_else(|e| {
-            log::warn!("[web_search] 配置字段解析失败，使用默认值: {e}");
-            WebSearchConfig::default()
-        });
+        .map_err(|e| format!("搜索配置字段解析失败: {e}"))?;
     let legacy = std::mem::take(&mut cfg.keys);
     let mut migrated = !legacy.is_empty();
     for p in [SearchProvider::Tavily, SearchProvider::Brave, SearchProvider::Exa] {
@@ -191,6 +180,9 @@ pub fn load_config() -> WebSearchConfig {
                 }
             }
             Err(e) => {
+                if strict_keyring {
+                    return Err(format!("读取搜索凭据失败，已中止保存以避免清除现有密钥: {e}"));
+                }
                 log::warn!("[web_search] 读取系统凭据失败: {e}");
                 if let Some(v) = legacy.get(&p) {
                     cfg.keys.insert(p, v.clone());
@@ -201,31 +193,84 @@ pub fn load_config() -> WebSearchConfig {
     }
     if migrated {
         if let Err(e) = save_config(&cfg) {
+            if strict_keyring {
+                return Err(format!("清理旧搜索配置失败: {e}"));
+            }
             log::warn!("[web_search] 清理旧明文配置失败: {e}");
         }
     }
-    cfg
+    Ok(cfg)
+}
+
+/// 读取配置（文件缺失/损坏 → 默认禁用，不阻断启动）。API key 只从系统凭据库读取；
+/// 旧 `web_search.json` 内的 keys 在成功迁入 keyring 后从文件清除。
+pub fn load_config() -> WebSearchConfig {
+    match load_config_inner(false) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log::warn!("[web_search] 配置读取失败，使用默认禁用配置: {e}");
+            WebSearchConfig::default()
+        }
+    }
+}
+
+/// 更新配置前的严格读取：文件或任一凭据读取失败时拒绝写出，避免把空 keys
+/// 当成“用户清空”来删除系统凭据库里的有效密钥。
+pub fn load_config_for_update() -> Result<WebSearchConfig, String> {
+    load_config_inner(true)
 }
 
 /// 保存非敏感配置到原子 JSON；key 只进系统凭据库，不出现在文件/备份。
 pub fn save_config(cfg: &WebSearchConfig) -> Result<(), String> {
     let path = default_config_path();
-    for p in [SearchProvider::Tavily, SearchProvider::Brave, SearchProvider::Exa] {
-        let entry = secret_entry(p)?;
-        match cfg.key_for(p) {
-            Some(key) => entry.set_password(key.trim()).map_err(|e| format!("写入搜索凭据失败: {e}"))?,
-            None => match entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => {}
-                Err(e) => return Err(format!("删除搜索凭据失败: {e}")),
-            },
+    let providers = [SearchProvider::Tavily, SearchProvider::Brave, SearchProvider::Exa];
+    let mut previous = Vec::with_capacity(providers.len());
+    for p in providers {
+        previous.push((p, load_secret(p)?));
+    }
+    let restore = |previous: &[(SearchProvider, Option<String>)]| {
+        for (p, old) in previous {
+            if let Err(e) = secret_entry(*p).and_then(|entry| match old {
+                Some(v) => entry.set_password(v).map_err(|e| e.to_string()),
+                None => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(e) => Err(e.to_string()),
+                },
+            }) {
+                log::error!("[web_search] 回滚搜索凭据失败: {e}");
+            }
         }
+    };
+    let apply = || -> Result<(), String> {
+        for p in providers {
+            let entry = secret_entry(p)?;
+            match cfg.key_for(p) {
+                Some(key) => entry.set_password(key.trim()).map_err(|e| format!("写入搜索凭据失败: {e}"))?,
+                None => match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(e) => return Err(format!("删除搜索凭据失败: {e}")),
+                },
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = apply() {
+        restore(&previous);
+        return Err(e);
     }
-    let mut v = serde_json::to_value(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    if let Some(obj) = v.as_object_mut() {
-        obj.remove("keys");
+    let write = || -> Result<(), String> {
+        let mut v = serde_json::to_value(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("keys");
+        }
+        let obj = v.as_object().cloned().ok_or_else(|| "搜索配置不是对象".to_string())?;
+        crate::core::config_io::write_json_object(&path, &obj)
+    };
+    if let Err(e) = write() {
+        restore(&previous);
+        return Err(e);
     }
-    let obj = v.as_object().cloned().ok_or_else(|| "搜索配置不是对象".to_string())?;
-    crate::core::config_io::write_json_object(&path, &obj)
+    Ok(())
 }
 
 // ─────────────────────────── 搜索调用 ───────────────────────────

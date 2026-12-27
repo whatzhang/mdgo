@@ -314,6 +314,7 @@
 
 .am-page-content {
     padding: 10px;
+    height: 100%;
 }
 
 .am-main-inner {
@@ -324,6 +325,31 @@
     flex-direction: column;
     gap: 10px;
 } 
+.am-main.ftd-page.am-loading-active {
+    display: flex;
+    flex-direction: column;
+}
+.am-main.am-loading-active .am-nav-shell {
+    flex: none;
+}
+.am-main.am-loading-active .am-page-content {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    display: flex;
+    flex-direction: column;
+}
+.am-main-inner.am-loading-center {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
+    align-items: center;
+}
+/* 用自动外边距居中：空间足够时垂直居中；小窗口或内容过高时退化为顶部对齐并保持可滚动。 */
+.am-main-inner.am-loading-center .am-blank-state {
+    margin-top: auto;
+    margin-bottom: auto;
+}
 .am-path-chip {
     display: inline-flex;
     align-items: center;

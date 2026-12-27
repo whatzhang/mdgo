@@ -1651,6 +1651,14 @@
             }
         }
 
+        /** 旧版本保存的 ROOT_DIR 可能带 Windows `\\?\` 前缀；verbatim 路径下拼接 `/.git` 会失败。 */
+        function normalizeGitFsPath(value) {
+            let s = String(value || '');
+            if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
+            else if (s.startsWith('\\\\?\\')) s = s.slice(4);
+            return s.replace(/[\/\\]+$/, '');
+        }
+
         async function openGitPageCore(fileFilter = null) {
             const tEnter = performance.now();
             const loading = document.getElementById('git-loading');
@@ -1669,7 +1677,7 @@
             try {
                 if (!window.__TAURI__) throw new Error('Git 记录仅在桌面版（Tauri）中可用');
                 await gitEnsureAdapter();
-                const root = (currentRootPath || '').replace(/[\/\\]+$/, '');
+                const root = normalizeGitFsPath(currentRootPath);
                 if (!root) throw new Error('请先在左侧打开一个目录');
                 if (!gitRepoDir || gitRepoDir !== root) {
                     gitRepoDir = root;

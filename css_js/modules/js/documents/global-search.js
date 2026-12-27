@@ -741,6 +741,7 @@
             const rel = e.target.closest('[data-gs-act]');
             if (rel) {
                 const act = rel.getAttribute('data-gs-act');
+                if (act === 'focus-input') { S.shell.input.focus(); return; }
                 if (act === 'retry') { runHybrid(); return; }
                 if (act === 'build') { startIndexing(); return; }
                 if (act === 'recent') {
@@ -1049,7 +1050,7 @@
             html += '</div>';
         }
 
-        box.innerHTML = html || '<div class="gs-facet-title">暂无分面</div>';
+        box.innerHTML = html || '<div class="gs-facet-title"></div>';
     }
 
     // ─────────────────────────── 跨域结果（并入主结果列表）───────────────────────────
@@ -1453,11 +1454,34 @@ ${body}
 
     function emptyIdle() {
         const recent = S.recent.slice(0, 10);
-        return `<div class="gs-empty">
-  <div class="gs-empty-title">全局搜索</div>
-  ${recent.length ? '<div class="gs-pv-sec" style="margin-top:6px">最近搜索</div><div class="gs-recent">' +
+        return `<div class="gs-empty gs-empty-idle">
+  <div class="gs-empty-card">
+    <div class="gs-empty-art" aria-hidden="true">
+      <div class="gs-empty-icon">
+        <svg viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="10.5" cy="10.5" r="6.75"></circle>
+          <path d="m15.5 15.5 4.5 4.5"></path>
+          <path d="M7.8 10.8h5.4M10.5 8.1v5.4"></path>
+        </svg>
+      </div>
+      <span class="gs-empty-spark gs-empty-spark-a"></span>
+      <span class="gs-empty-spark gs-empty-spark-b"></span>
+    </div>
+    <div class="gs-empty-title">全局搜索</div>
+    <p class="gs-empty-desc">输入关键词，快速定位文件名、正文与语义内容；<br>也能搜索会话、邮件、书签、Prompt 与技能。</p>
+    <div class="gs-empty-features" aria-label="全局搜索范围">
+      <span class="gs-badge">文件名与全文</span>
+      <span class="gs-badge">语义检索</span>
+      <span class="gs-badge">会话、邮件等来源</span>
+    </div>
+    <div class="gs-empty-actions">
+      <button type="button" class="btn btn-primary btn-sm" data-gs-act="focus-input">开始搜索</button>
+    </div>
+    <div class="gs-empty-kbd gs-tip">按 <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>K</kbd> 随时唤起全局搜索</div>
+  ${recent.length ? '<div class="gs-empty-recent"><div class="gs-pv-sec">最近搜索</div><div class="gs-recent">' +
             recent.map((r) => `<span class="gs-recent-item" data-gs-act="recent" data-gs-q="${esc(r.q)}">${esc(r.q)}<span class="gs-recent-n">${r.n || 0}</span></span>`).join('') +
-            '</div>' : ''}
+            '</div></div>' : ''}
+  </div>
 </div>`;
     }
 

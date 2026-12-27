@@ -53,7 +53,8 @@ fn redact(line: &str) -> String {
                 .unwrap_or(out.len());
             if end - start >= 8 {
                 out.replace_range(start..end, "[REDACTED_KEY]");
-                from = start + 15;
+                // 必须跳过替换后文本的完整字节长度，不能落在一个多字节字符中间。
+                from = start + "[REDACTED_KEY]".len();
             } else {
                 from = start + 3;
             }
@@ -74,8 +75,29 @@ fn tail_sanitized(path: &PathBuf, max_bytes: u64) -> String {
     let _ = f.seek(SeekFrom::Start(start));
     let mut buf = Vec::new();
     let _ = f.take(max_bytes).read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    text.lines().map(redact).collect::<Vec<_>>().join("")
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        // 从任意字节偏移截取可能把首行的 `query=`/`api_key=` 关键字截掉，只剩密钥正文。
+        // 丢弃首个不完整行，从下一个换行后开始。
+        match text.find('\n') {
+            Some(i) => { text = text[i + 1..].to_string(); }
+            None => text.clear(),
+        }
+    }
+    text.lines().map(redact).collect::<Vec<_>>().join("\n")
+}
+
+/// 对 trace 的字符串值逐个脱敏，保留 JSON 结构和未敏感的其它事件。
+fn redact_json_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            let cleaned = redact(s);
+            *s = cleaned.trim_end_matches('\n').to_string();
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json_values),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_json_values),
+        _ => {}
+    }
 }
 
 /// 生成纯本地诊断目录，返回目录路径；不含密钥、完整查询正文或文件内容。
@@ -131,10 +153,11 @@ pub fn diagnostics_build(app: AppHandle) -> Result<String, String> {
         fs::write(out_dir.join("mdgo.log.tail.redacted.txt"), logs)
             .map_err(|e| format!("写诊断日志失败: {e}"))?;
     }
-    let trace = crate::core::trace::recent_events(200);
-    let trace_text = serde_json::to_string_pretty(&trace)
-        .map(|s| redact(&s))
-        .unwrap_or_else(|_| "[]".to_string());
+    let mut trace = crate::core::trace::recent_events(200);
+    for event in &mut trace {
+        redact_json_values(event);
+    }
+    let trace_text = serde_json::to_string_pretty(&trace).unwrap_or_else(|_| "[]".to_string());
     fs::write(out_dir.join("agent_trace.recent.redacted.json"), trace_text)
         .map_err(|e| format!("写诊断 trace 失败: {e}"))?;
 
@@ -155,5 +178,7 @@ mod tests {
         assert!(!auth.contains("abcdef123456"));
         assert!(redact("query=secret").contains("redacted"));
         assert!(!redact("sk-1234567890abcdef").contains("1234567890"));
+        assert!(!redact("sk-1234567890abcdef中文").contains("1234567890"));
+        assert_eq!(redact("普通日志\n").trim_end(), "普通日志");
     }
 }

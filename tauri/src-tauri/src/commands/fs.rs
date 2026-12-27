@@ -88,7 +88,7 @@ pub fn read_dir(path: String, grant_token: Option<String>) -> Result<Vec<FileEnt
 
         entries.push(FileEntry {
             name: entry.file_name().to_string_lossy().to_string(),
-            path: entry.path().to_string_lossy().to_string(),
+            path: path_for_frontend(&entry.path()),
             kind: if metadata.is_dir() {
                 "directory".to_string()
             } else {
@@ -227,7 +227,7 @@ pub async fn delete(
     path: String,
     grant_token: Option<String>,
 ) -> Result<(), String> {
-    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
+    let canon = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
     let canon_str = canon.to_string_lossy().to_string();
     let state = app.state::<crate::AppState>();
 
@@ -547,7 +547,7 @@ pub fn create_dir(path: String, grant_token: Option<String>) -> Result<(), Strin
 /// 检查文件/目录是否存在
 #[tauri::command]
 pub fn exists(path: String, grant_token: Option<String>) -> bool {
-    fs_policy::authorize(&path, Access::Write, grant_token.as_deref()).is_ok()
+    fs_policy::authorize(&path, Access::Read, grant_token.as_deref()).is_ok()
 }
 
 /// 获取文件/目录元信息
@@ -585,6 +585,7 @@ pub fn get_file_meta(path: String, grant_token: Option<String>) -> Result<FileMe
 
 /// 后端原生对话框发出的库外访问授权。token 只在内存中、随进程结束失效。
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PickedFsPath {
     pub path: String,
     pub grant_token: String,
@@ -612,15 +613,31 @@ fn into_picked(
             .map_err(|e| format!("授权文件资源访问失败: {e}"))?;
     }
     Ok(PickedFsPath {
-        path: canonical.to_string_lossy().to_string(),
+        // 不要把 Windows canonicalize 的 `\\?\` verbatim 前缀交给前端：原实现会拼成
+        // `\\?\G:\repo/.git`，verbatim 路径不做斜杠归一化，Git 等旧逻辑会访问失败。
+        path: path_for_frontend(&canonical),
         grant_token,
         is_dir,
     })
 }
 
+fn path_for_frontend(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{}", rest);
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
 /// 通过后端原生文件对话框选择库外文件并签发只读 grant。
 #[tauri::command]
-pub fn fs_pick_files(app: AppHandle, multiple: Option<bool>) -> Result<Vec<PickedFsPath>, String> {
+pub async fn fs_pick_files(app: AppHandle, multiple: Option<bool>) -> Result<Vec<PickedFsPath>, String> {
     let dialog = app.dialog().file().set_title("选择文件");
     let picked = if multiple.unwrap_or(false) {
         dialog.blocking_pick_files().unwrap_or_default()
@@ -635,7 +652,7 @@ pub fn fs_pick_files(app: AppHandle, multiple: Option<bool>) -> Result<Vec<Picke
 
 /// 选择外部目录（例如文件树“打开目录”）；授予该目录树在本会话内读写。
 #[tauri::command]
-pub fn fs_pick_folder(app: AppHandle) -> Result<Option<PickedFsPath>, String> {
+pub async fn fs_pick_folder(app: AppHandle) -> Result<Option<PickedFsPath>, String> {
     let Some(p) = app
         .dialog()
         .file()
@@ -649,7 +666,7 @@ pub fn fs_pick_folder(app: AppHandle) -> Result<Option<PickedFsPath>, String> {
 
 /// 通过后端原生保存对话框选择库外目标并签发仅该文件的写 grant。
 #[tauri::command]
-pub fn fs_pick_save_path(
+pub async fn fs_pick_save_path(
     app: AppHandle,
     default_name: Option<String>,
 ) -> Result<Option<PickedFsPath>, String> {
@@ -708,6 +725,29 @@ mod tests {
         assert!(
             err.contains("路径") || err.contains("知识库") || err.contains("授权"),
             "错误应拒绝越界路径: {err}"
+        );
+    }
+
+    #[test]
+    fn picked_path_serializes_token_fields_for_frontend_consumers() {
+        let picked = PickedFsPath {
+            path: "C:/x.txt".into(),
+            grant_token: "token-1".into(),
+            is_dir: false,
+        };
+        let v = serde_json::to_value(picked).unwrap();
+        assert_eq!(v.get("grantToken").and_then(|x| x.as_str()), Some("token-1"));
+        assert_eq!(v.get("isDir").and_then(|x| x.as_bool()), Some(false));
+        assert!(v.get("grant_token").is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn picked_path_is_not_a_verbatim_path_for_frontend_concatenation() {
+        assert_eq!(path_for_frontend(Path::new(r"\\?\G:\repo")), r"G:\repo");
+        assert_eq!(
+            path_for_frontend(Path::new(r"\\?\UNC\server\share\repo")),
+            r"\\server\share\repo"
         );
     }
 }

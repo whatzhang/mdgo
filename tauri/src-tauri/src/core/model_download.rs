@@ -269,6 +269,13 @@ fn legacy_model_root_dir() -> Option<PathBuf> {
 
 /// 迁移旧缓存到平台缓存目录；只移动完整缓存，同卷 rename，失败保留原目录不动。
 fn migrate_legacy_cache_if_needed(cache_dir: &Path, name: &str, required: &[&str]) {
+    // 显式缓存覆盖（测试/便携部署）绝不能借迁移之名移动用户真实的旧缓存。
+    if std::env::var("MDGO_MODEL_CACHE_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
     if cache_dir.join(".download_ok").exists()
         && required.iter().all(|f| cache_dir.join(f).exists())
     {
@@ -306,16 +313,32 @@ fn ensure_cache_disk_space(root: &Path, required_bytes: u64) -> Result<(), Strin
     let probe = std::fs::canonicalize(root)
         .or_else(|_| std::fs::canonicalize(root.parent().unwrap_or(root)))
         .unwrap_or_else(|_| root.to_path_buf());
+    fn comparable(path: &Path) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            // canonicalize 返回 \\?\C:\...，而 sysinfo 的挂载点是 C:\。
+            // 去掉 verbatim 前缀再做包含比较，否则检查会静默找不到磁盘。
+            if let Some(rest) = path.to_string_lossy().strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+    let probe = comparable(&probe);
     let disk = disks
         .list()
         .iter()
-        .filter(|d| probe.starts_with(d.mount_point()))
+        .filter(|d| probe.starts_with(comparable(d.mount_point())))
         .max_by_key(|d| d.mount_point().as_os_str().len());
     let Some(disk) = disk else {
         return Ok(());
     };
     let available = disk.available_space();
-    let required = required_bytes.saturating_add(512 * 1024 * 1024);
+    // 下载阶段临时目录与最终缓存目录会同时存在（copy_tree 完成后才清理临时目录），
+    // 因此峰值需要两份模型 + 余量；只按一份检查会在复制尾段 ENOSPC。
+    let required = required_bytes
+        .saturating_mul(2)
+        .saturating_add(512 * 1024 * 1024);
     if available < required {
         return Err(format!(
             "磁盘空间不足：缓存目录 {} 所在磁盘剩余 {:.2} GB，需要约 {:.2} GB（含安全余量）",
@@ -431,7 +454,7 @@ fn ensure_model_downloaded_impl(
         } else {
             TOTAL_TIMEOUT
         };
-        download_with_fallback(repo, revision, hf_path, &dest, min_size, timeout)
+        download_with_fallback(repo, revision, hf_path, &dest, expected_sha256, min_size, timeout)
             .map_err(|e| format!("下载 {} 失败: {}", local_name, e))?;
         let actual = sha256_file(&dest).map_err(|e| format!("校验 {} 失败: {}", local_name, e))?;
         if !actual.eq_ignore_ascii_case(expected_sha256) {
@@ -519,6 +542,7 @@ fn download_with_fallback(
     revision: Option<&str>,
     hf_path: &str,
     dest: &Path,
+    expected_sha256: &str,
     min_size: u64,
     timeout: Duration,
 ) -> Result<String, String> {
@@ -530,7 +554,34 @@ fn download_with_fallback(
         let url = build_download_url(endpoint, repo, revision, hf_path);
         for attempt in 0..ATTEMPTS {
             match download_file(&url, dest, min_size, timeout) {
-                Ok(()) => return Ok(source_names[i].to_string()),
+                Ok(()) => match sha256_file(dest) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => {
+                        return Ok(source_names[i].to_string());
+                    }
+                    Ok(actual) => {
+                        // 某个可写镜像/分支漂移时不能直接让整个下载永久失败：丢弃该源文件，
+                        // 继续尝试下一来源。文件摘要属于安全校验，不在此处放宽。
+                        errors.push(format!(
+                            "{} (第{}次): SHA-256 不匹配，期望 {}，实际 {}",
+                            url,
+                            attempt + 1,
+                            expected_sha256,
+                            actual
+                        ));
+                        log::warn!(
+                            "[model_download] 来源 {} 的文件摘要不匹配，切换备用源: {}",
+                            source_names[i],
+                            hf_path
+                        );
+                        let _ = std::fs::remove_file(dest);
+                        break;
+                    }
+                    Err(e) => {
+                        errors.push(format!("{} (第{}次): 摘要计算失败: {}", url, attempt + 1, e));
+                        let _ = std::fs::remove_file(dest);
+                        break;
+                    }
+                },
                 Err(e) => {
                     errors.push(format!("{} (第{}次): {}", url, attempt + 1, e));
                     log::warn!("[model_download] 下载失败 (第{}次): {}", attempt + 1, e);

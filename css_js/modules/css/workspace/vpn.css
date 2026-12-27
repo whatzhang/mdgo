@@ -1478,6 +1478,18 @@
     margin: 56px auto;
     text-align: center;
 }
+/* 空态占满导航栏下方的主内容区，用自动外边距在两个方向居中。
+   内容高于窗口时自动外边距归零并保留 .vpn-body 的滚动，不会被顶部裁切。 */
+.vpn-body:has(> .vpn-empty) {
+    display: flex;
+    flex-direction: column;
+}
+.vpn-body > .vpn-empty {
+    width: 100%;
+}
+.vpn-body:has(> .vpn-empty) > .vpn-empty {
+    margin: auto;
+}
 
 .vpn-empty-ic {
     width: 60px;

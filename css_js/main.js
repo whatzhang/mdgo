@@ -52,6 +52,10 @@ let ACTIVE_PROFILE_ID = '';          // 当前活跃接入层 id
 // 已确认写入系统凭据库的 profile id；只有这些 profile 的 apiKey 会从普通 Store 中剥离。
 // 迁移失败/纯浏览器模式仍保留原数据，避免为了“看起来安全”而丢 key。
 let _llmKeyringProfileIds = new Set();
+/** 本次运行中系统凭据库读取失败的 profile；禁止用空 key 覆盖后端已有密钥。 */
+let _llmKeyringReadFailures = new Set();
+// 旧 profile Store 有无法解析/迁移的条目时，保留原始 Store，不让后续成功迁移把原始数据覆盖掉。
+let _llmProfileStoreMigrationIncomplete = false;
 
 /** 按厂商 id 查询预设（找不到返回 null） */
 function llmGetVendorById(vendorId) {
@@ -142,6 +146,14 @@ function applyActiveProfileToGlobals() {
     // think 档位由聊天区独立管理，切换模型不覆盖
 }
 function persistModelProfiles() {
+    if (_llmProfileStoreMigrationIncomplete) {
+        // 无法识别的旧条目可能仍含唯一一份明文 key；不能为了保存新列表把它们覆盖掉。
+        console.warn('[llm] 旧模型配置尚未完整迁移，已暂停覆盖原始 Store 以保护数据');
+        if (typeof showNotification === 'function') {
+            showNotification('检测到无法自动迁移的旧版模型配置，为保护原密钥已暂停保存模型列表；请先备份原有配置', 'warning', 5000);
+        }
+        return false;
+    }
     const backend = llmProbeBackendAvailable();
     const persisted = MODEL_PROFILES.map(p => {
         const copy = { ...p };
@@ -174,10 +186,22 @@ function llmUpgradeLegacyProfile(raw) {
 function initModelProfiles() {
     let profiles = [];
     _llmKeyringProfileIds = new Set();
+    _llmKeyringReadFailures = new Set();
+    _llmProfileStoreMigrationIncomplete = false;
     try {
         const raw = safeLocalStorageGet(MODEL_PROFILES_STORAGE_KEY);
         if (raw) {
             const parsed = JSON.parse(raw);
+            const recognizedList = Array.isArray(parsed) || Array.isArray(parsed?.profiles);
+            const emptyObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
+            if (!recognizedList && !emptyObject) {
+                _llmProfileStoreMigrationIncomplete = true;
+                safeLocalStorageSet('mdgo_model_profiles_quarantine', JSON.stringify({
+                    at: new Date().toISOString(),
+                    reason: '无法识别的旧模型配置结构；已暂停覆盖原始 Store，请先备份',
+                }));
+                console.warn('[llm] 无法识别的旧模型配置结构，已暂停覆盖原始 Store');
+            }
             const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
             const rejected = [];
             for (const original of list) {
@@ -189,6 +213,7 @@ function initModelProfiles() {
                 }
             }
             if (rejected.length) {
+                _llmProfileStoreMigrationIncomplete = true;
                 safeLocalStorageSet('mdgo_model_profiles_quarantine', JSON.stringify({
                     at: new Date().toISOString(),
                     reason: '无法迁移的模型 profile；已移除凭据字段，原始普通 Store 保留以便人工恢复',
@@ -197,7 +222,10 @@ function initModelProfiles() {
                 console.warn('[llm] 有无法自动迁移的旧模型配置，已脱敏隔离:', rejected.length);
             }
         }
-    } catch (e) { profiles = []; }
+    } catch (e) {
+        profiles = [];
+        _llmProfileStoreMigrationIncomplete = true;
+    }
     MODEL_PROFILES = profiles;
     ACTIVE_PROFILE_ID = safeLocalStorageGet(ACTIVE_PROFILE_STORAGE_KEY) || '';
     if (!llmGetProfileById(ACTIVE_PROFILE_ID) && MODEL_PROFILES.length > 0) {
@@ -246,18 +274,24 @@ async function llmHydrateProfileSecretsFromBackend() {
                     profileId: p.id, apiKey: p.apiKey,
                 });
                 _llmKeyringProfileIds.add(p.id);
+                _llmKeyringReadFailures.delete(p.id);
             } else if (!_llmKeyringProfileIds.has(p.id)) {
                 const key = await window.__TAURI__.core.invoke('llm_secret_get_profile', { profileId: p.id });
                 p.apiKey = typeof key === 'string' ? key : '';
                 _llmKeyringProfileIds.add(p.id);
+                _llmKeyringReadFailures.delete(p.id);
             }
         } catch (e) {
             ok = false;
+            _llmKeyringReadFailures.add(p.id);
             console.warn('[llm] 系统凭据库迁移/读取失败（保留原始 Store 数据）:', e);
         }
     }
     applyActiveProfileToGlobals();
-    if (ok) {
+    if (!ok && typeof showNotification === 'function') {
+        showNotification('系统凭据库暂时不可用，本次不会更改已保存的模型密钥；修复后重试', 'warning', 4500);
+    }
+    if (ok && !_llmProfileStoreMigrationIncomplete) {
         persistModelProfiles();
         try { await window.__tauriStorageFlush?.(); } catch (_) { /* 下一步同步仍会报错 */ }
     }
@@ -282,7 +316,8 @@ async function saveModelProfiles() {
 async function llmSetActiveProfile(id) {
     if (!llmGetProfileById(id)) return false;
     ACTIVE_PROFILE_ID = id;
-    return await saveModelProfiles();
+    await saveModelProfiles(); // 本地切换已完成；后端同步失败由该函数警告，调用方仍刷新 UI。
+    return true;
 }
 /** 切换当前活跃接入层内的选中模型（Agent 页模型选择器调用） */
 async function llmSetActiveModel(modelName) {
@@ -305,11 +340,15 @@ async function llmUpsertProfile(profile) {
     const id = profile.id || ('profile-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
     profile.id = id;
     if (llmProbeBackendAvailable()) {
+        if (_llmKeyringReadFailures.has(id)) {
+            throw new Error('系统凭据库读取失败，暂时无法保存该接入层。请先修复系统凭据库并重新打开设置，避免以空密钥覆盖原密钥。');
+        }
         // 先写系统凭据库；失败则不修改内存 profile，也不显示“已保存”。
         await window.__TAURI__.core.invoke('llm_secret_set_profile', {
             profileId: id, apiKey: profile.apiKey || '',
         });
         _llmKeyringProfileIds.add(id);
+        _llmKeyringReadFailures.delete(id);
     }
     const existing = llmGetProfileById(id);
     if (existing) {
@@ -327,8 +366,14 @@ async function llmUpsertProfile(profile) {
 async function llmDeleteProfile(id) {
     const idx = MODEL_PROFILES.findIndex(p => p.id === id);
     if (idx === -1) return false;
-    if (llmProbeBackendAvailable()) {
-        // 先删除系统凭据库里的 key；失败就不动界面数据和普通配置。
+    const backend = llmProbeBackendAvailable();
+    const deletingLast = MODEL_PROFILES.length === 1;
+    if (backend && deletingLast) {
+        // 撤销后端当前连接必须在本地删除之前成功；失败则界面、凭据和配置都保持原样。
+        if (!await llmClearActiveConfig()) return false;
+    }
+    // 非最后一项：先把该 profile 的密钥删除；失败会抛出，调用方不会进入删除成功分支。
+    if (backend) {
         await window.__TAURI__.core.invoke('llm_secret_delete_profile', { profileId: id });
     }
     MODEL_PROFILES.splice(idx, 1);
@@ -336,11 +381,24 @@ async function llmDeleteProfile(id) {
         ACTIVE_PROFILE_ID = MODEL_PROFILES.length ? MODEL_PROFILES[0].id : '';
     }
     _llmKeyringProfileIds.delete(id);
+    _llmKeyringReadFailures.delete(id);
+    // 让前端全局状态立即与剩余列表一致；最后一个删除后必须清掉旧 endpoint/token/model，
+    // 否则后续 ensureLlmConfigSynced 会把已删除的旧配置重新推送给后端。
+    applyActiveProfileToGlobals();
     if (!ACTIVE_PROFILE_ID) {
-        if (!await llmClearActiveConfig()) return false;
-    } else {
-        await saveModelProfiles();
+        persistModelProfiles();
+        try {
+            await window.__tauriStorageFlush?.();
+        } catch (e) {
+            console.warn('[llm] 模型配置已删除，但普通配置落盘确认失败:', e);
+            showNotification('模型接入层已删除，但保存本地删除结果失败；请勿继续使用，检查存储后重试', 'warning', 5000);
+            return false;
+        }
+        _llmSyncedFingerprint = _llmConfigFingerprint();
+        if (typeof renderChatModelSelector === 'function') renderChatModelSelector();
+        return true;
     }
+    await saveModelProfiles(); // 本地删除已完成；后端同步失败由该函数显示警告，不算删除失败。
     return true;
 }
 /** Anthropic Messages API 请求地址（兼容用户填 base 或 base/v1） */
@@ -439,10 +497,10 @@ const NEW_FILES = [
 const DIR_ITEMS = [
     { key: '📄 新建文件', name: "untitled.txt", click: "createFileByParentDir" },
     { key: '📁 新建目录', name: "新建目录", click: "createDirByParentDir" },
+    { key: '🗑️ 删除目录', name: "删除目录", click: "deleteDir", isTauri: true },
+    { key: '🗑️ 永久删除', name: "永久删除", click: "deleteDirForever", isDeleted: true },
     { key: '📂 打开目录', name: "打开目录", click: "openDirSystem", isTauri: true },
     { key: '🔄 还原目录', name: "还原目录", click: "restoreDir", isTauri: true, isDeleted: true },
-    { key: '🗑️ 永久删除', name: "永久删除", click: "deleteDirForever", isDeleted: true },
-    { key: '🗑️ 删除目录', name: "删除目录", click: "deleteDir", isTauri: true },
     { key: '🌄 图片墙', name: "图片墙", click: "picLayoutDisplay" },
     { key: '🌐 文件图谱', name: '文件图谱', click: 'openFileGraph' },
     { key: '📃 文档画布', name: "文档画布", click: "dirCanvasDisplay" },
@@ -453,14 +511,14 @@ const DIR_ITEMS = [
 // 右键菜单中的快捷操作（文件）
 const FILE_ITEMS = [
     { key: '🔄 还原文件', name: "还原文件", click: "restoreFile", isDeleted: true },
+    { key: '📄 打开文件', name: "打开文件", click: "openFileSystem", isDeleted: false, isTauri: true },
+    { key: '🗑️ 删除文件', name: '删除文件', click: 'deleteFile', isDeleted: false, isForever: false },
     { key: '🗑️ 永久删除', name: "永久删除", click: "deleteFile", isDeleted: true, isForever: true },
     { key: '📝 复制文件', name: "复制文件", click: "copyFile", isDeleted: false },
-    { key: '📄 打开文件', name: "打开文件", click: "openFileSystem", isDeleted: false, isTauri: true },
-    { key: '🗂️ git记录', name: "git记录", click: "fileGitRecord", isDeleted: false },
-    { key: '🌐 Links图谱', name: "Links图谱", click: "openNoteLinkGraph", isDeleted: false },
     { key: '🔗 相对路径', name: '相对路径', click: 'copyRelPath', isDeleted: false, isRel: true },
     { key: '🔗 绝对路径', name: '绝对路径', click: 'copyAbsPath', isDeleted: false, isRel: false },
-    { key: '🗑️ 删除文件', name: '删除文件', click: 'deleteFile', isDeleted: false, isForever: false },
+    { key: '🗂️ git记录', name: "git记录", click: "fileGitRecord", isDeleted: false },
+    { key: '🌐 Links图谱', name: "Links图谱", click: "openNoteLinkGraph", isDeleted: false },
     { key: '标记', name: "标记", click: "markFile", isDeleted: false },
 ]
 // 操作类型枚举（用于操作记录展示）
@@ -793,8 +851,19 @@ const openUrlInBrowser = (url) => window.__tauriOpenUrl(url);
 const replaceMediaUrl = async (text, isAllFile) => photoLoadFromLocal(text, isAllFile);
 
 const isInDeletedDir = (p) => p === DELETED_DIR_NAME || p.startsWith(DELETED_DIR_NAME);
+/**
+ * Windows 的 `canonicalize` 会返回 `\\?\G:\...`（或 `\\?\UNC\...`）。
+ * 这种 verbatim 路径不归一化斜杠，前端若再拼 `/.git`、`/_assets` 等会访问失败；
+ * 统一在前端边界去掉前缀。兼容正斜杠形式的旧持久化值。
+ */
+function stripWindowsVerbatimPrefix(value) {
+    const s = String(value == null ? '' : value);
+    if (/^[\\/]{2}\?[\\/]UNC[\\/]/i.test(s)) return '\\\\' + s.slice(8);
+    if (/^[\\/]{2}\?[\\/]/.test(s)) return s.slice(4);
+    return s;
+}
 // 路径归一化：反斜杠转正斜杠
-const normalizePath = (p) => (!p && p !== '') ? '' : String(p).replace(/\\/g, SLASH);
+const normalizePath = (p) => (!p && p !== '') ? '' : stripWindowsVerbatimPrefix(String(p)).replace(/\\/g, SLASH);
 // 路径拼接，自动处理分隔符
 const joinPath = (...parts) => {
     const arr = parts.map(p => normalizePath(p || '')).filter(p => p !== undefined && p !== null);
@@ -942,6 +1011,8 @@ let currentJsonTree = null;            // 当前 JSON 树实例
 let jsonPathResultMatches = [];     // jsonpath查找到的结果反向查找并标记节点
 let openrestyEditor = null;         // OpenResty 编辑器实例
 let isNewFileClickListenerActive = false;  // 新建文件点击监听器是否激活
+let _newFilePanelHideTimer = null;         // 新建文件面板悬停离开后的延迟关闭计时器
+let _newFilePanelOpenedByHover = false;    // 面板是否由鼠标悬停打开（此时单击按钮不收起）
 let dashboardCharts = {};           // 存储 ECharts 实例的对象，键为容器 ID，值为对应的 ECharts 实例
 let kbCharts = {};                  // 知识库面板图表实例池
 let dirSpaceCharts = {};            // DirSpace 图表实例池
@@ -987,7 +1058,7 @@ let openHistory = null;           // 打开历史记录实例
  */
 function setCurrentRootPath(nextPath) {
     const prev = currentRootPath || '';
-    const next = String(nextPath == null ? '' : nextPath).replace(/[\/\\]+$/, '');
+    const next = stripWindowsVerbatimPrefix(nextPath == null ? '' : nextPath).replace(/[\/\\]+$/, '');
     if (prev !== next) {
         try { _flushExpandedState(); } catch (e) { /* ignore */ }
     }
@@ -1533,10 +1604,11 @@ async function initScanChangeListener() {
 
 async function initAll() {
     await initScanChangeListener();
+    // 新建文件下拉不依赖文档库是否已加载；先初始化，首次选择目录后也能直接悬停使用。
+    await Promise.resolve(initNewFileDropdown());
     if (!await initTreeBrowser()) return; // 初始化文件树
     await Promise.all([
         Promise.resolve().then(() => (typeof startBridgeTauri === 'function' ? startBridgeTauri() : null)), // 初始化桥（FrontendBridge 定义于 css_js/modules/js/core/frontend-bridge.js）
-        Promise.resolve(initNewFileDropdown()), // 初始化新文件下拉菜单
         Promise.resolve(initAiResultModal()), // 初始化AI结果弹窗
         Promise.resolve(initMarkdownSelectionToolbar()),// 初始化Markdown选择工具栏
         Promise.resolve(initChatSelectionToolbar()),// 初始化对话文本选择工具栏（v2）
@@ -1650,6 +1722,31 @@ const TreeView = {
             nameEl.title = newName;
             nameEl.dataset.title = newName;
         }
+    },
+    renameDirPath(oldPath, newPath, newName) {
+        if (_treeSearchActive) return;
+        const oldP = _normalizeScanRelPath(oldPath);
+        const newP = _normalizeScanRelPath(newPath);
+        if (!oldP || !newP || !treeElement) return;
+        const node = _findTreeDirItem(oldP);
+        if (!node) return;
+        node.dataset.dirKey = newP;
+        const nameEl = node.querySelector(':scope > summary .file-name');
+        if (nameEl) {
+            nameEl.textContent = newName;
+            nameEl.title = newName;
+            nameEl.dataset.title = newName;
+        }
+        const rewrite = (selector, attr) => {
+            node.querySelectorAll(selector).forEach((el) => {
+                const p = _normalizeScanRelPath(el.getAttribute(attr));
+                if (p === oldP || p.startsWith(oldP + SLASH)) {
+                    el.setAttribute(attr, newP + p.slice(oldP.length));
+                }
+            });
+        };
+        rewrite('details[data-dir-key]', 'data-dir-key');
+        rewrite('.file-item[data-file-path]', 'data-file-path');
     },
     /** 只对账一个已渲染且已加载子节点的目录；未展开/懒加载目录留到展开时从后端读取。 */
     async reconcileDirectory(dirPath = '') {
@@ -3114,17 +3211,29 @@ async function initTreeDelegation() {
 
     _treeDblClickHandler = async function (e) {
         const fileSpan = e.target.closest('.file-item');
-        if (!fileSpan) return;
         if (e.target.closest('.file-item-more-menu') || e.target.closest('.marker-color-picker')) return;
+        if (fileSpan) {
+            e.stopPropagation();
+            e.preventDefault();
+            // 取消等待中的文件切换（双击表示重命名，不打开文件）
+            clearTimeout(_fileSwitchTimer);
+            _pendingFileSwitch = null;
+            const filePath = fileSpan.dataset.filePath;
+            const fileHandle = await getFileHandleByPath(filePath);
+            const textSpan = fileSpan.querySelector('.file-item-text');
+            startRenameFile(fileHandle, filePath, fileSpan, textSpan);
+            return;
+        }
+        // 双击目录名称进入行内重命名（与双击文件一致）
+        const summary = e.target.closest('#tree details[data-dir-key] > summary');
+        if (!summary) return;
+        const details = summary.parentElement;
+        if (!details || !details.dataset.dirKey) return;
         e.stopPropagation();
         e.preventDefault();
-        // 取消等待中的文件切换（双击表示重命名，不打开文件）
         clearTimeout(_fileSwitchTimer);
         _pendingFileSwitch = null;
-        const filePath = fileSpan.dataset.filePath;
-        const fileHandle = await getFileHandleByPath(filePath);
-        const textSpan = fileSpan.querySelector('.file-item-text');
-        startRenameFile(fileHandle, filePath, fileSpan, textSpan);
+        startRenameDir(details, details.dataset.dirKey, summary.querySelector('.file-name'));
     };
     treeElement.addEventListener('dblclick', _treeDblClickHandler);
 
@@ -3708,8 +3817,30 @@ async function initTreeBrowser(refresh = false) {
 }
 
 async function initNewFileDropdown() {
+    initNewFileDropdownHover();
     const newFileDropdown = document.getElementById('new-file-modal-grid');
     if (!newFileDropdown) return;
+    if (newFileDropdown.dataset.initialized === '1') return;
+    newFileDropdown.dataset.initialized = '1';
+    // 悬停面板第一行前两项：在文档库根目录直接新建文件/目录
+    const rootCreateItems = [
+        { key: '文件', name: 'untitled.txt', isDir: false },
+        { key: '目录', name: '新建目录', isDir: true },
+    ];
+    for (const action of rootCreateItems) {
+        const item = document.createElement('button');
+        item.classList.add('new-file-modal-item');
+        item.textContent = action.key;
+        item.onclick = () => {
+            closeNewFilePanel();
+            if (!isRootHandleAvailable()) {
+                showNotification('✗ 请先打开文档库', 'error');
+                return;
+            }
+            createNewFileInDir('', action.name, action.isDir);
+        };
+        newFileDropdown.appendChild(item);
+    }
     for (const file of NEW_FILES) {
         if (!file.ext) continue;
         const item = document.createElement('button');
@@ -3920,12 +4051,12 @@ async function copyTextToClipboard(text) {
 }
 
 function toggleNewFileModal(event) {
-    event.stopPropagation();
+    if (event) event.stopPropagation();
     if (newFileDropdownPanel.style.display === 'flex') {
-        newFileDropdownPanel.style.display = 'none';
-        isNewFileClickListenerActive = false;
+        // 鼠标悬停已经打开时，单击按钮保持展开，仍由移出区域关闭
+        if (!_newFilePanelOpenedByHover) closeNewFilePanelOnClick();
     } else {
-        newFileDropdownPanel.style.display = 'flex';
+        showNewFilePanel(false);
         setTimeout(() => {
             if (!isNewFileClickListenerActive) {
                 isNewFileClickListenerActive = true;
@@ -3934,13 +4065,72 @@ function toggleNewFileModal(event) {
     }
 }
 
+function showNewFilePanel(byHover = false) {
+    if (!newFileDropdownPanel) return;
+    if (_newFilePanelHideTimer) {
+        clearTimeout(_newFilePanelHideTimer);
+        _newFilePanelHideTimer = null;
+    }
+    _newFilePanelOpenedByHover = !!byHover;
+    newFileDropdownPanel.style.display = 'flex';
+}
+
+function scheduleCloseNewFilePanel() {
+    if (_newFilePanelHideTimer) clearTimeout(_newFilePanelHideTimer);
+    _newFilePanelHideTimer = setTimeout(() => {
+        _newFilePanelHideTimer = null;
+        const btn = document.getElementById('new-file-btn');
+        if ((btn && btn.matches(':hover')) || newFileDropdownPanel.matches(':hover')) return;
+        closeNewFilePanelOnClick();
+    }, 180);
+}
+
+function initNewFileDropdownHover() {
+    const btn = document.getElementById('new-file-btn');
+    if (!btn || btn.dataset.newFileHoverBound === '1') return;
+    btn.dataset.newFileHoverBound = '1';
+    btn.addEventListener('mouseenter', () => showNewFilePanel(true));
+    btn.addEventListener('mouseleave', scheduleCloseNewFilePanel);
+    newFileDropdownPanel.addEventListener('mouseenter', () => {
+        if (_newFilePanelHideTimer) {
+            clearTimeout(_newFilePanelHideTimer);
+            _newFilePanelHideTimer = null;
+        }
+    });
+    newFileDropdownPanel.addEventListener('mouseleave', scheduleCloseNewFilePanel);
+    btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeNewFilePanelOnClick();
+        }
+    });
+    newFileDropdownPanel.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeNewFilePanelOnClick();
+            btn.focus();
+        }
+    });
+}
+
 function closeNewFilePanelOnClick() {
+    if (_newFilePanelHideTimer) {
+        clearTimeout(_newFilePanelHideTimer);
+        _newFilePanelHideTimer = null;
+    }
     if (newFileDropdownPanel) newFileDropdownPanel.style.display = 'none';
+    _newFilePanelOpenedByHover = false;
     isNewFileClickListenerActive = false;
 }
 
 function closeNewFilePanel() {
+    if (_newFilePanelHideTimer) {
+        clearTimeout(_newFilePanelHideTimer);
+        _newFilePanelHideTimer = null;
+    }
     if (newFileDropdownPanel) newFileDropdownPanel.style.display = 'none';
+    _newFilePanelOpenedByHover = false;
+    isNewFileClickListenerActive = false;
 }
 
 async function createNewFileInDir(dirPath, name, isNewDir = true) {
@@ -3965,13 +4155,15 @@ async function createNewFileInDir(dirPath, name, isNewDir = true) {
                 }
                 const handle = await getDirectoryHandle(dirHandle, dirName, { create: true });
                 // 确保父目录已加载（懒加载目录展开后才会真实渲染子节点）
-                const parentDom = await _ensureLazyDirLoaded(dirPath);
+                // 根目录没有 details 节点，使用文件树容器作为父级
+                const parentDom = dirPath ? await _ensureLazyDirLoaded(dirPath) : treeElement;
                 if (parentDom) {
-                    const depth = +parentDom.dataset.depth || 0;
-                    const dirEntry = createDirectoryEntry(handle.name, depth + 1, newRelativePath, true);
+                    // 后端快照中根目录直接子项的 depth 为 0；根目录容器本身没有 depth。
+                    const depth = parentDom === treeElement ? 0 : (+parentDom.dataset.depth || 0) + 1;
+                    const dirEntry = createDirectoryEntry(handle.name, depth, newRelativePath, true);
                     TreeView.insertElement(parentDom, dirEntry.details);
                     // 展开父目录   
-                    if (!parentDom.open) {
+                    if (parentDom.tagName === 'DETAILS' && !parentDom.open) {
                         parentDom.open = true;
                         saveDirExpandedState(dirPath, true);
                     }
@@ -5294,6 +5486,21 @@ function getDirExpandedState(dirKey) {
     return _expandedStateCache[dirKey];
 }
 
+/** 目录重命名后迁移当前文档库的展开状态（目录自身及已展开的子孙目录）。 */
+function renameDirExpandedState(oldPath, newPath) {
+    const migrated = {};
+    for (const key of Object.keys(_expandedStateCache)) {
+        if (key === oldPath || key.startsWith(oldPath + SLASH)) {
+            migrated[newPath + key.slice(oldPath.length)] = _expandedStateCache[key];
+            delete _expandedStateCache[key];
+        }
+    }
+    if (Object.keys(migrated).length === 0) return;
+    Object.assign(_expandedStateCache, migrated);
+    Object.assign(_pendingExpandedUpdates, migrated);
+    _flushExpandedState();
+}
+
 // 层级选择缓存和防抖
 let _levelSelectionCache = null;
 let _pendingLevelUpdate = null;
@@ -6185,7 +6392,7 @@ async function jsMindCreate(data = null, ismmFile, readonly = false, viewOptions
     const div = document.createElement('div');
     div.className = 'jsmind-container';
     div.id = 'jsmind_container';
-    html += `<button id="jsmind-help" style="border: none; position: absolute;top: 9px;left: 10px;display: block; z-index: 1000;background: transparent;" onclick="handleHelpClick(event)">
+    html += `<button id="jsmind-help" onclick="handleHelpClick(event)">
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"/>
                         <path d="M9.2 9.2C9.2 7.7 10.4 6.5 12 6.5C13.6 6.5 14.8 7.7 14.8 9.2C14.8 10.8 12 11 12 12.8V13.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
@@ -12939,6 +13146,29 @@ async function updateFilePathInMarkers(oldRelativePath, newRelativePath) {
     }
 }
 
+/** 目录重命名后同步目录自身及全部子孙路径的标记索引。 */
+async function updateDirPathInMarkers(oldRelativePath, newRelativePath, newDirName) {
+    try {
+        const markers = await readMarkers();
+        let changed = false;
+        for (const key of Object.keys(markers)) {
+            if (key === oldRelativePath || key.startsWith(oldRelativePath + SLASH)) {
+                const nextKey = newRelativePath + key.slice(oldRelativePath.length);
+                const nextMarker = { ...markers[key] };
+                if (key === oldRelativePath) nextMarker.name = newDirName;
+                delete markers[key];
+                markers[nextKey] = nextMarker;
+                changed = true;
+            }
+        }
+        if (changed) await writeMarkers(markers);
+        return true;
+    } catch (e) {
+        console.warn('更新目录标记路径失败:', e);
+        return false;
+    }
+}
+
 async function updateFileNameInAIHistory(oldRelativePath, newName, newRelativePath) {
     return await window.updateFileNameInAIHistoryTauri(oldRelativePath, newName, newRelativePath);
 }
@@ -13291,6 +13521,186 @@ function startRenameFile(entry, relativePath, fileSpan, textSpan) {
             }
         }, 0);
     });
+}
+
+function startRenameDir(details, dirPath, nameSpan) {
+    const normalizedPath = normalizePath(dirPath);
+    if (isInDeletedDir(normalizedPath)) {
+        showNotification('✗ 垃圾桶中的目录无法重命名，请先还原', 'error');
+        return;
+    }
+    if (!nameSpan) return;
+    const summary = details.querySelector(':scope > summary');
+    const existingInput = summary ? summary.querySelector('.file-rename-input') : null;
+    if (existingInput) {
+        existingInput.focus();
+        return;
+    }
+    const originalName = basename(normalizedPath);
+    if (!originalName) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = originalName;
+    input.className = 'file-rename-input';
+    input.style.cssText = `
+                flex: 1;
+                height: 24px;
+                box-sizing: border-box;
+                padding: 2px 4px;
+                border: 1px solid #0d6efd;
+                border-radius: 3px;
+                background: var(--color-bg-secondary);
+                color: var(--color-text);
+                font-size: inherit;
+                font-family: inherit;
+                outline: none;
+            `;
+    nameSpan.style.display = 'none';
+    summary.insertBefore(input, nameSpan);
+    input.focus();
+    input.select();
+
+    let committing = false;
+    function cancelRename() {
+        if (committing) return;
+        input.remove();
+        nameSpan.style.display = '';
+    }
+
+    async function finishRename() {
+        if (committing) return;
+        const newName = input.value.trim();
+        if (!newName || newName === originalName) {
+            cancelRename();
+            return;
+        }
+        if (!isValidFileName(newName) || newName === '.' || newName === '..') {
+            showNotification('✗ 文件夹名称包含无效字符或超出长度限制', 'error');
+            return;
+        }
+        // 重名校验是异步的：先进入提交态，避免校验期间失焦取消或重复触发重命名。
+        committing = true;
+        input.disabled = true;
+        const parentRelPath = dirname(normalizedPath);
+        const newRelativePath = joinPath(parentRelPath, newName);
+        // Windows 文件系统默认不区分大小写：仅修改大小写时目标“已存在”的是源目录自身。
+        const isCaseOnlyRename = newRelativePath.toLowerCase() === normalizedPath.toLowerCase();
+        if (!isCaseOnlyRename) {
+            try {
+                const targetAbsPath = joinPath(getRootHandle().path, newRelativePath);
+                const exists = await window.__TAURI__.core.invoke('exists', { path: targetAbsPath });
+                if (exists) {
+                    showNotification(`✗ 当前目录下已存在同名文件或文件夹：${newName}`, 'error');
+                    committing = false;
+                    input.disabled = false;
+                    input.focus();
+                    input.select();
+                    return;
+                }
+            } catch (e) {
+                console.warn('校验目录重名失败，交由重命名操作兜底:', e);
+            }
+        }
+        let renamed = false;
+        try {
+            renamed = await renameDir(normalizedPath, originalName, newName);
+        } catch (e) {
+            console.error('[renameDir] 重命名目录失败:', e);
+            showNotification('✗ 重命名目录失败: ' + (e && e.message ? e.message : e), 'error');
+        }
+        if (renamed) {
+            input.remove();
+            nameSpan.style.display = '';
+        } else {
+            committing = false;
+            input.disabled = false;
+            input.focus();
+            input.select();
+        }
+    }
+
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            finishRename();
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelRename();
+        }
+    });
+    input.addEventListener('blur', () => {
+        setTimeout(() => {
+            if (!committing && document.activeElement !== input) cancelRename();
+        }, 0);
+    });
+}
+
+async function renameDir(relativePath, originalName, newName) {
+    const parentRelPath = dirname(relativePath);
+    const newRelativePath = joinPath(parentRelPath, newName);
+    const rootPath = getRootHandle().path;
+    const src = joinPath(rootPath, relativePath);
+    const dst = joinPath(rootPath, newRelativePath);
+    const oldActivePath = currentActiveItem
+        ? normalizePath(currentActiveItem.dataset.filePath || '')
+        : '';
+    const activeAffected = !!oldActivePath
+        && (oldActivePath === relativePath || oldActivePath.startsWith(relativePath + SLASH));
+    try {
+        await window.__TAURI__.core.invoke('rename', { src, dst });
+    } catch (error) {
+        showNotification('✗ 重命名目录失败: ' + error, 'error');
+        return false;
+    }
+    markInternalScanMutation(relativePath, newRelativePath);
+    TreeView.renameDirPath(relativePath, newRelativePath, newName);
+
+    // 当前打开的文件位于被重命名目录下时，同步新的文件句柄/相对路径，
+    // 保证后续保存写入新目录而不是已失效的旧路径。
+    let newActivePath = '';
+    if (activeAffected) {
+        newActivePath = newRelativePath + oldActivePath.slice(relativePath.length);
+        const activeEl = _findTreeFileItem(newActivePath);
+        if (activeEl) currentActiveItem = activeEl;
+        try {
+            const renamedHandle = await getFileHandleByPath(newActivePath);
+            if (renamedHandle) currentFileHandle = renamedHandle;
+        } catch (e) {
+            console.warn('[renameDir] 更新当前文件句柄失败:', e);
+        }
+        if (_mdEditorFileRel === oldActivePath) _mdEditorFileRel = newActivePath;
+    }
+    const lastPath = normalizePath(safeLocalStorageGet(LAST_FILE_KEY) || '');
+    if (lastPath && (lastPath === relativePath || lastPath.startsWith(relativePath + SLASH))) {
+        safeLocalStorageSet(LAST_FILE_KEY, newRelativePath + lastPath.slice(relativePath.length));
+    }
+    if (_cachedLastFile && (_cachedLastFile === relativePath || _cachedLastFile.startsWith(relativePath + SLASH))) {
+        _cachedLastFile = newRelativePath + _cachedLastFile.slice(relativePath.length);
+    }
+    if (openHistory && Array.isArray(openHistory.openHistory)) {
+        const historyItems = openHistory.openHistory.slice();
+        for (const item of historyItems) {
+            if (item.kind === 'external' || !item.filePath) continue;
+            const itemPath = normalizePath(item.filePath);
+            if (itemPath === relativePath || itemPath.startsWith(relativePath + SLASH)) {
+                const nextPath = newRelativePath + itemPath.slice(relativePath.length);
+                openHistory.updateItemPath(item.filePath, nextPath, basename(nextPath));
+            }
+        }
+    }
+    renameDirExpandedState(relativePath, newRelativePath);
+    const markerOk = await updateDirPathInMarkers(relativePath, newRelativePath, newName);
+    recordOperation(newName, newRelativePath, OPERATION_TYPES.RENAME, null, '', false, true);
+    try {
+        await refreshAffectedDirs(parentRelPath);
+    } catch (e) {
+        console.warn('[renameDir] 刷新目录视图失败，等待 Watcher 兜底:', e);
+    }
+    showNotification(
+        `✓ 已重命名为 ${newName}` + (markerOk ? '' : '（部分索引未更新）'),
+        markerOk ? 'success' : 'warning'
+    );
+    return true;
 }
 
 async function renameFile(entry, relativePath, originalName, newName, fileSpan) {
@@ -14198,7 +14608,7 @@ function renderBookmarkDrawerShell() {
                                 <div class="bookmark-drawer-sub" id="bookmark-drawer-sub">—</div>
                             </div>
                         </div>
-                        <button type="button" class="btn btn-ss bookmark-drawer-close" onclick="closeBookmarkDrawer()" title="关闭">✕</button>
+                        <button type="button" class="setting-modal-close" onclick="closeBookmarkDrawer()" title="关闭">✕</button>
                     </div>
                     <div class="bookmark-drawer-body" id="bookmark-drawer-body"></div>
                 </aside>`;
@@ -16446,7 +16856,7 @@ async function openLocalDir() {
     // Tauri 模式：dirHandle.path 包含物理路径，跳过手动输入
     if (dirHandle.path) {
         // 先停止旧目录的文件监听
-        try { await window.__TAURI__.core.invoke('kb_stop_watcher'); } catch (e) { }
+        try { await window.__TAURI__.core.invoke('kb_stop_watcher', { keepGrantToken: dirHandle._grantToken || null }); } catch (e) { }
         showGlobalLoading('正在扫描目录文件...');
         try {
             // 先清理旧目录数据（使用旧的 currentRootPath），再更新路径
@@ -16518,8 +16928,10 @@ async function initFromStorage(refresh = false) {
     if (window.__tauriStorageReady) {
         await window.__tauriStorageReady;
     }
-    const savedPath = safeLocalStorageGet("ROOT_DIR");
+    const savedPathRaw = safeLocalStorageGet("ROOT_DIR");
+    const savedPath = stripWindowsVerbatimPrefix(savedPathRaw).replace(/[\/\\]+$/, '');
     if (!savedPath) return false;
+    if (savedPath !== savedPathRaw) safeLocalStorageSet("ROOT_DIR", savedPath);
 
     // 有保存的路径，隐藏启动遮罩、显示进度反馈
     const startupEl = document.getElementById('startup-loading');
@@ -16531,7 +16943,7 @@ async function initFromStorage(refresh = false) {
 
     let handle;
     if (isTauriMode) {
-        const tauriPath = (storedHandle && storedHandle.__tauriDirHandle) ? storedHandle.path : savedPath;
+        const tauriPath = stripWindowsVerbatimPrefix((storedHandle && storedHandle.__tauriDirHandle) ? storedHandle.path : savedPath);
         handle = new window.__tauriFs.TauriDirectoryHandle(tauriPath);
     } else {
         if (!storedHandle) {
@@ -16550,6 +16962,16 @@ async function initFromStorage(refresh = false) {
         setRootHandle(handle);
         setCurrentRootPath(savedPath);
         const setting = await loadSetting();
+    }
+    // 必须在扫描/渲染前建立后端工作区边界：新选目录用刚签发的 grant，重启后的目录用
+    // 后端记住的用户授权。不能只等 500ms 后的后台定时器，否则首屏读取会被拒绝。
+    if (window.__tauriFs) {
+        const started = await startWatcherIfNeeded();
+        if (!started) {
+            hideGlobalLoading(true);
+            showNotification('无法恢复上次知识库的访问授权，请重新选择目录', 'warning', 4000);
+            return false;
+        }
     }
     try {
         if (!refresh) {
@@ -22351,6 +22773,11 @@ async function checkDirPath() {
  */
 async function syncLlmConfigToBackend() {
     if (!window.__TAURI__ || !currentRootPath) return false;
+    const activeProfile = llmGetActiveProfile();
+    if (activeProfile && _llmKeyringReadFailures.has(activeProfile.id)) {
+        console.warn('[llm] 跳过同步：系统凭据库读取失败，不能用空 key 覆盖后端当前密钥');
+        return false;
+    }
     if (!LOCAL_LLM_ENDPOINT || !LOCAL_LLM_MODEL) {
         console.warn('[llm] 跳过同步：端点/模型为空（接入层未加载或未配置）');
         return false;
@@ -23678,6 +24105,10 @@ const APPROVAL_MODES = [
 function updateApprovalBtnLabel(mode) {
     const label = document.getElementById('chat-approval-label');
     if (label) {
+        if (mode === 'invalid-rules') {
+            label.textContent = '只读保护（规则错误）';
+            return;
+        }
         const meta = APPROVAL_MODES.find(m => m.key === mode) || APPROVAL_MODES[0];
         label.textContent = meta.label;
     }
@@ -23696,6 +24127,12 @@ async function renderApprovalPopup() {
         }
     }
     updateApprovalBtnLabel(current);
+    if (current === 'invalid-rules') {
+        popup.innerHTML = `<div class="chat-toolbar-popup-warp"><div style="display:flex;align-items:center;gap:0.375rem;padding:0.25rem 0.5rem;color:var(--color-danger);cursor:not-allowed;" title="approval.yaml 无效，后端已进入只读保护；请修复配置后重试">
+                    <span style="flex:1;">只读保护（规则错误）</span>
+                </div></div>`;
+        return;
+    }
     popup.innerHTML = `<div class="chat-toolbar-popup-warp">${APPROVAL_MODES.map(m => {
         const isActive = m.key === current;
         return `<div style="display:flex;align-items:center;gap:0.375rem;padding:0.25rem 0.5rem;border-radius:0.25rem;${isActive ? 'cursor:default;background:rgba(22,91,250,.12);' : 'cursor:pointer;'}" onclick="switchApprovalMode('${m.key}');" title="${m.desc}">
@@ -23747,6 +24184,10 @@ async function initApprovalPicker() {
         updateApprovalBtnLabel(mode);
         const btn = document.getElementById('chat-approval-trigger');
         if (btn) {
+            if (mode === 'invalid-rules') {
+                btn.title = '审批规则配置无效：已进入只读保护，写操作被拒绝；请修复 approval.yaml';
+                return;
+            }
             const meta = APPROVAL_MODES.find(m => m.key === mode);
             btn.title = `权限审批模式：${meta ? meta.label : mode}`;
         }
@@ -24623,20 +25064,22 @@ function getIndexDirBlacklist() {
 
 /** 启动后台文件监听（仅在 Tauri 环境有效，重复调用无副作用） */
 async function startWatcherIfNeeded() {
-    if (!isTauriVisit()) return;
+    if (!isTauriVisit()) return false;
     const handle = getRootHandle();
-    if (!handle) return;
+    if (!handle) return false;
     const path = getDirPath(handle);
-    if (!path) return;
+    if (!path) return false;
     try {
         await window.__TAURI__.core.invoke('kb_start_watcher', {
             dirPath: path,
             dirBlacklist: getIndexDirBlacklist(),
             fileBlacklist: FILE_BLACKLIST,
+            grantToken: handle._grantToken || null,
         });
+        return true;
     } catch (e) {
-        // 尚未索引时 watcher 可能缺表，忽略
-        console.log('[KBWatcher] 后台监听未启动（尚未索引？）:', e);
+        console.warn('[KBWatcher] 后台监听未启动:', e);
+        return false;
     }
 }
 
@@ -27690,11 +28133,13 @@ async function indexAllDir() {
     const kbIndexRefreshBtn = document.getElementById('kb-index-refresh');
     const kbWatcherCheckbox = document.getElementById('kb-watcher-checkbox');
     const kbCodeIndexCheckbox = document.getElementById('kb-code-index-checkbox');
+    const kbEmptyIndexBtn = document.getElementById('kb-empty-index-btn');
 
     indexSel.disabled = true;
     kbIndexRefreshBtn.disabled = true;
     kbWatcherCheckbox.disabled = true;
     kbCodeIndexCheckbox.disabled = true;
+    if (kbEmptyIndexBtn) kbEmptyIndexBtn.disabled = true;
     progressWrap.style.display = '';
 
     const path = getDirPath(dirHandle);
@@ -27760,6 +28205,7 @@ async function indexAllDir() {
         kbIndexRefreshBtn.disabled = false;
         kbWatcherCheckbox.disabled = false;
         kbCodeIndexCheckbox.disabled = false;
+        if (kbEmptyIndexBtn) kbEmptyIndexBtn.disabled = false;
     }
 }
 
@@ -27778,11 +28224,13 @@ async function indexUnindexedDir() {
     const kbIndexRefreshBtn = document.getElementById('kb-index-refresh');
     const kbWatcherCheckbox = document.getElementById('kb-watcher-checkbox');
     const kbCodeIndexCheckbox = document.getElementById('kb-code-index-checkbox');
+    const kbEmptyIndexBtn = document.getElementById('kb-empty-index-btn');
 
     indexSel.disabled = true;
     kbIndexRefreshBtn.disabled = true;
     kbWatcherCheckbox.disabled = true;
     kbCodeIndexCheckbox.disabled = true;
+    if (kbEmptyIndexBtn) kbEmptyIndexBtn.disabled = true;
     progressWrap.style.display = '';
 
     const path = getDirPath(dirHandle);
@@ -27838,6 +28286,7 @@ async function indexUnindexedDir() {
         kbIndexRefreshBtn.disabled = false;
         kbWatcherCheckbox.disabled = false;
         kbCodeIndexCheckbox.disabled = false;
+        if (kbEmptyIndexBtn) kbEmptyIndexBtn.disabled = false;
     }
 }
 
