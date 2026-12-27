@@ -236,8 +236,17 @@
             };
         }
 
-        // ===== 热力图时间范围（半年 / 一年） =====
+        // ===== 热力图时间范围（季度 / 半年 / 一年） =====
+        const HEATMAP_QUARTER_MONTHS = 3;       // 「季度」视图展示的月份数（含当前月）
         const HEATMAP_HALF_MONTHS = 6;          // 「半年」视图展示的月份数（含当前月）
+        const HEATMAP_MODES = ['quarter', 'half', 'year'];
+        const HEATMAP_PAIR_GAP = 2;             // .heatmap-container 两图之间的 gap(0.125rem)
+        const HEATMAP_RANGE_TITLES = {
+            quarter: '显示最近 3 个月（含当月）',
+            half: '显示最近半年（含当月共 6 个月）',
+            year: '显示当前自然年 12 个月',
+        };
+        const HEATMAP_RANGE_LABELS = { quarter: '季度', half: '半年', year: '一年' };
         const MS_PER_DAY = 86400000;
         const HEATMAP_SNAKE_FIXED_LEN = 6;      // 贪吃蛇初始节数
         const HEATMAP_SNAKE_SPEED = 200;        // 贪吃蛇移动间隔(ms)
@@ -246,7 +255,11 @@
         const HEATMAP_CAL_TOP = 20;
         const HEATMAP_CELL_SIZE = 17.05;        // 正方形小方格固定边长(px)：与 Git 提交前一年视图格宽(约17.06px)一致
         const HEATMAP_CHART_PADDING_X = 10;     // .file-sum-heatmap 左右 padding(5px×2)，算元素宽度用
-        let _heatmapRangeMode = 'half';         // 'half' = 最近半年（默认） | 'year' = 全年
+        let _heatmapRangeMode = 'half';         // 'quarter' = 最近 3 个月 | 'half' = 最近半年 | 'year' = 全年
+        let _heatmapRangeManual = false;        // 用户是否手动切换过范围
+        let _heatmapRangeInitialized = false;   // 是否已按首次可用宽度初始化过默认范围
+        let _heatmapLayoutWidth = 0;            // 上次同步时的热力图容器宽度
+        let _heatmapAllowedModes = ['quarter', 'half', 'year'];
         let _heatmapLastData = null;            // 最近一次热力图数据，切换范围时复用
         let _heatmapMonthKey = '';              // 当前热力图所属月份（YYYY-MM），跨月时自动重算半年窗口
 
@@ -263,16 +276,18 @@
             return d.getFullYear() + '-' + pad2Num(d.getMonth() + 1);
         }
 
-        /** 当前热力图时间范围：半年 = 当前月 + 往前推 5 个月（共 6 个月，如 1 月 → 8、9、10、11、12、1 月）；一年 = 当前自然年 12 个月 */
-        function getHeatmapRange() {
+        /** 热力图时间范围：季度=最近3个月；半年=最近6个月；一年=当前自然年 */
+        function getHeatmapRange(modeOverride) {
             const now = new Date();
             const year = now.getFullYear();
-            if (_heatmapRangeMode === 'year') {
+            const mode = modeOverride || _heatmapRangeMode;
+            if (mode === 'year') {
                 return { mode: 'year', year: year, start: new Date(year, 0, 1), end: new Date(year, 11, 31) };
             }
-            const start = new Date(year, now.getMonth() - (HEATMAP_HALF_MONTHS - 1), 1);
+            const months = mode === 'quarter' ? HEATMAP_QUARTER_MONTHS : HEATMAP_HALF_MONTHS;
+            const start = new Date(year, now.getMonth() - (months - 1), 1);
             const end = new Date(year, now.getMonth() + 1, 0);
-            return { mode: 'half', year: year, start: start, end: end };
+            return { mode: mode, year: year, start: start, end: end };
         }
 
         /** 日历网格首格 = 范围起始日所在周的周一（与 ECharts calendar 的 firstDay = 1 对齐） */
@@ -316,17 +331,76 @@
             };
         }
 
-        /** 同步右上角「半年 / 一年」切换按钮的选中态 */
-        function updateHeatmapRangeSwitch() {
-            const halfBtn = document.getElementById('heatmapRangeHalf');
-            const yearBtn = document.getElementById('heatmapRangeYear');
-            if (halfBtn) {
-                halfBtn.classList.toggle('is-active', _heatmapRangeMode === 'half');
-                halfBtn.setAttribute('aria-pressed', _heatmapRangeMode === 'half' ? 'true' : 'false');
+        /** 当前日期下，单张热力图所需宽度（用于判断是否连上下两行都放不下） */
+        function getHeatmapChartWidth(mode) {
+            const range = getHeatmapRange(mode);
+            const gridStart = getCalendarGridStart(range.start);
+            const weekCols = Math.floor(diffDays(gridStart, range.end) / 7) + 1;
+            return getFixedCalendarFrame(weekCols).chartWidth;
+        }
+
+        /** 当前日期下，两张热力图并排显示所需宽度（用于自动选择时间范围） */
+        function getHeatmapPairWidth(mode) {
+            return getHeatmapChartWidth(mode) * 2 + HEATMAP_PAIR_GAP;
+        }
+
+        /**
+         * 当前容器宽度下，能保证两张热力图并排一行的范围列表。
+         * 只用于“宽度变窄时自动降级”，不作为按钮是否可点击的限制。
+         */
+        function getAllowedHeatmapModes() {
+            const container = document.getElementById('heatmap-container');
+            const width = container ? container.clientWidth : 0;
+            if (!width) return HEATMAP_MODES.slice();
+            return HEATMAP_MODES.filter((mode) => {
+                if (mode === 'quarter') return true;
+                return getHeatmapPairWidth(mode) <= width - 1;
+            });
+        }
+
+        /**
+         * 同步范围模式与布局宽度：
+         * - 首次渲染按可用宽度选择默认范围；
+         * - 之后用户可自由选择季度/半年/一年，即使超宽也照常显示；
+         * - 窗口宽度变化时，自动切换到当前宽度能放下的最大范围（双向适配）；
+         * - 宽度未变化时保持用户手动选择，不打断当前查看。
+         */
+        function syncHeatmapRangeForLayout(opts = {}) {
+            const container = document.getElementById('heatmap-container');
+            if (!container || !container.clientWidth) {
+                updateHeatmapRangeSwitch();
+                return false;
             }
-            if (yearBtn) {
-                yearBtn.classList.toggle('is-active', _heatmapRangeMode === 'year');
-                yearBtn.setAttribute('aria-pressed', _heatmapRangeMode === 'year' ? 'true' : 'false');
+            const width = container.clientWidth;
+            const widthChanged = _heatmapLayoutWidth !== width;
+            _heatmapLayoutWidth = width;
+            const allowed = getAllowedHeatmapModes();
+            _heatmapAllowedModes = allowed.length ? allowed : ['quarter'];
+            const maxMode = _heatmapAllowedModes[_heatmapAllowedModes.length - 1];
+            const previousMode = _heatmapRangeMode;
+            if (widthChanged || (opts.initial && !_heatmapRangeInitialized && !_heatmapRangeManual)) {
+                _heatmapRangeMode = maxMode;
+            }
+            _heatmapRangeInitialized = true;
+            updateHeatmapRangeSwitch();
+            return _heatmapRangeMode !== previousMode;
+        }
+
+        /** 同步右上角「季度 / 半年 / 一年」切换按钮的选中态 */
+        function updateHeatmapRangeSwitch() {
+            const buttons = {
+                quarter: document.getElementById('heatmapRangeQuarter'),
+                half: document.getElementById('heatmapRangeHalf'),
+                year: document.getElementById('heatmapRangeYear'),
+            };
+            for (const mode of HEATMAP_MODES) {
+                const btn = buttons[mode];
+                if (!btn) continue;
+                const active = _heatmapRangeMode === mode;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+                btn.disabled = false;
+                btn.title = HEATMAP_RANGE_TITLES[mode];
             }
         }
 
@@ -340,22 +414,48 @@
             renderDashAiHeatmap().catch(() => { });
         }
 
-        /** 切换热力图时间范围：重建两张热力图（贪吃蛇 / 时钟动画按新范围重新初始化） */
-        function setHeatmapRange(mode) {
-            if (mode !== 'half' && mode !== 'year') return;
-            if (_heatmapRangeMode === mode) return;
-            _heatmapRangeMode = mode;
-            updateHeatmapRangeSwitch();
-            // 停掉旧范围下的动画与自动暂停计时器，重绘时会重新建立
+        /** 清理当前两张热力图关联的动画与自动暂停计时器 */
+        function clearHeatmapAnimationState() {
             TimerManager.clear('snakeGame');
             if (_snakeAutoPauseTimer) { clearTimeout(_snakeAutoPauseTimer); _snakeAutoPauseTimer = null; }
             if (_timeShowAutoPauseTimer) { clearTimeout(_timeShowAutoPauseTimer); _timeShowAutoPauseTimer = null; }
             if (window._heatmapClockTimer) { clearInterval(window._heatmapClockTimer); window._heatmapClockTimer = null; }
+        }
+
+        /** 切换热力图时间范围：重建两张热力图（贪吃蛇 / 时钟动画按新范围重新初始化） */
+        function setHeatmapRange(mode) {
+            if (!HEATMAP_MODES.includes(mode)) return;
+            _heatmapRangeManual = true;
+            const container = document.getElementById('heatmap-container');
+            const width = container ? container.clientWidth : 0;
+            // 允许换行：只要单张热力图能放进容器，就不提示并正常切换。
+            // 仅当单张图也超出容器（两行都放不下）时，提示并保持当前视图不变。
+            if (width && getHeatmapChartWidth(mode) > width - 1) {
+                if (typeof showNotification === 'function') {
+                    showNotification(
+                        `当前窗口宽度不足，无法完整显示`,
+                        'warning',
+                        3000
+                    );
+                }
+                return;
+            }
+            if (_heatmapRangeMode === mode) {
+                updateHeatmapRangeSwitch();
+                return;
+            }
+            _heatmapRangeMode = mode;
+            updateHeatmapRangeSwitch();
+            // 停掉旧范围下的动画与自动暂停计时器，重绘时会重新建立
+            clearHeatmapAnimationState();
             if (_heatmapLastData) renderDashHeatmap(_heatmapLastData);
             renderDashAiHeatmap().catch(e => console.warn('[mdgo] 切换热力图范围失败:', e));
         }
 
         async function renderDashHeatmap(heatmapData) {
+            syncHeatmapRangeForLayout({ initial: true });
+            const range = getHeatmapRange();
+            const heatmapAnimationsEnabled = range.mode !== 'quarter';
             // 每次渲染重置贪吃蛇暂停状态
             _snakePaused = false;
             _heatmapLastData = heatmapData;
@@ -363,13 +463,13 @@
             const snakeBtn = document.getElementById('snakeToggleBtn');
             const snakeIcon = document.getElementById('snake-pause-icon');
             if (snakeBtn && snakeIcon) {
+                snakeBtn.disabled = !heatmapAnimationsEnabled;
+                snakeBtn.title = heatmapAnimationsEnabled ? '暂停贪吃蛇动画' : '季度视图不支持贪吃蛇动画';
                 snakeIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
-                snakeBtn.title = '暂停贪吃蛇动画';
             }
             const { filesByDate } = heatmapData;
             const monthData = heatmapData.monthData || {};
             const countByDate = heatmapData.countByDate || null;
-            const range = getHeatmapRange();
             _heatmapMonthKey = getMonthKey();
             const rangeStart = range.start;
             const rangeEnd = range.end;
@@ -691,9 +791,16 @@
                 ]
             };
             heatmapChart.setOption(option);
-            renderSnake();
-            TimerManager.set('snakeGame', tick, SPEED);
-            // 每分钟检查一次是否跨月（跨月时按新的“当前月”重算 6 个月窗口）
+            if (heatmapAnimationsEnabled) {
+                renderSnake();
+                TimerManager.set('snakeGame', tick, SPEED);
+            } else {
+                // 季度视图只展示 3 个月，不启用贪吃蛇动画
+                TimerManager.clear('snakeGame');
+                if (_snakeAutoPauseTimer) { clearTimeout(_snakeAutoPauseTimer); _snakeAutoPauseTimer = null; }
+                heatmapChart.setOption({ series: [{}, { data: [] }, { data: [] }] });
+            }
+            // 每分钟检查一次是否跨月（跨月时按新的“当前月”重算时间窗口）
             TimerManager.set('heatmapMonthCheck', checkHeatmapMonthChange, 60000);
 
             // dashboard 打开后默认运行 1 分钟，之后自动暂停
@@ -711,10 +818,11 @@
                     _snakeAutoPauseTimer = null;
                 }, 30000);
             }
-            _scheduleAutoPause();
+            if (heatmapAnimationsEnabled) _scheduleAutoPause();
 
             // 暴露点击方法供 HTML onclick 调用（按钮已通过 onclick="toggleSnake()" 绑定）
             window.toggleSnake = () => {
+                if (_heatmapRangeMode === 'quarter') return;
                 const btn = document.getElementById('snakeToggleBtn');
                 const pauseIcon = document.getElementById('snake-pause-icon');
                 if (!btn || !pauseIcon) return;
@@ -989,19 +1097,25 @@
                 }
             });
             resizeKBCharts();
+            // 宽度变窄且当前范围放不下时，自动降级到季度/半年/一年中可放下的范围
+            let rangeModeChanged = false;
+            try {
+                rangeModeChanged = syncHeatmapRangeForLayout();
+            } catch (e) {
+                console.warn('[mdgo] 同步热力图响应式范围失败:', e);
+            }
+            if (rangeModeChanged) {
+                clearHeatmapAnimationState();
+                if (_heatmapLastData) {
+                    renderDashHeatmap(_heatmapLastData).catch(e => console.warn('[mdgo] 重建文件热力图失败:', e));
+                }
+                renderDashAiHeatmap().catch(e => console.warn('[mdgo] 重建 AI 热力图失败:', e));
+            }
         }
 
         async function renderDashAiHeatmap() {
             const heatmapContainer = document.getElementById('ai-sum-heatmap');
             if (!heatmapContainer) return;
-            // 每次渲染重置时钟动画的暂停状态（与贪吃蛇一致）
-            _timeShowPaused = false;
-            const timeBtn = document.getElementById('timeShowToggleBtn');
-            const timeIcon = document.getElementById('timeShow-pause-icon');
-            if (timeBtn && timeIcon) {
-                timeIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
-                timeBtn.title = '暂停时钟热力图动画';
-            }
             let stats = null;
             // 每次进 dashboard 都重新取统计：后端有 30s 缓存，前端不再长期缓存，
             // 否则 AI 使用后 token 数会一直是上次的旧值（常见为 0）。
@@ -1013,8 +1127,19 @@
             } catch (e) {
                 console.warn('[mdgo] AI 用量统计获取失败:', e);
             }
-            // 2. 初始化图表（先按固定方格算出元素宽度，再 init）
+            syncHeatmapRangeForLayout({ initial: true });
             const range = getHeatmapRange();
+            const heatmapAnimationsEnabled = range.mode !== 'quarter';
+            // 每次渲染重置时钟动画的暂停状态（与贪吃蛇一致）
+            _timeShowPaused = false;
+            const timeBtn = document.getElementById('timeShowToggleBtn');
+            const timeIcon = document.getElementById('timeShow-pause-icon');
+            if (timeBtn && timeIcon) {
+                timeBtn.disabled = !heatmapAnimationsEnabled;
+                timeBtn.title = heatmapAnimationsEnabled ? '暂停时钟热力图动画' : '季度视图不支持时钟热力图动画';
+                timeIcon.innerHTML = '<path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />';
+            }
+            // 2. 初始化图表（先按固定方格算出元素宽度，再 init）
             const clockCtx = getClockRangeContext(range);
             const calFrame = getFixedCalendarFrame(clockCtx.weekCols);
             heatmapContainer.style.width = calFrame.chartWidth + 'px';
@@ -1027,7 +1152,7 @@
             const tokenByDate = new Map(stats ? stats.daily.map(d => [d.date, d.tokens]) : []);
             const msgByDate = new Map(stats ? stats.daily.map(d => [d.date, d.messages]) : []);
 
-            // 与文件热力图共享同一时间范围：半年 = 最近 6 个月（默认），一年 = 当前自然年
+            // 与文件热力图共享同一时间范围：季度 = 最近 3 个月，半年 = 最近 6 个月，一年 = 当前自然年
             const rangeStartKey = formatDateKey(range.start);
             const rangeEndKey = formatDateKey(range.end);
             const heatmapDataArr = [];
@@ -1124,7 +1249,7 @@
                         // 图层 2: 动态时钟热力图
                         type: 'heatmap',
                         coordinateSystem: 'calendar',
-                        data: getClockHeatmapData(clockCtx), // 初始时间（半年只显示时:分）
+                        data: heatmapAnimationsEnabled ? getClockHeatmapData(clockCtx) : [], // 季度视图不启用时钟动画
                         itemStyle: {
                             color: 'RGB(204,204,255)', // 更浅的紫色
                             shadowBlur: 3,
@@ -1164,7 +1289,14 @@
                     }
                 }, 1000);
             }
-            setClockTimer();
+            if (heatmapAnimationsEnabled) {
+                setClockTimer();
+            } else {
+                // 季度视图只展示 3 个月，不启用时钟动画
+                if (window._heatmapClockTimer) { clearInterval(window._heatmapClockTimer); window._heatmapClockTimer = null; }
+                TimerManager.clear('dashboardTime');
+                if (timeDisplay) todoUpdateDay(timeDisplay);
+            }
 
             function _scheduleAutoPause() {
                 if (_timeShowAutoPauseTimer) clearTimeout(_timeShowAutoPauseTimer);
@@ -1182,10 +1314,11 @@
                     _timeShowAutoPauseTimer = null;
                 }, 30000);
             }
-            _scheduleAutoPause();
+            if (heatmapAnimationsEnabled) _scheduleAutoPause();
 
             // 暴露点击方法供 HTML onclick 调用（按钮已通过 onclick="toggleSnake()" 绑定）
             window.toggleTimeShowGame = () => {
+                if (_heatmapRangeMode === 'quarter') return;
                 const btn = document.getElementById('timeShowToggleBtn');
                 const pauseIcon = document.getElementById('timeShow-pause-icon');
                 if (!btn || !pauseIcon) return;

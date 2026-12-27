@@ -194,7 +194,7 @@ const ScheduleService = {
 };
 
 async function openCalendar() {
-    await switchToView(calendarContainer);
+    await switchToView(calendarContainer, 'flex');
     // 尝试从 localStorage 加载农历缓存
     _loadLunarCache();
     // 异步加载当年节假日数据（优先 localStorage）

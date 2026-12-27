@@ -20,6 +20,7 @@
     <link rel="stylesheet" href="./css_js/modules/editor/md-instant.css" />
     <link rel="stylesheet" href="./css_js/modules/css/documents/doc-search.css" />
     <link rel="stylesheet" href="./css_js/modules/css/documents/export-menu.css" />
+    <link rel="stylesheet" href="./css_js/modules/css/documents/opml-level-menu.css" />
     <link rel="stylesheet" href="./css_js/modules/css/documents/office-viewer.css" />
     <link rel="stylesheet" href="./css_js/cdn/mono-font.css" />
     <link rel="stylesheet" href="./css_js/cdn/tippy.css" media="print" onload="this.media='all'" />
@@ -27,73 +28,73 @@
     <link rel="stylesheet" href="./css_js/modules/css/ai/tree-completion.css" />
     <link rel="stylesheet" href="./css_js/cdn/katex.min.css" media="print" onload="this.media='all'" />
     <!-- 核心 JS 库（同步加载，体积小） -->
-    <script src="./css_js/cdn/marked.min.js"></script>
+    <script defer src="./css_js/cdn/marked.min.js"></script>
     <!-- Markdown 语法层 + 块级增量渲染管线（P0/P1，见 docs/Markdown 编辑渲染一体化方案.md）；
          提供全局 parseObsidianToHTML / parseWiki / markedMd 与 MdSyntax/MdBlocks/MdScrollSync/MdIme -->
-    <script src="./css_js/modules/js/documents/markdown-pipeline.js"></script>
-    <script src="./css_js/cdn/katex.min.js"></script>
-    <script src="./css_js/cdn/auto-render.min.js"></script>
-    <script src="./css_js/cdn/purify.min.js"></script>
-    <script src="./css_js/cdn/highlight.min.js"></script>
-    <script src="./css_js/cdn/Sortable.min.js"></script>
-    <script src="./css_js/cdn/mermaid.min.js"></script>
-    <script src="./css_js/cdn/echarts.min.js"></script>
+    <script defer src="./css_js/modules/js/documents/markdown-pipeline.js"></script>
+    <script defer src="./css_js/cdn/katex.min.js"></script>
+    <script defer src="./css_js/cdn/auto-render.min.js"></script>
+    <script defer src="./css_js/cdn/purify.min.js"></script>
+    <script defer src="./css_js/cdn/highlight.min.js"></script>
+    <script defer src="./css_js/cdn/Sortable.min.js"></script>
+    <script defer src="./css_js/cdn/mermaid.min.js"></script>
+    <script defer src="./css_js/cdn/echarts.min.js"></script>
     <!-- 流程图 & 时序图依赖 -->
-    <script src="./css_js/cdn/raphael.min.js"></script>
-    <script src="./css_js/cdn/underscore-min.js"></script>
-    <script src="./css_js/cdn/snap.svg-min.js"></script>
-    <script src="./css_js/cdn/webfontloader.js"></script>
-    <script src="./css_js/cdn/flowchart.min.js"></script>
-    <script src="./css_js/cdn/sequence-diagram-min.js"></script>
+    <script defer src="./css_js/cdn/raphael.min.js"></script>
+    <script defer src="./css_js/cdn/underscore-min.js"></script>
+    <script defer src="./css_js/cdn/snap.svg-min.js"></script>
+    <script defer src="./css_js/cdn/webfontloader.js"></script>
+    <script defer src="./css_js/cdn/flowchart.min.js"></script>
+    <script defer src="./css_js/cdn/sequence-diagram-min.js"></script>
     <!-- 大体积库（JSON 树、思维导图、Excel、D3、Excalidraw 等） -->
-    <script src="./css_js/cdn/jsonTree.js"></script>
-    <script src="./css_js/cdn/jsmind.js"></script>
-    <script src="./css_js/cdn/jsmind.draggable-node.js"></script>
-    <script src="./css_js/cdn/xlsx.full.min.js"></script>
-    <script src="./css_js/cdn/d3@7.js"></script>
-    <script src="./css_js/cdn/plantuml-encoder.min.js"></script>
-    <script src="./css_js/cdn/react.production.min.js"></script>
-    <script src="./css_js/cdn/react-dom.production.min.js"></script>
-    <script src="./css_js/cdn/excalidraw-assets/locales/zh-CN-json-069c304b5011429be615.js"></script>
-    <script src="./css_js/cdn/excalidraw-assets/vendor-677e88ca78c86bddf13d.js"></script>
-    <script src="./css_js/cdn/excalidraw.production.min.js"></script>
-    <script src="./css_js/cdn/d3-force.min.js"></script>
-    <script src="./css_js/cdn/swagger-editor-standalone-preset.min.js"></script>
-    <script src="./css_js/cdn/swagger-editor-bundle.js"></script>
+    <script defer src="./css_js/cdn/jsonTree.js"></script>
+    <script defer src="./css_js/cdn/jsmind.js"></script>
+    <script defer src="./css_js/cdn/jsmind.draggable-node.js"></script>
+    <script defer src="./css_js/cdn/xlsx.full.min.js"></script>
+    <script defer src="./css_js/cdn/d3@7.js"></script>
+    <script defer src="./css_js/cdn/plantuml-encoder.min.js"></script>
+    <script defer src="./css_js/cdn/react.production.min.js"></script>
+    <script defer src="./css_js/cdn/react-dom.production.min.js"></script>
+    <script defer src="./css_js/cdn/excalidraw-assets/locales/zh-CN-json-069c304b5011429be615.js"></script>
+    <script defer src="./css_js/cdn/excalidraw-assets/vendor-677e88ca78c86bddf13d.js"></script>
+    <script defer src="./css_js/cdn/excalidraw.production.min.js"></script>
+    <script defer src="./css_js/cdn/d3-force.min.js"></script>
+    <script defer src="./css_js/cdn/swagger-editor-standalone-preset.min.js"></script>
+    <script defer src="./css_js/cdn/swagger-editor-bundle.js"></script>
     <!-- Prettier: 必须在 Monaco 之前同步加载，避免 AMD define 冲突 -->
-    <script src="./css_js/cdn/prettier/standalone.js"></script>
-    <script src="./css_js/cdn/prettier/parser-babel.js"></script>
-    <script src="./css_js/cdn/prettier/parser-estree.js"></script>
-    <script src="./css_js/cdn/prettier/parser-html.js"></script>
-    <script src="./css_js/cdn/prettier/parser-postcss.js"></script>
-    <script src="./css_js/cdn/prettier/parser-markdown.js"></script>
-    <script src="./css_js/cdn/prettier/parser-yaml.js"></script>
-    <script src="./css_js/cdn/prettier/parser-graphql.js"></script>
+    <script defer src="./css_js/cdn/prettier/standalone.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-babel.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-estree.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-html.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-postcss.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-markdown.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-yaml.js"></script>
+    <script defer src="./css_js/cdn/prettier/parser-graphql.js"></script>
     <!-- 视频播放库（artplayer/hls/dash/flv）：也是 UMD define，必须在 Monaco loader 之前加载 -->
-    <script src="./css_js/cdn/artplayer.min.js"></script>
-    <script src="./css_js/cdn/hls.min.js"></script>
-    <script src="./css_js/cdn/dash.all.min.js"></script>
-    <script src="./css_js/cdn/flv.min.js"></script>
+    <script defer src="./css_js/cdn/artplayer.min.js"></script>
+    <script defer src="./css_js/cdn/hls.min.js"></script>
+    <script defer src="./css_js/cdn/dash.all.min.js"></script>
+    <script defer src="./css_js/cdn/flv.min.js"></script>
     <!-- Moment.js + vis-timeline（moment 必须在前） -->
-    <script src="./css_js/cdn/moment.min.js"></script>
-    <script src="./css_js/cdn/zh-cn.js"></script>
+    <script defer src="./css_js/cdn/moment.min.js"></script>
+    <script defer src="./css_js/cdn/zh-cn.js"></script>
     <!-- moment locale / regulex bootstrap 统一在 regulex 之后执行 -->
-    <script src="./css_js/cdn/vis-timeline-graph2d.min.js"></script>
-    <script src="./css_js/cdn/popperjs.js"></script>
-    <script src="./css_js/cdn/tippy.js@6.js"></script>
-    <script src="./css_js/cdn/html2canvas-pro.min.js"></script>
-    <script src="./css_js/cdn/jsonpath.min.js"></script>
+    <script defer src="./css_js/cdn/vis-timeline-graph2d.min.js"></script>
+    <script defer src="./css_js/cdn/popperjs.js"></script>
+    <script defer src="./css_js/cdn/tippy.js@6.js"></script>
+    <script defer src="./css_js/cdn/html2canvas-pro.min.js"></script>
+    <script defer src="./css_js/cdn/jsonpath.min.js"></script>
     <!-- cronstrue：cron 表达式解析，内置中文 -->
-    <script src="./css_js/cdn/cronstrue-i18n.min.js"></script>
-    <script src="./css_js/cdn/regulex.js"></script>
-    <script src="./css_js/startup-bootstrap.js"></script>
-    <!-- bootstrap 已提前到上方、与其它第三方脚本同序  -->
+    <script defer src="./css_js/cdn/cronstrue-i18n.min.js"></script>
+    <script defer src="./css_js/cdn/regulex.js"></script>
+    <script defer src="./css_js/startup-bootstrap.js"></script>
+    <!-- bootstrap 已提前到上方、与其它第三方脚本同序 defer -->
     <!-- lunar（农历 JS）：必须在 define 清理之后加载，否则 UMD 走 AMD 路径不挂全局变量 -->
-    <script src="./css_js/cdn/lunar.min.js"></script>
+    <script defer src="./css_js/cdn/lunar.min.js"></script>
     <!-- Monaco Editor 加载器 -->
-    <script src="./css_js/cdn/monaco-editor-loader.js"></script>
+    <script defer src="./css_js/cdn/monaco-editor-loader.js"></script>
     <!-- ECharts 词云扩展 -->
-    <script src="./css_js/cdn/echarts-wordcloud.min.js"></script>
+    <script defer src="./css_js/cdn/echarts-wordcloud.min.js"></script>
     <!-- 核心 JS 逻辑（异步加载，体积小） -->
     <link rel="stylesheet" href="./css_js/main.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/skill.css" />
@@ -236,29 +237,39 @@
                         <button id="opml-back-btn" class="btn btn-success btn-sm" onclick="outlineViewModel()">
                             大纲笔记
                         </button>
-                        <button id="opml-collapse-btn-1" class="btn btn-warning btn-sm" onclick="collapse1Level(2)">
-                            一级
-                        </button>
-                        <button id="opml-collapse-btn-2" class="btn btn-warning btn-sm" onclick="collapse1Level(3)">
-                            二级
-                        </button>
-                        <button id="opml-collapse-btn-3" class="btn btn-warning btn-sm" onclick="collapse1Level(4)">
-                            三级
-                        </button>
-                        <select id="opml-level-select" class="btn btn-warning btn-sm"
-                            onchange="collapse1Level(this.value)" title="层级选择">
-                            <option value="" selected>选择</option>
-                            <option value="5">四级</option>
-                            <option value="6">五级</option>
-                            <option value="7">六级</option>
-                            <option value="8">七级</option>
-                            <option value="9">八级</option>
-                            <option value="10">九级</option>
-                            <option value="11">十级</option>
-                        </select>
-                        <button id="opml-expand-btn" class="btn btn-warning btn-sm" onclick="expandAll()">
-                            展开所有
-                        </button>
+                        <span class="opml-level-menu-wrap" id="opml-level-menu-wrap">
+                            <button id="opml-level-menu-toggle"
+                                class="btn btn-warning btn-sm opml-level-menu-toggle" type="button"
+                                aria-haspopup="menu" aria-expanded="false">
+                                <span class="opml-level-menu-label">层级</span><span class="opml-level-menu-caret"
+                                    aria-hidden="true">▾</span>
+                            </button>
+                            <span class="opml-level-menu" id="opml-level-menu" role="menu" hidden>
+                                <button id="opml-collapse-btn-1" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(2)">一级</button>
+                                <button id="opml-collapse-btn-2" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(3)">二级</button>
+                                <button id="opml-collapse-btn-3" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(4)">三级</button>
+                                <button id="opml-collapse-btn-4" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(5)">四级</button>
+                                <button id="opml-collapse-btn-5" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(6)">五级</button>
+                                <button id="opml-collapse-btn-6" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(7)">六级</button>
+                                <button id="opml-collapse-btn-7" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(8)">七级</button>
+                                <button id="opml-collapse-btn-8" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(9)">八级</button>
+                                <button id="opml-collapse-btn-9" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(10)">九级</button>
+                                <button id="opml-collapse-btn-10" class="opml-level-menu-item" type="button"
+                                    role="menuitem" onclick="collapse1Level(11)">十级</button>
+                                <span class="opml-level-menu-separator" role="separator"></span>
+                                <button id="opml-expand-btn" class="opml-level-menu-item" type="button" role="menuitem"
+                                    onclick="expandAll()">展开所有</button>
+                            </span>
+                        </span>
                     </span>
                     <button id="live-preview-btn" class="btn btn-success btn-sm" style="display: none;"
                         onclick="enterLivePreviewMode()">
@@ -772,8 +783,11 @@
                                     fill="currentColor" id="timeShow-pause-icon">
                                     <path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />
                                 </svg></button>
-                            <!-- 热力图时间范围切换（默认「半年」）：半年 → 最近 6 个月；一年 → 当前自然年 12 个月 -->
+                            <!-- 热力图时间范围切换：按可用宽度自动选择季度/半年/一年，也可手动选择当前宽度允许的范围 -->
                             <div class="heatmap-range-switch" id="heatmapRangeSwitch" role="group" aria-label="热力图时间范围">
+                                <button type="button" class="heatmap-range-btn" id="heatmapRangeQuarter"
+                                    data-range="quarter" aria-pressed="false" onclick="setHeatmapRange('quarter')"
+                                    title="显示最近3个月（含当月）">季度</button>
                                 <button type="button" class="heatmap-range-btn is-active" id="heatmapRangeHalf"
                                     data-range="half" aria-pressed="true" onclick="setHeatmapRange('half')"
                                     title="显示最近半年（含当月共 6 个月）">半年</button>
@@ -1898,7 +1912,7 @@
                                 <span id="todo-display-time" class="todo-display-time"></span>
                             </div>
                         </div>
-                        <div class="todo-header-right">
+                        <div class="todo-header-center">
                             <label class="todo-gantt-switch" title="开启：甘特图视图；关闭：日历视图">
                                 <span class="todo-gantt-switch-text">切换甘特图</span>
                                 <button class="todo-gantt-switch-track" id="todo-ganttBtn" type="button" role="switch"
@@ -1944,6 +1958,8 @@
                                 <button class="todo-view-btn" data-view="day"
                                     onclick="todoSwitchView('day', event)">日</button>
                             </div>
+                        </div>
+                        <div class="todo-header-actions">
                             <button class="btn btn-sm btn-primary" onclick="todoOpenModal()">
                                 <span>新建日程</span>
                             </button>
@@ -3235,86 +3251,87 @@
             </button>
         </div>
     </div>
-    <script src="./css_js/modules/js/core/notify.js"></script>
-    <script src="./css_js/modules/js/core/timer-manager.js"></script>
-    <script src="./css_js/modules/js/core/panzoom.js"></script>
-    <script src="./css_js/main.js"></script>
-    <script src="./css_js/modules/js/workspace/pomodoro.js"></script>
-    <script src="./css_js/modules/js/core/support.js"></script>
-    <script src="./css_js/modules/js/documents/epub-anchor.js"></script>
-    <script src="./css_js/modules/js/documents/canvas.js"></script>
-    <script src="./css_js/modules/js/ai/chat-history.js"></script>
-    <script src="./css_js/modules/editor/export.js"></script>
-    <script src="./css_js/modules/editor/slides.js"></script>
-    <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
-    <script src="./css_js/modules/editor/inline-suggest.js"></script>
-    <!-- Markdown 编辑器增强：图片插入（粘贴/拖拽/按钮/右键 + 压缩） + 格式工具栏（第二行） -->
-    <script src="./css_js/modules/editor/image-insert.js"></script>
-    <script src="./css_js/modules/editor/md-toolbar.js"></script>
-    <!-- 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑控制器） -->
-    <script src="./css_js/modules/editor/live-edit.js"></script>
-    <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
-    <script src="./css_js/modules/editor/tree-completion/ports.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/context.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/auto-trigger.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/cache.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/telemetry.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/ghost-text.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/ghost-nodes.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/adapters/mindmap.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/adapters/outline.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/controller.js"></script>
-    <script src="./css_js/modules/editor/tree-completion/index.js"></script>
-    <script src="./css_js/modules/js/ai/skill.js"></script>
-    <script src="./css_js/modules/js/ai/prompt.js"></script>
-    <script src="./css_js/modules/js/ai/mcp.js"></script>
-    <script src="./css_js/modules/js/ai/agent.js"></script>
-    <script src="./css_js/modules/js/ai/agent-schedule.js"></script>
-    <script src="./css_js/modules/js/ai/agent_console.js"></script>
-    <script src="./css_js/modules/js/ai/agent_global.js"></script>
-    <script src="./css_js/modules/js/core/frontend-bridge.js"></script>
-    <script src="./css_js/modules/js/workspace/schedule.js"></script>
-    <script src="./css_js/modules/js/ai/ai-summay.js"></script>
-    <script src="./css_js/modules/js/workspace/file-type-distribution.js"></script>
-    <script src="./css_js/modules/js/ai/doc-qa.js"></script>
-    <script src="./css_js/modules/js/documents/backlinks.js"></script>
-    <script src="./css_js/modules/js/documents/global-search.js"></script>
-    <script src="./css_js/modules/js/workspace/email.js"></script>
     <div id="agent-global-task-bar" class="agent-global-task-bar" style="display:none;"></div>
-    <script src="./css_js/modules/js/workspace/behavior-analysis.js"></script>
-    <script src="./css_js/modules/js/workspace/assets-manager.js"></script>
+    <script defer src="./css_js/modules/js/core/notify.js"></script>
+    <script defer src="./css_js/modules/js/core/timer-manager.js"></script>
+    <script defer src="./css_js/modules/js/core/panzoom.js"></script>
+    <script defer src="./css_js/main.js"></script>
+    <script defer src="./css_js/modules/js/workspace/pomodoro.js"></script>
+    <script defer src="./css_js/modules/js/core/support.js"></script>
+    <script defer src="./css_js/modules/js/documents/epub-anchor.js"></script>
+    <script defer src="./css_js/modules/js/documents/canvas.js"></script>
+    <script defer src="./css_js/modules/js/ai/chat-history.js"></script>
+    <script defer src="./css_js/modules/editor/export.js"></script>
+    <script defer src="./css_js/modules/editor/slides.js"></script>
+    <!-- AI 内联建议（Markdown Inline Suggestion：Monaco 原生 Ghost Text + 续写请求调度） -->
+    <script defer src="./css_js/modules/editor/inline-suggest.js"></script>
+    <!-- Markdown 编辑器增强：图片插入（粘贴/拖拽/按钮/右键 + 压缩） + 格式工具栏（第二行） -->
+    <script defer src="./css_js/modules/editor/image-insert.js"></script>
+    <script defer src="./css_js/modules/editor/md-toolbar.js"></script>
+    <!-- 即时编辑（第三种 Markdown 编辑模式：块聚焦即时编辑控制器） -->
+    <script defer src="./css_js/modules/editor/live-edit.js"></script>
+    <!-- AI 节点补全（思维导图 / 大纲笔记）：端口-适配器结构，独立于 Markdown 内联建议 -->
+    <script defer src="./css_js/modules/editor/tree-completion/ports.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/context.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/auto-trigger.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/cache.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/telemetry.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/ghost-text.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/ghost-nodes.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/adapters/mindmap.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/adapters/outline.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/controller.js"></script>
+    <script defer src="./css_js/modules/editor/tree-completion/index.js"></script>
+    <script defer src="./css_js/modules/js/ai/skill.js"></script>
+    <script defer src="./css_js/modules/js/ai/prompt.js"></script>
+    <script defer src="./css_js/modules/js/ai/mcp.js"></script>
+    <script defer src="./css_js/modules/js/ai/agent.js"></script>
+    <script defer src="./css_js/modules/js/ai/agent-schedule.js"></script>
+    <script defer src="./css_js/modules/js/ai/agent_console.js"></script>
+    <script defer src="./css_js/modules/js/ai/agent_global.js"></script>
+    <script defer src="./css_js/modules/js/core/frontend-bridge.js"></script>
+    <script defer src="./css_js/modules/js/workspace/schedule.js"></script>
+    <script defer src="./css_js/modules/js/ai/ai-summay.js"></script>
+    <script defer src="./css_js/modules/js/workspace/file-type-distribution.js"></script>
+    <script defer src="./css_js/modules/js/ai/doc-qa.js"></script>
+    <script defer src="./css_js/modules/js/documents/backlinks.js"></script>
+    <script defer src="./css_js/modules/js/documents/global-search.js"></script>
+    <script defer src="./css_js/modules/js/workspace/email.js"></script>
+    <script defer src="./css_js/modules/js/workspace/behavior-analysis.js"></script>
+    <script defer src="./css_js/modules/js/workspace/assets-manager.js"></script>
     <!-- VPN 原生视图（挂载到 #vpn-container，直接调用 Tauri 命令） -->
-    <script src="./css_js/modules/js/workspace/vpn.js"></script>
+    <script defer src="./css_js/modules/js/workspace/vpn.js"></script>
     <!-- 云同步原生视图（挂载到 #sync-container） -->
-    <script src="./css_js/modules/js/workspace/sync.js"></script>
+    <script defer src="./css_js/modules/js/workspace/sync.js"></script>
     <!-- GitHub 星标原生视图（挂载到 #githubstars-container） -->
-    <script src="./css_js/modules/js/workspace/githubstars.js"></script>
+    <script defer src="./css_js/modules/js/workspace/githubstars.js"></script>
     <!-- 工具箱模块（已从 main.html 拆出，按需打开；统一挂到 window.MdToolbox） -->
-    <script src="./css_js/modules/toolbox/swagger.js"></script>
-    <script src="./css_js/modules/toolbox/regex.js"></script>
-    <script src="./css_js/modules/toolbox/cron.js"></script>
-    <script src="./css_js/modules/toolbox/raw.js"></script>
+    <script defer src="./css_js/modules/toolbox/swagger.js"></script>
+    <script defer src="./css_js/modules/toolbox/regex.js"></script>
+    <script defer src="./css_js/modules/toolbox/cron.js"></script>
+    <script defer src="./css_js/modules/toolbox/raw.js"></script>
     <!-- 大功能视图模块（已从 main.html 拆出；保留原全局入口兼容） -->
-    <script src="./css_js/modules/js/workspace/git-view.js"></script>
-    <script src="./css_js/modules/js/documents/mermaid-editor.js"></script>
-    <script src="./css_js/modules/js/documents/kanban-view.js"></script>
-    <script src="./css_js/modules/js/documents/image-viewer.js"></script>
-    <script src="./css_js/modules/js/workspace/dashboard-quick-panel.js"></script>
-    <script src="./css_js/modules/js/ai/agent-overview-panel.js"></script>
-    <script src="./css_js/modules/js/ai/memory-center.js"></script>
-    <script src="./css_js/modules/js/workspace/dashboard-charts.js"></script>
+    <script defer src="./css_js/modules/js/workspace/git-view.js"></script>
+    <script defer src="./css_js/modules/js/documents/mermaid-editor.js"></script>
+    <script defer src="./css_js/modules/js/documents/kanban-view.js"></script>
+    <script defer src="./css_js/modules/js/documents/image-viewer.js"></script>
+    <script defer src="./css_js/modules/js/workspace/dashboard-quick-panel.js"></script>
+    <script defer src="./css_js/modules/js/ai/agent-overview-panel.js"></script>
+    <script defer src="./css_js/modules/js/ai/memory-center.js"></script>
+    <script defer src="./css_js/modules/js/workspace/dashboard-charts.js"></script>
     <!-- 剩余大功能模块（已从 main.html 拆出；保留原全局入口兼容） -->
-    <script src="./css_js/modules/js/documents/video-viewer.js"></script>
-    <script src="./css_js/modules/js/documents/raw-parser.js"></script>
-    <script src="./css_js/modules/js/workspace/system-monitor.js"></script>
-    <script src="./css_js/modules/js/documents/json-viewer.js"></script>
-    <script src="./css_js/modules/js/documents/excalidraw-viewer.js"></script>
-    <script src="./css_js/modules/js/workspace/settings-view.js"></script>
-    <script src="./css_js/modules/js/workspace/knowledge-dashboard.js"></script>
-    <script src="./css_js/modules/js/workspace/external-docs.js"></script>
-    <script src="./css_js/modules/js/core/file-associations.js"></script>
-    <script src="./css_js/modules/js/documents/doc-search.js"></script>
-    <script src="./css_js/modules/js/documents/export-menu.js"></script>
+    <script defer src="./css_js/modules/js/documents/video-viewer.js"></script>
+    <script defer src="./css_js/modules/js/documents/raw-parser.js"></script>
+    <script defer src="./css_js/modules/js/workspace/system-monitor.js"></script>
+    <script defer src="./css_js/modules/js/documents/json-viewer.js"></script>
+    <script defer src="./css_js/modules/js/documents/excalidraw-viewer.js"></script>
+    <script defer src="./css_js/modules/js/workspace/settings-view.js"></script>
+    <script defer src="./css_js/modules/js/workspace/knowledge-dashboard.js"></script>
+    <script defer src="./css_js/modules/js/workspace/external-docs.js"></script>
+    <script defer src="./css_js/modules/js/core/file-associations.js"></script>
+    <script defer src="./css_js/modules/js/documents/doc-search.js"></script>
+    <script defer src="./css_js/modules/js/documents/export-menu.js"></script>
+    <script defer src="./css_js/modules/js/documents/opml-level-menu.js"></script>
     <!-- PPT 只读渲染预览：模块由 Vite 打包；引擎/样式在首次打开 PPT 时动态加载 -->
     <script type="module" src="./css_js/modules/js/documents/pptx-preview.mjs"></script>
     <!-- PDF 页面：MDGO 只桥接官方 PDF.js viewer（全部工具栏/侧栏/官方批注由 viewer 提供） -->

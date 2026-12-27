@@ -1266,8 +1266,11 @@
         }
 
         function gitStatusItemHtml(item) {
-            const cls = gitStatusLabel(item.code);
-            const label = item.code === '?' ? '?' : item.code;
+            // Git 的未跟踪新文件（porcelain `??`）在列表里按新增展示为 A；
+            // 但 item.kind 仍保持 untracked，暂存/删除等操作语义不变。
+            const isUntrackedNew = item.kind === 'untracked';
+            const cls = isUntrackedNew ? 'added' : gitStatusLabel(item.code);
+            const label = isUntrackedNew ? 'A' : item.code;
             const displayPath = item.from ? `${item.from} → ${item.path}` : item.path;
             const btns = [];
             if (item.kind === 'staged') {

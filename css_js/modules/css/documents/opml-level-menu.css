@@ -1,0 +1,87 @@
+/* ==========================================================================
+ * opml-level-menu.css —— OPML/思维导图右上角「层级」下拉入口
+ * 把原先分散的一级/二级/三级/选择/展开所有收拢为单个菜单，避免顶栏变窄时溢出。
+ * ========================================================================== */
+
+.opml-level-menu-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+}
+
+.opml-level-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+}
+
+.opml-level-menu-toggle .opml-level-menu-caret {
+    margin-left: 4px;
+    font-size: 0.625rem;
+    line-height: 1;
+    opacity: 0.8;
+    transition: transform 0.12s ease;
+}
+
+.opml-level-menu-wrap.open .opml-level-menu-toggle .opml-level-menu-caret {
+    transform: rotate(180deg);
+}
+
+.opml-level-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 130;
+    min-width: 112px;
+    max-height: min(60vh, 420px);
+    overflow-y: auto;
+    padding: 4px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    background: var(--color-bg, #fff);
+    border: 1px solid var(--color-border, #d0d7de);
+    border-radius: var(--radius-md, 8px);
+    box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.16));
+}
+
+.opml-level-menu[hidden] {
+    display: none !important;
+}
+
+.opml-level-menu-item {
+    width: 100%;
+    min-height: 28px;
+    box-sizing: border-box;
+    padding: 4px 10px;
+    border: none;
+    border-radius: var(--radius-sm, 6px);
+    background: transparent;
+    color: var(--color-text, #1f2328);
+    font-family: inherit;
+    font-size: 0.8125rem;
+    line-height: 1.3;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+}
+
+.opml-level-menu-item:hover,
+.opml-level-menu-item:focus-visible {
+    background: var(--color-hover-subtle, rgba(0, 0, 0, 0.06));
+    color: var(--color-text, #1f2328);
+    outline: none;
+}
+
+.opml-level-menu-separator {
+    height: 1px;
+    margin: 3px 4px;
+    background: var(--color-border, #d0d7de);
+    flex: 0 0 auto;
+}

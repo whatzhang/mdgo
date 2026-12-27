@@ -15999,6 +15999,7 @@ function setControlsState(opts = {}) {
     }
     try { if (window.MdDocSearch && window.MdDocSearch.refresh) window.MdDocSearch.refresh(); } catch (e) { /* ignore */ }
     try { if (window.MdExportMenu && window.MdExportMenu.refresh) window.MdExportMenu.refresh(); } catch (e) { /* ignore */ }
+    try { if (window.MdOpmlLevelMenu && window.MdOpmlLevelMenu.refresh) window.MdOpmlLevelMenu.refresh(); } catch (e) { /* ignore */ }
 }
 
 async function showAIResultModal(action, titles, content, fileName, filePath) {
@@ -29913,7 +29914,7 @@ const DOT_FONT = {
 /**
  * 根据当前时间生成时钟热力图数据。
  * @param {Object} ctx 热力图时间范围上下文（由 dashboard-charts.js 的 getClockRangeContext 提供）：
- *   mode: 'half'（最近半年，只显示 时:分）| 'year'（全年，显示 时:分:秒）
+ *   mode: 'quarter'（最近 3 个月，不启用动画）| 'half'（最近半年，只显示 时:分）| 'year'（全年，显示 时:分:秒）
  *   start/end: 日历可见范围的首尾日期；gridStart: 日历首格（范围起始日所在周的周一）
  *   weekCols: 日历总列数（周数）
  */
@@ -29922,8 +29923,8 @@ function getClockHeatmapData(ctx) {
     const h = String(now.getHours()).padStart(2, '0');
     const m = String(now.getMinutes()).padStart(2, '0');
     const s = String(now.getSeconds()).padStart(2, '0');
-    const mode = (ctx && ctx.mode === 'half') ? 'half' : 'year';
-    // 半年视图只显示「时」和「分」，一年视图维持「时:分:秒」
+    const mode = (ctx && ctx.mode === 'year') ? 'year' : 'half';
+    // 非全年视图只显示「时」和「分」，一年视图维持「时:分:秒」
     const timeStr = mode === 'half' ? `${h}:${m}` : `${h}:${m}:${s}`;
 
     // 日历首格：范围起始日所在周的周一（与 ECharts calendar 的 firstDay = 1 对齐）
