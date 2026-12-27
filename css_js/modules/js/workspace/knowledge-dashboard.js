@@ -139,6 +139,7 @@
 
                     renderTypeDistribution(scanData?.index_type_stats);
                     renderHealthDetails(kbStatus, scanData, totalFiles);
+                    renderIndexReport(kbStatus, scanData, totalFiles, path);
                     renderModelInfo(embInfo, rerankerInfo);
                     renderAIStats(aiStats);
                     renderAssetInsights(await assetInsightsPromise);
@@ -559,8 +560,7 @@
                 '</div>' +
                 (alerts.length
                     ? '<div class="kb-health-alerts">' + alerts.map(t => '<div class="kb-health-alert" title="' + esc(t) + '">' + esc(t) + '</div>').join('') + '</div>'
-                    : '') +
-                renderIndexDiagnostics(kbStatus);
+                    : '');
         }
 
         // ── 资产分析：记忆中心 / Agent 定时任务 / Prompt / 会话 ──
@@ -985,54 +985,431 @@
             container.innerHTML = memCard + agentCard + promptCard + sessionCard;
         }
 
-        function renderIndexDiagnostics(kbStatus) {
-            const skipped = Array.isArray(kbStatus?.skipped_files) ? kbStatus.skipped_files : [];
-            const partial = Array.isArray(kbStatus?.partial_files) ? kbStatus.partial_files : [];
-            if (!skipped.length && !partial.length) return '';
+        // ── 索引结果（全宽报告卡）：最近一次索引的结果 + 当前问题文件 ──
+        let _lastIndexReport = null;
 
-            const MAX_SHOW = 20;
-            const esc = (s) => escapeHtml(String(s ?? ''));
-            const itemStyle = 'margin:0.125rem 0;padding-left:0.75rem;text-indent:-0.75rem;color:var(--t2);line-height:1.5;';
-            const listOf = (items, render) => {
-                const shown = items.slice(0, MAX_SHOW).map(render).join('');
-                const more = items.length > MAX_SHOW
-                    ? `<div style="${itemStyle}opacity:0.7;">… 另有 ${items.length - MAX_SHOW} 条（详见索引日志）</div>`
-                    : '';
-                return shown + more;
+        const _KB_INDEX_MODE_LABELS = {
+            full: '全量索引',
+            incremental: '增量索引',
+            kinds: '按类型重建',
+            snapshot: '当前快照',
+        };
+
+        const _KB_INDEX_REASON_META = {
+            needs_ocr: { label: '需 OCR', color: '#d97706' },
+            encrypted: { label: '已加密', color: '#dc2626' },
+            malformed: { label: '结构损坏', color: '#b45309' },
+            unsupported: { label: '不支持格式', color: '#7c3aed' },
+            resource_limit: { label: '超出安全上限', color: '#dc2626' },
+            missing_part: { label: '缺少部件', color: '#b45309' },
+            too_large: { label: '文件过大', color: '#dc2626' },
+            too_small: { label: '内容过少', color: '#64748b' },
+            empty_content: { label: '内容为空', color: '#64748b' },
+            not_utf8: { label: '非 UTF-8', color: '#0891b2' },
+            io: { label: '读取失败', color: '#b91c1c' },
+            other: { label: '其他', color: '#64748b' },
+        };
+
+        function _kbIndexEscape(value) {
+            return escapeHtml(String(value == null ? '' : value));
+        }
+
+        function _kbIndexMeta(code) {
+            return _KB_INDEX_REASON_META[code] || { label: code || '其他', color: '#64748b' };
+        }
+
+        function _kbIndexInt(value) {
+            const n = Number(value);
+            return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0;
+        }
+
+        function _kbIndexFmtInt(value) {
+            return _kbIndexInt(value).toLocaleString('zh-CN');
+        }
+
+        function _kbIndexFmtMs(ms) {
+            const n = Number(ms) || 0;
+            if (n <= 0) return '—';
+            if (n < 1000) return Math.round(n) + ' ms';
+            if (n < 60000) return (n / 1000).toFixed(n < 10000 ? 1 : 0) + ' s';
+            return Math.floor(n / 60000) + ' 分 ' + Math.round((n % 60000) / 1000) + ' 秒';
+        }
+
+        function _kbIndexRel(ts) {
+            const n = Number(ts) || 0;
+            if (n <= 0) return '';
+            const diff = Math.max(0, Date.now() - n);
+            const mins = Math.floor(diff / 60000);
+            if (mins < 1) return '刚刚';
+            if (mins < 60) return mins + ' 分钟前';
+            const hours = Math.floor(mins / 60);
+            if (hours < 24) return hours + ' 小时前';
+            return Math.floor(hours / 24) + ' 天前';
+        }
+
+        function _kbIndexTimeLabel(ts) {
+            const n = Number(ts) || 0;
+            if (n <= 0) return '';
+            const d = new Date(n);
+            if (Number.isNaN(d.getTime())) return '';
+            const pad = (v) => String(v).padStart(2, '0');
+            return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+                pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+        }
+
+        function _kbIndexReasonSummary(skipped, partial) {
+            const map = new Map();
+            const bump = (code, pages) => {
+                const key = code || 'other';
+                const meta = _kbIndexMeta(key);
+                let item = map.get(key);
+                if (!item) {
+                    item = { code: key, label: meta.label, color: meta.color, files: 0, pages: 0 };
+                    map.set(key, item);
+                }
+                item.files += 1;
+                item.pages += pages || 0;
             };
+            for (const s of skipped) bump(s.code, Array.isArray(s.pages) ? s.pages.length : 0);
+            for (const p of partial) {
+                const diag = Array.isArray(p.diagnostics) ? p.diagnostics.find((d) => d && d.code) : null;
+                bump(diag ? diag.code : 'needs_ocr', Array.isArray(p.skipped_pages) ? p.skipped_pages.length : 0);
+            }
+            return Array.from(map.values()).sort((a, b) => b.files - a.files || b.pages - a.pages);
+        }
 
-            let html = '<div style="margin-top:0.125rem;border-top:1px dashed var(--border);font-size:12px;">';
+        const _KB_INDEX_REPORT_STORAGE_KEY = 'mdgo.kb.lastIndexReport.v1';
 
-            if (skipped.length) {
-                html += `<div style="font-weight:600;color:#b45309;margin-bottom:0.125rem;">`
-                    + `⚠️ 未入库文件 ${skipped.length} 个（整文件未进入索引，搜索不到）</div>`;
-                html += listOf(skipped, (s) => {
-                    // 注意：`reason`（来自 `SkipReason::message()`）**已经**包含页码
-                    // （如「扫描件/图片页需 OCR（第 1,2,3 页，共 3 页）」），所以这里不再
-                    // 追加 `pages`，否则页码会重复显示两遍。
-                    // `pages` 字段保留在数据里，供将来做"跳转到该页"之类的交互。
-                    return `<div style="${itemStyle}">· <span style="color:var(--t1);">${esc(s.rel_path)}</span>`
-                        + ` — ${esc(s.reason)}</div>`;
-                });
+        function _kbIndexSlimReport(report) {
+            const r = report.result || {};
+            const t = r.timings || {};
+            return {
+                kind: report.kind || 'full',
+                elapsedMs: Number(report.elapsedMs) || 0,
+                recordedAt: Number(report.recordedAt) || 0,
+                dirPath: report.dirPath || '',
+                detail: report.detail || null,
+                result: {
+                    file_count: _kbIndexInt(r.file_count),
+                    chunk_count: _kbIndexInt(r.chunk_count),
+                    vector_count: _kbIndexInt(r.vector_count),
+                    indexed_at: _kbIndexInt(r.indexed_at),
+                    truncated_chunks: _kbIndexInt(r.truncated_chunks),
+                    resplit_chunks: _kbIndexInt(r.resplit_chunks),
+                    reused_files: _kbIndexInt(r.reused_files),
+                    rebuilt_files: _kbIndexInt(r.rebuilt_files),
+                    removed_files: _kbIndexInt(r.removed_files),
+                    timings: {
+                        scan_ms: _kbIndexInt(t.scan_ms),
+                        prepare_ms: _kbIndexInt(t.prepare_ms),
+                        embed_ms: _kbIndexInt(t.embed_ms),
+                        write_ms: _kbIndexInt(t.write_ms),
+                        optimize_ms: _kbIndexInt(t.optimize_ms),
+                        ivf_ms: _kbIndexInt(t.ivf_ms),
+                        total_ms: _kbIndexInt(t.total_ms),
+                        chunks: _kbIndexInt(t.chunks),
+                    },
+                },
+            };
+        }
+
+        function _kbIndexReadStoredReport(dirPath) {
+            try {
+                if (typeof localStorage === 'undefined') return null;
+                const raw = localStorage.getItem(_KB_INDEX_REPORT_STORAGE_KEY);
+                if (!raw) return null;
+                const map = JSON.parse(raw);
+                const stored = map && typeof map === 'object' ? map[dirPath || ''] : null;
+                return stored && stored.result ? stored : null;
+            } catch (_) { return null; }
+        }
+
+        function recordIndexResult(kind, result, elapsedMs, dirPath, detail) {
+            if (!result || typeof result !== 'object') return;
+            let path = dirPath || '';
+            if (!path) {
+                try { path = getDirPath(getRootHandle()); } catch (_) { path = ''; }
+            }
+            _lastIndexReport = {
+                kind: kind || 'full',
+                result,
+                elapsedMs: Number(elapsedMs) || 0,
+                recordedAt: Date.now(),
+                dirPath: path,
+                detail: detail || null,
+            };
+            // 跨页面/重启保留“上一次点击索引”的结果摘要；列表仍以最新的 kbStatus 为准。
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    let map = {};
+                    try { map = JSON.parse(localStorage.getItem(_KB_INDEX_REPORT_STORAGE_KEY) || '{}') || {}; } catch (_) { map = {}; }
+                    map[path || ''] = _kbIndexSlimReport(_lastIndexReport);
+                    localStorage.setItem(_KB_INDEX_REPORT_STORAGE_KEY, JSON.stringify(map));
+                }
+            } catch (_) { /* localStorage 不可用时只保留内存态 */ }
+        }
+
+        function _kbIndexActiveReport(kbStatus, dirPath) {
+            const path = String(dirPath || '');
+            let report = _lastIndexReport;
+            if (!report || (report.dirPath && path && report.dirPath !== path)) {
+                report = _kbIndexReadStoredReport(path);
+                if (report) _lastIndexReport = report;
+            }
+            if (!report) return null;
+            if (report.dirPath && path && report.dirPath !== path) return null;
+            const indexedAt = _kbIndexInt(kbStatus && kbStatus.indexed_at);
+            // 若之后又有 watcher/后台索引刷新了库状态，旧报告不再代表“最近一次”。
+            if (indexedAt > 0 && indexedAt > report.recordedAt + 5000) return null;
+            return report;
+        }
+
+        function renderIndexReport(kbStatus, scanData, totalFiles, dirPath, forcedReport) {
+            const card = document.getElementById('kb-index-report-card');
+            const container = document.getElementById('kb-index-report');
+            if (!card || !container) return;
+            container.classList.add('kbe-stats', 'kb-ir');
+            kbStatus = kbStatus || {};
+            const esc = _kbIndexEscape;
+            const skipped = Array.isArray(kbStatus.skipped_files) ? kbStatus.skipped_files : [];
+            const partial = Array.isArray(kbStatus.partial_files) ? kbStatus.partial_files : [];
+            const fileCount = _kbIndexInt(kbStatus.file_count);
+            const chunkCount = _kbIndexInt(kbStatus.chunk_count);
+            const vectorCount = _kbIndexInt(kbStatus.vector_count);
+            const report = forcedReport !== undefined ? forcedReport : _kbIndexActiveReport(kbStatus, dirPath);
+            const result = report && report.result ? report.result : null;
+            const hasContent = fileCount > 0 || !!result || skipped.length > 0 || partial.length > 0;
+            if (!hasContent) {
+                card.style.display = 'none';
+                container.innerHTML = '';
+                return;
+            }
+            card.style.display = '';
+
+            const mode = report ? String(report.kind || 'full') : 'snapshot';
+            let modeLabel = _KB_INDEX_MODE_LABELS[mode] || '索引';
+            if (mode === 'kinds' && report && report.detail && Array.isArray(report.detail.kinds) && report.detail.kinds.length) {
+                modeLabel += ' · ' + report.detail.kinds.join('/');
+            }
+            const hasIssues = skipped.length > 0 || partial.length > 0;
+            const truncated = report && result ? _kbIndexInt(result.truncated_chunks) : 0;
+            const resplit = report && result ? _kbIndexInt(result.resplit_chunks) : 0;
+            const budgetBad = truncated > 0 || resplit > 0;
+            let status = { tone: 'ok', text: '完成' };
+            if (!report) {
+                if (kbStatus.last_error) status = { tone: 'err', text: '上次失败' };
+                else if (kbStatus.building) status = { tone: 'info', text: '索引中' };
+                else if (kbStatus.stale) status = { tone: 'warn', text: '需重建' };
+                else if (hasIssues) status = { tone: 'warn', text: '有缺口' };
+                else status = { tone: 'ok', text: '健康' };
+            } else if (hasIssues || budgetBad) {
+                status = { tone: 'warn', text: '有待关注' };
             }
 
-            if (partial.length) {
-                html += `<div style="font-weight:600;color:#ea580c;margin-top:0.375rem;margin-bottom:0.125rem;">`
-                    + `⚠️ 部分索引文件 ${partial.length} 个（已入库，但下列页未进库）</div>`;
-                html += listOf(partial, (p) => {
-                    const pages = (p.skipped_pages && p.skipped_pages.length)
-                        ? `第 ${p.skipped_pages.join('、')} 页 / 共 ${p.page_count || '?'} 页`
-                        : `${p.page_count || '?'} 页`;
-                    const why = (p.diagnostics && p.diagnostics.length)
-                        ? `：${p.diagnostics[0].detail || ''}`
+            const indexedAt = (result && _kbIndexInt(result.indexed_at)) || _kbIndexInt(kbStatus.indexed_at);
+            const header = '<div class="chart-title kb-ico-amber kb-ir-header">' +
+                '<div class="kb-ir-title-left">' +
+                    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>' +
+                    '<span class="kb-ir-title">上一次索引结果</span>' +
+                    '<span class="kb-ir-mode">' + esc(modeLabel) + '</span>' +
+                    '<span class="kb-health-state kb-health-state--' + status.tone + '"><i></i>' + esc(status.text) + '</span>' +
+                '</div>' +
+                '<div class="kb-wide-window kb-ir-header-meta">' +
+                    (indexedAt > 0 ? '<div>' + esc(_kbIndexTimeLabel(indexedAt)) + ' · ' + esc(_kbIndexRel(indexedAt)) + '</div>' : '<div>尚无索引时间</div>') +
+                    '<div>库内 ' + _kbIndexFmtInt(fileCount) + ' 文件 · ' + _kbIndexFmtInt(chunkCount) + ' 切片 · ' + _kbIndexFmtInt(vectorCount) + ' 向量</div>' +
+                '</div>' +
+            '</div>';
+
+            let skippedPages = 0;
+            for (const s of skipped) {
+                if (Array.isArray(s.pages)) skippedPages += s.pages.length;
+            }
+            let partialPages = 0;
+            let partialPageTotal = 0;
+            for (const p of partial) {
+                if (Array.isArray(p.skipped_pages)) partialPages += p.skipped_pages.length;
+                partialPageTotal += _kbIndexInt(p.page_count);
+            }
+
+            const kpiTimeValue = (ms) => {
+                const n = _kbIndexInt(ms);
+                if (n <= 0) return '—';
+                if (n < 1000) return Math.round(n) + '<small>ms</small>';
+                if (n < 60000) return (n / 1000).toFixed(n < 10000 ? 1 : 0) + '<small>s</small>';
+                return (n / 60000).toFixed(1) + '<small>min</small>';
+            };
+            const issuesCount = skipped.length + partial.length;
+            const issueTone = (hasIssues || budgetBad || (!report && (kbStatus.last_error || kbStatus.stale)))
+                ? { accent: '#d97706', soft: 'rgba(217, 119, 6, 0.09)' }
+                : { accent: '#16a34a', soft: 'rgba(22, 163, 74, 0.09)' };
+            const issueSub = hasIssues
+                ? '未入库 ' + skipped.length + ' · 部分索引 ' + partial.length + (partialPages > 0 ? ' · 缺 ' + partialPages + ' 页' : '')
+                : '无未入库或部分索引文件';
+
+            let kpiHtml = '';
+            const timings = (result && result.timings) || {};
+            if (report && result) {
+                const rebuilt = _kbIndexInt(result.rebuilt_files);
+                const reused = _kbIndexInt(result.reused_files);
+                const removed = _kbIndexInt(result.removed_files);
+                const processedFiles = mode === 'full' ? rebuilt : _kbIndexInt(result.file_count);
+                const processedChunks = mode === 'full' ? _kbIndexInt(timings.chunks) : _kbIndexInt(result.chunk_count);
+                const backendMs = _kbIndexInt(timings.total_ms);
+                const totalMs = backendMs > 0 ? backendMs : _kbIndexInt(report.elapsedMs);
+                const filesPerSec = totalMs > 0 && processedFiles > 0 ? (processedFiles * 1000 / totalMs) : 0;
+                const chunksPerSec = totalMs > 0 && processedChunks > 0 ? (processedChunks * 1000 / totalMs) : 0;
+                const avgChunks = processedFiles > 0 ? (processedChunks / processedFiles).toFixed(1) : '—';
+                const processSub = mode === 'full'
+                    ? '重建 ' + rebuilt + ' · 复用 ' + reused + ' · 移除 ' + removed
+                    : (mode === 'incremental'
+                        ? '新增 ' + _kbIndexInt(result.file_count) + ' · 移除 ' + removed
+                        : '重建 ' + processedFiles + ' · 移除 ' + removed);
+                kpiHtml = '<div class="wide-kpis">' +
+                    _kbeKpiHtml({
+                        icon: 'layers', accent: '#2563eb', soft: 'rgba(37, 99, 235, 0.09)',
+                        label: '本次处理文件', value: _kbIndexFmtInt(processedFiles) + '<small>个</small>', sub: processSub,
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'tokens', accent: '#7c3aed', soft: 'rgba(124, 58, 237, 0.08)',
+                        label: '本次写入切片', value: _kbIndexFmtInt(processedChunks) + '<small>块</small>', sub: '平均 ' + avgChunks + ' / 文件',
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'clock', accent: '#0891b2', soft: 'rgba(8, 145, 178, 0.08)',
+                        label: '总耗时', value: kpiTimeValue(totalMs),
+                        sub: filesPerSec > 0 ? filesPerSec.toFixed(1) + ' 文件/s · ' + chunksPerSec.toFixed(0) + ' 切片/s' : '未记录吞吐',
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'warn', accent: issueTone.accent, soft: issueTone.soft,
+                        label: '问题文件', value: _kbIndexFmtInt(issuesCount) + '<small>个</small>', sub: issueSub,
+                    }) +
+                '</div>';
+            } else {
+                const avgChunks = fileCount > 0 ? (chunkCount / fileCount).toFixed(1) : '—';
+                const vectorPct = chunkCount > 0 ? Math.round(Math.min(100, vectorCount / chunkCount * 100)) : null;
+                kpiHtml = '<div class="wide-kpis">' +
+                    _kbeKpiHtml({
+                        icon: 'layers', accent: '#2563eb', soft: 'rgba(37, 99, 235, 0.09)',
+                        label: '已入库文件', value: _kbIndexFmtInt(fileCount) + '<small>个</small>',
+                        sub: _kbIndexInt(totalFiles) > 0 ? '扫描 ' + _kbIndexFmtInt(totalFiles) + ' 个文件' : '当前库内统计',
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'tokens', accent: '#7c3aed', soft: 'rgba(124, 58, 237, 0.08)',
+                        label: '切片', value: _kbIndexFmtInt(chunkCount) + '<small>块</small>', sub: '平均 ' + avgChunks + ' / 文件',
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'target', accent: '#0891b2', soft: 'rgba(8, 145, 178, 0.08)',
+                        label: '向量', value: _kbIndexFmtInt(vectorCount) + '<small>条</small>',
+                        sub: vectorPct == null ? '暂无切片' : '切片覆盖 ' + vectorPct + '%',
+                    }) +
+                    _kbeKpiHtml({
+                        icon: 'warn', accent: issueTone.accent, soft: issueTone.soft,
+                        label: '问题文件', value: _kbIndexFmtInt(issuesCount) + '<small>个</small>', sub: issueSub,
+                    }) +
+                '</div>';
+            }
+
+            let timingHtml = '';
+            if (report && result) {
+                const stages = [
+                    { label: '扫描', value: _kbIndexInt(timings.scan_ms), color: '#2563eb' },
+                    { label: '转换 / 分块', value: _kbIndexInt(timings.prepare_ms), color: '#7c3aed' },
+                    { label: '向量化', value: _kbIndexInt(timings.embed_ms), color: '#0d9488' },
+                    { label: '写入', value: _kbIndexInt(timings.write_ms), color: '#d97706' },
+                ];
+                const backgroundMs = _kbIndexInt(timings.optimize_ms) + _kbIndexInt(timings.ivf_ms);
+                if (backgroundMs > 0) stages.push({ label: '后台整理', value: backgroundMs, color: '#64748b' });
+                const stageMax = Math.max.apply(null, stages.map((s) => s.value).concat([1]));
+                const hasStageTiming = stages.some((s) => s.value > 0);
+                const totalMs = _kbIndexInt(timings.total_ms) || _kbIndexInt(report.elapsedMs);
+                const stageHtml = stages.map((stage) => {
+                    const width = stage.value > 0 ? Math.max(3, Math.round(stage.value / stageMax * 100)) : 0;
+                    return '<div class="kb-ir-stage">' +
+                        '<div class="kb-ir-stage-head"><span class="kb-ir-stage-dot" style="background:' + stage.color + '"></span><span>' + esc(stage.label) + '</span><b>' + esc(_kbIndexFmtMs(stage.value)) + '</b></div>' +
+                        '<div class="kb-ir-stage-track"><i style="width:' + width + '%;background:' + stage.color + '"></i></div>' +
+                    '</div>';
+                }).join('');
+                timingHtml = '<section class="wide-block kb-ir-timing" title="各阶段是并行流水线的墙钟占用时间，可能重叠；横条按最长阶段归一显示">' +
+                    '<div class="wide-block-head"><span>耗时拆解</span><span class="wide-block-hint">' + esc(hasStageTiming ? '并行阶段 · 条形按最长阶段归一' : '') + '</span></div>' +
+                    (hasStageTiming
+                        ? '<div class="kb-ir-stages">' + stageHtml + '</div>'
+                        : '<div class="kb-ir-empty-note">' + esc(mode === 'full' ? '本次索引未采集到分段耗时。' : '增量 / 按类型重建只记录总耗时 ' + _kbIndexFmtMs(totalMs) + '，未采集分段明细。') + '</div>') +
+                    '<div class="wide-kpi-sub kb-ir-budget' + (budgetBad ? ' is-bad' : '') + '">切片完整性：截断 ' + _kbIndexFmtInt(truncated) + ' · 重切 ' + _kbIndexFmtInt(resplit) + '</div>' +
+                '</section>';
+            }
+
+            const reasons = _kbIndexReasonSummary(skipped, partial);
+            let reasonHtml;
+            if (reasons.length) {
+                const totalReasonFiles = reasons.reduce((sum, item) => sum + item.files, 0) || 1;
+                const bar = reasons.map((item) =>
+                    '<i style="width:' + (item.files / totalReasonFiles * 100).toFixed(2) + '%;background:' + item.color + '" title="' +
+                        esc(item.label + '：' + item.files + ' 个文件' + (item.pages > 0 ? ' · ' + item.pages + ' 页' : '')) + '"></i>'
+                ).join('');
+                const legend = reasons.map((item) =>
+                    '<span class="kb-ir-reason-chip" title="' + esc(item.label + '：' + item.files + ' 个文件' + (item.pages > 0 ? ' · ' + item.pages + ' 页' : '')) + '">' +
+                        '<i style="background:' + item.color + '"></i><span>' + esc(item.label) + '</span><b>' + _kbIndexFmtInt(item.files) + '</b>' +
+                        (item.pages > 0 ? '<em>' + _kbIndexFmtInt(item.pages) + ' 页</em>' : '') +
+                    '</span>'
+                ).join('');
+                reasonHtml = '<section class="wide-block kb-ir-reasons">' +
+                    '<div class="wide-block-head"><span>问题原因分布</span><span class="wide-block-hint">按问题文件数</span></div>' +
+                    '<div class="kb-ir-reason-bar" role="img" aria-label="问题原因分布">' + bar + '</div>' +
+                    '<div class="kb-ir-reason-legend">' + legend + '</div>' +
+                '</section>';
+            } else {
+                reasonHtml = '<section class="wide-block kb-ir-quiet">' +
+                    '<div class="kb-ir-quiet-icon">✓</div><div><div class="kb-ir-quiet-title">没有未入库或部分索引文件</div><div class="kb-ir-quiet-desc">已扫描文档全部完整入库。</div></div>' +
+                '</section>';
+            }
+
+            let listsHtml = '';
+            if (hasIssues) {
+                const skippedRows = skipped.map((s) => {
+                    const meta = _kbIndexMeta(s.code);
+                    const full = (s.rel_path || '') + ' — ' + (s.reason || '');
+                    return '<div class="kb-ir-issue">' +
+                        '<span class="kb-ir-issue-dot" style="background:' + meta.color + '"></span>' +
+                        '<div class="kb-ir-issue-body">' +
+                            '<div class="kb-ir-issue-line"><span class="kb-ir-issue-path" title="' + esc(s.rel_path || '') + '">' + esc(s.rel_path || '') + '</span>' +
+                                '<span class="kb-ir-issue-tag" style="color:' + meta.color + ';background:' + meta.color + '1a;">' + esc(meta.label) + '</span></div>' +
+                            '<div class="kb-ir-issue-reason" title="' + esc(full) + '">' + esc(s.reason || '') + '</div>' +
+                        '</div>' +
+                    '</div>';
+                }).join('');
+                const partialRows = partial.map((p) => {
+                    const pages = Array.isArray(p.skipped_pages) ? p.skipped_pages : [];
+                    const diagText = (Array.isArray(p.diagnostics) && p.diagnostics[0] && p.diagnostics[0].detail)
+                        ? String(p.diagnostics[0].detail)
                         : '';
-                    return `<div style="${itemStyle}">· <span style="color:var(--t1);">${esc(p.rel_path)}</span>`
-                        + ` — 跳过 ${esc(pages)}${esc(why)}</div>`;
-                });
+                    const pageText = pages.length
+                        ? '缺第 ' + pages.join('、') + ' 页 / 共 ' + (p.page_count || '?') + ' 页'
+                        : '共 ' + (p.page_count || '?') + ' 页';
+                    const reasonText = diagText ? pageText + ' · ' + diagText : pageText;
+                    return '<div class="kb-ir-issue">' +
+                        '<span class="kb-ir-issue-dot" style="background:#ea580c"></span>' +
+                        '<div class="kb-ir-issue-body">' +
+                            '<div class="kb-ir-issue-line"><span class="kb-ir-issue-path" title="' + esc(p.rel_path || '') + '">' + esc(p.rel_path || '') + '</span>' +
+                                '<span class="kb-ir-issue-tag" style="color:#b45309;background:rgba(217,119,6,.12);">缺 ' + pages.length + ' 页</span></div>' +
+                            '<div class="kb-ir-issue-reason" title="' + esc((p.rel_path || '') + ' — ' + reasonText) + '">' + esc(reasonText) + '</div>' +
+                        '</div>' +
+                    '</div>';
+                }).join('');
+                listsHtml = '<div class="wide-grid kb-ir-issue-grid">' +
+                    '<section class="wide-block kb-ir-issue-col kb-ir-issue-col--skipped">' +
+                        '<div class="wide-block-head"><span class="kb-ir-issue-col-title">未入库 <b>' + _kbIndexFmtInt(skipped.length) + '</b></span>' +
+                            '<span class="wide-block-hint">' + esc(skippedPages > 0 ? '整文件未进入索引 · ' + skippedPages + ' 页需 OCR' : '整文件未进入索引') + '</span></div>' +
+                        (skipped.length ? '<div class="kb-ir-issue-scroll" tabindex="0" role="region" aria-label="未入库文件列表，可滚动查看全部" title="滚动查看全部未入库文件">' + skippedRows + '</div>' : '<div class="kb-ir-issue-empty">✓ 无未入库文件</div>') +
+                    '</section>' +
+                    '<section class="wide-block kb-ir-issue-col kb-ir-issue-col--partial">' +
+                        '<div class="wide-block-head"><span class="kb-ir-issue-col-title">部分索引 <b>' + _kbIndexFmtInt(partial.length) + '</b></span>' +
+                            '<span class="wide-block-hint">' + esc(partialPages > 0 ? '缺 ' + partialPages + ' 页 / 共 ' + partialPageTotal + ' 页' : '已入库但存在缺页') + '</span></div>' +
+                        (partial.length ? '<div class="kb-ir-issue-scroll" tabindex="0" role="region" aria-label="部分索引文件列表，可滚动查看全部" title="滚动查看全部部分索引文件">' + partialRows + '</div>' : '<div class="kb-ir-issue-empty">✓ 无部分索引文件</div>') +
+                    '</section>' +
+                '</div>';
             }
 
-            html += '</div>';
-            return html;
+            const insightsHtml = '<div class="wide-grid kb-ir-insights' + (timingHtml ? '' : ' kb-ir-insights--single') + '">' + timingHtml + reasonHtml + '</div>';
+            container.innerHTML = header + kpiHtml + insightsHtml + listsHtml;
         }
 
         /**
@@ -2352,7 +2729,7 @@
     window.renderMcpStatusBar = renderMcpStatusBar;
     window.renderTypeDistribution = renderTypeDistribution;
     window.renderHealthDetails = renderHealthDetails;
-    window.renderIndexDiagnostics = renderIndexDiagnostics;
+    window.renderIndexReport = renderIndexReport;
     window.renderModelInfo = renderModelInfo;
     window.renderVectorInfo = renderModelInfo; // 兼容旧调用名
     window.renderAssetInsights = renderAssetInsights;
@@ -2364,5 +2741,10 @@
     window.renderNodeCompletionStats = renderNodeCompletionStats;
     window.renderStaleActions = renderStaleActions;
 
-    window.MdKnowledgeDashboard = { open: openKnowledgeBase, refresh: refreshKnowledgeStatus };
+    window.MdKnowledgeDashboard = {
+        open: openKnowledgeBase,
+        refresh: refreshKnowledgeStatus,
+        recordIndexResult: recordIndexResult,
+        renderIndexReport: renderIndexReport,
+    };
 })();

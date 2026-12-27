@@ -949,6 +949,13 @@ function setCurrentRootPath(nextPath) {
                 }
             }
         } catch (e) { /* 独立容错：左卡片失败不影响右卡片 */ }
+        // 广播「当前知识库已切换」：定时 Agent 的应用内通知按库隔离。
+        // 切库后应撤下上一个库遗留的通知卡片，不能让它们继续停留在新库页面。
+        try {
+            window.dispatchEvent(new CustomEvent('mdgo:library-changed', {
+                detail: { path: next, previous: prev },
+            }));
+        } catch (e) { /* ignore */ }
     }
     return currentRootPath;
 }
@@ -2932,9 +2939,41 @@ document.addEventListener('visibilitychange', () => {
 let _treeClickHandler = null;
 let _treeDblClickHandler = null;
 let _treeToggleHandler = null;
+let _treeHoverHandler = null;
 let _lastFileClick = { path: '', time: 0 }; // 防抖：防止双击时打开文件两次
 let _fileSwitchTimer = null;      // 全局文件切换防抖计时器
 let _pendingFileSwitch = null;    // 待切换的文件信息
+
+/**
+ * 文件树「⋯」更多操作面板的定位：
+ * 默认向下展开；下方空间不足且上方更宽裕时向上翻转；
+ * 两侧都不够放下整个面板时，限制最大高度并允许面板内部滚动，避免被文件树滚出可视区。
+ */
+function positionFileMoreDropdown(menu) {
+    const dropdown = menu?.querySelector?.('.file-item-more-dropdown');
+    if (!dropdown) return;
+    dropdown.classList.remove('drop-up');
+    dropdown.style.maxHeight = '';
+    dropdown.style.overflowY = '';
+
+    const tree = menu.closest('#tree') || menu.closest('.file-tree-scroll');
+    const treeRect = tree ? tree.getBoundingClientRect() : null;
+    const limitTop = Math.max(0, treeRect ? treeRect.top : 0);
+    const limitBottom = Math.min(window.innerHeight, treeRect ? treeRect.bottom : window.innerHeight);
+    const triggerRect = menu.getBoundingClientRect();
+    const margin = 8;
+    const spaceBelow = Math.max(0, limitBottom - triggerRect.bottom - margin);
+    const spaceAbove = Math.max(0, triggerRect.top - limitTop - margin);
+    const height = dropdown.offsetHeight;
+    const openUp = spaceBelow < height && spaceAbove > spaceBelow;
+    const available = openUp ? spaceAbove : spaceBelow;
+    if (openUp) dropdown.classList.add('drop-up');
+    if (height > available) {
+        dropdown.style.maxHeight = `${available}px`;
+        dropdown.style.overflowY = 'auto';
+    }
+}
+
 async function initTreeDelegation() {
     // 先移除旧 handler（使用稳定引用），再绑定新 handler
     if (_treeClickHandler) {
@@ -2945,6 +2984,9 @@ async function initTreeDelegation() {
     }
     if (_treeToggleHandler) {
         treeElement.removeEventListener('toggle', _treeToggleHandler);
+    }
+    if (_treeHoverHandler) {
+        treeElement.removeEventListener('mouseover', _treeHoverHandler);
     }
 
     _treeClickHandler = async function (event) {
@@ -3002,6 +3044,15 @@ async function initTreeDelegation() {
         await loadDirChildrenLazy(dirPath, depth, details);
     };
     treeElement.addEventListener('toggle', _treeToggleHandler);
+
+    // 「⋯」面板由 CSS :hover 显示；在悬停进入时按文件树可视区重新计算展开方向。
+    _treeHoverHandler = function (event) {
+        const menu = event.target.closest?.('.file-item-more-menu');
+        if (!menu) return;
+        if (menu.contains(event.relatedTarget)) return;
+        positionFileMoreDropdown(menu);
+    };
+    treeElement.addEventListener('mouseover', _treeHoverHandler);
 }
 
 async function getFileText(file) {
@@ -22378,6 +22429,56 @@ let _demoZoomTrigger = null;  // 缩放按钮顶部触发区
 let _demoZoomTimer = null;    // 缩放按钮隐藏定时器
 let _demoZoomLevel = 1.4; // 演示模式当前缩放倍数，初始 1.4
 let _demoMmdCtrl = null; // 演示模式下 MMD 的拖拽缩放控制器
+let _demoExcelPrevZoom = null; // 进入演示前 Excel 查看器自身的缩放比例（退出时恢复）
+
+/** 鼠标是否正悬停在演示模式 hover 浮层（退出按钮 / 右上角缩放区）上。 */
+function _demoHoverActive() {
+    return !!(
+        (_demoExitBar && _demoExitBar.matches?.(':hover'))
+        || (_demoZoomTrigger && _demoZoomTrigger.matches?.(':hover'))
+        || (_demoZoomControls && _demoZoomControls.matches?.(':hover'))
+    );
+}
+
+function _clearDemoHoverHideTimer() {
+    clearTimeout(_demoBarTimer);
+    clearTimeout(_demoZoomTimer);
+    _demoBarTimer = null;
+    _demoZoomTimer = null;
+}
+
+/** 悬停顶部退出按钮 / 顶部触发条：退出条与右上角缩放按钮同步显示。 */
+function _showDemoHoverUi() {
+    if (_demoExitBar) _demoExitBar.classList.add('show');
+    if (_demoZoomControls) _demoZoomControls.classList.add('visible');
+    _clearDemoHoverHideTimer();
+}
+
+/** 只显示右上角缩放按钮（悬停右上角触发区时用，不显示退出条）。 */
+function _showDemoZoomOnly() {
+    if (_demoZoomControls) _demoZoomControls.classList.add('visible');
+    clearTimeout(_demoZoomTimer);
+    _demoZoomTimer = null;
+}
+
+/** 进入演示后短暂显示缩放按钮，提示用户右上角有放大 / 缩小 / 重置功能。 */
+function _peekDemoZoomControls() {
+    if (!_demoZoomControls) return;
+    _showDemoZoomOnly();
+    _demoZoomTimer = setTimeout(() => {
+        _demoZoomTimer = null;
+        if (_demoZoomControls && !_demoHoverActive()) _demoZoomControls.classList.remove('visible');
+    }, 2600);
+}
+
+function _scheduleHideDemoHoverUi() {
+    _clearDemoHoverHideTimer();
+    _demoBarTimer = setTimeout(() => {
+        _demoBarTimer = null;
+        if (_demoExitBar && !_demoExitBar.matches?.(':hover')) _demoExitBar.classList.remove('show');
+        if (_demoZoomControls && !_demoHoverActive()) _demoZoomControls.classList.remove('visible');
+    }, 1000);
+}
 
 function toggleDemoMode() {
     if (_isDemoMode) {
@@ -22390,6 +22491,7 @@ function toggleDemoMode() {
 function enterDemoMode() {
     if (_isDemoMode) return;
     _isDemoMode = true;
+    _demoZoomLevel = 1.4;
     document.body.classList.add('demo-mode');
     // 进入全屏（Chrome/Edge 兼容）
     enterFullscreen();
@@ -22406,6 +22508,13 @@ function enterDemoMode() {
             } else if (c === graphViewContainer) {
                 collapsedGraphToolbar(true);
                 setTimeout(() => { graphZoomOut(); }, 300);
+            } else if (c === contentMain && (window.__mdgoOfficeViewerKind === 'excel'
+                || contentMain.querySelector?.('.excel-preview-root'))) {
+                // Excel 是 FortuneSheet 的 canvas 渲染：不能给 contentMain 设 CSS zoom
+                // （canvas 位图被整体放大后，表格文字会发虚）。改用查看器内部的 zoomRatio 缩放重绘。
+                const excelZoom = Number(window.MdExcelPreview?.getZoom?.());
+                _demoExcelPrevZoom = Number.isFinite(excelZoom) && excelZoom > 0 ? excelZoom : 1;
+                window.MdExcelPreview?.setZoom?.(1.4);
             } else {
                 c.style.zoom = '1.4';
             }
@@ -22424,16 +22533,30 @@ function enterDemoMode() {
         'position:fixed;top:0;left:25%;width:50%;height:20px;z-index:9998;' +
         'background:transparent;pointer-events:auto;';
     _demoTriggerStrip.addEventListener('mouseenter', () => {
-        if (_demoExitBar) _demoExitBar.classList.add('show');
-        clearTimeout(_demoBarTimer);
+        _showDemoHoverUi();
     });
     _demoTriggerStrip.addEventListener('mouseleave', () => {
-        clearTimeout(_demoBarTimer);
-        _demoBarTimer = setTimeout(() => {
-            if (_demoExitBar) _demoExitBar.classList.remove('show');
-        }, 1000);
+        _scheduleHideDemoHoverUi();
     });
     document.body.appendChild(_demoTriggerStrip);
+
+    // 悬停退出按钮时同样显示缩放按钮（提示右上角有放大 / 缩小 / 重置能力）；
+    // 离开后与退出条同步隐藏。
+    _demoExitBar.addEventListener('mouseenter', () => {
+        _showDemoHoverUi();
+    });
+    _demoExitBar.addEventListener('mouseleave', () => {
+        _scheduleHideDemoHoverUi();
+    });
+
+    // 仅对真正支持缩放的查看器显示“放大 / 缩小 / 重置”入口：
+    // 图片、Mermaid、关系图谱、Excel 有可用的缩放能力；
+    // Markdown、代码等没有缩放需求（或按钮不生效）的内容不创建入口。
+    if (!_demoZoomCapability()) {
+        if (typeof docQaCloseIfDockedOpen === 'function') { docQaCloseIfDockedOpen(); }
+        resizeContentMain();
+        return;
+    }
 
     // 右上角透明触发区：显示缩放按钮
     _demoZoomTrigger = document.createElement('div');
@@ -22441,14 +22564,10 @@ function enterDemoMode() {
         'position:fixed;top:0;right:0;width:120px;height:60px;z-index:9998;' +
         'background:transparent;pointer-events:auto;';
     _demoZoomTrigger.addEventListener('mouseenter', () => {
-        if (_demoZoomControls) _demoZoomControls.classList.add('visible');
-        clearTimeout(_demoZoomTimer);
+        _showDemoZoomOnly();
     });
     _demoZoomTrigger.addEventListener('mouseleave', () => {
-        clearTimeout(_demoZoomTimer);
-        _demoZoomTimer = setTimeout(() => {
-            if (_demoZoomControls) _demoZoomControls.classList.remove('visible');
-        }, 1000);
+        _scheduleHideDemoHoverUi();
     });
     document.body.appendChild(_demoZoomTrigger);
 
@@ -22473,44 +22592,32 @@ function enterDemoMode() {
                 </button>
             `;
     _demoZoomControls.querySelector('#demo-zoom-in')?.addEventListener('click', () => {
-        if (_customDemoZoom('in')) return;
-        if (_demoMmdCtrl) {
-            _demoMmdCtrl.zoomIn();
-        } else {
-            _demoZoomLevel = Math.min(3.0, _demoZoomLevel + 0.1);
-            _applyDemoZoom();
-        }
+        if (_runDemoZoom('in')) return;
+        _demoZoomLevel = Math.min(3.0, _demoZoomLevel + 0.1);
+        _applyDemoZoom();
     });
     _demoZoomControls.querySelector('#demo-zoom-out')?.addEventListener('click', () => {
-        if (_customDemoZoom('out')) return;
-        if (_demoMmdCtrl) {
-            _demoMmdCtrl.zoomOut();
-        } else {
-            _demoZoomLevel = Math.max(0.5, _demoZoomLevel - 0.1);
-            _applyDemoZoom();
-        }
+        if (_runDemoZoom('out')) return;
+        _demoZoomLevel = Math.max(0.5, _demoZoomLevel - 0.1);
+        _applyDemoZoom();
     });
     _demoZoomControls.querySelector('#demo-zoom-reset')?.addEventListener('click', () => {
-        if (_customDemoZoom('reset')) return;
-        if (_demoMmdCtrl) {
-            _demoMmdCtrl.reset();
-        } else {
-            _demoZoomLevel = 1.4;
-            _applyDemoZoom();
-        }
+        if (_runDemoZoom('reset')) return;
+        _demoZoomLevel = 1.4;
+        _applyDemoZoom();
     });
     document.body.appendChild(_demoZoomControls);
 
     // 鼠标悬浮到按钮上时，也保持按钮可见
     _demoZoomControls.addEventListener('mouseenter', () => {
-        clearTimeout(_demoZoomTimer);
+        _showDemoZoomOnly();
     });
     _demoZoomControls.addEventListener('mouseleave', () => {
-        clearTimeout(_demoZoomTimer);
-        _demoZoomTimer = setTimeout(() => {
-            if (_demoZoomControls) _demoZoomControls.classList.remove('visible');
-        }, 1000);
+        _scheduleHideDemoHoverUi();
     });
+
+    // 进入演示后先自动亮出几秒缩放按钮，作为“右上角可缩放”的发现提示。
+    _peekDemoZoomControls();
 
     // ── MMD 拖拽缩放（演示模式下额外支持）──
     if (mermaidAppContainer && mermaidAppContainer.style.display !== 'none' && previewElMermaid) {
@@ -22543,22 +22650,56 @@ function _applyDemoZoom() {
     }
 }
 
-function _customDemoZoom(type) {
-    if (!type) return false;
-    const containers = [contentMain, contentEdit, mermaidAppContainer, graphViewContainer];
-    for (const c of containers) {
-        if (c && c.style.display !== 'none') {
-            if (c === graphViewContainer) {
-                if (type === 'reset') {
-                    resetGraphView();
-                } else if (type === 'in') {
-                    graphZoomIn();
-                } else if (type === 'out') {
-                    graphZoomOut();
-                }
-            }
-            return true;
-        }
+/**
+ * 演示模式下“放大 / 缩小 / 重置”按钮的可用类型（无可用缩放能力时返回空串）。
+ * - image：图片查看器，直接驱动 zoomImage / resetZoom
+ * - mermaid：Mermaid 图，驱动演示态 pan/zoom 控制器
+ * - graph：关系图谱视图，复用 graphZoomIn / graphZoomOut / resetGraphView
+ * - excel：Excel 只读查看器，走 FortuneSheet 的 zoomRatio（canvas 重绘清晰）
+ */
+function _demoZoomCapability() {
+    if (!_isDemoMode) return '';
+    if (graphViewContainer && graphViewContainer.style.display !== 'none') return 'graph';
+    if (mermaidAppContainer && mermaidAppContainer.style.display !== 'none' && previewElMermaid) return 'mermaid';
+    if (contentMain && contentMain.style.display !== 'none') {
+        if (contentMain.querySelector?.('.excel-preview-root')) return 'excel';
+        if (contentMain.querySelector?.('#viewer-image, #viewer-svg-wrapper')) return 'image';
+    }
+    return '';
+}
+
+function _runDemoZoom(type) {
+    const kind = _demoZoomCapability();
+    if (!kind) return false;
+    if (kind === 'image') {
+        if (type === 'reset') resetZoom();
+        else zoomImage(type === 'in' ? 0.2 : -0.2);
+        return true;
+    }
+    if (kind === 'excel') {
+        const api = window.MdExcelPreview;
+        if (!api || typeof api.getZoom !== 'function' || typeof api.setZoom !== 'function') return false;
+        const current = Number(api.getZoom());
+        const base = Number.isFinite(current) && current > 0 ? current : _demoZoomLevel;
+        const next = type === 'reset' ? 1.4
+            : type === 'in' ? Math.min(3.0, base + 0.1)
+            : Math.max(0.5, base - 0.1);
+        _demoZoomLevel = Math.round(next * 10) / 10;
+        api.setZoom(_demoZoomLevel);
+        return true;
+    }
+    if (kind === 'mermaid') {
+        if (!_demoMmdCtrl) return false;
+        if (type === 'reset') _demoMmdCtrl.reset();
+        else if (type === 'in') _demoMmdCtrl.zoomIn();
+        else _demoMmdCtrl.zoomOut();
+        return true;
+    }
+    if (kind === 'graph') {
+        if (type === 'reset') resetGraphView();
+        else if (type === 'in') graphZoomIn();
+        else graphZoomOut();
+        return true;
     }
     return false;
 }
@@ -22566,6 +22707,7 @@ function _customDemoZoom(type) {
 function exitDemoMode() {
     if (!_isDemoMode) return;
     _isDemoMode = false;
+    _clearDemoHoverHideTimer();
     document.body.classList.remove('demo-mode');
     // 退出全屏
     exitFullscreen();
@@ -22582,6 +22724,11 @@ function exitDemoMode() {
                 setTimeout(() => { resetGraphView(); }, 300);
             }
         }
+    }
+    // 退出演示时恢复 Excel 查看器原有的缩放比例。
+    if (_demoExcelPrevZoom != null) {
+        try { window.MdExcelPreview?.setZoom?.(_demoExcelPrevZoom); } catch (e) { /* ignore */ }
+        _demoExcelPrevZoom = null;
     }
     // 移除退出条和触发条
     if (_demoExitBar) {
@@ -27381,10 +27528,12 @@ async function reindexStaleKinds(kinds) {
             });
         } catch (e) { console.warn('注册进度监听失败:', e); }
 
+        const indexStartedAt = performance.now();
         const result = await window.__TAURI__.core.invoke('kb_reindex_kinds', {
             dirPath: path,
             kinds: kinds,
         });
+        const indexElapsedMs = Math.round(performance.now() - indexStartedAt);
         if (unlisten) unlisten();
         showNotification(
             `✅ 已重建 ${kinds.join('/')}: ${result.file_count} 个文件, ${result.chunk_count} 个文本块`,
@@ -27395,6 +27544,9 @@ async function reindexStaleKinds(kinds) {
             '知识库索引',
             `按类型重建 · ${kinds.join('/')} · ${result.file_count} 文件 / ${result.chunk_count} 块`
         );
+        try {
+            window.MdKnowledgeDashboard?.recordIndexResult?.('kinds', result, indexElapsedMs, path, { kinds });
+        } catch (_) { /* 报告卡失败不影响索引结果与提示 */ }
         await refreshKnowledgeStatus();
     } catch (e) {
         console.error('kb_reindex_kinds 失败:', e);
@@ -27447,16 +27599,21 @@ async function indexAllDir() {
             });
         } catch (e) { console.warn('注册进度监听失败:', e); }
 
+        const indexStartedAt = performance.now();
         const result = await window.__TAURI__.core.invoke('kb_index', {
             dirPath: path,
             dirBlacklist: getIndexDirBlacklist(),
             fileBlacklist: FILE_BLACKLIST,
         });
+        const indexElapsedMs = Math.round(performance.now() - indexStartedAt);
 
         if (unlisten) unlisten();
 
         progressWrap.style.display = 'none';
         indexSel.disabled = false;
+        try {
+            window.MdKnowledgeDashboard?.recordIndexResult?.('full', result, indexElapsedMs, path);
+        } catch (_) { /* 报告卡失败不影响索引结果与提示 */ }
         await refreshKnowledgeStatus();
         {
             // 对账式全量：把「复用 / 重建 / 删除」显式告诉用户，
@@ -27528,16 +27685,21 @@ async function indexUnindexedDir() {
             });
         } catch (e) { console.warn('注册进度监听失败:', e); }
 
+        const indexStartedAt = performance.now();
         const result = await window.__TAURI__.core.invoke('kb_index_unindexed', {
             dirPath: path,
             dirBlacklist: getIndexDirBlacklist(),
             fileBlacklist: FILE_BLACKLIST,
         });
+        const indexElapsedMs = Math.round(performance.now() - indexStartedAt);
 
         if (unlisten) unlisten();
 
         progressWrap.style.display = 'none';
         indexSel.disabled = false;
+        try {
+            window.MdKnowledgeDashboard?.recordIndexResult?.('incremental', result, indexElapsedMs, path);
+        } catch (_) { /* 报告卡失败不影响索引结果与提示 */ }
         await refreshKnowledgeStatus();
         const msg = result.file_count > 0
             ? ('\u2705 增量索引完成: ' + result.file_count + ' 个文件')
@@ -29472,12 +29634,19 @@ window.__mdgoHost = {
                 });
             }
         } catch (e) { /* 进度监听失败不影响索引 */ }
+        const startedAt = performance.now();
         try {
-            return await window.__TAURI__.core.invoke('kb_index', {
+            const result = await window.__TAURI__.core.invoke('kb_index', {
                 dirPath: p,
                 dirBlacklist: getIndexDirBlacklist(),
                 fileBlacklist: FILE_BLACKLIST,
             });
+            try {
+                window.MdKnowledgeDashboard?.recordIndexResult?.(
+                    'full', result, Math.round(performance.now() - startedAt), p
+                );
+            } catch (_) { /* 报告卡失败不影响索引结果 */ }
+            return result;
         } finally {
             if (unlisten) { try { unlisten(); } catch (e) { /* 忽略 */ } }
         }

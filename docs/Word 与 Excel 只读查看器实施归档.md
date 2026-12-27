@@ -114,6 +114,23 @@
 - FortuneSheet 右侧 `.luckysheet-scrollbar-y` 的 `z-index` 为 1003，高于原先 1000 的右侧悬浮页签，导致滚动条压住“文件小助手”开关并吞掉点击。已将 `.doc-qa-toggle-btn`（以及同层的 `.toc-toggle-btn`）提高到 1004；UI 回归在滚动条真实重叠区域做 `elementFromPoint` 与鼠标点击断言。
 - `.xls` 的边界：SheetJS CE 不提供 BIFF 冻结窗格元数据，因此转换后冻结数为 0；数值格式、缓存值、合并/隐藏表保留，公式显示仍依赖原文件携带的缓存（测试夹具由 SheetJS 转写丢失公式元数据，只验证缓存值/格式）。Rust 侧结构化 locator 仍只覆盖 `.xlsx/.xlsm`；`.xls` 走 anydoc 文本索引、无结构化 locator。
 
+### Excel 查看器 header 与演示入口（2026-12-27）
+
+- 关闭 FortuneSheet 底部 `SheetTab`（`showSheetTabs:false`），把工作表切换与缩放移到顶部 `.excel-preview-bar`：
+  - 页签做成 header 内的分段式 pill：图标 + 名称、当前页签白底高亮、hover/focus 态；隐藏工作表不显示。点击调用 `activateSheet`；`afterActivateSheet` / `afterSelectionChange` 钩子同步高亮，`locate()` 切换工作表后页签也同步。
+  - 交互：页签只响应点击切换（不提供键盘切换快捷键）、页签溢出时鼠标滚轮横向滚动、当前页签自动滚入可见区。
+  - 恢复缩放控件（`−` / 百分比 / `+`，100% 可点开预设菜单，点击外部或 Esc 关闭）：通过 `applyOp` 写 FortuneSheet 的 `zoomRatio`（context + 当前 sheet），与内置 ZoomControl 语义一致（按 sheet 记忆、切换 sheet 恢复）；不提供键盘缩放快捷键（拦截 FortuneSheet 内置的 `Ctrl+/-/0`）。
+- 移除 header 的「表格预览」文字；保留 `.setting-help .excel-preview-help` 的 ⓘ + 系统 Tippy（`custom` 主题）hover/focus 说明，与页签同处 header。
+- header 右上角新增「演示」按钮（`btn btn-orange btn-sm`，与系统 `#demo-btn` 一致），点击调用主页面 `window.toggleDemoMode()`（全屏 + 缩放 + 退出条/缩放控制）；演示模式下 `.demo-mode .excel-preview-bar` 隐藏 header。
+- UI 回归：断言顶部页签展示/隐藏表过滤/点击切换与高亮/定位后高亮同步、键盘快捷键不切换 sheet/不缩放、无底部 SheetTab、无「表格预览」文字、放大缩小按钮与预设菜单、按 sheet 记忆缩放、演示按钮样式与调用，以及 Tippy 行为。
+
+### 演示模式：Excel 缩放清晰化与缩放按钮按类型显示（2026-12-27）
+
+- Excel 演示字体虚化原因：`enterDemoMode` 对 `contentMain` 设 CSS `zoom=1.4`，而 FortuneSheet 是 canvas 位图渲染，CSS zoom 只会把位图放大（不重绘），所以字发虚。修复：Excel 演示不设 CSS zoom，改调 `MdExcelPreview.getZoom/setZoom` 走 FortuneSheet 内部 `zoomRatio`（按新比例重绘 canvas）；退出演示恢复进入前的缩放比例。
+- 演示缩放按钮（右上角 hover 出现的「放大 / 缩小 / 重置」）不再对所有类型显示：新增 `_demoZoomCapability()` 仅对 image / mermaid / graph / excel 返回可用类型；Markdown、代码、HTML、JSON、CSV、书签、画布、词云等其他内容不创建 trigger/controls（hover 右上角无按钮）。
+- 修复此前 `_customDemoZoom` 对所有可见容器一律 `return true` 导致缩放按钮空转的问题：统一由 `_runDemoZoom(type)` 按能力分发（图片走 `zoomImage/resetZoom`，Mermaid 走 pan/zoom 控制器，图谱走 `graphZoomIn/Out/reset`，Excel 走 `zoomRatio`）。
+- 演示缩放按钮的发现提示：可缩放类型进入演示后，缩放按钮自动亮出约 2.6 秒后淡出；悬停顶部触发条或「退出演示」按钮时，退出条与缩放按钮同步显示，离开后（1 秒延迟）同步隐藏；悬停右上角触发区或按钮本身仍只显示缩放按钮。
+
 ### Word 完整预览链路复查（2026-12-27）
 
 对 `.docx/.docm` 从打开到页面展示做了一轮全量核对，补齐三处配置/健壮性问题：

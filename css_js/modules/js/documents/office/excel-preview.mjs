@@ -24,6 +24,8 @@ const state = {
     worker: null,
     cancelWorker: null,
     helpTip: null,
+    zoom: 1,
+    zoomCleanup: null,
 };
 
 function escapeHtml(value) {
@@ -140,6 +142,154 @@ function getApi() {
     return state.apiRef?.current || null;
 }
 
+/**
+ * 顶部 header 的工作表切换页签（替代 FortuneSheet 底部 SheetTab）与缩放控制。
+ * 只读查看器不支持增删/重命名工作表；页签只响应点击，不提供键盘快捷键；
+ * 缩放与 FortuneSheet 自带的 ZoomControl 使用同一份 zoomRatio（仅通过按钮/菜单操作）。
+ */
+const EXCEL_ZOOM_MIN = 0.1;
+const EXCEL_ZOOM_MAX = 4;
+const EXCEL_ZOOM_STEP = 0.1;
+const EXCEL_ZOOM_PRESETS = [0.1, 0.3, 0.5, 0.7, 1, 1.5, 2, 3, 4];
+const EXCEL_SHEET_ICON = '<svg class="excel-preview-sheet-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><rect x="2" y="2.6" width="12" height="10.8" rx="1.6"></rect><path d="M2 6.2h12M2 9.8h12M6.2 6.2v7.2M10 6.2v7.2"></path></svg>';
+
+function currentZoomRatio() {
+    try {
+        const ratio = Number(getApi()?.getSheet?.()?.zoomRatio);
+        return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+    } catch (_) {
+        return 1;
+    }
+}
+
+function zoomPercentText(ratio) {
+    return `${Math.round(ratio * 100)}%`;
+}
+
+function renderZoomControls() {
+    const root = state.host;
+    if (!root) return;
+    const ratio = state.zoom;
+    const label = root.querySelector(".excel-preview-zoom-ratio");
+    const out = root.querySelector(".excel-preview-zoom-out");
+    const inn = root.querySelector(".excel-preview-zoom-in");
+    if (label) label.textContent = zoomPercentText(ratio);
+    if (out) out.disabled = ratio <= EXCEL_ZOOM_MIN + 0.0001;
+    if (inn) inn.disabled = ratio >= EXCEL_ZOOM_MAX - 0.0001;
+}
+
+function syncZoomFromSheet() {
+    state.zoom = currentZoomRatio();
+    renderZoomControls();
+}
+
+function setZoomRatio(next) {
+    const api = getApi();
+    if (!api) return;
+    const ratio = Math.min(EXCEL_ZOOM_MAX, Math.max(EXCEL_ZOOM_MIN, Math.round(next * 10) / 10));
+    if (Math.abs(ratio - state.zoom) < 0.0001) return;
+    state.zoom = ratio;
+    renderZoomControls();
+    try {
+        const sheet = api.getSheet();
+        if (!sheet) return;
+        // 与 FortuneSheet ZoomControl 相同的两处写入：当前 sheet 的 zoomRatio + 上下文 zoomRatio。
+        api.applyOp([
+            { op: "replace", path: ["zoomRatio"], value: ratio },
+            { op: "replace", path: ["zoomRatio"], id: sheet.id, value: ratio },
+        ]);
+    } catch (error) {
+        console.warn("[excel-preview] 缩放失败:", error);
+        syncZoomFromSheet();
+        return;
+    }
+    // applyOp 的 context 更新是异步的，提交后再对齐一次百分比/禁用态。
+    setTimeout(() => { if (state.active) syncZoomFromSheet(); }, 0);
+}
+
+function ensureSheetTabVisible(tabsHost, tab) {
+    if (!tabsHost || !tab) return;
+    const hostRect = tabsHost.getBoundingClientRect();
+    if (!hostRect.width) return;
+    const tabRect = tab.getBoundingClientRect();
+    if (tabRect.left < hostRect.left) tabsHost.scrollLeft -= hostRect.left - tabRect.left + 6;
+    else if (tabRect.right > hostRect.right) tabsHost.scrollLeft += tabRect.right - hostRect.right + 6;
+}
+
+function activateSheetById(sheetId) {
+    if (!state.active) return;
+    const api = getApi();
+    if (!api) return;
+    if (String(api.getSheet?.()?.id) === String(sheetId)) return;
+    try {
+        api.activateSheet({ id: sheetId });
+        // FortuneSheet 自带的 SheetTab 点击会同时把 zoomRatio 切到目标 sheet 的值；
+        // core 的 activateSheet API 只改 currentSheetId，这里补齐，保持与内置页签语义一致。
+        applySheetZoom(api, sheetId);
+    } catch (error) {
+        console.warn("[excel-preview] 切换工作表失败:", error);
+    }
+}
+
+function applySheetZoom(api, sheetId) {
+    const sheet = (api?.getAllSheets?.() || []).find((item) => String(item.id) === String(sheetId));
+    const target = Number(sheet?.zoomRatio) > 0 ? Number(sheet.zoomRatio) : 1;
+    state.zoom = target;
+    renderZoomControls();
+    try {
+        api?.applyOp?.([{ op: "replace", path: ["zoomRatio"], value: target }]);
+    } catch (error) {
+        console.warn("[excel-preview] 同步工作表缩放失败:", error);
+    }
+}
+
+function renderSheetTabs() {
+    const tabsHost = state.host?.querySelector?.(".excel-preview-sheets");
+    if (!tabsHost) return;
+    const api = getApi();
+    let currentId = "";
+    let sheets = [];
+    try {
+        const current = api?.getSheet?.() || null;
+        currentId = current && current.id != null ? String(current.id) : "";
+        sheets = (api?.getAllSheets?.() || [])
+            .filter((sheet) => sheet && sheet.hide !== 1)
+            .slice()
+            .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    } catch (_) {
+        // Workbook 首次 commit 前 context 里还没有 currentSheetId，稍后钩子会再次调用。
+        return;
+    }
+    const signature = sheets.map((sheet) => `${sheet.id}:${sheet.name}`).join("\u0001") + "\u0002" + currentId;
+    if (tabsHost.dataset.signature === signature) return;
+    tabsHost.dataset.signature = signature;
+    const hadFocus = tabsHost.contains(document.activeElement);
+    tabsHost.replaceChildren();
+    let activeTab = null;
+    for (const sheet of sheets) {
+        const active = String(sheet.id) === currentId;
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.className = "excel-preview-sheet-tab" + (active ? " active" : "");
+        tab.dataset.sheetId = String(sheet.id);
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-selected", active ? "true" : "false");
+        tab.title = sheet.name || "";
+        tab.innerHTML = EXCEL_SHEET_ICON;
+        const label = document.createElement("span");
+        label.className = "excel-preview-sheet-label";
+        label.textContent = sheet.name || "";
+        tab.appendChild(label);
+        tab.addEventListener("click", () => activateSheetById(sheet.id));
+        tabsHost.appendChild(tab);
+        if (active) activeTab = tab;
+    }
+    if (activeTab) {
+        if (hadFocus) activeTab.focus();
+        ensureSheetTabVisible(tabsHost, activeTab);
+    }
+}
+
 function columnName(column) {
     let name = "";
     let value = column + 1;
@@ -247,6 +397,9 @@ function destroy() {
     state.cancelWorker = null;
     try { state.helpTip?.destroy?.(); } catch (_) { /* ignore */ }
     state.helpTip = null;
+    try { state.zoomCleanup?.(); } catch (_) { /* ignore */ }
+    state.zoomCleanup = null;
+    state.zoom = 1;
     state.active = false;
     state.ready = false;
     clearTimeout(state.selectionTimer);
@@ -274,7 +427,16 @@ function destroy() {
 function ExcelView({ React, Workbook, sheets, onReady, onOp }) {
     const ref = React.useRef(null);
     const hooks = React.useMemo(() => ({
-        afterSelectionChange: () => scheduleSelectionReport(),
+        afterSelectionChange: () => {
+            renderSheetTabs();
+            syncZoomFromSheet();
+            scheduleSelectionReport();
+        },
+        afterActivateSheet: () => {
+            renderSheetTabs();
+            syncZoomFromSheet();
+            scheduleSelectionReport();
+        },
         beforeUpdateCell: () => false,
         beforePaste: () => false,
         beforeAddSheet: () => false,
@@ -295,7 +457,8 @@ function ExcelView({ React, Workbook, sheets, onReady, onOp }) {
         allowEdit: false,
         showToolbar: false,
         showFormulaBar: false,
-        showSheetTabs: true,
+        // 工作表页签改到顶部 header 自绘（见 renderSheetTabs），不再渲染底部 SheetTab。
+        showSheetTabs: false,
         showStatisticBar: false,
         cellContextMenu: [],
         headerContextMenu: [],
@@ -316,6 +479,7 @@ async function mount({ container, absPath, relPath, fileName, parseTimeoutMs = E
     state.fileName = fileName;
     state.opCount = 0;
     state.selection = null;
+    state.zoom = 1;
     state.previousOverflow = container.style.overflow;
     container.style.overflow = "hidden";
     container.classList.add("mdgo-office-host");
@@ -363,8 +527,16 @@ async function mount({ container, absPath, relPath, fileName, parseTimeoutMs = E
         const helpText = "只读查看 · 可选区与定位；图表、条件格式、图片不显示，超链接仅文字";
         container.innerHTML = `<div class="excel-preview-root">
             <div class="excel-preview-bar" role="note">
-                <strong>表格预览</strong>
+                <div class="excel-preview-sheets" role="tablist" aria-label="工作表切换"></div>
+                <div class="excel-preview-zoom" role="group" aria-label="缩放">
+                    <button type="button" class="excel-preview-zoom-btn excel-preview-zoom-out" aria-label="缩小" title="缩小">−</button>
+                    <button type="button" class="excel-preview-zoom-ratio" aria-haspopup="menu" aria-expanded="false" title="点击选择缩放比例">100%</button>
+                    <button type="button" class="excel-preview-zoom-btn excel-preview-zoom-in" aria-label="放大" title="放大">+</button>
+                    <div class="excel-preview-zoom-menu" role="menu" hidden></div>
+                </div>
+                <span class="excel-preview-divider" aria-hidden="true"></span>
                 <span class="setting-help excel-preview-help" tabindex="0" role="img" aria-label="${escapeHtml(helpText)}" data-tippy-content="${escapeHtml(helpText)}">ⓘ</span>
+                <button type="button" class="btn btn-orange btn-sm excel-preview-demo" id="excel-preview-demo-btn">演示</button>
             </div>
             <div class="excel-preview-host"></div>
         </div>`;
@@ -382,6 +554,87 @@ async function mount({ container, absPath, relPath, fileName, parseTimeoutMs = E
                 });
             } catch (_) { /* tippy 不可用时仍保留 aria-label 的静态帮助文本 */ }
         }
+
+        const tabsHost = container.querySelector(".excel-preview-sheets");
+        if (tabsHost) {
+            // 页签多到横向溢出时，支持鼠标滚轮横向滚动。
+            tabsHost.addEventListener("wheel", (event) => {
+                if (tabsHost.scrollWidth <= tabsHost.clientWidth) return;
+                if (Math.abs(event.deltaY) < Math.abs(event.deltaX)) return;
+                tabsHost.scrollLeft += event.deltaY;
+                event.preventDefault();
+            }, { passive: false });
+        }
+
+        const zoomMenu = container.querySelector(".excel-preview-zoom-menu");
+        const zoomRatioBtn = container.querySelector(".excel-preview-zoom-ratio");
+        const setZoomMenuOpen = (open) => {
+            if (!zoomMenu || !zoomRatioBtn) return;
+            if (open) {
+                zoomMenu.replaceChildren();
+                for (const preset of EXCEL_ZOOM_PRESETS) {
+                    const current = Math.abs(preset - state.zoom) < 0.0001;
+                    const option = document.createElement("button");
+                    option.type = "button";
+                    option.className = "excel-preview-zoom-option" + (current ? " current" : "");
+                    option.setAttribute("role", "menuitemradio");
+                    option.setAttribute("aria-checked", current ? "true" : "false");
+                    option.textContent = zoomPercentText(preset);
+                    option.addEventListener("click", () => {
+                        setZoomRatio(preset);
+                        setZoomMenuOpen(false);
+                        zoomRatioBtn.focus();
+                    });
+                    zoomMenu.appendChild(option);
+                }
+            }
+            zoomMenu.hidden = !open;
+            zoomRatioBtn.setAttribute("aria-expanded", open ? "true" : "false");
+        };
+        zoomRatioBtn?.addEventListener("click", (event) => {
+            event.stopPropagation();
+            setZoomMenuOpen(!zoomMenu || zoomMenu.hidden);
+        });
+        container.querySelector(".excel-preview-zoom-out")
+            ?.addEventListener("click", () => setZoomRatio(state.zoom - EXCEL_ZOOM_STEP));
+        container.querySelector(".excel-preview-zoom-in")
+            ?.addEventListener("click", () => setZoomRatio(state.zoom + EXCEL_ZOOM_STEP));
+
+        // 点击缩放控件之外 / 按 Esc 关闭缩放预设菜单。
+        const onZoomDocPointerDown = (event) => {
+            if (!zoomMenu || zoomMenu.hidden) return;
+            const box = container.querySelector(".excel-preview-zoom");
+            if (box && event.target instanceof Node && box.contains(event.target)) return;
+            setZoomMenuOpen(false);
+        };
+        const onZoomDocKeydown = (event) => {
+            if (event.key === "Escape" && zoomMenu && !zoomMenu.hidden) {
+                setZoomMenuOpen(false);
+                zoomRatioBtn?.focus();
+                return;
+            }
+            // 查看器不提供快捷键：拦截 FortuneSheet 内置的 Ctrl +/- / 0 缩放快捷键。
+            if (event.ctrlKey && ["+", "=", "-", "_", "0"].includes(event.key)) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+        };
+        document.addEventListener("pointerdown", onZoomDocPointerDown, true);
+        document.addEventListener("keydown", onZoomDocKeydown, true);
+        state.zoomCleanup = () => {
+            document.removeEventListener("pointerdown", onZoomDocPointerDown, true);
+            document.removeEventListener("keydown", onZoomDocKeydown, true);
+        };
+
+        const demoBtn = container.querySelector(".excel-preview-demo");
+        if (demoBtn) {
+            demoBtn.addEventListener("click", () => {
+                // 复用主页面的演示逻辑：全屏 + 缩放 + 退出/缩放入口，与其它文件类型保持一致。
+                if (typeof window.toggleDemoMode === "function") {
+                    window.toggleDemoMode();
+                }
+            });
+        }
         const reactRoot = reactDom.createRoot(host);
         state.reactRoot = reactRoot;
         const onReady = () => {
@@ -390,6 +643,8 @@ async function mount({ container, absPath, relPath, fileName, parseTimeoutMs = E
             state.ready = true;
             window.__mdgoOfficeViewerActive = true;
             window.__mdgoOfficeViewerKind = "excel";
+            renderSheetTabs();
+            syncZoomFromSheet();
             reportSelection();
         };
         const onOp = (ops) => {
@@ -434,6 +689,7 @@ async function locate(locator) {
         api.activateSheet({ id: sheet.id });
         const activated = await waitFor(() => getApi()?.getSheet?.()?.name === sheet.name, 5000);
         if (!activated) return false;
+        applySheetZoom(getApi(), sheet.id);
         const current = getApi();
         current.setSelection([{
             row: [range.startRow, range.endRow],
@@ -475,6 +731,13 @@ window.MdExcelPreview = {
     locate,
     getAgentContext,
     isActive: () => state.active,
+    // 演示模式用：缩放走 FortuneSheet 自身的 zoomRatio（不是 CSS zoom），避免 canvas 字体发虚。
+    getZoom: () => currentZoomRatio(),
+    setZoom: (ratio) => {
+        const value = Number(ratio);
+        if (!Number.isFinite(value) || value <= 0) return;
+        setZoomRatio(value);
+    },
     // Read-only diagnostics used by the POC/regression harness; never an editing API.
     __debug: () => ({
         active: state.active,
@@ -484,6 +747,7 @@ window.MdExcelPreview = {
         adapterInfo: state.adapterInfo,
         selection: state.selection,
         currentSheet: getApi()?.getSheet?.()?.name || "",
+        zoom: currentZoomRatio(),
         sheets: (getApi()?.getAllSheets?.() || []).map((sheet) => ({
             id: String(sheet.id),
             name: sheet.name,

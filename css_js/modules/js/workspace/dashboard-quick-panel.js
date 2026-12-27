@@ -1357,14 +1357,19 @@
         renderAll();
         try {
             await ensureListeners();
+            const indexStartedAt = performance.now();
             const result = await invokeTauri('kb_index', {
                 dirPath: rootAtStart,
                 dirBlacklist: indexPathDirBlacklist(),
                 fileBlacklist: currentFileBlacklist(),
             });
+            const indexElapsedMs = Math.round(performance.now() - indexStartedAt);
             const files = Number(result && result.file_count) || 0;
             const chunks = Number(result && result.chunk_count) || 0;
             recordQuickPanelOperation('INDEX', '知识库索引', `全量索引 · ${files} 文件 / ${chunks} 块`);
+            try {
+                window.MdKnowledgeDashboard?.recordIndexResult?.('full', result, indexElapsedMs, rootAtStart);
+            } catch (_) { /* 报告卡失败不影响索引结果 */ }
         } catch (e) {
             recordQuickPanelOperation('INDEX', '知识库索引', '全量索引失败 · ' + errorMessage(e));
             if (isStillCurrent(rootAtStart, generation)) {

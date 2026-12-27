@@ -99,6 +99,11 @@ try {
   assert.equal(excelLocated.context.selection.range, "H1200:H1200");
   assert.equal(excelLocated.debug.sheets.find((sheet) => sheet.name === "销售总览").frozen.type, "rangeBoth");
   assert.equal(excelLocated.debug.sheets.find((sheet) => sheet.name === "明细数据").frozen.type, "rangeRow");
+  assert.equal(
+    await page.evaluate(() => document.querySelector(".excel-preview-bar .excel-preview-sheet-tab.active")?.textContent),
+    "明细数据",
+    "定位切换 sheet 后顶部页签高亮应同步",
+  );
 
   const before = await page.evaluate(() => ({
     value: window.MdExcelPreview.__readCell("明细数据", "H1200", "m"),
@@ -260,27 +265,182 @@ try {
   const excelHeader = await page.evaluate(() => {
     const bar = document.querySelector(".excel-preview-bar");
     const help = bar.querySelector(".excel-preview-help");
+    const demo = bar.querySelector(".excel-preview-demo");
+    const tabs = [...bar.querySelectorAll(".excel-preview-sheet-tab")];
     return {
-      text: bar.querySelector("strong")?.textContent,
       barText: bar.textContent,
+      hasTitleText: bar.textContent.includes("表格预览"),
+      hasPreviewTextNode: [...bar.querySelectorAll("*")].some((el) => el.children.length === 0 && el.textContent === "表格预览"),
       helpLabel: help?.getAttribute("aria-label"),
       helpTooltip: help?.getAttribute("data-tippy-content"),
       helpRole: help?.getAttribute("role"),
       helpClass: help?.className,
       helpIcon: help?.textContent,
-      hasDemoButton: !!bar.querySelector("button"),
+      demoText: demo?.textContent.trim() || "",
+      demoClass: demo?.className || "",
+      demoId: demo?.id || "",
+      zoomRatio: bar.querySelector(".excel-preview-zoom-ratio")?.textContent.trim() || "",
+      zoomButtons: bar.querySelectorAll(".excel-preview-zoom-btn").length,
+      zoomOutLabel: bar.querySelector(".excel-preview-zoom-out")?.getAttribute("aria-label") || "",
+      zoomInLabel: bar.querySelector(".excel-preview-zoom-in")?.getAttribute("aria-label") || "",
+      tabNames: tabs.map((tab) => tab.textContent),
+      tabRoles: tabs.map((tab) => tab.getAttribute("role")),
+      activeTab: tabs.find((tab) => tab.classList.contains("active"))?.textContent || "",
+      hasBottomSheetArea: !!document.querySelector(".excel-preview-root .luckysheet-sheet-area"),
       hasInlineTooltipCss: !!help && getComputedStyle(help, "::after").content !== "none",
     };
   });
-  assert.equal(excelHeader.text, "表格预览");
+  assert.equal(excelHeader.hasTitleText, false, "header 不应再显示“表格预览”文字");
+  assert.equal(excelHeader.hasPreviewTextNode, false);
+  assert.deepEqual(excelHeader.tabNames, ["销售总览", "明细数据"], "顶部 header 显示可见工作表页签（隐藏表不显示）");
+  assert.deepEqual(excelHeader.tabRoles, ["tab", "tab"]);
+  assert.equal(excelHeader.activeTab, "销售总览");
+  assert.equal(excelHeader.hasBottomSheetArea, false, "底部 SheetTab 应已关闭");
   assert.ok(excelHeader.helpLabel.includes("只读查看"));
   assert.equal(excelHeader.helpTooltip, excelHeader.helpLabel);
   assert.equal(excelHeader.helpRole, "img");
   assert.match(excelHeader.helpClass, /\bsetting-help\b/);
   assert.equal(excelHeader.helpIcon, "ⓘ");
-  assert.equal(excelHeader.hasDemoButton, false);
+  assert.equal(excelHeader.demoText, "演示");
+  assert.equal(excelHeader.demoId, "excel-preview-demo-btn");
+  assert.match(excelHeader.demoClass, /\bbtn\b/);
+  assert.match(excelHeader.demoClass, /\bbtn-orange\b/);
+  assert.match(excelHeader.demoClass, /\bbtn-sm\b/);
+  assert.equal(excelHeader.zoomRatio, "100%");
+  assert.equal(excelHeader.zoomButtons, 2, "放大/缩小按钮应在顶部 header 恢复");
+  assert.equal(excelHeader.zoomOutLabel, "缩小");
+  assert.equal(excelHeader.zoomInLabel, "放大");
   assert.equal(excelHeader.hasInlineTooltipCss, false);
   assert.ok(!excelHeader.barText.includes("只读查看 · 可选区"));
+
+  // 顶部页签切换：点击后真正激活对应 sheet，并同步高亮。
+  const tabSwitch = await page.evaluate(async () => {
+    const tabByName = (name) => [...document.querySelectorAll(".excel-preview-bar .excel-preview-sheet-tab")]
+      .find((tab) => tab.textContent === name);
+    const snapshot = () => ({
+      currentSheet: window.MdExcelPreview.__debug().currentSheet,
+      activeTab: document.querySelector(".excel-preview-bar .excel-preview-sheet-tab.active")?.textContent || "",
+    });
+    const before = snapshot();
+    tabByName("明细数据")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const afterSwitch = snapshot();
+    tabByName("销售总览")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return { before, afterSwitch, afterBack: snapshot() };
+  });
+  assert.equal(tabSwitch.before.currentSheet, "销售总览");
+  assert.equal(tabSwitch.afterSwitch.currentSheet, "明细数据");
+  assert.equal(tabSwitch.afterSwitch.activeTab, "明细数据");
+  assert.equal(tabSwitch.afterBack.currentSheet, "销售总览");
+  assert.equal(tabSwitch.afterBack.activeTab, "销售总览");
+
+  // 不提供页签键盘切换快捷键：方向键 / Home / End 不应改变当前 sheet。
+  await page.evaluate(() => document.querySelector(".excel-preview-sheet-tab.active")?.focus());
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Home");
+  await page.keyboard.press("End");
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => window.MdExcelPreview.__debug().currentSheet), "销售总览");
+  await page.evaluate(() => document.activeElement?.blur());
+
+  // 顶部缩放控件：与 FortuneSheet 内置 zoomRatio 联动，百分比可打开预设菜单。
+  const zoomUi = await page.evaluate(async () => {
+    const ratioBtn = document.querySelector(".excel-preview-zoom-ratio");
+    const inBtn = document.querySelector(".excel-preview-zoom-in");
+    const outBtn = document.querySelector(".excel-preview-zoom-out");
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const snapshot = () => ({
+      label: ratioBtn.textContent.trim(),
+      zoom: window.MdExcelPreview.__debug().zoom,
+    });
+    const initial = snapshot();
+    inBtn.click();
+    await sleep(250);
+    const zoomedIn = snapshot();
+    outBtn.click();
+    await sleep(250);
+    const zoomedOut = snapshot();
+    ratioBtn.click();
+    await sleep(50);
+    const menuOptions = [...document.querySelectorAll(".excel-preview-zoom-option")]
+      .map((option) => option.textContent.trim());
+    return { initial, zoomedIn, zoomedOut, menuOptions, expanded: ratioBtn.getAttribute("aria-expanded") };
+  });
+  assert.deepEqual(zoomUi.initial, { label: "100%", zoom: 1 });
+  assert.equal(zoomUi.zoomedIn.label, "110%");
+  assert.equal(zoomUi.zoomedIn.zoom, 1.1);
+  assert.equal(zoomUi.zoomedOut.label, "100%");
+  assert.ok(zoomUi.menuOptions.includes("150%"), "点击百分比应打开缩放预设菜单");
+  assert.equal(zoomUi.expanded, "true");
+  // 用真实鼠标命中预设项：确认缩放菜单浮在 FortuneSheet 画布之上、可点击。
+  await page.locator(".excel-preview-zoom-option", { hasText: "150%" }).click();
+  await page.waitForTimeout(250);
+  const zoomPreset = await page.evaluate(() => ({
+    label: document.querySelector(".excel-preview-zoom-ratio").textContent.trim(),
+    zoom: window.MdExcelPreview.__debug().zoom,
+    expanded: document.querySelector(".excel-preview-zoom-ratio").getAttribute("aria-expanded"),
+  }));
+  assert.equal(zoomPreset.label, "150%");
+  assert.equal(zoomPreset.zoom, 1.5);
+  assert.equal(zoomPreset.expanded, "false", "选择预设后菜单应关闭");
+
+  // 演示模式通过 getZoom / setZoom 驱动 FortuneSheet 自身的 zoomRatio（不是 CSS zoom）。
+  const zoomApi = await page.evaluate(async () => {
+    const before = window.MdExcelPreview.getZoom();
+    window.MdExcelPreview.setZoom(1.2);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const after = {
+      zoom: window.MdExcelPreview.__debug().zoom,
+      label: document.querySelector(".excel-preview-zoom-ratio").textContent.trim(),
+    };
+    window.MdExcelPreview.setZoom(1.5);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return { before, after, restored: window.MdExcelPreview.getZoom() };
+  });
+  assert.equal(zoomApi.before, 1.5);
+  assert.equal(zoomApi.after.zoom, 1.2);
+  assert.equal(zoomApi.after.label, "120%");
+  assert.equal(zoomApi.restored, 1.5);
+
+  // 缩放按 sheet 记忆（与 FortuneSheet 内置 ZoomControl 一致），切回后恢复。
+  const zoomPerSheet = await page.evaluate(async () => {
+    const tabByName = (name) => [...document.querySelectorAll(".excel-preview-sheet-tab")]
+      .find((tab) => tab.textContent === name);
+    const snapshot = () => ({
+      label: document.querySelector(".excel-preview-zoom-ratio").textContent.trim(),
+      zoom: window.MdExcelPreview.__debug().zoom,
+    });
+    tabByName("明细数据").click();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const otherSheet = snapshot();
+    tabByName("销售总览").click();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    return { otherSheet, back: snapshot() };
+  });
+  assert.equal(zoomPerSheet.otherSheet.zoom, 1);
+  assert.equal(zoomPerSheet.otherSheet.label, "100%");
+  assert.equal(zoomPerSheet.back.zoom, 1.5);
+  assert.equal(zoomPerSheet.back.label, "150%");
+
+  // 查看器不提供键盘缩放快捷键：Ctrl+'+' 不改变缩放比例与百分比。
+  await page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "+", ctrlKey: true, bubbles: true, cancelable: true }));
+  });
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => window.MdExcelPreview.__debug().zoom), 1.5);
+  assert.equal(
+    await page.evaluate(() => document.querySelector(".excel-preview-zoom-ratio").textContent.trim()),
+    "150%",
+  );
+
+  // 演示按钮：UI 与系统 #demo-btn 一致（btn btn-orange btn-sm），点击调用系统 toggleDemoMode。
+  await page.evaluate(() => {
+    window.__demoToggleCount = 0;
+    window.toggleDemoMode = () => { window.__demoToggleCount += 1; };
+  });
+  await page.click(".excel-preview-demo");
+  assert.equal(await page.evaluate(() => window.__demoToggleCount), 1, "演示按钮应调用系统 toggleDemoMode");
   await page.hover(".excel-preview-help");
   await page.waitForTimeout(200);
   const tippyState = await page.evaluate(() => {
