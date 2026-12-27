@@ -4,9 +4,10 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_store::StoreExt;
 
-use crate::core::IndexerConfig;
 use crate::AppState;
 use crate::LlmConfig;
+use crate::core::IndexerConfig;
+use crate::core::config_io;
 
 const STORE_FILE: &str = "app_settings.json";
 
@@ -94,6 +95,10 @@ pub async fn kb_update_llm_config(
     // 模型上下文窗口长度（token；0/缺失 = 未配置，压缩预算回退固定值）
     context_length: Option<u32>,
 ) -> Result<(), String> {
+    crate::core::http::validate_model_base_url(&endpoint)?;
+    if model.trim().is_empty() {
+        return Err("模型名称不能为空".to_string());
+    }
     // 归一化：空串视为 None（前端可能传空字符串）
     let normalize = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let planner_model = normalize(planner_model);
@@ -106,81 +111,160 @@ pub async fn kb_update_llm_config(
     // context_length：0/None 视为未配置（0）
     let context_length = context_length.unwrap_or(0);
     let protocol = normalize(protocol).unwrap_or_else(|| "openai".to_string());
-    let protocol = if protocol == "anthropic" { "anthropic" } else { "openai" }.to_string();
+    let protocol = if protocol == "anthropic" {
+        "anthropic"
+    } else {
+        "openai"
+    }
+    .to_string();
 
-    // 1. 更新内存配置
-    let snapshot;
-    {
-        let mut cfg = state.llm_config.write().unwrap_or_else(|e| e.into_inner());
-        cfg.endpoint = endpoint.clone();
-        cfg.model = model.clone();
-        cfg.api_key = api_key.clone();
-        cfg.protocol = protocol.clone();
-        cfg.planner_model = planner_model.clone();
-        cfg.summary_model = summary_model.clone();
-        cfg.reasoning_effort = reasoning_effort.clone();
-        cfg.max_tokens = max_tokens;
-        cfg.context_length = context_length;
-        snapshot = cfg.clone();
+    let api_key = api_key.trim().to_string();
+    let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+    let model = model.trim().to_string();
+
+    // 先准备新配置，所有持久化动作成功后再替换内存；任何一步失败都返回 Err，
+    // 不再出现“UI 以为已保存、重启却变回旧值”的静默成功。
+    let previous = state
+        .llm_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let next = crate::LlmConfig {
+        endpoint: endpoint.clone(),
+        model: model.clone(),
+        api_key: api_key.clone(),
+        protocol: protocol.clone(),
+        planner_model: planner_model.clone(),
+        summary_model: summary_model.clone(),
+        reasoning_effort: reasoning_effort.clone(),
+        max_tokens,
+        context_length,
+    };
+    let previous_secret = crate::core::secrets::get_active_llm_secret().ok().flatten();
+
+    // 1. 凭据只写系统库。模型 profile 的 key 由前端按 profile id 单独管理；
+    //    active 条目供后端启动恢复和不携带 profile id 的旧调用使用。
+    crate::core::secrets::set_active_llm_secret(&api_key)?;
+
+    let rollback = |reason: String| -> String {
+        if let Some(old_key) = previous_secret.as_deref() {
+            let _ = crate::core::secrets::set_active_llm_secret(old_key);
+        } else {
+            let _ = crate::core::secrets::delete_active_llm_secret();
+        }
+        let _ = persist_llm_config(&app, &previous);
+        reason
+    };
+
+    // 2. 全局文件只保存非敏感配置，供启动恢复端点/模型/协议等。
+    if let Err(e) = persist_llm_config(&app, &next) {
+        return Err(rollback(format!("持久化全局模型配置失败: {e}")));
     }
 
-    // 2. 全局持久化（应用数据目录）：重启后由启动流程加载，避免“首个请求无配置”
-    if let Err(e) = persist_llm_config(&app, &snapshot) {
-        log::warn!("[config] 全局持久化 LLM 配置失败（本次仅内存生效）: {}", e);
-    }
-
-    // 3. 同步写一份到 {dir}/.mdgo/setting.json（目录级配置，供前端读取/排查）
+    // 3. 再更新当前知识库的非敏感镜像。凭据永久删除（含历史 localLlmToken）。
     let setting_path = std::path::Path::new(&dir_path)
         .join(".mdgo")
         .join("setting.json");
-
-    // 读取现有配置，只更新 LLM 字段（不覆盖其它配置）
-    let mut config: serde_json::Value = std::fs::read_to_string(&setting_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    if let Some(obj) = config.as_object_mut() {
+    let kb_result = config_io::update_json_object(&setting_path, |obj| {
         obj.insert("localLlmEndpoint".into(), Value::String(endpoint.clone()));
         obj.insert("localLlmModel".into(), Value::String(model.clone()));
-        obj.insert("localLlmToken".into(), Value::String(api_key.clone()));
+        obj.remove("localLlmToken");
         obj.insert("localLlmProtocol".into(), Value::String(protocol.clone()));
         match &planner_model {
-            Some(v) => obj.insert("localLlmPlannerModel".into(), Value::String(v.clone())),
-            None => obj.remove("localLlmPlannerModel"),
-        };
+            Some(v) => {
+                obj.insert("localLlmPlannerModel".into(), Value::String(v.clone()));
+            }
+            None => {
+                obj.remove("localLlmPlannerModel");
+            }
+        }
         match &summary_model {
-            Some(v) => obj.insert("localLlmSummaryModel".into(), Value::String(v.clone())),
-            None => obj.remove("localLlmSummaryModel"),
-        };
+            Some(v) => {
+                obj.insert("localLlmSummaryModel".into(), Value::String(v.clone()));
+            }
+            None => {
+                obj.remove("localLlmSummaryModel");
+            }
+        }
         match &reasoning_effort {
-            Some(v) => obj.insert("localLlmReasoningEffort".into(), Value::String(v.clone())),
-            None => obj.remove("localLlmReasoningEffort"),
-        };
+            Some(v) => {
+                obj.insert("localLlmReasoningEffort".into(), Value::String(v.clone()));
+            }
+            None => {
+                obj.remove("localLlmReasoningEffort");
+            }
+        }
         match max_tokens {
-            Some(v) => obj.insert("localLlmMaxTokens".into(), Value::Number((v as u64).into())),
-            None => obj.remove("localLlmMaxTokens"),
-        };
+            Some(v) => {
+                obj.insert("localLlmMaxTokens".into(), Value::Number((v as u64).into()));
+            }
+            None => {
+                obj.remove("localLlmMaxTokens");
+            }
+        }
         if context_length > 0 {
-            obj.insert("localLlmContextLength".into(), Value::Number((context_length as u64).into()));
+            obj.insert(
+                "localLlmContextLength".into(),
+                Value::Number((context_length as u64).into()),
+            );
         } else {
             obj.remove("localLlmContextLength");
-        };
+        }
+        config_io::migrate_workspace(obj);
+        Ok(())
+    });
+    if let Err(e) = kb_result {
+        return Err(rollback(format!("写入知识库模型配置失败: {e}")));
     }
 
-    let json_str = serde_json::to_string_pretty(&config)
-        .map_err(|e| format!("序列化配置失败: {}", e))?;
-
-    // 确保目录存在
-    if let Some(parent) = setting_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建配置目录失败: {}", e))?;
+    // 所有持久化成功后才提交内存，并清空客户端缓存（旧 key 不再留在缓存里）。
+    {
+        let mut cfg = state.llm_config.write().unwrap_or_else(|e| e.into_inner());
+        *cfg = next;
     }
-
-    std::fs::write(&setting_path, &json_str)
-        .map_err(|e| format!("写入配置文件失败: {}", e))?;
-
+    state.llm_client_cache.lock().await.clear();
     log::info!("[config] LLM 配置已更新: path={}", setting_path.display());
+    Ok(())
+}
+
+/// 清空后端当前模型配置（删除最后一个接入层时调用）。这是显式撤销：
+/// 不依赖“endpoint 为空就跳过同步”，会删除 active 密钥与内存客户端缓存。
+#[tauri::command]
+pub async fn llm_clear_active_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    dir_path: Option<String>,
+) -> Result<(), String> {
+    crate::core::secrets::delete_active_llm_secret()?;
+    let cleared = crate::LlmConfig::default();
+    persist_llm_config(&app, &cleared)?;
+    if let Some(dir) = dir_path.filter(|d| !d.trim().is_empty()) {
+        let path = std::path::Path::new(&dir)
+            .join(".mdgo")
+            .join("setting.json");
+        if path.exists() {
+            config_io::update_json_object(&path, |obj| {
+                for key in [
+                    "localLlmEndpoint",
+                    "localLlmModel",
+                    "localLlmProtocol",
+                    "localLlmPlannerModel",
+                    "localLlmSummaryModel",
+                    "localLlmReasoningEffort",
+                    "localLlmMaxTokens",
+                    "localLlmContextLength",
+                    "localLlmToken",
+                ] {
+                    obj.remove(key);
+                }
+                config_io::migrate_workspace(obj);
+                Ok(())
+            })?;
+        }
+    }
+    *state.llm_config.write().unwrap_or_else(|e| e.into_inner()) = cleared;
+    state.llm_client_cache.lock().await.clear();
+    log::info!("[config] 已撤销当前模型配置及系统凭据库中的 active 密钥");
     Ok(())
 }
 
@@ -246,7 +330,8 @@ fn as_usize(v: Option<f64>, lo: usize, hi: usize) -> Option<usize> {
 }
 
 fn as_f32(v: Option<f64>, lo: f32, hi: f32) -> Option<f32> {
-    v.filter(|x| x.is_finite()).map(|x| (x as f32).clamp(lo, hi))
+    v.filter(|x| x.is_finite())
+        .map(|x| (x as f32).clamp(lo, hi))
 }
 
 fn apply_rag_to_config(cfg: &mut IndexerConfig, rag: &Value) -> bool {
@@ -257,20 +342,48 @@ fn apply_rag_to_config(cfg: &mut IndexerConfig, rag: &Value) -> bool {
             return false;
         }
     };
-    if let Some(v) = as_u32(dto.top_k, 1, 100) { cfg.top_k = v; }
-    if let Some(v) = as_u32(dto.candidate_k, 10, 500) { cfg.candidate_k = v; }
-    if let Some(v) = as_u32(dto.rrf_k, 1, 200) { cfg.rrf_k = v; }
-    if let Some(v) = as_u32(dto.rerank_max_candidates, 1, 100) { cfg.rerank_max_candidates = v; }
-    if let Some(v) = as_usize(dto.max_context_docs, 1, 20) { cfg.max_context_docs = v; }
-    if let Some(v) = as_usize(dto.max_chunks_per_doc, 1, 20) { cfg.max_chunks_per_doc = v; }
-    if let Some(v) = as_f32(dto.min_score, 0.0, 1.0) { cfg.min_score = v; }
-    if let Some(v) = as_f32(dto.fusion_alpha, 0.0, 1.0) { cfg.fusion_alpha = v; }
-    if let Some(v) = as_f32(dto.vec_min_score, 0.0, 1.0) { cfg.vec_min_score = v; }
-    if let Some(v) = as_f32(dto.rerank_min_score, 0.0, 1.0) { cfg.rerank_min_score = v; }
-    if let Some(v) = as_f32(dto.rerank_blend, 0.0, 1.0) { cfg.rerank_blend = v; }
-    if let Some(v) = as_f32(dto.bm25_msm_ratio, 0.0, 1.0) { cfg.bm25_msm_ratio = v; }
-    if let Some(v) = dto.reranker_enabled { cfg.reranker_enabled = v; }
-    if let Some(v) = dto.evidence_check_enabled { cfg.evidence_check_enabled = v; }
+    if let Some(v) = as_u32(dto.top_k, 1, 50) {
+        cfg.top_k = v;
+    }
+    if let Some(v) = as_u32(dto.candidate_k, 10, 500) {
+        cfg.candidate_k = v;
+    }
+    if let Some(v) = as_u32(dto.rrf_k, 1, 200) {
+        cfg.rrf_k = v;
+    }
+    if let Some(v) = as_u32(dto.rerank_max_candidates, 1, 100) {
+        cfg.rerank_max_candidates = v;
+    }
+    if let Some(v) = as_usize(dto.max_context_docs, 1, 10) {
+        cfg.max_context_docs = v;
+    }
+    if let Some(v) = as_usize(dto.max_chunks_per_doc, 1, 10) {
+        cfg.max_chunks_per_doc = v;
+    }
+    if let Some(v) = as_f32(dto.min_score, 0.0, 1.0) {
+        cfg.min_score = v;
+    }
+    if let Some(v) = as_f32(dto.fusion_alpha, 0.0, 1.0) {
+        cfg.fusion_alpha = v;
+    }
+    if let Some(v) = as_f32(dto.vec_min_score, 0.0, 1.0) {
+        cfg.vec_min_score = v;
+    }
+    if let Some(v) = as_f32(dto.rerank_min_score, 0.0, 1.0) {
+        cfg.rerank_min_score = v;
+    }
+    if let Some(v) = as_f32(dto.rerank_blend, 0.0, 1.0) {
+        cfg.rerank_blend = v;
+    }
+    if let Some(v) = as_f32(dto.bm25_msm_ratio, 0.0, 1.0) {
+        cfg.bm25_msm_ratio = v;
+    }
+    if let Some(v) = dto.reranker_enabled {
+        cfg.reranker_enabled = v;
+    }
+    if let Some(v) = dto.evidence_check_enabled {
+        cfg.evidence_check_enabled = v;
+    }
     let want_size = as_usize(dto.chunk_size, 64, 4000);
     let want_overlap = as_usize(dto.chunk_overlap, 0, 500);
     if want_size.is_some() || want_overlap.is_some() {
@@ -290,12 +403,18 @@ fn apply_rag_to_config(cfg: &mut IndexerConfig, rag: &Value) -> bool {
     true
 }
 
-/// 把 `setting.json` 的 `rag` 段应用到内存配置（**后端从此文件获取的唯一入口**）。
-fn apply_rag_setting(state: &AppState, rag: &Value) -> bool {
-    let mut cfg = state.config_store.read();
-    let was_enabled = cfg.reranker_enabled;
-    if !apply_rag_to_config(&mut cfg, rag) {
-        return false;
+/// 把工作区的 `rag` 快照应用到内存配置。RAG 按用户审批选择为“仅当前知识库”：
+/// 缺少 `rag`（新库/旧库）时必须回到代码默认值，绝不沿用上一个知识库的状态。
+fn apply_rag_setting(state: &AppState, rag: Option<&Value>) -> bool {
+    let was_enabled = state.config_store.read().reranker_enabled;
+    let mut cfg = IndexerConfig::default();
+    let parsed = match rag {
+        Some(v) => apply_rag_to_config(&mut cfg, v),
+        None => true,
+    };
+    if !parsed {
+        // 解析失败：保持默认值而不是沿用上一个库或部分脏值。
+        cfg = IndexerConfig::default();
     }
     let turned_off = was_enabled && !cfg.reranker_enabled;
     state.config_store.update(cfg);
@@ -303,7 +422,7 @@ fn apply_rag_setting(state: &AppState, rag: &Value) -> bool {
         // 仅在"开 → 关"时卸载（每次 load 都调 force_unload 会白抢一次会话锁）
         crate::core::search::rerank::unload_now();
     }
-    true
+    parsed
 }
 
 /// 保存全量设置（O5：Tauri 模式统一配置入口）。
@@ -320,32 +439,63 @@ pub async fn kb_save_setting(
     dir_path: String,
     settings: serde_json::Value,
 ) -> Result<(), String> {
-    // 1. 合并写 {dir}/.mdgo/setting.json（保留前端未提交的键）
+    // 1. 先迁移可能残留的历史明文 token，再原子合并写（保留前端未提交的键）。
     let setting_path = std::path::Path::new(&dir_path)
         .join(".mdgo")
         .join("setting.json");
-    if let Some(parent) = setting_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("创建配置目录失败: {}", e))?;
+    let legacy_existing = config_io::read_json_object(&setting_path)?;
+    let legacy_token = settings
+        .get("localLlmToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            legacy_existing
+                .get("localLlmToken")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        });
+    if let Some(token) = legacy_token.as_deref() {
+        // 迁移失败就不能删除旧凭据，宁可让保存失败提示用户。
+        crate::core::secrets::set_active_llm_secret(token)?;
     }
-    let existing: Value = std::fs::read_to_string(&setting_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    let merged = merge_settings_file(&existing, &settings);
-    let json_str = serde_json::to_string_pretty(&merged)
-        .map_err(|e| format!("序列化配置失败: {}", e))?;
-    std::fs::write(&setting_path, &json_str)
-        .map_err(|e| format!("写入配置文件失败: {}", e))?;
-
-    // RAG 检索参数：从同一份 setting.json 应用（后端唯一读取入口，见 apply_rag_setting）
-    if let Some(rag) = merged.get("rag") {
-        if apply_rag_setting(&state, rag) {
-            log::info!("[config] RAG 检索参数已从 setting.json 应用");
+    let merged = config_io::update_json_object(&setting_path, |obj| {
+        let existing = Value::Object(obj.clone());
+        let mut merged = merge_settings_file(&existing, &settings);
+        if let Some(m) = merged.as_object_mut() {
+            // 凭据不进入工作区配置或备份。
+            m.remove("localLlmToken");
+            let incoming_version = m.get("schemaVersion").and_then(Value::as_u64).unwrap_or(0);
+            if incoming_version < config_io::WORKSPACE_SCHEMA_VERSION {
+                m.insert(
+                    "schemaVersion".into(),
+                    Value::from(config_io::WORKSPACE_SCHEMA_VERSION),
+                );
+            }
         }
+        let mut merged_obj = merged
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "设置必须是 JSON 对象".to_string())?;
+        config_io::migrate_workspace(&mut merged_obj);
+        *obj = merged_obj;
+        Ok(Value::Object(obj.clone()))
+    })?;
+
+    // RAG 检索参数：从同一份 setting.json 应用。没有 rag 时回到默认，
+    // 这是“当前知识库”语义的一部分，不能让上一个库的参数残留。
+    let rag = merged.get("rag");
+    if apply_rag_setting(&state, rag) {
+        log::info!("[config] RAG 检索参数已从 setting.json 应用");
+    } else {
+        log::warn!("[config] 当前库 rag 段非法，已回退安全默认值");
     }
 
-    log::info!("[config] 全量设置已保存（合并写）: {}", setting_path.display());
+    log::info!(
+        "[config] 全量设置已保存（合并写）: {}",
+        setting_path.display()
+    );
     Ok(())
 }
 
@@ -360,13 +510,14 @@ fn llm_config_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir.join(LLM_CONFIG_FILE))
 }
 
-/// 把内存配置落盘（应用数据目录），供下次启动加载。
+/// 把非敏感的内存配置原子落盘（应用数据目录），供下次启动加载。
+///
+/// API Key 永远不写入这里；它只存在系统凭据库的 active 条目中。
 fn persist_llm_config(app: &AppHandle, cfg: &LlmConfig) -> Result<(), String> {
     let path = llm_config_path(app)?;
     let value = serde_json::json!({
         "endpoint": cfg.endpoint,
         "model": cfg.model,
-        "apiKey": cfg.api_key,
         "protocol": cfg.protocol,
         "plannerModel": cfg.planner_model,
         "summaryModel": cfg.summary_model,
@@ -374,23 +525,45 @@ fn persist_llm_config(app: &AppHandle, cfg: &LlmConfig) -> Result<(), String> {
         "maxTokens": cfg.max_tokens,
         "contextLength": cfg.context_length,
     });
-    let json_str = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("序列化 LLM 配置失败: {}", e))?;
-    std::fs::write(&path, json_str).map_err(|e| format!("写入 LLM 配置失败: {}", e))?;
-    Ok(())
+    let obj = value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "构造 LLM 配置对象失败".to_string())?;
+    config_io::write_json_object(&path, &obj)
 }
 
-/// 启动时从磁盘恢复 LLM 配置（文件不存在/损坏时返回 None，保持默认空配置）。
+/// 启动时从磁盘恢复非敏感 LLM 配置，并从系统凭据库读取 active key。
+///
+/// 兼容迁移：旧 `llm_config.json` 中的 `apiKey` 在成功写入 keyring 后会从
+/// 文件移除；若凭据库不可用则保留原文件并在本次内存中使用旧值，避免丢 key。
 pub(crate) fn load_persisted_llm_config(app: &AppHandle) -> Option<LlmConfig> {
     let path = llm_config_path(app).ok()?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let obj = match config_io::read_json_object(&path) {
+        Ok(obj) if obj.is_empty() => return Some(LlmConfig::default()),
+        Ok(obj) => obj,
+        Err(e) => {
+            log::error!("[config] 读取全局模型配置失败，本次保持未配置且不覆盖原文件: {e}");
+            return None;
+        }
+    };
+    let v = Value::Object(obj);
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     let norm = |k: &str| {
         let s = get(k);
         if s.is_empty() { None } else { Some(s) }
     };
-    let protocol = if get("protocol") == "anthropic" { "anthropic" } else { "openai" }.to_string();
+    let protocol = if get("protocol") == "anthropic" {
+        "anthropic"
+    } else {
+        "openai"
+    }
+    .to_string();
     let max_tokens = v
         .get("maxTokens")
         .and_then(|x| x.as_u64())
@@ -401,17 +574,50 @@ pub(crate) fn load_persisted_llm_config(app: &AppHandle) -> Option<LlmConfig> {
         .and_then(|x| x.as_u64())
         .and_then(|x| u32::try_from(x).ok())
         .unwrap_or(0);
-    Some(LlmConfig {
+    let mut cfg = LlmConfig {
         endpoint: get("endpoint"),
         model: get("model"),
-        api_key: get("apiKey"),
+        api_key: String::new(),
         protocol,
         planner_model: norm("plannerModel"),
         summary_model: norm("summaryModel"),
         reasoning_effort: norm("reasoningEffort"),
         max_tokens,
         context_length,
-    })
+    };
+    let legacy_key = get("apiKey");
+    match crate::core::secrets::get_active_llm_secret() {
+        Ok(Some(key)) => {
+            cfg.api_key = key;
+            if !legacy_key.is_empty() {
+                // 旧文件中的值已被 keyring 取代，清除明文（备份也脱敏）。
+                if let Err(e) = persist_llm_config(app, &cfg) {
+                    log::warn!("[config] 清理全局模型配置旧明文失败: {e}");
+                }
+            }
+        }
+        Ok(None) if !legacy_key.is_empty() => {
+            cfg.api_key = legacy_key.clone();
+            match crate::core::secrets::set_active_llm_secret(&legacy_key) {
+                Ok(()) => {
+                    if let Err(e) = persist_llm_config(app, &cfg) {
+                        log::warn!("[config] 迁移模型密钥后重写配置失败: {e}");
+                    } else {
+                        log::info!("[config] 已将旧全局模型密钥迁移到系统凭据库");
+                    }
+                }
+                Err(e) => {
+                    log::error!("[config] 模型密钥迁移到系统凭据库失败，保留旧文件仅内存使用: {e}");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            log::error!("[config] 读取系统凭据库失败: {e}");
+            cfg.api_key = legacy_key;
+        }
+    }
+    Some(cfg)
 }
 
 /// 后端当前**生效中**的 LLM 配置（脱敏）。
@@ -449,7 +655,11 @@ fn key_tail_of(key: &str) -> String {
 
 #[tauri::command]
 pub async fn kb_get_llm_config(state: State<'_, AppState>) -> Result<LlmConfigView, String> {
-    let cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let cfg = state
+        .llm_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let key_tail = key_tail_of(&cfg.api_key);
     Ok(LlmConfigView {
         endpoint: cfg.endpoint,
@@ -476,18 +686,59 @@ pub async fn kb_load_setting(
     let setting_path = std::path::Path::new(&dir_path)
         .join(".mdgo")
         .join("setting.json");
-    let mut config: serde_json::Value = std::fs::read_to_string(&setting_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // 读取失败（损坏/权限）必须返回错，让前端保留现状并提示；不能当空对象继续覆盖。
+    let mut obj = config_io::read_json_object(&setting_path)?;
 
-    // 内存 LLM 配置优先（仅当已配置时覆盖，避免空配置误清文件值）
-    let cfg = state.llm_config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    // 旧工作区的明文 token：先迁移到系统凭据库，再清理工作区明文。若 keyring
+    // 写入失败则保留旧配置并报错，不丢凭据。
+    if let Some(legacy_token) = obj
+        .get("localLlmToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let has_active = state
+            .llm_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .api_key
+            .trim()
+            .to_string();
+        let token = if has_active.is_empty() {
+            crate::core::secrets::set_active_llm_secret(&legacy_token)?;
+            let mut cfg = state.llm_config.write().unwrap_or_else(|e| e.into_inner());
+            if cfg.api_key.trim().is_empty() {
+                cfg.api_key = legacy_token.clone();
+            }
+            legacy_token
+        } else {
+            has_active
+        };
+        let _ = token;
+    }
+    let migrated = {
+        let before = obj.clone();
+        let changed = config_io::migrate_workspace(&mut obj);
+        changed && before != obj
+    };
+    if migrated {
+        config_io::write_json_object(&setting_path, &obj)?;
+    }
+    let mut config = Value::Object(obj);
+
+    // 内存 LLM 配置优先（仅当已配置时覆盖，避免空配置误清文件值）。
+    // 只回送非敏感字段；凭据由按 profile 的 keyring 命令单独读取。
+    let cfg = state
+        .llm_config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if !cfg.endpoint.is_empty() || !cfg.model.is_empty() {
         if let Some(obj) = config.as_object_mut() {
             obj.insert("localLlmEndpoint".into(), Value::String(cfg.endpoint));
             obj.insert("localLlmModel".into(), Value::String(cfg.model));
-            obj.insert("localLlmToken".into(), Value::String(cfg.api_key));
+            obj.remove("localLlmToken");
             obj.insert("localLlmProtocol".into(), Value::String(cfg.protocol));
             match &cfg.planner_model {
                 Some(v) => obj.insert("localLlmPlannerModel".into(), Value::String(v.clone())),
@@ -503,12 +754,12 @@ pub async fn kb_load_setting(
             };
         }
     }
-    // RAG 检索参数：**后端从 setting.json 读取**（不依赖前端推送）——
-    // 设置面板保存时已写入 `rag` 段；应用启动/打开目录时 load 一次即完成同步。
-    if let Some(rag) = config.get("rag") {
-        if apply_rag_setting(&state, rag) {
-            log::info!("[config] RAG 检索参数已从 setting.json 加载");
-        }
+    // RAG 检索参数按用户名明确选择是“当前知识库”作用域：无 rag 时也应用
+    // 默认快照（清掉上一个库的 ConfigStore 状态）。
+    if apply_rag_setting(&state, config.get("rag")) {
+        log::info!("[config] RAG 检索参数已从当前知识库快照加载（无段则默认）");
+    } else {
+        log::warn!("[config] 当前库 rag 段非法，已回退默认值");
     }
 
     Ok(config)
@@ -535,7 +786,10 @@ mod tests {
         assert_eq!(dto.rerank_blend, Some(0.35));
         assert_eq!(dto.reranker_enabled, Some(false));
         assert_eq!(dto.chunk_size, Some(448.0));
-        assert_eq!(dto.rerank_max_candidates, None, "缺字段应为 None（保留后端原值）");
+        assert_eq!(
+            dto.rerank_max_candidates, None,
+            "缺字段应为 None（保留后端原值）"
+        );
     }
 
     /// 应用 `rag` 段：camelCase 生效、越界值被 clamp、非法分块参数保留原值（不阻断）
@@ -545,7 +799,7 @@ mod tests {
         let before_size = cfg.chunk_size;
         let before_overlap = cfg.chunk_overlap;
         let v = serde_json::json!({
-            "topK": 999,            // clamp 到 100
+            "topK": 999,            // clamp 到与前端口径一致的 50
             "minScore": -1.0,       // clamp 到 0
             "rerankBlend": 0.5,
             "rerankMaxCandidates": 0, // clamp 到 1
@@ -554,7 +808,7 @@ mod tests {
             "chunkOverlap": 56
         });
         assert!(apply_rag_to_config(&mut cfg, &v));
-        assert_eq!(cfg.top_k, 100);
+        assert_eq!(cfg.top_k, 50);
         assert_eq!(cfg.min_score, 0.0);
         assert_eq!(cfg.rerank_blend, 0.5);
         assert_eq!(cfg.rerank_max_candidates, 1);
@@ -564,7 +818,10 @@ mod tests {
 
         // 解析失败（类型不符）→ 返回 false 且不改动配置
         let mut cfg2 = crate::core::config::IndexerConfig::default();
-        assert!(!apply_rag_to_config(&mut cfg2, &serde_json::json!({"topK": "abc"})));
+        assert!(!apply_rag_to_config(
+            &mut cfg2,
+            &serde_json::json!({"topK": "abc"})
+        ));
         assert_eq!(cfg2.top_k, 10);
     }
 
@@ -573,7 +830,10 @@ mod tests {
     fn rag_setting_tolerates_fractional_numbers() {
         let mut cfg = crate::core::config::IndexerConfig::default();
         let v = serde_json::json!({ "topK": 12.5, "chunkSize": 448.6, "chunkOverlap": 56.2, "minScore": 1.7 });
-        assert!(apply_rag_to_config(&mut cfg, &v), "小数不应导致整段解析失败");
+        assert!(
+            apply_rag_to_config(&mut cfg, &v),
+            "小数不应导致整段解析失败"
+        );
         assert_eq!(cfg.top_k, 13, "12.5 四舍五入");
         assert_eq!(cfg.chunk_size, 449);
         assert_eq!(cfg.min_score, 1.0, "越界值被 clamp 到 1.0");
@@ -601,9 +861,15 @@ mod tests {
         });
         let merged = merge_settings_file(&existing, &incoming);
         assert_eq!(merged["localLlmProtocol"], "anthropic", "协议不得被删除");
-        assert_eq!(merged["localLlmPlannerModel"], "planner-x", "规划模型不得被删除");
+        assert_eq!(
+            merged["localLlmPlannerModel"], "planner-x",
+            "规划模型不得被删除"
+        );
         assert_eq!(merged["localLlmToken"], "key-new", "提交的键应覆盖旧值");
-        assert_eq!(merged["graphqlEndpoint"], "http://localhost:8091/graphql", "未提交的其它键保持");
+        assert_eq!(
+            merged["graphqlEndpoint"], "http://localhost:8091/graphql",
+            "未提交的其它键保持"
+        );
     }
 
     /// 文件不存在（existing = {}）时等价于"首次写入"。
@@ -639,8 +905,17 @@ mod tests {
             "maxTokens": 4096,
             "contextLength": 16384,
         });
-        let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let norm = |k: &str| { let s = get(k); if s.is_empty() { None } else { Some(s) } };
+        let get = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let norm = |k: &str| {
+            let s = get(k);
+            if s.is_empty() { None } else { Some(s) }
+        };
         assert_eq!(get("protocol"), "anthropic");
         assert_eq!(norm("plannerModel"), None, "空串必须归一为 None");
         assert_eq!(norm("summaryModel"), Some("s1".to_string()));

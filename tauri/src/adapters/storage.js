@@ -33,6 +33,13 @@
     // Promise 链：保证所有写操作串行执行，且可追踪完成状态
     let _saveChain = Promise.resolve();
 
+    function _reportPersistFailure(stage, error) {
+        console.warn('[TauriStore] ' + stage + ':', error);
+        if (typeof window.showNotification === 'function') {
+            window.showNotification('设置保存失败（' + stage + '），本次修改可能不会在重启后保留', 'error', 4000);
+        }
+    }
+
     function _scheduleSave() {
         if (!_storeReady) return;
         // 将 save 操作追加到链尾，确保串行执行
@@ -41,9 +48,7 @@
                 const store = await _getStore();
                 await store.save();
             })
-            .catch((e) => {
-                console.warn('[TauriStore] 持久化失败:', e);
-            });
+            .catch((e) => _reportPersistFailure('持久化失败', e));
     }
 
     /**
@@ -99,7 +104,7 @@
                                 await store.set(key, String(value));
                                 _scheduleSave();
                             } catch (e) {
-                                console.warn('[TauriStore] set 失败:', e);
+                _reportPersistFailure('set 失败', e);
                             }
                         })
                         .catch((e) => console.warn('[TauriStore] setItem 获取 Store 失败:', e));

@@ -52,11 +52,7 @@
     try {
       if (typeof renderChatMarkdown === 'function') return renderChatMarkdown(text);
     } catch (_) { /* fall through */ }
-    try {
-      if (typeof markedMd === 'function' && typeof parseWiki === 'function') {
-        return markedMd(parseWiki(text));
-      }
-    } catch (_) { /* ignore */ }
+    // 主页面安全渲染不可用时只显示转义文本，绝不直接走未净化的 marked。
     return esc(text).replace(/\n/g, '<br>');
   }
 

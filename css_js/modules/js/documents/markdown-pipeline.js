@@ -188,13 +188,20 @@
     /** marked.parse 包装（与旧实现一致：出错回退原文） */
     function markedMd(str) {
         if (!str) return '';
+        function escapedFallback(text) {
+            return String(text).replace(/[&<>"']/g, function (ch) {
+                return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
+            }).replace(/\n/g, '<br>');
+        }
         var m = getMarked();
-        if (!m) return str;
+        // 本函数会被直接插入 innerHTML/模板；解析器缺失或异常时只能返回安全文本，
+        // 不能把原始 HTML 当“回退”交给 DOM。
+        if (!m) return escapedFallback(str);
         try {
             return m.parse(str);
         } catch (error) {
             console.error('Markdown 解析错误:', error);
-            return str;
+            return escapedFallback(str);
         }
     }
 

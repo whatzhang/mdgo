@@ -15,6 +15,52 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// 校验用户自定义的模型服务基址，并拒绝非本机的明文 HTTP。
+///
+/// 允许：
+/// - 任意合法域名的 `https://`；
+/// - 仅回环地址（`localhost` / `127.0.0.0/8` / `::1`）的 `http://`，用于
+///   Ollama、LM Studio、llama.cpp 等本地推理服务。
+///
+/// 拒绝用户名密码、query、fragment，避免基址拼接时把凭证或额外参数带到
+/// 非预期位置。前端表单只是提前提示，**这里是安全边界**。
+pub fn validate_model_base_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "模型接口地址不是合法 URL，请使用 https:// 地址".to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("模型接口地址不能包含用户名或密码，请把 API Key 填在密钥栏".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("模型接口基址不能包含查询参数或片段".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "模型接口地址缺少主机名".to_string())?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if is_loopback {
+                Ok(())
+            } else {
+                Err(format!(
+                    "不允许向非本机地址 `{host}` 使用明文 HTTP；请改用 HTTPS，或把服务部署在 localhost/127.0.0.1/::1"
+                ))
+            }
+        }
+        other => Err(format!(
+            "模型接口仅支持 https://（本机可 http://），不支持 `{other}://`"
+        )),
+    }
+}
+
 /// 建连超时：连接阶段快速失败（读超时由各调用方逐请求设置）。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -57,6 +103,34 @@ mod tests {
             .get("http://example.invalid/chat/completions")
             .timeout(Duration::from_millis(5))
             .build();
-        assert!(request.is_ok(), "共享 client 应能构建请求: {:?}", request.err());
+        assert!(
+            request.is_ok(),
+            "共享 client 应能构建请求: {:?}",
+            request.err()
+        );
+    }
+
+    #[test]
+    fn model_endpoint_requires_https_except_loopback() {
+        for ok in [
+            "https://api.example.com/v1",
+            "https://api.example.com:8443/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(validate_model_base_url(ok).is_ok(), "应接受 {ok}");
+        }
+        for bad in [
+            "http://api.example.com/v1",
+            "http://192.168.1.10:11434/v1",
+            "ftp://example.com/v1",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/v1",
+            "https://example.com/v1?next=http://evil",
+            "not a url",
+        ] {
+            assert!(validate_model_base_url(bad).is_err(), "应拒绝 {bad}");
+        }
     }
 }

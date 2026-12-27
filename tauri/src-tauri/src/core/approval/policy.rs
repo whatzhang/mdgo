@@ -1,7 +1,7 @@
 //! 内置审批策略(开闭原则:新增工具类型 = 新增实现,不改 Hook/门)。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -297,17 +297,15 @@ pub fn default_rules_path() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     #[cfg(target_os = "macos")]
-    let base = std::path::PathBuf::from(
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-    )
-    .join("Library")
-    .join("Application Support");
+    let base =
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join("Library")
+            .join("Application Support");
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let base = std::path::PathBuf::from(
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-    )
-    .join(".local")
-    .join("share");
+    let base =
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join(".local")
+            .join("share");
     base.join("com.mdgo").join("approval.yaml")
 }
 
@@ -316,17 +314,31 @@ pub fn load_approval_rules(path: &std::path::Path) -> Result<Vec<ApprovalRule>, 
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取审批规则配置失败: {}", e))?;
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取审批规则配置失败: {}", e))?;
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let rules: Vec<ApprovalRule> = serde_yaml::from_str(&raw)
-        .map_err(|e| format!("审批规则配置 YAML 解析失败: {}", e))?;
-    Ok(rules
-        .into_iter()
-        .filter(|r| !r.tool.trim().is_empty())
-        .collect())
+    let rules: Vec<ApprovalRule> =
+        serde_yaml::from_str(&raw).map_err(|e| format!("审批规则配置 YAML 解析失败: {}", e))?;
+    let mut validated = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let tool = rule.tool.trim();
+        if tool.is_empty() {
+            return Err("审批规则存在空的 tool".to_string());
+        }
+        let action = rule.action.trim().to_ascii_lowercase();
+        if !matches!(action.as_str(), "allow" | "ask" | "deny") {
+            return Err(format!(
+                "审批规则 `{tool}` 的 action `{}` 非法（仅支持 allow / ask / deny）",
+                rule.action
+            ));
+        }
+        validated.push(ApprovalRule {
+            tool: tool.to_string(),
+            action,
+        });
+    }
+    Ok(validated)
 }
 
 /// 配置驱动审批策略：按规则表给出 allow / ask / deny 判定。
@@ -346,9 +358,7 @@ impl ConfigApprovalPolicy {
     }
 
     fn first_match<'a>(&'a self, tool: &str) -> Option<&'a ApprovalRule> {
-        self.rules
-            .iter()
-            .find(|r| r.tool == "*" || r.tool == tool)
+        self.rules.iter().find(|r| r.tool == "*" || r.tool == tool)
     }
 }
 
@@ -409,7 +419,11 @@ mod tests {
         let rules = load_approval_rules(&tmp).expect("YAML 应可解析");
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[1].action, "deny");
-        assert!(load_approval_rules(&std::path::Path::new("C:/nonexistent_approval.yaml")).unwrap().is_empty());
+        assert!(
+            load_approval_rules(&std::path::Path::new("C:/nonexistent_approval.yaml"))
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_file(&tmp).ok();
     }
 
@@ -436,15 +450,31 @@ mod tests {
     fn destructive_policy_asks_for_open_file_but_not_open_page() {
         let policy = DestructiveWritePolicy::new(true);
         // open_file：打开文件需用户确认，摘要含目标路径
-        let req = policy.evaluate("open-ui", &json!({"action": "open_file", "relativePath": "notes/plan.md"}));
+        let req = policy.evaluate(
+            "open-ui",
+            &json!({"action": "open_file", "relativePath": "notes/plan.md"}),
+        );
         let req = req.expect("open_file 应触发审批");
         assert!(req.summary.contains("notes/plan.md"));
         assert!(req.summary.contains("打开文件"));
         // open_page：跳转页面无需确认（放行）
-        assert!(policy.evaluate("open-ui", &json!({"action": "open_page", "page": "calendar"})).is_none());
+        assert!(
+            policy
+                .evaluate(
+                    "open-ui",
+                    &json!({"action": "open_page", "page": "calendar"})
+                )
+                .is_none()
+        );
         // 开关关闭时不弹
         let off = DestructiveWritePolicy::new(false);
-        assert!(off.evaluate("open-ui", &json!({"action": "open_file", "relativePath": "a.md"})).is_none());
+        assert!(
+            off.evaluate(
+                "open-ui",
+                &json!({"action": "open_file", "relativePath": "a.md"})
+            )
+            .is_none()
+        );
     }
 
     fn load_approval_rules_for_test() -> Vec<ApprovalRule> {

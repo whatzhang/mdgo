@@ -359,10 +359,10 @@
             // 之前这里用 parseObsidianToHTML，会额外做 %%注释%% 删除、==高亮== 包装、![[]] 嵌入替换，
             // 模型输出里出现这些字符时会被改写，和 Agent 页表现不一致，故统一到 parseWiki。
             // 唯一保留的文档侧差异：相对媒体路径要替换成可访问 URL（markedParse 的第二个参数）。
+            // 模型输出始终是不可信内容：流式和最终态都必须净化，失败则退回纯文本。
+            if (typeof DOMPurify === 'undefined') { body.textContent = src; return; }
             let html = await markedParse(parseWiki(src), !streaming);
-            if (!streaming && typeof DOMPurify !== 'undefined') {
-                try { html = DOMPurify.sanitize(html); } catch (e) { /* 净化失败则用原 HTML */ }
-            }
+            try { html = DOMPurify.sanitize(html); } catch (e) { body.textContent = src; return; }
             if (body.__docQaRenderToken !== token) return; // 已被更新的渲染取代
             body.innerHTML = html;
             if (!streaming) {

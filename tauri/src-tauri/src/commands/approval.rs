@@ -12,8 +12,10 @@
 
 use tauri::State;
 
-use crate::core::approval::{ApprovalDenial, ApprovalOutcome, ApprovalPolicy, ApprovalRequest, DenialCategory};
 use crate::AppState;
+use crate::core::approval::{
+    ApprovalDenial, ApprovalOutcome, ApprovalPolicy, ApprovalRequest, DenialCategory,
+};
 
 /// 前端回传审批结果。
 ///
@@ -87,17 +89,15 @@ fn mode_file_path() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     #[cfg(target_os = "macos")]
-    let base = std::path::PathBuf::from(
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-    )
-    .join("Library")
-    .join("Application Support");
+    let base =
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join("Library")
+            .join("Application Support");
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let base = std::path::PathBuf::from(
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-    )
-    .join(".local")
-    .join("share");
+    let base =
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join(".local")
+            .join("share");
     base.join("com.mdgo").join("approval_mode")
 }
 
@@ -109,18 +109,54 @@ pub fn load_approval_mode() -> ApprovalMode {
     }
 }
 
-/// 持久化权限模式（写文件失败仅记日志，不阻断模式切换——内存策略已生效）
-fn save_approval_mode(mode: ApprovalMode) {
+/// 持久化权限模式。写失败必须返回 Err；由调用方决定是否回滚内存状态。
+fn save_approval_mode(mode: ApprovalMode) -> Result<(), String> {
     let path = mode_file_path();
     if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            log::warn!("[approval] 创建配置目录失败: {}", e);
-            return;
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建审批配置目录失败: {e}"))?;
+    }
+    std::fs::write(&path, mode.as_str()).map_err(|e| format!("持久化权限模式失败: {e}"))?;
+    Ok(())
+}
+
+/// `approval.yaml` 无效时的安全策略：保留只读操作，其余一律拒绝。
+///
+/// 用户明确要求配置损坏时 fail-closed。内置的 ask/read-only/allow-all
+/// 默认策略仍然存在，但此时不能再靠它们“悄悄降级”，尤其不能在 allow-all
+/// 模式下把用户期望的 deny 规则丢掉。
+struct InvalidRulesPolicy {
+    reason: String,
+}
+
+impl ApprovalPolicy for InvalidRulesPolicy {
+    fn evaluate(&self, _tool: &str, _args: &serde_json::Value) -> Option<ApprovalRequest> {
+        None
+    }
+
+    fn deny(&self, tool: &str, args: &serde_json::Value) -> Option<String> {
+        if crate::core::agent::tool_policy::is_read_only_call_allowed(tool, args) {
+            None
+        } else {
+            Some(format!(
+                "审批规则配置无效，已进入只读保护模式：{}（请修复 approval.yaml）",
+                self.reason
+            ))
         }
     }
-    if let Err(e) = std::fs::write(&path, mode.as_str()) {
-        log::warn!("[approval] 持久化权限模式失败 ({}): {}", mode.as_str(), e);
-    }
+}
+
+/// 规则解析失败时使用的 fail-closed 策略集合。
+pub fn fail_closed_policies(reason: impl Into<String>) -> Vec<Box<dyn ApprovalPolicy>> {
+    vec![Box::new(InvalidRulesPolicy {
+        reason: reason.into(),
+    })]
+}
+
+/// 读取并校验审批规则；错误由启动/切换逻辑显式处理，不能 `unwrap_or_default`。
+pub fn load_rules_or_error() -> Result<Vec<crate::core::approval::policy::ApprovalRule>, String> {
+    crate::core::approval::policy::load_approval_rules(
+        &crate::core::approval::policy::default_rules_path(),
+    )
 }
 
 /// 按模式构建策略集合（对齐 lib.rs 启动时的组装：默认策略 + 配置策略叠加）。
@@ -131,9 +167,9 @@ pub fn policies_for_mode(
     let mut policies: Vec<Box<dyn ApprovalPolicy>> = Vec::new();
     // 配置驱动策略始终前置（allow/deny 规则短路默认策略；lib.rs 启动逻辑同）
     if !config_rules.is_empty() {
-        policies.push(Box::new(crate::core::approval::policy::ConfigApprovalPolicy::new(
-            config_rules,
-        )));
+        policies.push(Box::new(
+            crate::core::approval::policy::ConfigApprovalPolicy::new(config_rules),
+        ));
     }
     match mode {
         ApprovalMode::Ask => {
@@ -197,8 +233,13 @@ impl ApprovalPolicy for AllowAllPolicy {
 
 /// 查询当前权限模式（前端按钮初始化显示）。
 #[tauri::command]
-pub fn approval_get_mode() -> String {
-    load_approval_mode().as_str().to_string()
+pub fn approval_get_mode(state: State<'_, AppState>) -> String {
+    state
+        .approval_mode
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_str()
+        .to_string()
 }
 
 /// 切换权限模式（热生效：替换 gate 策略集 + 持久化）。
@@ -206,25 +247,25 @@ pub fn approval_get_mode() -> String {
 /// - `mode`: `ask` / `read-only` / `allow-all`
 /// - 配置驱动规则（approval.yaml）始终叠加（allow/deny 规则优先于模式默认策略）
 #[tauri::command]
-pub async fn approval_set_mode(
-    state: State<'_, AppState>,
-    mode: String,
-) -> Result<String, String> {
+pub async fn approval_set_mode(state: State<'_, AppState>, mode: String) -> Result<String, String> {
     let mode = ApprovalMode::from_str(mode.trim())
         .ok_or_else(|| "权限模式非法（应为 ask / read-only / allow-all）".to_string())?;
 
-    // 叠加配置驱动规则（与启动时一致：加载 approval.yaml；失败留默认空）
-    let rules = crate::core::approval::policy::load_approval_rules(
-        &crate::core::approval::policy::default_rules_path(),
-    )
-    .unwrap_or_default();
+    // 配置无效时不得切换/放行：返回错误，保持之前已生效的安全策略。
+    let rules = load_rules_or_error()
+        .map_err(|e| format!("审批规则配置无效，未切换权限模式：{e}（请修复 approval.yaml）"))?;
 
+    // 先落盘，再改内存。写失败时 gate 与 effective mode 均保持原值。
+    save_approval_mode(mode)?;
     if let Some(gate) = &state.approval_gate {
         gate.set_policies(policies_for_mode(mode, rules));
-        log::info!("[approval] 权限模式切换为 {}", mode.as_str());
     } else {
         log::warn!("[approval] 审批门未启用（approval_gate=None），仅持久化模式");
     }
-    save_approval_mode(mode);
+    *state
+        .approval_mode
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = mode;
+    log::info!("[approval] 权限模式切换为 {}", mode.as_str());
     Ok(mode.as_str().to_string())
 }

@@ -26,9 +26,9 @@ window.mdgo.core = window.mdgo.core || {};
 // ====== 后端服务地址 ======
 let HOLIDAY_API = 'https://timor.tech/api/holiday/year/'; // 节假日接口，拼接年份使用
 // ====== 本地 LLM 配置 ======
-let LOCAL_LLM_ENDPOINT = 'http://192.168.31.152:12345/v1/chat/completions';
-let LOCAL_LLM_TOKEN = 'token';
-let LOCAL_LLM_MODEL = 'gemma-4-e4b-it';
+let LOCAL_LLM_ENDPOINT = '';
+let LOCAL_LLM_TOKEN = '';
+let LOCAL_LLM_MODEL = '';
 // 协议：'openai' = OpenAI 兼容 Chat Completions；'anthropic' = Anthropic Messages API
 const LLM_VENDOR_PRESETS = [
     { id: 'openai', name: 'OpenAI', protocol: 'openai', baseURL: 'https://api.openai.com/v1', models: [], docs: 'https://platform.openai.com/docs' },
@@ -49,6 +49,9 @@ const ACTIVE_PROFILE_STORAGE_KEY = 'mdgo_active_model_profile';
 let LOCAL_LLM_PROTOCOL = 'openai';   // 当前活跃接入层的协议（openai | anthropic）
 let MODEL_PROFILES = [];             // 接入层列表：每条含 name + models[]（多模型）+ 当前选中的 model
 let ACTIVE_PROFILE_ID = '';          // 当前活跃接入层 id
+// 已确认写入系统凭据库的 profile id；只有这些 profile 的 apiKey 会从普通 Store 中剥离。
+// 迁移失败/纯浏览器模式仍保留原数据，避免为了“看起来安全”而丢 key。
+let _llmKeyringProfileIds = new Set();
 
 /** 按厂商 id 查询预设（找不到返回 null） */
 function llmGetVendorById(vendorId) {
@@ -139,19 +142,60 @@ function applyActiveProfileToGlobals() {
     // think 档位由聊天区独立管理，切换模型不覆盖
 }
 function persistModelProfiles() {
-    safeLocalStorageSet(MODEL_PROFILES_STORAGE_KEY, JSON.stringify(MODEL_PROFILES));
+    const backend = llmProbeBackendAvailable();
+    const persisted = MODEL_PROFILES.map(p => {
+        const copy = { ...p };
+        if (backend && _llmKeyringProfileIds.has(p.id)) delete copy.apiKey;
+        return copy;
+    });
+    safeLocalStorageSet(MODEL_PROFILES_STORAGE_KEY, JSON.stringify(persisted));
     safeLocalStorageSet(ACTIVE_PROFILE_STORAGE_KEY, ACTIVE_PROFILE_ID);
 }
-/** 初始化接入层列表。
- *  只接受新结构（name + models[]）；历史上"一条配置=一个模型"的旧数据直接丢弃
- *  （软件仍在测试阶段，不做兼容迁移）。 */
+/** 旧版单模型 profile → 当前 name + models[] 结构（只做确定性迁移，不丢 apiKey）。 */
+function llmUpgradeLegacyProfile(raw) {
+    if (!raw || typeof raw !== 'object') return raw;
+    if (Array.isArray(raw.models) && raw.models.length > 0) return raw;
+    const modelName = String(raw.model || raw.modelName || raw.defaultModel || '').trim();
+    const baseURL = String(raw.baseURL || raw.baseUrl || raw.endpoint || '').trim();
+    if (!modelName || !baseURL) return raw;
+    return {
+        ...raw,
+        name: String(raw.name || raw.vendorId || modelName).trim(),
+        baseURL,
+        model: modelName,
+        models: [{
+            name: modelName,
+            contextLength: Number(raw.contextLength || raw.context_length) || AGENT_LIMITS.contextLength,
+            maxTokens: Number(raw.maxTokens || raw.max_tokens) || AGENT_LIMITS.maxTokens,
+        }],
+    };
+}
+/** 初始化接入层列表（兼容旧结构；无法理解的数据脱敏隔离，不静默覆盖）。 */
 function initModelProfiles() {
     let profiles = [];
+    _llmKeyringProfileIds = new Set();
     try {
         const raw = safeLocalStorageGet(MODEL_PROFILES_STORAGE_KEY);
         if (raw) {
             const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed)) profiles = parsed.filter(llmIsValidProfile).map(llmSanitizeProfile);
+            const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.profiles) ? parsed.profiles : []);
+            const rejected = [];
+            for (const original of list) {
+                const upgraded = llmUpgradeLegacyProfile(original);
+                if (llmIsValidProfile(upgraded)) profiles.push(llmSanitizeProfile(upgraded));
+                else if (original && typeof original === 'object') {
+                    const { apiKey: _drop, token: _drop2, ...safe } = original;
+                    rejected.push(safe);
+                }
+            }
+            if (rejected.length) {
+                safeLocalStorageSet('mdgo_model_profiles_quarantine', JSON.stringify({
+                    at: new Date().toISOString(),
+                    reason: '无法迁移的模型 profile；已移除凭据字段，原始普通 Store 保留以便人工恢复',
+                    entries: rejected,
+                }));
+                console.warn('[llm] 有无法自动迁移的旧模型配置，已脱敏隔离:', rejected.length);
+            }
         }
     } catch (e) { profiles = []; }
     MODEL_PROFILES = profiles;
@@ -186,66 +230,117 @@ function llmSanitizeProfile(p) {
         vendorId: p.vendorId || 'custom',
         protocol: p.protocol === 'anthropic' ? 'anthropic' : 'openai',
         baseURL: String(p.baseURL).trim(),
-        apiKey: p.apiKey || '',
+        apiKey: typeof p.apiKey === 'string' ? p.apiKey : '',
         model,
         models: unique,
     };
 }
+/** 把旧 Store 明文 key 迁到 keyring，并给已迁移 profile 回填内存 key（不落盘）。 */
+async function llmHydrateProfileSecretsFromBackend() {
+    if (!llmProbeBackendAvailable()) return false;
+    let ok = true;
+    for (const p of MODEL_PROFILES) {
+        try {
+            if (p.apiKey && !_llmKeyringProfileIds.has(p.id)) {
+                await window.__TAURI__.core.invoke('llm_secret_set_profile', {
+                    profileId: p.id, apiKey: p.apiKey,
+                });
+                _llmKeyringProfileIds.add(p.id);
+            } else if (!_llmKeyringProfileIds.has(p.id)) {
+                const key = await window.__TAURI__.core.invoke('llm_secret_get_profile', { profileId: p.id });
+                p.apiKey = typeof key === 'string' ? key : '';
+                _llmKeyringProfileIds.add(p.id);
+            }
+        } catch (e) {
+            ok = false;
+            console.warn('[llm] 系统凭据库迁移/读取失败（保留原始 Store 数据）:', e);
+        }
+    }
+    applyActiveProfileToGlobals();
+    if (ok) {
+        persistModelProfiles();
+        try { await window.__tauriStorageFlush?.(); } catch (_) { /* 下一步同步仍会报错 */ }
+    }
+    return ok;
+}
 /** 保存模型列表：持久化 + 全局生效 + 同步后端（单一保存入口） */
-function saveModelProfiles() {
+async function saveModelProfiles() {
     persistModelProfiles();
     applyActiveProfileToGlobals();
-    syncLlmConfigToBackend();
+    try { await window.__tauriStorageFlush?.(); } catch (e) {
+        console.warn('[llm] 模型配置落盘确认失败:', e);
+    }
+    const pushed = await syncLlmConfigToBackend();
+    if (!pushed && llmProbeBackendAvailable() && ACTIVE_PROFILE_ID) {
+        showNotification('模型配置已写入本地，但同步到后端失败；请重试或查看日志', 'warning', 3500);
+    }
     // 同步聊天区模型下拉（若已初始化）
     if (typeof renderChatModelSelector === 'function') renderChatModelSelector();
+    return pushed;
 }
 /** 切换当前活跃接入层 */
-function llmSetActiveProfile(id) {
+async function llmSetActiveProfile(id) {
     if (!llmGetProfileById(id)) return false;
     ACTIVE_PROFILE_ID = id;
-    saveModelProfiles();
-    return true;
+    return await saveModelProfiles();
 }
 /** 切换当前活跃接入层内的选中模型（Agent 页模型选择器调用） */
-function llmSetActiveModel(modelName) {
+async function llmSetActiveModel(modelName) {
     const p = llmGetActiveProfile();
     if (!p) return false;
     const entry = llmGetModelEntry(p, modelName);
     if (!entry) return false;
     if (p.model === entry.name) return true;
     p.model = entry.name;
-    saveModelProfiles(); // 持久化 + 重算全局（含该模型自己的 context/maxTokens）+ 同步后端
+    await saveModelProfiles(); // 持久化 + 重算全局 + 同步后端
     return true;
 }
 /** 从触发元素读取 data-id 设为活跃（内联 onclick 安全入口，避免字符串注入面） */
-function llmSetActiveFromEl(trigger) {
+async function llmSetActiveFromEl(trigger) {
     const id = trigger && trigger.dataset ? trigger.dataset.id : '';
-    if (id && llmSetActiveProfile(id)) renderSettingModelList();
+    if (id && await llmSetActiveProfile(id)) renderSettingModelList();
 }
 /** 新增/更新模型配置（同 id 更新，否则新增；首条自动设为活跃） */
-function llmUpsertProfile(profile) {
-    const existing = llmGetProfileById(profile.id);
+async function llmUpsertProfile(profile) {
+    const id = profile.id || ('profile-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+    profile.id = id;
+    if (llmProbeBackendAvailable()) {
+        // 先写系统凭据库；失败则不修改内存 profile，也不显示“已保存”。
+        await window.__TAURI__.core.invoke('llm_secret_set_profile', {
+            profileId: id, apiKey: profile.apiKey || '',
+        });
+        _llmKeyringProfileIds.add(id);
+    }
+    const existing = llmGetProfileById(id);
     if (existing) {
         Object.assign(existing, profile);
     } else {
-        profile.id = profile.id || ('profile-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
         MODEL_PROFILES.push(profile);
     }
     if (MODEL_PROFILES.length === 1 || profile.id === ACTIVE_PROFILE_ID) {
         ACTIVE_PROFILE_ID = profile.id;
     }
-    saveModelProfiles();
+    await saveModelProfiles();
     return profile.id;
 }
 /** 删除模型配置（删除活跃项时自动切换到第一条） */
-function llmDeleteProfile(id) {
+async function llmDeleteProfile(id) {
     const idx = MODEL_PROFILES.findIndex(p => p.id === id);
     if (idx === -1) return false;
+    if (llmProbeBackendAvailable()) {
+        // 先删除系统凭据库里的 key；失败就不动界面数据和普通配置。
+        await window.__TAURI__.core.invoke('llm_secret_delete_profile', { profileId: id });
+    }
     MODEL_PROFILES.splice(idx, 1);
     if (ACTIVE_PROFILE_ID === id) {
         ACTIVE_PROFILE_ID = MODEL_PROFILES.length ? MODEL_PROFILES[0].id : '';
     }
-    saveModelProfiles();
+    _llmKeyringProfileIds.delete(id);
+    if (!ACTIVE_PROFILE_ID) {
+        if (!await llmClearActiveConfig()) return false;
+    } else {
+        await saveModelProfiles();
+    }
     return true;
 }
 /** Anthropic Messages API 请求地址（兼容用户填 base 或 base/v1） */
@@ -1317,10 +1412,12 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('DOMContentLoaded', async () => {
     initDiffModel();
     compileAllRules();
-    // 接入层（模型配置）必须**无条件**初始化：这些值存在 localStorage，
-    // 不能依赖 initFromStorage 里 loadSetting() 的条件分支（该分支可能被跳过，
-    // 导致 MODEL_PROFILES / LOCAL_LLM_* 为空，随后把空或旧默认值推给后端）。
+    // Tauri 适配器和 Store 尚未就绪时读取会被当成空列表；必须先等待，再迁移
+    // 旧 profile 并把 key 收入系统凭据库。
+    if (window.__tauriInitPromise) await window.__tauriInitPromise;
+    if (window.__tauriStorageReady) await window.__tauriStorageReady;
     initModelProfiles();
+    await llmHydrateProfileSecretsFromBackend();
     await initAll();
     // 启动后再校准一次后端配置（后端已从磁盘恢复；这里用接入层当前值覆盖，
     // 兜住"上次保存后又在别的会话改过接入层"的情况）。
@@ -12387,19 +12484,21 @@ async function markedParse(str, doReplaceMedia = true) {
 function renderChatMarkdown(text) {
     if (!text) return '';
     const rawHtml = markedMd(parseWiki(text));
+    // 模型输出不是可信 HTML：任何解析/净化失败都回退为纯文本，绝不把原文直接交给 DOM。
+    if (typeof DOMPurify === 'undefined') return escapeHtml(text).replace(/\n/g, '<br>');
     try {
-        return typeof DOMPurify !== 'undefined' ? DOMPurify.sanitize(rawHtml) : rawHtml;
+        return DOMPurify.sanitize(rawHtml);
     } catch (e) {
         console.error('DOMPurify 渲染失败:', e);
         return escapeHtml(text);
     }
 }
 
-/** 流式期间的轻量渲染：只 marked.parse（模型输出可信），跳过 DOMPurify 降本。
- * 最终版在 llm:done / rag:done 用完整 renderChatMarkdown（含 sanitize）重新渲染覆盖。 */
+/** 流式期间也不能跳过净化：模型回复可能夹带原始 HTML/事件属性，后续最终态替换
+ * 无法撤销已经执行的事件处理器。这里直接复用完整安全渲染；正确性优先于省一次
+ * sanitize。 */
 function renderChatMarkdownStream(text) {
-    if (!text) return '';
-    return markedMd(parseWiki(text));
+    return renderChatMarkdown(text);
 }
 
 // 初始化拖拽排序
@@ -16115,20 +16214,16 @@ async function downloadBlob(blob, fileName) {
         return;
     }
     try {
-        const ext = (fileName.split(DOT).pop() || '').toLowerCase();
-        const filters = ext
-            ? [{ name: ext.toUpperCase() + ' 文件', extensions: [ext] }]
-            : undefined;
-        const savePath = await window.__TAURI__.dialog.save({
-            defaultPath: fileName,
-            filters: filters,
-        });
-        if (!savePath) return; // 用户取消
+        // 库外保存必须由 Rust 原生对话框签发一次性 grant；渲染层不能自报任意输出路径。
+        const picked = await window.__TAURI__.core.invoke('fs_pick_save_path', { defaultName: fileName });
+        if (!picked || !picked.path) return; // 用户取消
+        const savePath = picked.path;
         const arrayBuffer = await blob.arrayBuffer();
         const bytes = new Uint8Array(arrayBuffer);
         await window.__TAURI__.core.invoke('write_file_binary', {
             path: savePath,
             content: Array.from(bytes),
+            grantToken: picked.grantToken,
         });
         showNotification('✓ 已保存：' + savePath, 'success');
         // 在系统资源管理器中定位并高亮显示该文件
@@ -22281,6 +22376,24 @@ async function syncLlmConfigToBackend() {
     }
 }
 
+/** 显式撤销当前模型配置（删除最后一个接入层时调用；不依赖空 endpoint 的“跳过同步”）。 */
+async function llmClearActiveConfig() {
+    _llmSyncedFingerprint = '';
+    if (!window.__TAURI__?.core?.invoke) return true;
+    try {
+        await window.__TAURI__.core.invoke('llm_clear_active_config', {
+            dirPath: currentRootPath || null,
+        });
+        return true;
+    } catch (e) {
+        console.error('[llm] 撤销后端模型密钥失败:', e);
+        if (typeof showNotification === 'function') {
+            showNotification('删除模型配置失败：' + llmErrorMessage(e), 'error', 4000);
+        }
+        return false;
+    }
+}
+
 /** 当前模型配置的指纹（用于判断“后端是否已是最新配置”） */
 let _llmSyncedFingerprint = '';
 function _llmConfigFingerprint() {
@@ -23762,7 +23875,7 @@ function toggleChatModelSelector(event) {
 }
 
 /** 切换当前接入层内的模型（含流式中保护）。trigger 从 data-model 读取模型名 */
-function chatSelectModel(trigger) {
+async function chatSelectModel(trigger) {
     if (chatStreaming) { showNotification('生成中，请稍后再切换模型', 'warning'); return; }
     const modelName = trigger && trigger.dataset ? trigger.dataset.model : '';
     if (!modelName) return;
@@ -23774,7 +23887,7 @@ function chatSelectModel(trigger) {
         if (popup) popup.style.display = 'none';
         return;
     }
-    if (!llmSetActiveModel(modelName)) return;
+    if (!await llmSetActiveModel(modelName)) return;
     // 切换后应用 think 档位（独立于模型）
     applyChatThinkLevel();
     renderChatModelSelector();
@@ -27731,14 +27844,18 @@ async function indexUnindexedDir() {
 /** 渲染设置面板中的模型列表 */
 
 /** 删除接入层（带确认；删除活跃项自动切换）。trigger 从 data-id 读取 */
-function llmDeleteProfileConfirm(trigger) {
+async function llmDeleteProfileConfirm(trigger) {
     const id = trigger && trigger.dataset ? trigger.dataset.id : '';
     const p = llmGetProfileById(id);
     if (!p) return;
     if (!window.confirm(`确定删除接入层「${p.name}」？该层下的 ${llmProfileModels(p).length} 个模型会一并删除。`)) return;
-    llmDeleteProfile(id);
-    renderSettingModelList();
-    showNotification('✓ 接入层已删除', 'success');
+    try {
+        if (!await llmDeleteProfile(id)) return;
+        renderSettingModelList();
+        showNotification('✓ 接入层已删除，相关密钥已从系统凭据库清除', 'success');
+    } catch (e) {
+        showNotification('✗ 删除接入层失败：' + llmErrorMessage(e), 'error');
+    }
 }
 
 /** 打开新增/编辑接入层模态。
@@ -28076,7 +28193,7 @@ function openModelProfileModal(trigger) {
     });
 
     // 保存
-    overlay.querySelector('#mpp-save').addEventListener('click', () => {
+    overlay.querySelector('#mpp-save').addEventListener('click', async () => {
         const vendorId = vendorSel.value;
         const vendor = llmGetVendorById(vendorId);
         const layerName = nameInput.value.trim();
@@ -28085,7 +28202,10 @@ function openModelProfileModal(trigger) {
         const modelName = currentModelName();
         if (!layerName) { showNotification('✗ 请填写接入层名称', 'warning'); nameInput.focus(); return; }
         if (!baseURL) { showNotification('✗ 请填写接口地址', 'warning'); return; }
-        if (!/^https?:\/\//i.test(baseURL)) { showNotification('✗ 接口地址需以 http:// 或 https:// 开头', 'warning'); return; }
+        if (!/^https:\/\//i.test(baseURL) && !/^http:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseURL)) {
+            showNotification('✗ 模型接口需使用 HTTPS；仅 localhost / 127.0.0.1 / [::1] 可使用 HTTP', 'warning');
+            return;
+        }
         if (!modelName) { showNotification('✗ 请填写模型名称', 'warning'); return; }
         // 把当前输入框里的参数落到当前模型条目；不在清单里的手填模型则新建条目
         const params = {
@@ -28113,9 +28233,15 @@ function openModelProfileModal(trigger) {
             model: modelName,
             models,
         };
-        const savedId = llmUpsertProfile(profile);
+        let savedId;
+        try {
+            savedId = await llmUpsertProfile(profile);
+        } catch (e) {
+            showNotification('✗ 保存模型配置或系统密钥失败：' + llmErrorMessage(e), 'error');
+            return;
+        }
         // 新建接入层即设为当前：保存后 Agent 页应立即看到这一层的模型（需求 1）
-        if (!existing && savedId) llmSetActiveProfile(savedId);
+        if (!existing && savedId) await llmSetActiveProfile(savedId);
         closeModal(); // 走统一关闭入口，顺带清理可能打开着的模型菜单
         renderSettingModelList();
         showNotification('✓ 接入层已保存', 'success');

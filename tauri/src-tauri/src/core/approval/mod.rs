@@ -96,11 +96,7 @@ pub trait ApprovalPolicy: Send + Sync {
 /// 测试实现为 mock,无需任何真实通道。超时语义由通道保证:超时视为拒绝(fail-closed)。
 #[async_trait]
 pub trait ApprovalTransport: Send + Sync {
-    async fn request_approval(
-        &self,
-        req: &ApprovalRequest,
-        timeout: Duration,
-    ) -> ApprovalOutcome;
+    async fn request_approval(&self, req: &ApprovalRequest, timeout: Duration) -> ApprovalOutcome;
 }
 
 /// 审批门:组合多个策略 + 同一 run 内已决缓存(避免多轮弹窗)。
@@ -157,18 +153,26 @@ impl ApprovalGate {
     }
 
     /// 检查一次工具调用。`Ok(())` = 放行;`Err(denial)` = 拒绝,携带原因类别。
-    pub async fn check(&self, run_id: &str, tool: &str, args: &Value) -> Result<(), ApprovalDenial> {
+    pub async fn check(
+        &self,
+        run_id: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<(), ApprovalDenial> {
         // 0a. 策略级放行(配置 allow 规则直接放行并短路其余策略)
-        if self.policies.lock().map(|p| p.iter().any(|p| p.allow(tool, args))).unwrap_or(false) {
+        let allowed = {
+            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().any(|p| p.allow(tool, args))
+        };
+        if allowed {
             return Ok(());
         }
         // 0b. 策略级拒绝(配置规则直接禁止,不弹窗、不缓存——每次调用都被拒)
-        if let Some(reason) = self
-            .policies
-            .lock()
-            .ok()
-            .and_then(|p| p.iter().find_map(|p| p.deny(tool, args)))
-        {
+        let denied = {
+            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().find_map(|p| p.deny(tool, args))
+        };
+        if let Some(reason) = denied {
             return Err(ApprovalDenial {
                 category: DenialCategory::PolicyDenied,
                 reason,
@@ -177,10 +181,8 @@ impl ApprovalGate {
 
         // 1. 策略判定:首个命中者决定是否需要审批(无命中 → 放行)
         let req = {
-            let guard = match self.policies.lock() {
-                Ok(g) => g,
-                Err(_) => return Ok(()), // 策略锁异常时放行（fail-open 保可用性）
-            };
+            // 策略集合是安全边界：锁中毒也继续使用其中状态，不能 fail-open 放行。
+            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
             guard.iter().find_map(|p| p.evaluate(tool, args))
         };
         let Some(req) = req else {
@@ -223,10 +225,8 @@ fn canonical(args: &Value) -> String {
     fn canon(v: &Value) -> String {
         match v {
             Value::Object(map) => {
-                let mut entries: Vec<(String, String)> = map
-                    .iter()
-                    .map(|(k, val)| (k.clone(), canon(val)))
-                    .collect();
+                let mut entries: Vec<(String, String)> =
+                    map.iter().map(|(k, val)| (k.clone(), canon(val))).collect();
                 entries.sort();
                 entries
                     .iter()
@@ -243,8 +243,8 @@ fn canonical(args: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct AlwaysAskPolicy;
 
@@ -327,10 +327,11 @@ mod tests {
             Box::new(t),
             Duration::from_secs(5),
         );
-        assert!(gate
-            .check("run1", "edit", &args(r#"{"rel_path":"a.md"}"#))
-            .await
-            .is_ok());
+        assert!(
+            gate.check("run1", "edit", &args(r#"{"rel_path":"a.md"}"#))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -362,9 +363,10 @@ mod tests {
             }),
             Duration::from_secs(5),
         );
-        assert!(gate
-            .check("run1", "read", &args(r#"{"rel_path":"a.md"}"#))
-            .await
-            .is_ok());
+        assert!(
+            gate.check("run1", "read", &args(r#"{"rel_path":"a.md"}"#))
+                .await
+                .is_ok()
+        );
     }
 }

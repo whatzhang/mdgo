@@ -276,7 +276,7 @@
                             </div>
                         </div>
                         <div class="setting-section" id="setting-rag-section">
-                            <div class="setting-section-title">RAG 检索参数 <span class="setting-help setting-help-md" data-tippy-content="检索链路分四段（召回 → 融合 → 精排 → 聚合），三个阈值各管一段，分数域不同、不能互相比较：\n① 向量最低分（默认 0.35，余弦域）：召回阶段过滤只命中向量、无 BM25/符号佐证的噪声，越大越严。\n② 最低分数（默认 0.3，RRF 归一化域）：聚合阶段最后一道过滤；RRF 已按本批最高分归一到 0~1，衡量离本批最佳结果多近，不是语义相似度。\n③ 精排最低分（默认 0，sigmoid 域）：仅启用精排时生效，作用在 Cross-Encoder 的 sigmoid(logit) 上；0 表示不按精排分丢弃。\n调参顺序：查不到 → 先降「最低分数」；结果太杂 → 升「向量最低分」；开精排后召回变差 → 先把「精排最低分」调回 0。">ⓘ</span><button type="button" class="rag-reset-btn" id="${inputId('ragReset')}" title="恢复本区所有参数为默认值">恢复默认</button></div>
+                            <div class="setting-section-title">检索参数 <span class="setting-help" data-tippy-content="检索链路分四段（召回 → 融合 → 精排 → 聚合），三个阈值各管一段，分数域不同、不能互相比较：\n① 向量最低分（默认 0.35，余弦域）：召回阶段过滤只命中向量、无 BM25/符号佐证的噪声，越大越严。\n② 最低分数（默认 0.3，RRF 归一化域）：聚合阶段最后一道过滤；RRF 已按本批最高分归一到 0~1，衡量离本批最佳结果多近，不是语义相似度。\n③ 精排最低分（默认 0，sigmoid 域）：仅启用精排时生效，作用在 Cross-Encoder 的 sigmoid(logit) 上；0 表示不按精排分丢弃。\n调参顺序：查不到 → 先降「最低分数」；结果太杂 → 升「向量最低分」；开精排后召回变差 → 先把「精排最低分」调回 0。">ⓘ</span><button type="button" class="rag-reset-btn" id="${inputId('ragReset')}" title="恢复本区所有参数为默认值">恢复默认</button></div>
                             <div class="setting-section-body">
                                 <div id="setting-rag-grid">
                                     <div class="setting-row">
@@ -364,16 +364,48 @@
                                 </div>
                             </div>
                         </div>
+                        <div class="setting-section model-settings" id="setting-local-model-section">
+                            <div class="setting-section-title">本地检索模型 <span class="setting-help" data-tippy-content="模型用于语义检索与知识库问答；是否启用精排在下方“高级检索参数”中单独控制。">ⓘ</span></div>
+                            <div class="setting-section-body">
+                                <div class="model-grid">
+                                    <article class="model-card" id="${inputId('localModelEmbeddingCard')}" data-state="missing">
+                                        <div class="model-card__top">
+                                            <span class="model-card__type">语义检索 · Embedding</span>
+                                            <span class="model-status" id="${inputId('localModelEmbeddingStatus')}" role="status">检查中</span>
+                                        </div>
+                                        <h2 class="model-card__name" id="${inputId('localModelEmbeddingName')}">bge-m3</h2>
+                                        <div class="model-card__path-wrap" id="${inputId('localModelEmbeddingPathWrap')}" hidden>
+                                            <code class="model-card__path" id="${inputId('localModelEmbeddingPath')}"></code>
+                                        </div>
+                                    </article>
+                                    <article class="model-card" id="${inputId('localModelRerankerCard')}" data-state="missing">
+                                        <div class="model-card__top">
+                                            <span class="model-card__type">重排 · Reranker</span>
+                                            <span class="model-status" id="${inputId('localModelRerankerStatus')}" role="status">检查中</span>
+                                        </div>
+                                        <h2 class="model-card__name" id="${inputId('localModelRerankerName')}">bge-reranker-base</h2>
+                                        <div class="model-card__path-wrap" id="${inputId('localModelRerankerPathWrap')}" hidden>
+                                            <code class="model-card__path" id="${inputId('localModelRerankerPath')}"></code>
+                                        </div>
+                                    </article>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                      <div class="setting-modal-footer">
+                         <button class="btn btn-sm" id="${inputId('diagnostics')}" title="仅在本机生成脱敏日志与配置健康摘要，不上传网络" style="display:none;">生成诊断包</button>
                          <button class="btn btn-sm" id="${inputId('cancel')}">取消</button>
                          <button class="btn btn-primary btn-sm" id="${inputId('save')}">确认</button>
                      </div>
                 </div>
             `;
             document.body.appendChild(overlay);
+            let localModelPollTimer = 0;
+            let localModelPollBusy = false;
+            let localModelPollStopped = false;
             // RAG 检索参数：从后端内存配置回填（后端已从 setting.json 的 rag 段加载）
             void hydrateRagSettings();
+            void initLocalModelPanel();
             // 渲染模型接入列表（v2：多模型配置）
             renderSettingModelList();
             // AI 内联建议设置回填
@@ -505,10 +537,120 @@
                 } else if (Array.isArray(mdHelpTippy)) {
                     mdHelpTippy.forEach(t => t.destroy());
                 }
+                stopLocalModelPanel();
                 overlay.remove();
             }
             overlay.querySelector('.setting-modal-close').addEventListener('click', () => closeModal(false));
             document.getElementById(inputId('cancel')).addEventListener('click', () => closeModal(false));
+            document.getElementById(inputId('diagnostics')).addEventListener('click', async () => {
+                const btn = document.getElementById(inputId('diagnostics'));
+                if (btn) btn.disabled = true;
+                try {
+                    const dir = await window.__TAURI__.core.invoke('diagnostics_build');
+                    showNotification('✓ 诊断包已生成（未上传）：' + dir, 'success', 8000);
+                    console.info('[diagnostics] saved to', dir);
+                } catch (e) {
+                    showNotification('✗ 生成诊断包失败：' + (e?.message || e), 'error', 5000);
+                } finally {
+                    if (btn) btn.disabled = false;
+                }
+            });
+            function stopLocalModelPanel() {
+                localModelPollStopped = true;
+                if (localModelPollTimer) {
+                    clearTimeout(localModelPollTimer);
+                    localModelPollTimer = 0;
+                }
+            }
+
+            function scheduleLocalModelRefresh(delay) {
+                if (localModelPollStopped) return;
+                if (localModelPollTimer) clearTimeout(localModelPollTimer);
+                localModelPollTimer = setTimeout(() => {
+                    localModelPollTimer = 0;
+                    void refreshLocalModelPanel();
+                }, delay);
+            }
+
+            function setLocalModelStatus(statusEl, cardEl, item) {
+                if (!statusEl || !cardEl) return;
+                let state = 'missing';
+                let label = '未下载';
+                if (item && item.cached) {
+                    state = 'downloaded';
+                    label = '已下载';
+                } else if (item && item.downloading) {
+                    state = 'downloading';
+                    label = '下载中';
+                    const total = Number(item.total_bytes) || 0;
+                    if (total > 0) {
+                        const pct = Math.max(0, Math.min(100, Math.floor((Number(item.downloaded_bytes) || 0) * 100 / total)));
+                        if (pct > 0) label += ' ' + pct + '%';
+                    }
+                } else if (item && item.error) {
+                    state = 'failed';
+                    label = '下载失败';
+                }
+                statusEl.textContent = label;
+                statusEl.className = 'model-status' + (state === 'missing' ? '' : ' model-status--' + state);
+                statusEl.title = '';
+                cardEl.dataset.state = state;
+            }
+
+            function renderLocalModelPanel(info) {
+                if (localModelPollStopped || !info) return;
+                const embedding = info.embedding || {};
+                const reranker = info.reranker || {};
+                const updateCard = (prefix, item) => {
+                    const card = document.getElementById(inputId(prefix + 'Card'));
+                    const status = document.getElementById(inputId(prefix + 'Status'));
+                    const name = document.getElementById(inputId(prefix + 'Name'));
+                    const pathWrap = document.getElementById(inputId(prefix + 'PathWrap'));
+                    const path = document.getElementById(inputId(prefix + 'Path'));
+                    setLocalModelStatus(status, card, item);
+                    if (name && item.name) name.textContent = item.name;
+                    const showPath = !!(item.cached && item.path);
+                    if (pathWrap) pathWrap.hidden = !showPath;
+                    if (path) {
+                        path.textContent = showPath ? item.path : '';
+                        path.title = showPath ? item.path : '';
+                    }
+                };
+                updateCard('localModelEmbedding', embedding);
+                updateCard('localModelReranker', reranker);
+                if (embedding.downloading || reranker.downloading) scheduleLocalModelRefresh(700);
+            }
+
+            async function refreshLocalModelPanel() {
+                if (localModelPollStopped || localModelPollBusy) return;
+                if (!window.__TAURI__?.core?.invoke) return;
+                localModelPollBusy = true;
+                try {
+                    const info = await window.__TAURI__.core.invoke('local_model_cache_info');
+                    renderLocalModelPanel(info);
+                } catch (e) {
+                    if (localModelPollStopped) return;
+                    [['localModelEmbeddingCard', 'localModelEmbeddingStatus'], ['localModelRerankerCard', 'localModelRerankerStatus']].forEach(([cardId, statusId]) => {
+                        const card = document.getElementById(inputId(cardId));
+                        const status = document.getElementById(inputId(statusId));
+                        if (status) {
+                            status.textContent = '状态未知';
+                            status.className = 'model-status';
+                            status.title = String(e?.message || e);
+                        }
+                        if (card) card.dataset.state = 'unknown';
+                        const pathWrap = document.getElementById(inputId(cardId.replace('Card', 'PathWrap')));
+                        if (pathWrap) pathWrap.hidden = true;
+                    });
+                    scheduleLocalModelRefresh(3000);
+                } finally {
+                    localModelPollBusy = false;
+                }
+            }
+
+            function initLocalModelPanel() {
+                void refreshLocalModelPanel();
+            }
             overlay.addEventListener('click', async (e) => { if (e.target === overlay) await closeModal(false); });
 
             document.getElementById(inputId('save')).addEventListener('click', async () => {
@@ -604,7 +746,6 @@
                     const settingsJson = JSON.stringify({
                         nginxConfPath: NGINX_CONF_PATH,
                         localLlmEndpoint: LOCAL_LLM_ENDPOINT,
-                        localLlmToken: LOCAL_LLM_TOKEN,
                         localLlmModel: LOCAL_LLM_MODEL,
                         // 协议必须随配置一起落盘：缺失会让后端把 Anthropic 接入层回落成 OpenAI
                         localLlmProtocol: LOCAL_LLM_PROTOCOL,
@@ -631,9 +772,26 @@
                     const submitted = ragHydrated ? collectRagSettings() : null;
                     if (submitted && applied) {
                         const mismatch = [];
-                        if (applied.top_k !== undefined && applied.top_k !== submitted.topK) mismatch.push(`Top-K 提交 ${submitted.topK} / 生效 ${applied.top_k}`);
-                        if (applied.chunk_size !== undefined && applied.chunk_size !== submitted.chunkSize) mismatch.push(`分块大小 提交 ${submitted.chunkSize} / 生效 ${applied.chunk_size}`);
-                        if (mismatch.length) showNotification(`RAG 参数未完全生效：${mismatch.join('；')}（可能被窗口预算拒绝），详见日志`, 'warning');
+                        // 全量回读：不能只比较两项而让其余字段静默“保存成功”。
+                        const backendNames = {
+                            topK: 'top_k', minScore: 'min_score', chunkSize: 'chunk_size',
+                            chunkOverlap: 'chunk_overlap', fusionAlpha: 'fusion_alpha',
+                            maxContextDocs: 'max_context_docs', maxChunksPerDoc: 'max_chunks_per_doc',
+                            candidateK: 'candidate_k', rrfK: 'rrf_k', vecMinScore: 'vec_min_score',
+                            rerankMinScore: 'rerank_min_score', rerankMaxCandidates: 'rerank_max_candidates',
+                            rerankBlend: 'rerank_blend', bm25MsmRatio: 'bm25_msm_ratio',
+                            rerankerEnabled: 'reranker_enabled', evidenceCheckEnabled: 'evidence_check_enabled',
+                        };
+                        for (const [field, gotKey] of Object.entries(backendNames)) {
+                            const got = applied[gotKey];
+                            const want = submitted[field];
+                            if (got === undefined || got === null) continue;
+                            const equal = typeof want === 'number'
+                                ? Math.abs(Number(got) - want) < 1e-6
+                                : Boolean(got) === Boolean(want);
+                            if (!equal) mismatch.push(`${field} 提交 ${want} / 生效 ${got}`);
+                        }
+                        if (mismatch.length) showNotification(`RAG 参数未完全生效：${mismatch.join('；')}，详见日志`, 'warning', 5000);
                     }
                     compileAllRules();
                     // 把含「文档索引排除」的最新黑名单同步到后端 ConfigStore：
@@ -839,24 +997,20 @@
         }
 
         async function loadAppSettings() {
-            try {
-                const setting = await window.__TAURI__.core.invoke('kb_load_setting', { dirPath: currentRootPath });
-                if (setting && typeof setting === 'object') return setting;
-            } catch (e) {
-                console.warn('Tauri 加载设置失败，回退本地文件:', e);
-            }
+            if (!window.__TAURI__?.core?.invoke) return undefined;
+            // 损坏/权限错误必须抛到 loadSetting；不能当作“文件不存在”再写默认覆盖原配置。
+            const setting = await window.__TAURI__.core.invoke('kb_load_setting', { dirPath: currentRootPath });
+            if (setting && typeof setting === 'object') return setting;
+            throw new Error('后端返回了无效的设置对象');
         }
 
         async function loadSetting() {
             try {
-                const setting = await loadAppSettings();
+                const setting = await loadAppSettings() || {};
                 NGINX_CONF_PATH = (typeof setting.nginxConfPath === 'string')
                     ? setting.nginxConfPath
                     : NGINX_CONF_PATH;
                 LOCAL_LLM_ENDPOINT = normalizeLlmEndpoint(setting.localLlmEndpoint);
-                LOCAL_LLM_TOKEN = (typeof setting.localLlmToken === 'string')
-                    ? setting.localLlmToken
-                    : LOCAL_LLM_TOKEN;
                 LOCAL_LLM_MODEL = (typeof setting.localLlmModel === 'string')
                     ? setting.localLlmModel
                     : LOCAL_LLM_MODEL;
@@ -874,6 +1028,7 @@
                 compileAllRules();
                 // 初始化模型配置（含旧单配置迁移），再同步后端
                 initModelProfiles();
+                await llmHydrateProfileSecretsFromBackend();
                 // 加载配置后同步 LLM 配置到后端（等落定再继续，避免后续请求用到未同步的配置）
                 await syncLlmConfigToBackend();
                 // AI 内联建议设置（V1.1：持久化于 setting.json 的 inlineSuggest 字段）
@@ -887,6 +1042,11 @@
                 return setting;
             } catch (e) {
                 console.error('加载设置文件失败:', e);
+                if (window.__TAURI__?.core?.invoke) {
+                    // 后端报告损坏/权限错误时只提示，原文件已由后端隔离/保留，不覆盖。
+                    showNotification('读取设置失败：' + (e?.message || e) + '（原文件未被覆盖）', 'error', 5000);
+                    return getDefaultSetting();
+                }
                 // 文件不存在时，用系统常量创建默认 setting.json 并持久化
                 const defaults = getDefaultSetting();
                 try {
@@ -904,7 +1064,6 @@
             return {
                 nginxConfPath: NGINX_CONF_PATH,
                 localLlmEndpoint: LOCAL_LLM_ENDPOINT,
-                localLlmToken: LOCAL_LLM_TOKEN,
                 localLlmModel: LOCAL_LLM_MODEL,
                 localLlmProtocol: LOCAL_LLM_PROTOCOL,
                 localLlmReasoningEffort: LOCAL_LLM_REASONING_EFFORT,

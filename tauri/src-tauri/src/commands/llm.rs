@@ -1787,7 +1787,10 @@ pub async fn agent_query(
                     (hits, Some(vec))
                 }
                 None => {
-                    log::warn!("[agent_query] [1]: 原始查询向量化失败 query={} skipping", &q_orig);
+                    log::warn!(
+                        "[agent_query] [1]: 原始查询向量化失败 query_chars={} skipping",
+                        q_orig.chars().count()
+                    );
                     (Vec::new(), None)
                 }
             }

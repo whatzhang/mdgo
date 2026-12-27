@@ -54,21 +54,22 @@
     // 虚拟文件句柄 — 兼容 FileSystemFileHandle
     // =====================================================
     class TauriFileHandle {
-        constructor(filePath) {
+        constructor(filePath, grantToken = null) {
             this._path = filePath;
+            this._grantToken = grantToken;
             this.name = _basename(filePath);
             this.kind = 'file';
         }
 
         /** 删除文件 */
         async remove() {
-            await invoke('delete', { path: this._path });
+            await invoke('delete', { path: this._path, grantToken: this._grantToken });
         }
 
         /** 获取 File 对象（模拟） */
         async getFile() {
-            const meta = await invoke('get_file_meta', { path: this._path });
-            const content = await invoke('read_file_binary', { path: this._path });
+            const meta = await invoke('get_file_meta', { path: this._path, grantToken: this._grantToken });
+            const content = await invoke('read_file_binary', { path: this._path, grantToken: this._grantToken });
             const mimeType = this._getMimeType(this.name);
             const blob = new Blob(
                 [new Uint8Array(content)],
@@ -136,12 +137,12 @@
 
         /** 只获取文件元数据，不读取文件内容（用于扫描等高性能场景） */
         async getFileMeta() {
-            return await invoke('get_file_meta', { path: this._path });
+            return await invoke('get_file_meta', { path: this._path, grantToken: this._grantToken });
         }
 
         /** 创建可写流 */
         async createWritable() {
-            return new TauriWritableStream(this._path);
+            return new TauriWritableStream(this._path, this._grantToken);
         }
 
         /** 查询权限 */
@@ -159,8 +160,9 @@
     // 虚拟可写流 — 兼容 FileSystemWritableFileStream
     // =====================================================
     class TauriWritableStream {
-        constructor(filePath) {
+        constructor(filePath, grantToken = null) {
             this._path = filePath;
+            this._grantToken = grantToken;
             this._position = 0;
             this._buffer = null;
             this._isOpen = true;
@@ -252,16 +254,17 @@
                 this._mergeBuffer();
             }
             if (this._buffer === null) {
-                await invoke('write_file_atomic', { path: this._path, content: '' });
+                await invoke('write_file_atomic', { path: this._path, content: '', grantToken: this._grantToken });
                 return;
             }
             if (this._isBinary) {
                 await invoke('write_file_binary', {
                     path: this._path,
                     content: Array.from(this._buffer),
+                    grantToken: this._grantToken,
                 });
             } else {
-                await invoke('write_file_atomic', { path: this._path, content: this._buffer });
+                await invoke('write_file_atomic', { path: this._path, content: this._buffer, grantToken: this._grantToken });
             }
         }
 
@@ -293,8 +296,9 @@
     // 虚拟目录句柄 — 兼容 FileSystemDirectoryHandle
     // =====================================================
     class TauriDirectoryHandle {
-        constructor(dirPath) {
+        constructor(dirPath, grantToken = null) {
             this._path = dirPath.replace(/[/\\]+$/, '');
+            this._grantToken = grantToken;
             this.name = _basename(this._path);
             this.kind = 'directory';
         }
@@ -306,12 +310,12 @@
 
         /** 异步迭代器：遍历目录内容 */
         async *values() {
-            const entries = await invoke('read_dir', { path: this._path });
+            const entries = await invoke('read_dir', { path: this._path, grantToken: this._grantToken });
             for (const entry of entries) {
                 if (entry.kind === 'directory') {
-                    yield new TauriDirectoryHandle(entry.path);
+                yield new TauriDirectoryHandle(entry.path, this._grantToken);
                 } else {
-                    yield new TauriFileHandle(entry.path);
+                yield new TauriFileHandle(entry.path, this._grantToken);
                 }
             }
         }
@@ -320,33 +324,33 @@
         async getDirectoryHandle(name, options) {
             const subPath = _joinPath(this._path, name);
             if (options && options.create) {
-                await invoke('create_dir', { path: subPath });
+                await invoke('create_dir', { path: subPath, grantToken: this._grantToken });
             } else {
-                const exists = await invoke('exists', { path: subPath });
+                const exists = await invoke('exists', { path: subPath, grantToken: this._grantToken });
                 if (!exists) throw new TypeError(`目录不存在: ${name}`);
             }
-            return new TauriDirectoryHandle(subPath);
+            return new TauriDirectoryHandle(subPath, this._grantToken);
         }
 
         /** 获取文件句柄 */
         async getFileHandle(name, options) {
             const filePath = _joinPath(this._path, name);
             if (options && options.create) {
-                const exists = await invoke('exists', { path: filePath });
+                const exists = await invoke('exists', { path: filePath, grantToken: this._grantToken });
                 if (!exists) {
-                    await invoke('write_file', { path: filePath, content: '' });
+                    await invoke('write_file', { path: filePath, content: '', grantToken: this._grantToken });
                 }
             } else {
-                const exists = await invoke('exists', { path: filePath });
+                const exists = await invoke('exists', { path: filePath, grantToken: this._grantToken });
                 if (!exists) throw new TypeError(`文件不存在: ${name}`);
             }
-            return new TauriFileHandle(filePath);
+            return new TauriFileHandle(filePath, this._grantToken);
         }
 
         /** 删除子目录/文件 */
         async removeEntry(name, options) {
             const targetPath = _joinPath(this._path, name);
-            await invoke('delete', { path: targetPath });
+            await invoke('delete', { path: targetPath, grantToken: this._grantToken });
         }
 
         /** 查询权限 */
@@ -371,44 +375,29 @@
 
     /** 替换 showDirectoryPicker */
     window.showDirectoryPicker = async function (options) {
-        const selected = await open({
-            directory: true,
-            multiple: false,
-            title: '选择目录',
-        });
-        if (!selected) {
+        const picked = await invoke('fs_pick_folder');
+        if (!picked) {
             throw new DOMException('用户取消了选择', 'AbortError');
         }
-        return new TauriDirectoryHandle(selected);
+        return new TauriDirectoryHandle(picked.path, picked.grantToken);
     };
 
     /** 替换 showOpenFilePicker */
     window.showOpenFilePicker = async function (options) {
-        const filters = _buildFilters(options);
-        const selected = await open({
-            directory: false,
-            multiple: !!(options && options.multiple),
-            filters: filters,
-            title: '选择文件',
-        });
-        if (!selected) {
+        const picked = await invoke('fs_pick_files', { multiple: !!(options && options.multiple) });
+        if (!picked || picked.length === 0) {
             throw new DOMException('用户取消了选择', 'AbortError');
         }
-        const paths = Array.isArray(selected) ? selected : [selected];
-        return paths.map((p) => new TauriFileHandle(p));
+        return picked.map((p) => new TauriFileHandle(p.path, p.grantToken));
     };
 
     /** 替换 showSaveFilePicker */
     window.showSaveFilePicker = async function (options) {
-        const filters = _buildFilters(options);
-        const selected = await save({
-            filters: filters,
-            title: '保存文件',
-        });
-        if (!selected) {
+        const picked = await invoke('fs_pick_save_path', { defaultName: options?.suggestedName || null });
+        if (!picked || !picked.path) {
             throw new DOMException('用户取消了保存', 'AbortError');
         }
-        return new TauriFileHandle(selected);
+        return new TauriFileHandle(picked.path, picked.grantToken);
     };
 
     /** 暴露 Tauri 句柄工厂，供其他适配器使用 */

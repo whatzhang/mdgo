@@ -3,11 +3,12 @@
 // 直接给出明确报错，而不是满屏 unresolved import。
 #[cfg(not(any(
     target_os = "windows",
-    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+    all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
 )))]
-compile_error!(
-    "mdgo 仅支持 Windows 与 macOS（Apple Silicon / Intel x86_64）；Linux 不受支持"
-);
+compile_error!("mdgo 仅支持 Windows 与 macOS（Apple Silicon / Intel x86_64）；Linux 不受支持");
 
 mod commands;
 // 🟠 L31：`core` 保持私有（不暴露整个 core 层公共 API 面）；benchmark bin 通过
@@ -34,6 +35,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::core::agent::planner::PlanDecision;
+use crate::core::approval::transport::IpcApprovalTransport;
+use crate::core::knowledge::bookmark::enrichment::BookmarkSummarizer;
+use crate::core::skill::metrics::SkillMetrics;
+use crate::core::skill::{SkillRegistry, SkillStore};
+use crate::core::subagent::LruResultStore;
+use crate::core::{ConfigStore, Indexer, IndexerConfig, WatcherService};
+use crate::services::llm::BookmarkSummaryOut;
 use commands::llm::TaskRegistry;
 use commands::system::SystemMonitorState;
 use futures_util::future::BoxFuture;
@@ -42,14 +51,6 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_window_state::{StateFlags, WindowExt};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
-use crate::core::knowledge::bookmark::enrichment::BookmarkSummarizer;
-use crate::services::llm::BookmarkSummaryOut;
-use crate::core::subagent::LruResultStore;
-use crate::core::{ConfigStore, Indexer, IndexerConfig, WatcherService};
-use crate::core::skill::{SkillRegistry, SkillStore};
-use crate::core::skill::metrics::SkillMetrics;
-use crate::core::approval::transport::IpcApprovalTransport;
-use crate::core::agent::planner::PlanDecision;
 
 use crate::core::approval::{ApprovalGate, ApprovalOutcome};
 
@@ -161,17 +162,18 @@ pub struct AppState {
         tokio::sync::Mutex<std::collections::HashMap<String, services::llm::LLMClient>>,
     /// Skill 注册表（内存读写分离 + DB 缓存同步）
     pub skill_registry: Arc<SkillRegistry>,
-    
+
     /// Skill 执行指标收集器（环形缓冲 + 聚合统计）
     pub skill_metrics: Arc<SkillMetrics>,
     /// 工具审批门（破坏性操作确认）；None = 未启用（保持原行为）
     pub approval_gate: Option<Arc<ApprovalGate>>,
+    /// 当前真正生效的权限模式（内存为准；不能通过重读磁盘伪装成已切换成功）
+    pub approval_mode: std::sync::RwLock<crate::commands::approval::ApprovalMode>,
     /// 审批挂起表（IPC 审批通道与 approval_respond 共享，单一数据源）
     pub approval_pending:
         Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalOutcome>>>>,
     /// 规划确认挂起表（plan:request 与 plan_respond 共享，单一数据源）
-    pub plan_pending:
-        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<PlanDecision>>>>,
+    pub plan_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<PlanDecision>>>>,
     /// 用户澄清提问挂起表（ask_user_question 工具与 question_respond 共享，单一数据源；
     /// 应答值 = 用户回答文本，None = 用户取消/未回答）
     pub user_question_pending:
@@ -191,20 +193,33 @@ pub struct AppState {
     /// 上一请求过程摘要（自我调节 one-shot 槽：下一请求注入 system 后即清除）
     pub last_process_summary: std::sync::Mutex<Option<String>>,
     /// Prompt 模板存储（按知识库目录惰性创建，`{dir}/.mdgo/mdgo.db`）
-    pub prompt_stores:
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<crate::services::prompt::PromptStore>>>,
+    pub prompt_stores: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::services::prompt::PromptStore>>,
+    >,
     /// 全局 Prompt 存储（用户数据目录 `{APPDATA}/com.mdgo/prompts.db`，跨项目共享，进程内单例）
-    pub global_prompt_store: std::sync::Mutex<Option<std::sync::Arc<crate::services::prompt::GlobalPromptStore>>>,
+    pub global_prompt_store:
+        std::sync::Mutex<Option<std::sync::Arc<crate::services::prompt::GlobalPromptStore>>>,
     /// MCP 服务器注册表（v2：配置 + 生命周期 + 工具清单）
     pub mcp: Arc<crate::core::mcp::McpRegistry>,
     /// 日程存储（按知识库目录惰性创建）
-    pub schedule_stores:
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<crate::core::schedule::sqlite::SqliteStore>>>>,
+    pub schedule_stores: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<std::sync::Mutex<crate::core::schedule::sqlite::SqliteStore>>,
+        >,
+    >,
     /// 书签知识资产存储（按知识库目录惰性创建；Arc 共享给 Enrichment Worker）
-    pub bookmark_stores:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<crate::core::knowledge::bookmark::BookmarkStore>>>>>,
+    pub bookmark_stores: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                std::sync::Arc<std::sync::Mutex<crate::core::knowledge::bookmark::BookmarkStore>>,
+            >,
+        >,
+    >,
     /// 书签 Enrichment 后台 Worker（消费 bookmark_jobs，RAW → READY）
-    pub bookmark_worker: std::sync::Arc<crate::core::knowledge::bookmark::enrichment::EnrichmentWorker>,
+    pub bookmark_worker:
+        std::sync::Arc<crate::core::knowledge::bookmark::enrichment::EnrichmentWorker>,
     /// 农历/节假日/调休服务（全局单例，调休缓存于 %APPDATA%/com.mdgo/schedule_cache）
     pub schedule_day_info: std::sync::Arc<dyn crate::core::schedule::lunar::DayInfoProvider>,
     /// 日程提醒调度器（tokio 后台循环，到点经 schedule:reminder 事件推前端）
@@ -216,8 +231,9 @@ pub struct AppState {
         std::sync::Arc<crate::commands::inline_completion::InlineCompletionState>,
     /// 内联建议交互统计存储（按知识库目录惰性创建，`{dir}/.mdgo/mdgo.db` 的
     /// `inline_suggest_events` 表；供知识库大屏面板查询）
-    pub inline_suggest_stores:
-        std::sync::Mutex<HashMap<String, std::sync::Arc<services::inline_suggest::InlineSuggestStore>>>,
+    pub inline_suggest_stores: std::sync::Mutex<
+        HashMap<String, std::sync::Arc<services::inline_suggest::InlineSuggestStore>>,
+    >,
 }
 
 /// 基于 AppState LLM 配置的「书签摘要提供者」，注入 Enrichment Worker 使用。
@@ -265,7 +281,11 @@ impl AppState {
     /// 获取或创建某知识库目录的日程存储（共享 Arc<Mutex>，所有读写路径共用同一把锁，
     /// 避免工具闭包 / IPC 命令 / 提醒调度器并发写同一数据库导致丢失更新）。
     /// dir_path 先规范化（防穿越 + 同目录多写法命中同一缓存实例）。
-    pub fn schedule_store(&self, dir_path: &str) -> Result<std::sync::Arc<std::sync::Mutex<crate::core::schedule::sqlite::SqliteStore>>, String> {
+    pub fn schedule_store(
+        &self,
+        dir_path: &str,
+    ) -> Result<std::sync::Arc<std::sync::Mutex<crate::core::schedule::sqlite::SqliteStore>>, String>
+    {
         let key = crate::core::db::global::sanitize_kb_dir(dir_path)?;
         let key_str = key.to_string_lossy().to_string();
         let mut map = self
@@ -304,7 +324,10 @@ impl AppState {
         &self,
         app: &tauri::AppHandle,
     ) -> Result<std::sync::Arc<crate::services::prompt::GlobalPromptStore>, String> {
-        let mut slot = self.global_prompt_store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .global_prompt_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(store) = slot.as_ref() {
             return Ok(store.clone());
         }
@@ -318,10 +341,16 @@ impl AppState {
     pub fn bookmark_store(
         &self,
         dir_path: &str,
-    ) -> Result<std::sync::Arc<std::sync::Mutex<crate::core::knowledge::bookmark::BookmarkStore>>, String> {
+    ) -> Result<
+        std::sync::Arc<std::sync::Mutex<crate::core::knowledge::bookmark::BookmarkStore>>,
+        String,
+    > {
         let key = crate::core::db::global::sanitize_kb_dir(dir_path)?;
         let key_str = key.to_string_lossy().to_string();
-        let mut map = self.bookmark_stores.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .bookmark_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(store) = map.get(&key_str) {
             return Ok(store.clone());
         }
@@ -342,7 +371,8 @@ impl AppState {
         model: &str,
         api_key: &str,
     ) -> Result<services::llm::LLMClient, String> {
-        self.llm_client_for_cfg(endpoint, model, api_key, None).await
+        self.llm_client_for_cfg(endpoint, model, api_key, None)
+            .await
     }
 
     /// 按模型角色路由客户端（P0-6）：规划/摘要可用独立轻量模型，缺省回退主模型；
@@ -353,8 +383,13 @@ impl AppState {
         role: ModelRole,
     ) -> Result<services::llm::LLMClient, String> {
         let model = cfg.model_for_role(role).to_string();
-        self.llm_client_for_cfg(&cfg.endpoint, &model, &cfg.api_key, cfg.reasoning_effort.as_deref())
-            .await
+        self.llm_client_for_cfg(
+            &cfg.endpoint,
+            &model,
+            &cfg.api_key,
+            cfg.reasoning_effort.as_deref(),
+        )
+        .await
     }
 
     /// 带 reasoning_effort 的客户端工厂（供 commands 层主对话/聊天流式链路使用；
@@ -366,7 +401,13 @@ impl AppState {
         api_key: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<services::llm::LLMClient, String> {
-        let fingerprint = format!("{}|{}|{}|{}", endpoint, model, api_key, reasoning_effort.unwrap_or(""));
+        let fingerprint = format!(
+            "{}|{}|{}|{}",
+            endpoint,
+            model,
+            api_key,
+            reasoning_effort.unwrap_or("")
+        );
         let mut cache = self.llm_client_cache.lock().await;
         if let Some(client) = cache.get(&fingerprint) {
             return Ok(client.clone());
@@ -400,13 +441,8 @@ impl AppState {
             return Ok(Arc::clone(store));
         }
         // 聊天数据存储在 {dir_path}/.mdgo/mdgo.db
-        let db_dir = std::path::Path::new(&key_str)
-            .join(".mdgo");
-        let store = Arc::new(
-            services::chat::ChatStore::new(
-                &db_dir.to_string_lossy(),
-            )?,
-        );
+        let db_dir = std::path::Path::new(&key_str).join(".mdgo");
+        let store = Arc::new(services::chat::ChatStore::new(&db_dir.to_string_lossy())?);
         stores.insert(key_str, Arc::clone(&store));
         Ok(store)
     }
@@ -424,11 +460,10 @@ impl AppState {
             return Ok(Arc::clone(store));
         }
         // AI 历史数据存储在 {dir_path}/.mdgo/mdgo.db
-        let db_dir = std::path::Path::new(&key_str)
-            .join(".mdgo");
-        let store = Arc::new(
-            services::ai_history::AiHistoryStore::new(&db_dir.to_string_lossy())?,
-        );
+        let db_dir = std::path::Path::new(&key_str).join(".mdgo");
+        let store = Arc::new(services::ai_history::AiHistoryStore::new(
+            &db_dir.to_string_lossy(),
+        )?);
         stores.insert(key_str, Arc::clone(&store));
         Ok(store)
     }
@@ -448,9 +483,9 @@ impl AppState {
             return Ok(Arc::clone(store));
         }
         let db_dir = std::path::Path::new(&key_str).join(".mdgo");
-        let store = Arc::new(
-            services::ai_summary::AiSummaryStore::new(&db_dir.to_string_lossy())?,
-        );
+        let store = Arc::new(services::ai_summary::AiSummaryStore::new(
+            &db_dir.to_string_lossy(),
+        )?);
         stores.insert(key_str, Arc::clone(&store));
         Ok(store)
     }
@@ -480,7 +515,10 @@ impl AppState {
     ) -> Result<Arc<services::inline_suggest::InlineSuggestStore>, String> {
         let key = crate::core::db::global::sanitize_kb_dir(dir_path)?;
         let key_str = key.to_string_lossy().to_string();
-        let mut stores = self.inline_suggest_stores.lock().map_err(|e| e.to_string())?;
+        let mut stores = self
+            .inline_suggest_stores
+            .lock()
+            .map_err(|e| e.to_string())?;
         if let Some(store) = stores.get(&key_str) {
             return Ok(Arc::clone(store));
         }
@@ -519,19 +557,8 @@ pub fn run() {
     let on_changed: Arc<dyn Fn(&[String]) + Send + Sync> = Arc::new(|_paths: &[String]| {});
     let watcher = Arc::new(WatcherService::new(indexer.clone(), on_error, on_changed));
 
-    // ── 后台预下载 embedding 模型 ──
-    // 模型不随安装包内置，首次启动时静默在后台从 HuggingFace 仓库逐文件下载
-    // （ModelScope → hf-mirror 镜像 → HuggingFace 主站依次回退），不阻塞 UI；
-    // 即使失败也不影响启动，首次使用 embedding 时自动重试。
-    std::thread::spawn(|| {
-        match crate::core::db::utils::ensure_model_ready() {
-            Ok(p) => log::info!("[startup] embedding 模型已就绪: {}", p.display()),
-            Err(e) => log::warn!(
-                "[startup] embedding 模型后台预下载失败: {}（首次使用时将重试）",
-                e
-            ),
-        }
-    });
+    // 模型预下载不再无条件启动：在 setup 中读取用户同意；未授权时仅首次显式使用
+    // 才会按需下载，明确拒绝后则返回可操作错误，直到用户重新启用。
 
     // ── 模型/词典均为懒加载（2026-12-14 内存评审决策 D1/D2）──
     // embedding 会话与 Jieba 词典都不在启动时预热：首次检索/索引时按需加载
@@ -584,7 +611,6 @@ pub fn run() {
             commands::external_docs::notify_open_available(app);
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         // 记住主窗口上次的尺寸 / 位置 / 最大化状态，下次启动自动恢复。
         // 持久化文件为 app_config_dir 下的 .window-state.json。
@@ -612,6 +638,9 @@ pub fn run() {
                     let _ = window.set_focus();
                 }
             }
+            // 本地检索模型由应用自动准备：启动后后台预热 embedding，精排模型在首次启用并检索时
+            // 自动下载。下载状态只在系统设置中展示，不与“是否启用精排”这一业务开关耦合。
+            crate::commands::models::start_embedding_download();
             // Intel macOS：ORT 的 x86_64 官方运行时是独立动态库，只随 Intel DMG 打包。
             // Tauri 把它放进 Contents/Frameworks（签名时可一并签名，避免资源目录内
             // 未签名 dylib 被 Hardened Runtime 拒绝）。
@@ -650,15 +679,25 @@ pub fn run() {
             // 决定默认策略；配置驱动规则（approval.yaml）始终叠加。
             // 模式切换经 approval_set_mode 命令热生效。
             let approval_mode = crate::commands::approval::load_approval_mode();
-            let config_rules = crate::core::approval::policy::load_approval_rules(
-                &crate::core::approval::policy::default_rules_path(),
-            )
-            .unwrap_or_default();
-            if !config_rules.is_empty() {
-                log::info!("[approval] 已加载配置审批策略（{} 条规则）", config_rules.len());
-            }
-            let policies =
-                crate::commands::approval::policies_for_mode(approval_mode, config_rules);
+            let policies = match crate::commands::approval::load_rules_or_error() {
+                Ok(config_rules) => {
+                    if !config_rules.is_empty() {
+                        log::info!(
+                            "[approval] 已加载配置审批策略（{} 条规则）",
+                            config_rules.len()
+                        );
+                    }
+                    crate::commands::approval::policies_for_mode(approval_mode, config_rules)
+                }
+                Err(e) => {
+                    // 用户审批：规则损坏时 fail-closed，保留只读操作并拒绝其它工具。
+                    log::error!(
+                        "[approval] approval.yaml 无效，进入只读保护模式（所有写操作拒绝）: {}",
+                        e
+                    );
+                    crate::commands::approval::fail_closed_policies(e)
+                }
+            };
             log::info!("[approval] 启动权限模式: {}", approval_mode.as_str());
             // 审批挂起表：IPC 通道与 approval_respond 共享（依赖注入，非全局静态）
             let approval_pending: Arc<
@@ -728,6 +767,7 @@ pub fn run() {
                 skill_registry,
                 skill_metrics,
                 approval_gate: Some(approval_gate),
+                approval_mode: std::sync::RwLock::new(approval_mode),
                 approval_pending,
                 plan_pending: Arc::new(Mutex::new(HashMap::new())),
                 // 用户澄清提问挂起表（ask_user_question 工具 ↔ question_respond）
@@ -909,6 +949,9 @@ pub fn run() {
             commands::fs::create_dir,
             commands::fs::exists,
             commands::fs::get_file_meta,
+            commands::fs::fs_pick_files,
+            commands::fs::fs_pick_folder,
+            commands::fs::fs_pick_save_path,
             commands::external_docs::external_docs_take_pending,
             commands::external_docs::external_docs_register,
             commands::external_docs::external_docs_begin_edit,
@@ -950,6 +993,7 @@ pub fn run() {
             commands::system::start_monitor,
             commands::system::stop_monitor,
             commands::system::set_log_level,
+            commands::diagnostics::diagnostics_build,
             commands::clipboard::copy_to_clipboard,
             commands::knowledge::kb_index,
             commands::knowledge::kb_index_unindexed,
@@ -977,9 +1021,13 @@ pub fn run() {
             commands::config::kb_config_write,
             commands::config::kb_config_delete,
             commands::config::kb_update_llm_config,
+            commands::config::llm_clear_active_config,
             commands::config::kb_save_setting,
             commands::config::kb_load_setting,
             commands::config::kb_get_llm_config,
+            commands::secrets::llm_secret_get_profile,
+            commands::secrets::llm_secret_set_profile,
+            commands::secrets::llm_secret_delete_profile,
             commands::fs_watcher::kb_start_watcher,
             commands::fs_watcher::kb_stop_watcher,
             commands::fs_watcher::kb_set_indexing_enabled,
@@ -1134,6 +1182,7 @@ pub fn run() {
             commands::llm::agent_task_get,
             // LLM 端点探测（模型列表 / 连通性测试；绕开浏览器 CORS，见 commands/model_catalog.rs）
             commands::model_catalog::llm_catalog_probe,
+            commands::models::local_model_cache_info,
             // LLM 单轮对话（AI 面板 / 选区改写等；绕开浏览器 CORS，见 commands/llm_chat.rs）
             commands::llm_chat::llm_chat_complete,
             // PlantUML 渲染（外部服务此前由 WebView 直连，受同源策略拦截）
@@ -1262,6 +1311,14 @@ pub fn run() {
             commands::tree_completion::cancel_tree_node_completion,
         ]);
 
+    // 只信任 Rust 侧真实窗口拖放事件：把路径登记为会话级只读范围，供外部图片/RAW
+    // 导入这类合法功能读取；普通 IPC 调用不能伪造系统拖放。
+    let builder = builder.on_window_event(|_window, event| {
+        if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            crate::core::fs_policy::grant_dropped_paths(paths);
+        }
+    });
+
     // Windows/Linux：拦截主窗口关闭请求，点击右上角关闭按钮 → 隐藏到系统托盘。
     // 仅当托盘创建成功时才拦截；托盘不可用时走系统原生关闭逻辑，避免窗口隐藏后无法恢复。
     // macOS：遵循系统原生逻辑（红 X 关闭窗口，进程保留、Dock 可见），不注册拦截。
@@ -1284,10 +1341,8 @@ pub fn run() {
             // macOS：Finder 双击 / 拖到 Dock 通过 Apple Event 打开本地文件。
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &_event {
-                let files: Vec<std::path::PathBuf> = urls
-                    .iter()
-                    .filter_map(|u| u.to_file_path().ok())
-                    .collect();
+                let files: Vec<std::path::PathBuf> =
+                    urls.iter().filter_map(|u| u.to_file_path().ok()).collect();
                 if !files.is_empty() {
                     commands::external_docs::enqueue_open_paths(files);
                     crate::tray::show_main_window(_app_handle);
@@ -1296,8 +1351,8 @@ pub fn run() {
             }
             // 退出前收尾：恢复系统代理 + 停止 mihomo 内核（有界等待，避免退出卡死）
             if let tauri::RunEvent::ExitRequested { .. } = _event {
-                if let Some(state) = _app_handle
-                    .try_state::<std::sync::Arc<crate::core::vpn::VpnManager>>()
+                if let Some(state) =
+                    _app_handle.try_state::<std::sync::Arc<crate::core::vpn::VpnManager>>()
                 {
                     let manager = state.inner().clone();
                     let _ = tauri::async_runtime::block_on(async move {
@@ -1309,9 +1364,9 @@ pub fn run() {
                     });
                 }
                 // 退出前刷新 Function Tool / 子 Agent 指标的内存队列（有界等待，失败不阻塞退出）
-                crate::core::agent::exec_metrics::flush_blocking(
-                    std::time::Duration::from_millis(1500),
-                );
+                crate::core::agent::exec_metrics::flush_blocking(std::time::Duration::from_millis(
+                    1500,
+                ));
             }
             // macOS：点击 Dock 图标 → 恢复/重新打开主窗口（系统原生习惯）
             #[cfg(target_os = "macos")]
@@ -1460,7 +1515,12 @@ impl RotatingLogWriter {
                 .append(true)
                 .open(&self.path)?,
         );
-        self.written = self.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+        self.written = self
+            .file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         Ok(())
     }
 
@@ -1513,6 +1573,44 @@ impl std::io::Write for RotatingLogWriter {
 fn init_logging() {
     let log_dir = log_dir_global();
     let log_path = log_dir.join("mdgo.log");
+    // 最小崩溃证据：panic hook 在任何 unwinding/abort 前执行，独立追加而不依赖
+    // 可能处于锁定状态的 tracing writer。Release 仍保留 panic=abort 的产物体积收益。
+    {
+        let panic_path = log_dir.join("panic.log");
+        std::panic::set_hook(Box::new(move |info| {
+            use std::io::Write as _;
+            if let Some(parent) = panic_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+                .unwrap_or("<non-string panic payload>");
+            let safe_payload: String = payload.chars().take(300).collect();
+            let thread = std::thread::current();
+            let line = format!(
+                "{} panic thread={:?} location={} message={}\n",
+                chrono::Local::now().to_rfc3339(),
+                thread.name().unwrap_or("<unnamed>"),
+                location,
+                safe_payload.replace('\n', " ")
+            );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&panic_path)
+            {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.sync_all();
+            }
+        }));
+    }
 
     // log:: → tracing 桥接：现有 log:: 宏进入统一 subscriber（target 保留）
     let _ = tracing_log::LogTracer::init();
@@ -1577,7 +1675,7 @@ fn init_logging() {
 /// - Windows: `%APPDATA%/com.mdgo/logs/`
 /// - macOS:   `~/Library/Logs/mdgo/`
 /// - Linux:   `~/.cache/mdgo/logs/`
-fn log_dir_global() -> std::path::PathBuf {
+pub(crate) fn log_dir_global() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
         std::env::var("APPDATA")
@@ -1586,21 +1684,17 @@ fn log_dir_global() -> std::path::PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        std::path::PathBuf::from(
-            std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-        )
-        .join("Library")
-        .join("Logs")
-        .join("mdgo")
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join("Library")
+            .join("Logs")
+            .join("mdgo")
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        std::path::PathBuf::from(
-            std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()),
-        )
-        .join(".cache")
-        .join("mdgo")
-        .join("logs")
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+            .join(".cache")
+            .join("mdgo")
+            .join("logs")
     }
 }
 

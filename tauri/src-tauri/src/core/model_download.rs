@@ -1,7 +1,38 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// embedding 模型的进程内下载状态（供设置页实时显示；不是持久配置）。
+static EMBEDDING_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// 当前清单里所有文件的字节数之和（用于设置页进度和磁盘空间预检）。
+pub const EMBEDDING_TOTAL_BYTES: u64 = 2_289_582_685;
+pub const RERANKER_TOTAL_BYTES: u64 = 1_129_559_171;
+
+pub fn embedding_downloading() -> bool {
+    EMBEDDING_DOWNLOADING.load(Ordering::Acquire)
+}
+
+struct DownloadingFlagGuard;
+impl Drop for DownloadingFlagGuard {
+    fn drop(&mut self) {
+        EMBEDDING_DOWNLOADING.store(false, Ordering::Release);
+    }
+}
+
+/// 读取下载临时目录的当前字节数；UI 用它显示进度，失败/未开始返回 0。
+/// 不读已完成目录（已完成由缓存就绪标志判断），也不访问缓存以外的路径。
+pub fn temporary_download_bytes(name: &str) -> u64 {
+    let dir = model_root_dir().join(format!("{name}.download"));
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
 
 // ─── 下载源配置 ───
 //
@@ -28,18 +59,50 @@ pub const MODEL_REPO: &str = "Xenova/bge-m3";
 /// 固定 revision（commit SHA）：避免默认分支漂移导致不同用户拿到不同权重。
 /// 镜像（hf-mirror）同样支持 `resolve/{sha}/`；ModelScope 无该 commit 时回退 master。
 pub const MODEL_REVISION: &str = "4de13258303883538bd53b696b452bf8099f0858";
-/// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
+/// 文件映射：(仓库内路径, 本地文件名, 受信任 SHA-256)。
+///
+/// 摘要来自固定的 HuggingFace revision（见 [`MODEL_REVISION`]）。镜像可以在
+/// 分支上移动，但只有字节与这些摘要完全一致才会安装；小文件的
+/// config/tokenizer 与权重一样是完整性边界，而不是只检查“能解析”。
 ///
 /// 注意：BGE-M3 的 ONNX 权重是**外部数据**形态（`model.onnx` 0.6MB + `model.onnx_data` 2.16GB），
 /// 两个文件必须同目录，ORT 会按 `<model>.onnx_data` 约定自动加载。
-pub const MODEL_FILES: &[(&str, &str)] = &[
-    ("config.json", "config.json"),
-    ("tokenizer.json", "tokenizer.json"),
-    ("tokenizer_config.json", "tokenizer_config.json"),
-    ("special_tokens_map.json", "special_tokens_map.json"),
-    ("sentencepiece.bpe.model", "sentencepiece.bpe.model"),
-    ("onnx/model.onnx", "model.onnx"),
-    ("onnx/model.onnx_data", "model.onnx_data"),
+pub const MODEL_FILES: &[(&str, &str, &str)] = &[
+    (
+        "config.json",
+        "config.json",
+        "734a79bf12d388c1467a4e3ab625f45de7f6906cffcfb93a1eca1787504bed95",
+    ),
+    (
+        "tokenizer.json",
+        "tokenizer.json",
+        "6710678b12670bc442b99edc952c4d996ae309a7020c1fa0096dd245c2faf790",
+    ),
+    (
+        "tokenizer_config.json",
+        "tokenizer_config.json",
+        "7e4c1cc848840aeccdd763458c18dd525eb0f795c992e00ebe9c28554e7db2d4",
+    ),
+    (
+        "special_tokens_map.json",
+        "special_tokens_map.json",
+        "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835",
+    ),
+    (
+        "sentencepiece.bpe.model",
+        "sentencepiece.bpe.model",
+        "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+    ),
+    (
+        "onnx/model.onnx",
+        "model.onnx",
+        "5d89a0010dd39aa2cfa8b22bb49f06904c5bbf5877135f877da419480f40cde3",
+    ),
+    (
+        "onnx/model.onnx_data",
+        "model.onnx_data",
+        "1eebfb28493f67bba03ce0ef64bfdc7fc5a3bd9d7493f818bb1d78cd798416b4",
+    ),
 ];
 
 /// 模型完整性必需文件（与 embedding::ensure_initialized 一致）
@@ -59,19 +122,38 @@ pub const RERANKER_MODEL_NAME: &str = "bge-reranker-base";
 /// HuggingFace 仓库（Xenova 导出版；XLM-R base，FP32 单文件约 1.06GB）
 pub const RERANKER_MODEL_REPO: &str = "Xenova/bge-reranker-base";
 /// 固定 revision（commit SHA）：精排分数缓存键也引用它，换权重即失效
-pub const RERANKER_MODEL_REVISION: Option<&str> =
-    Some("280bcc27a84e0b898c251e06fddb25171bd9b101");
-/// 文件映射：(仓库内路径, 本地文件名)。权重放最后，先下载小文件。
+pub const RERANKER_MODEL_REVISION: Option<&str> = Some("280bcc27a84e0b898c251e06fddb25171bd9b101");
+/// 文件映射：(仓库内路径, 本地文件名, 受信任 SHA-256)。权重放最后，先下载小文件。
 ///
 /// 说明：
 /// 打分：`sigmoid([B,1] logits)`，输出极小、可 batch 16。
 /// 本地统一命名 `model.onnx`，与 `rerank::ensure_initialized` 的完整性检查一致。
-pub const RERANKER_MODEL_FILES: &[(&str, &str)] = &[
-    ("config.json", "config.json"),
-    ("tokenizer.json", "tokenizer.json"),
-    ("tokenizer_config.json", "tokenizer_config.json"),
-    ("special_tokens_map.json", "special_tokens_map.json"),
-    ("onnx/model.onnx", "model.onnx"),
+pub const RERANKER_MODEL_FILES: &[(&str, &str, &str)] = &[
+    (
+        "config.json",
+        "config.json",
+        "b6575b9d5be20d6747417c8e20c5a0db1636356e0b6d422d7244c628423c4d4c",
+    ),
+    (
+        "tokenizer.json",
+        "tokenizer.json",
+        "48564c5c7d3fa64d85d95e65414a542385f88b0f128fd8d4163fd7a57f2be05c",
+    ),
+    (
+        "tokenizer_config.json",
+        "tokenizer_config.json",
+        "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+    ),
+    (
+        "special_tokens_map.json",
+        "special_tokens_map.json",
+        "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535",
+    ),
+    (
+        "onnx/model.onnx",
+        "model.onnx",
+        "15b9a8c3da82eddf263df571281166e00e9308fe19d077084b642ebfcaf06d2b",
+    ),
 ];
 
 /// Reranker 完整性必需文件（与 search::rerank::ensure_initialized 一致）
@@ -143,43 +225,106 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ─── 缓存目录 ───
 
-/// 模型缓存根目录（跨平台应用数据目录 + mdgo/models，与 lib.rs 日志目录风格一致）。
+/// 模型缓存根目录：使用平台“可清理缓存”目录，不放进会被同步/漫游的应用数据目录。
 ///
 /// 可用环境变量 `MDGO_MODEL_CACHE_DIR` 覆盖（测试/离线部署用）。
-/// - Windows: `%APPDATA%/mdgo/models/`
-/// - macOS:   `~/Library/Application Support/mdgo/models/`
-/// - Linux:   `$XDG_DATA_HOME/mdgo/models/` 或 `~/.local/share/mdgo/models/`
+/// - Windows: `%LOCALAPPDATA%/mdgo/cache/models/`
+/// - macOS:   `~/Library/Caches/mdgo/models/`
+/// - Linux:   `$XDG_CACHE_HOME/mdgo/models/` 或 `~/.cache/mdgo/models/`
 pub fn model_root_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MDGO_MODEL_CACHE_DIR") {
-        return PathBuf::from(dir);
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
     }
+    dirs::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("mdgo-cache"))
+        .join("mdgo")
+        .join("models")
+}
 
+/// 旧版 AppData/Roaming 缓存位置，仅用于一次性迁移。
+fn legacy_model_root_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var("APPDATA")
+            .ok()
             .map(|p| PathBuf::from(p).join("mdgo").join("models"))
-            .unwrap_or_else(|_| PathBuf::from("models"))
     }
     #[cfg(target_os = "macos")]
     {
-        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
-            .join("Library")
-            .join("Application Support")
-            .join("mdgo")
-            .join("models")
+        std::env::var("HOME").ok().map(|p| {
+            PathBuf::from(p)
+                .join("Library")
+                .join("Application Support")
+                .join("mdgo")
+                .join("models")
+        })
     }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        std::env::var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
-                    .join(".local")
-                    .join("share")
-            })
-            .join("mdgo")
-            .join("models")
+        None
     }
+}
+
+/// 迁移旧缓存到平台缓存目录；只移动完整缓存，同卷 rename，失败保留原目录不动。
+fn migrate_legacy_cache_if_needed(cache_dir: &Path, name: &str, required: &[&str]) {
+    if cache_dir.join(".download_ok").exists()
+        && required.iter().all(|f| cache_dir.join(f).exists())
+    {
+        return;
+    }
+    let Some(legacy_dir) = legacy_model_root_dir().map(|root| root.join(name)) else {
+        return;
+    };
+    if !legacy_dir.join(".download_ok").exists()
+        || !required.iter().all(|f| legacy_dir.join(f).exists())
+    {
+        return;
+    }
+    if let Some(parent) = cache_dir.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    match std::fs::rename(&legacy_dir, cache_dir) {
+        Ok(()) => log::info!(
+            "[model_download] 已迁移旧模型缓存: {} → {}",
+            legacy_dir.display(),
+            cache_dir.display()
+        ),
+        Err(e) => log::warn!(
+            "[model_download] 旧模型缓存迁移失败（原目录保留，稍后重新校验/下载）: {}",
+            e
+        ),
+    }
+}
+
+/// 下载前检查目标缓存所在磁盘可用空间（总量 + 512MB 余量）。
+fn ensure_cache_disk_space(root: &Path, required_bytes: u64) -> Result<(), String> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let probe = std::fs::canonicalize(root)
+        .or_else(|_| std::fs::canonicalize(root.parent().unwrap_or(root)))
+        .unwrap_or_else(|_| root.to_path_buf());
+    let disk = disks
+        .list()
+        .iter()
+        .filter(|d| probe.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len());
+    let Some(disk) = disk else {
+        return Ok(());
+    };
+    let available = disk.available_space();
+    let required = required_bytes.saturating_add(512 * 1024 * 1024);
+    if available < required {
+        return Err(format!(
+            "磁盘空间不足：缓存目录 {} 所在磁盘剩余 {:.2} GB，需要约 {:.2} GB（含安全余量）",
+            root.display(),
+            available as f64 / 1024.0 / 1024.0 / 1024.0,
+            required as f64 / 1024.0 / 1024.0 / 1024.0
+        ));
+    }
+    Ok(())
 }
 
 /// 指定模型名的缓存目录：{root}/{name}/
@@ -202,9 +347,7 @@ fn is_model_cached_impl(cache_dir: &Path, required_files: &[&str]) -> bool {
     if !ready_marker_for(cache_dir).exists() || !cache_dir.join("model.onnx").exists() {
         return false;
     }
-    required_files
-        .iter()
-        .all(|f| cache_dir.join(f).exists())
+    required_files.iter().all(|f| cache_dir.join(f).exists())
 }
 
 /// 模型是否已完整下载并部署到缓存目录
@@ -220,6 +363,8 @@ pub fn is_model_cached() -> bool {
 /// 部署到缓存目录 → 写入就绪标记。
 /// 任一环节失败会清理临时产物并返回错误，调用方下次可重试。
 pub fn ensure_model_downloaded() -> Result<PathBuf, String> {
+    EMBEDDING_DOWNLOADING.store(true, Ordering::Release);
+    let _reset = DownloadingFlagGuard;
     ensure_model_downloaded_impl(
         &model_cache_dir(),
         MODEL_NAME,
@@ -239,7 +384,7 @@ fn ensure_model_downloaded_impl(
     name: &str,
     repo: &str,
     revision: Option<&str>,
-    files: &[(&str, &str)],
+    files: &[(&str, &str, &str)],
     required_files: &[&str],
 ) -> Result<PathBuf, String> {
     if is_model_cached_impl(cache_dir, required_files) {
@@ -247,16 +392,23 @@ fn ensure_model_downloaded_impl(
     }
 
     let root = model_root_dir();
-    std::fs::create_dir_all(&root)
-        .map_err(|e| format!("创建模型缓存目录失败: {}", e))?;
+    migrate_legacy_cache_if_needed(cache_dir, name, required_files);
+    if is_model_cached_impl(cache_dir, required_files) {
+        return Ok(cache_dir.to_path_buf());
+    }
+    let required_bytes = match name {
+        MODEL_NAME => EMBEDDING_TOTAL_BYTES,
+        RERANKER_MODEL_NAME => RERANKER_TOTAL_BYTES,
+        _ => 0,
+    };
+    ensure_cache_disk_space(&root, required_bytes)?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建模型缓存目录失败: {}", e))?;
 
     let tmp_dir = root.join(format!("{}.download", name));
     if tmp_dir.exists() {
-        std::fs::remove_dir_all(&tmp_dir)
-            .map_err(|e| format!("清理下载临时目录失败: {}", e))?;
+        std::fs::remove_dir_all(&tmp_dir).map_err(|e| format!("清理下载临时目录失败: {}", e))?;
     }
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("创建下载临时目录失败: {}", e))?;
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建下载临时目录失败: {}", e))?;
 
     // 无论成功失败，函数返回时统一清理临时目录，避免失败路径在磁盘残留大文件
     let _cleanup = TempCleanup::new(vec![tmp_dir.clone()]);
@@ -266,17 +418,33 @@ fn ensure_model_downloaded_impl(
         name
     );
 
-    // ── 1. 逐文件下载（权重放最后，小文件失败可尽早暴露）──
+    // ── 1. 逐文件下载并做受信任摘要校验（权重放最后，小文件失败可尽早暴露）──
     const MIN_MODEL_SIZE: u64 = 10 * 1024 * 1024; // 大权重最小 10 MB，防 CDN 错误页
-    for (hf_path, local_name) in files {
+    for (hf_path, local_name, expected_sha256) in files {
         let dest = tmp_dir.join(local_name);
         // 权重及其外部数据文件（model.onnx / model.onnx_data）都要按大文件处理
         let is_weight = local_name.starts_with("model.");
         let min_size = if is_weight { MIN_MODEL_SIZE } else { 1 };
         // 大权重放宽整体超时，避免慢网下 600s 读不完而失败
-        let timeout = if is_weight { TOTAL_TIMEOUT_LARGE } else { TOTAL_TIMEOUT };
+        let timeout = if is_weight {
+            TOTAL_TIMEOUT_LARGE
+        } else {
+            TOTAL_TIMEOUT
+        };
         download_with_fallback(repo, revision, hf_path, &dest, min_size, timeout)
             .map_err(|e| format!("下载 {} 失败: {}", local_name, e))?;
+        let actual = sha256_file(&dest).map_err(|e| format!("校验 {} 失败: {}", local_name, e))?;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(format!(
+                "模型文件 {} 的 SHA-256 不匹配：期望 {}，实际 {}；已拒绝安装",
+                local_name, expected_sha256, actual
+            ));
+        }
+        log::info!(
+            "[model_download] 完整性校验通过: {} sha256={}",
+            local_name,
+            actual
+        );
     }
 
     // ── 2. 校验 config.json 为合法 JSON（防错误页被当作配置写入）──
@@ -289,14 +457,12 @@ fn ensure_model_downloaded_impl(
 
     // ── 3. 部署到缓存目录（先清空可能存在的半成品）──
     if cache_dir.exists() {
-        std::fs::remove_dir_all(cache_dir)
-            .map_err(|e| format!("清理模型缓存目录失败: {}", e))?;
+        std::fs::remove_dir_all(cache_dir).map_err(|e| format!("清理模型缓存目录失败: {}", e))?;
     }
-    std::fs::create_dir_all(cache_dir)
-        .map_err(|e| format!("创建模型缓存目录失败: {}", e))?;
+    std::fs::create_dir_all(cache_dir).map_err(|e| format!("创建模型缓存目录失败: {}", e))?;
     copy_tree(&tmp_dir, cache_dir)?;
 
-    // ── 4. 完整性检查 + 模型指纹 + 写入就绪标记 ──
+    // ── 4. 完整性检查 + 模型指纹 + 写入就绪标记（逐文件摘要已验证）──
     for file_name in required_files {
         if !cache_dir.join(file_name).exists() {
             return Err(format!("模型缺少必需文件: {}", file_name));
@@ -367,11 +533,7 @@ fn download_with_fallback(
                 Ok(()) => return Ok(source_names[i].to_string()),
                 Err(e) => {
                     errors.push(format!("{} (第{}次): {}", url, attempt + 1, e));
-                    log::warn!(
-                        "[model_download] 下载失败 (第{}次): {}",
-                        attempt + 1,
-                        e
-                    );
+                    log::warn!("[model_download] 下载失败 (第{}次): {}", attempt + 1, e);
                 }
             }
         }
@@ -495,7 +657,10 @@ fn download_file(url: &str, dest: &Path, min_size: u64, timeout: Duration) -> Re
 
 /// 递归复制目录内容（仅文件，保留相对路径）
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
-    for entry in walkdir::WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(src)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if entry.file_type().is_dir() {
             continue;
         }
@@ -524,7 +689,12 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 const FINGERPRINT_FILE: &str = ".model_fingerprint";
 /// 参与指纹的文件（唯一清单：权重 + 外部权重数据 + 分词 + 配置）。
 /// **安装路径与运行时读取必须用同一清单**，否则同一模型会得到两个指纹。
-const FINGERPRINT_FILES: [&str; 4] = ["model.onnx", "model.onnx_data", "tokenizer.json", "config.json"];
+const FINGERPRINT_FILES: [&str; 4] = [
+    "model.onnx",
+    "model.onnx_data",
+    "tokenizer.json",
+    "config.json",
+];
 
 /// 读取（或惰性计算并缓存）指定模型目录的指纹。
 pub fn model_fingerprint(cache_dir: &Path) -> Result<String, String> {
@@ -561,8 +731,8 @@ fn compute_model_fingerprint(cache_dir: &Path, files: &[&str]) -> Result<String,
 fn sha256_file(path: &Path) -> Result<String, String> {
     use sha2::Digest;
     use std::io::Read;
-    let mut f = std::fs::File::open(path)
-        .map_err(|e| format!("打开文件失败 {}: {}", path.display(), e))?;
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("打开文件失败 {}: {}", path.display(), e))?;
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {

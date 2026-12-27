@@ -27,7 +27,6 @@
     "@fortune-sheet/react": "1.0.4",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
-    "@tauri-apps/plugin-fs": "^2.8.0",
     "@tauri-apps/plugin-store": "^2",
     "docx-preview": "0.4.1",
     "exceljs": "4.4.0",

@@ -1,9 +1,53 @@
 use std::process::Command as StdCommand;
-use tauri::{command, AppHandle, Manager};
+use tauri::{AppHandle, Manager, command};
 
 #[command]
 pub fn open_url(url: String) -> Result<(), String> {
-    open::that(&url).map_err(|e| format!("打开 URL 失败: {}", e))
+    let raw = url.trim();
+    // 兼容页面中的协议相对外链（//example.com/path），统一升级为 HTTPS。
+    let normalized = if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else {
+        raw.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    let allowed = ["https://", "http://", "mailto:", "tel:"];
+    if !allowed.iter().any(|prefix| lower.starts_with(prefix)) {
+        return Err("不支持的外部链接协议（仅允许 http/https/mailto/tel）".to_string());
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed =
+            reqwest::Url::parse(&normalized).map_err(|_| "外部链接 URL 格式无效".to_string())?;
+        if parsed.host_str().is_none() {
+            return Err("外部链接缺少主机名".to_string());
+        }
+    } else if normalized
+        .split_once(':')
+        .map(|(_, target)| target.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err("外部链接缺少目标".to_string());
+    }
+    open::that(&normalized).map_err(|e| format!("打开 URL 失败: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_dangerous_schemes_before_opening_shell() {
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-msdt:/id",
+            "javascript:alert(1)",
+            "cmd.exe /c whoami",
+            "https://",
+            "mailto:",
+        ] {
+            assert!(open_url(bad.to_string()).is_err(), "应拒绝 {bad}");
+        }
+    }
 }
 
 /// 将前端传入的相对路径与当前打开目录自动拼接为绝对路径；
@@ -36,11 +80,7 @@ fn resolve_root_path(app: &AppHandle, path: &str) -> Result<String, String> {
 /// path 为相对路径时，后端按当前打开目录自动拼接为绝对路径。
 /// 目标不存在时降级为打开其父目录（若存在）。
 #[command]
-pub fn show_file_dir_window(
-    app: AppHandle,
-    path: String,
-    is_file: bool,
-) -> Result<(), String> {
+pub fn show_file_dir_window(app: AppHandle, path: String, is_file: bool) -> Result<(), String> {
     let full_path = resolve_root_path(&app, &path)?;
     let target = std::path::Path::new(&full_path);
     if !target.exists() {

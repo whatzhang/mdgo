@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::core::IndexerConfig;
 use crate::AppState;
+use crate::core::IndexerConfig;
 
 /// 启动文件监听（带防抖）
 ///
@@ -32,21 +32,37 @@ pub async fn kb_start_watcher(
         let _ = app_clone.emit("watcher-error", msg.to_string());
     }));
 
-    // 注入变更通知回调：索引更新后发射 kb-watcher-event，携带变更文件相对路径列表，通知前端刷新 
+    // 注入变更通知回调：索引更新后发射 kb-watcher-event，携带变更文件相对路径列表，通知前端刷新
     let app_clone2 = app.clone();
-    state.watcher.set_on_changed(Arc::new(move |paths: &[String]| {
-        let _ = app_clone2.emit("kb-watcher-event", paths.to_vec());
-    }));
+    state
+        .watcher
+        .set_on_changed(Arc::new(move |paths: &[String]| {
+            let _ = app_clone2.emit("kb-watcher-event", paths.to_vec());
+        }));
 
-    // 启动 watcher（Idempotent）
-    state.watcher.start(&dir_path, &dir_blacklist, &file_blacklist)
+    // 启动 watcher（Idempotent）。文件 IPC 的安全边界以这个用户打开的目录为准，
+    // 必须与 watcher 同步切换；先设边界成功再启动监听。
+    crate::core::fs_policy::set_workspace_root(&dir_path)?;
+    state
+        .watcher
+        .start(&dir_path, &dir_blacklist, &file_blacklist)?;
+    app.asset_protocol_scope()
+        .allow_directory(&dir_path, true)
+        .map_err(|e| format!("授权当前知识库资源访问失败: {e}"))?;
+    Ok(())
 }
 
 /// 停止文件监听
 #[tauri::command]
 pub async fn kb_stop_watcher(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let old = state.watcher.get_watch_dir();
     state.watcher.stop();
+    // 不保留上一个库的库外授权；根目录本身也失效，直到新库启动。
+    crate::core::fs_policy::clear_workspace_root();
+    if let Some(old) = old {
+        let _ = app.asset_protocol_scope().forbid_directory(&old, true);
+    }
     Ok(())
 }
 

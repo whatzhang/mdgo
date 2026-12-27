@@ -43,7 +43,6 @@ webpki-roots = "1"
 
 tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
 tauri-plugin-store = "2"
 tauri-plugin-single-instance = "2"
 open = "5"

@@ -410,7 +410,6 @@ pub fn ensure_model_ready() -> Result<&'static Path, String> {
     if let Some(p) = MODEL_DIR.get() {
         return Ok(p);
     }
-
     // 加锁防止并发重复下载，持锁期间其他线程等待
     let _guard = MODEL_DIR_LOCK
         .lock()

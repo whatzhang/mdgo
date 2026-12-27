@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crate::core::fs_policy::{self, Access};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Local;
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::DialogExt;
 
 /// 安全规范化路径：先检查路径存在性，再调用 canonicalize 解析为绝对路径。
 /// 用于在文件操作前确保路径有效并阻止符号链接绕过。
@@ -57,11 +59,8 @@ pub struct FileMeta {
 
 /// 扫描单个目录（非递归）
 #[tauri::command]
-pub fn read_dir(path: String) -> Result<Vec<FileEntry>, String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
+pub fn read_dir(path: String, grant_token: Option<String>) -> Result<Vec<FileEntry>, String> {
+    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
     if !canon.is_dir() {
         return Err(format!("不是目录: {}", path));
     }
@@ -106,11 +105,8 @@ pub fn read_dir(path: String) -> Result<Vec<FileEntry>, String> {
 
 /// 读取文件内容（文本）
 #[tauri::command]
-pub fn read_file(path: String) -> Result<String, String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
+pub fn read_file(path: String, grant_token: Option<String>) -> Result<String, String> {
+    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
     if !canon.is_file() {
         return Err(format!("不是文件: {}", path));
     }
@@ -119,11 +115,8 @@ pub fn read_file(path: String) -> Result<String, String> {
 
 /// 读取文件内容（二进制，返回原始字节数组）
 #[tauri::command]
-pub fn read_file_binary(path: String) -> Result<Vec<u8>, String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
+pub fn read_file_binary(path: String, grant_token: Option<String>) -> Result<Vec<u8>, String> {
+    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
     if !canon.is_file() {
         return Err(format!("不是文件: {}", path));
     }
@@ -132,32 +125,34 @@ pub fn read_file_binary(path: String) -> Result<Vec<u8>, String> {
 
 /// 写入文件内容（文本）
 #[tauri::command]
-pub fn write_file(path: String, content: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let p = Path::new(&path);
+pub fn write_file(
+    path: String,
+    content: String,
+    grant_token: Option<String>,
+) -> Result<(), String> {
+    let p = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
     if let Some(parent) = p.parent() {
         // 修复：先 create_dir_all 再 canonicalize（原实现 canonicalize 前置使 create_dir_all 成死代码）
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let _ = canonicalize_safe(&parent.to_string_lossy());
     }
-    fs::write(p, &content).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
+    fs::write(&p, &content).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
 }
 
 /// 写入文件内容（二进制）
 #[tauri::command]
-pub fn write_file_binary(path: String, content: Vec<u8>) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let p = Path::new(&path);
+pub fn write_file_binary(
+    path: String,
+    content: Vec<u8>,
+    grant_token: Option<String>,
+) -> Result<(), String> {
+    let p = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
     if let Some(parent) = p.parent() {
         // 修复：先 create_dir_all 再 canonicalize（原实现 canonicalize 前置使 create_dir_all 成死代码）
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let _ = canonicalize_safe(&parent.to_string_lossy());
     }
-    fs::write(p, &content).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
+    fs::write(&p, &content).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
 }
 
 /// 写入 base64 编码的二进制文件（导出 PDF/PNG 专用）。
@@ -165,11 +160,12 @@ pub fn write_file_binary(path: String, content: Vec<u8>) -> Result<(), String> {
 /// 为什么不用 `write_file_binary`：后者参数是 `Vec<u8>`，经 serde/JSON 会变成
 /// 数字数组；20MB PDF 约 70MB 字符串。base64 只约 27MB，且 `base64` crate 已是依赖。
 #[tauri::command]
-pub fn write_file_base64(path: String, content: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let p = Path::new(&path);
+pub fn write_file_base64(
+    path: String,
+    content: String,
+    grant_token: Option<String>,
+) -> Result<(), String> {
+    let p = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let _ = canonicalize_safe(&parent.to_string_lossy());
@@ -177,18 +173,19 @@ pub fn write_file_base64(path: String, content: String) -> Result<(), String> {
     let bytes = STANDARD
         .decode(content.as_bytes())
         .map_err(|e| format!("base64 解码失败: {}", e))?;
-    fs::write(p, bytes).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
+    fs::write(&p, bytes).map_err(|e| format!("写入文件失败 ({}): {}", path, e))
 }
 
 /// 原子写入文件内容（文本，P0-6）：同目录临时文件 + rename 原子替换。
 /// 消除"整文件覆盖写中途崩溃丢文件"风险（编辑器高频保存专用；
 /// 临时文件与目标同目录保证同一文件系统，rename 原子性成立）。
 #[tauri::command]
-pub fn write_file_atomic(path: String, content: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let p = Path::new(&path);
+pub fn write_file_atomic(
+    path: String,
+    content: String,
+    grant_token: Option<String>,
+) -> Result<(), String> {
+    let p = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
     if let Some(parent) = p.parent() {
         // 修复：先 create_dir_all 再 canonicalize——原实现先 canonicalize 校验，
         // 父目录不存在时直接 Err 提前返回，create_dir_all 成为死代码
@@ -205,7 +202,7 @@ pub fn write_file_atomic(path: String, content: String) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("写入临时文件失败 ({}): {}", path, e));
     }
-    if let Err(e) = fs::rename(&tmp, p) {
+    if let Err(e) = fs::rename(&tmp, &p) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("原子替换失败 ({}): {}", path, e));
     }
@@ -225,11 +222,12 @@ fn kb_relative_path(kb_dir: &str, abs_path: &Path) -> Option<String> {
 }
 
 #[tauri::command]
-pub async fn delete(app: AppHandle, path: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
+pub async fn delete(
+    app: AppHandle,
+    path: String,
+    grant_token: Option<String>,
+) -> Result<(), String> {
+    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
     let canon_str = canon.to_string_lossy().to_string();
     let state = app.state::<crate::AppState>();
 
@@ -309,10 +307,7 @@ fn normalize_relative(path: &str) -> Result<String, String> {
     if !is_path_safe(p) {
         return Err("路径不安全".to_string());
     }
-    Ok(path
-        .trim_matches('/')
-        .trim_matches('\\')
-        .replace('\\', "/"))
+    Ok(path.trim_matches('/').trim_matches('\\').replace('\\', "/"))
 }
 
 /// 递归复制目录（含空目录骨架），失败时返回错误信息
@@ -365,7 +360,8 @@ fn write_deleted_index(
     index: &HashMap<String, DeletedRecord>,
 ) -> Result<(), String> {
     let p = mdgo_dir.join(INDEX_DELETED_FILE);
-    let json = serde_json::to_string_pretty(index).map_err(|e| format!("序列化删除索引失败: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(index).map_err(|e| format!("序列化删除索引失败: {}", e))?;
     fs::write(&p, json).map_err(|e| format!("写入删除索引失败: {}", e))
 }
 
@@ -533,42 +529,31 @@ pub async fn clear_trash(app: AppHandle, path: String) -> Result<u32, String> {
 /// 重命名/移动文件
 #[tauri::command]
 pub fn rename(src: String, dst: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&src)) || !is_path_safe(Path::new(&dst)) {
-        return Err("路径不安全".into());
-    }
-    let canon_src = canonicalize_safe(&src)?;
-    let dst_path = Path::new(&dst);
+    let canon_src = fs_policy::authorize(&src, Access::Read, None)?;
+    let dst_path = fs_policy::authorize(&dst, Access::Write, None)?;
     if let Some(parent) = dst_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::rename(&canon_src, dst_path).map_err(|e| format!("重命名失败 ({} -> {}): {}", src, dst, e))
+    fs::rename(&canon_src, &dst_path).map_err(|e| format!("重命名失败 ({} -> {}): {}", src, dst, e))
 }
 
 /// 创建目录
 #[tauri::command]
-pub fn create_dir(path: String) -> Result<(), String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    fs::create_dir_all(&path).map_err(|e| format!("创建目录失败 ({}): {}", path, e))
+pub fn create_dir(path: String, grant_token: Option<String>) -> Result<(), String> {
+    let p = fs_policy::authorize(&path, Access::Write, grant_token.as_deref())?;
+    fs::create_dir_all(&p).map_err(|e| format!("创建目录失败 ({}): {}", path, e))
 }
 
 /// 检查文件/目录是否存在
 #[tauri::command]
-pub fn exists(path: String) -> bool {
-    if !is_path_safe(Path::new(&path)) {
-        return false;
-    }
-    Path::new(&path).exists()
+pub fn exists(path: String, grant_token: Option<String>) -> bool {
+    fs_policy::authorize(&path, Access::Write, grant_token.as_deref()).is_ok()
 }
 
 /// 获取文件/目录元信息
 #[tauri::command]
-pub fn get_file_meta(path: String) -> Result<FileMeta, String> {
-    if !is_path_safe(Path::new(&path)) {
-        return Err("路径不安全".into());
-    }
-    let canon = canonicalize_safe(&path)?;
+pub fn get_file_meta(path: String, grant_token: Option<String>) -> Result<FileMeta, String> {
+    let canon = fs_policy::authorize(&path, Access::Read, grant_token.as_deref())?;
     let metadata = fs::metadata(&canon).map_err(|e| format!("获取元信息失败 ({}): {}", path, e))?;
 
     let modified = metadata
@@ -598,6 +583,86 @@ pub fn get_file_meta(path: String) -> Result<FileMeta, String> {
     })
 }
 
+/// 后端原生对话框发出的库外访问授权。token 只在内存中、随进程结束失效。
+#[derive(Serialize)]
+pub struct PickedFsPath {
+    pub path: String,
+    pub grant_token: String,
+    pub is_dir: bool,
+}
+
+fn into_picked(
+    app: &AppHandle,
+    path: tauri_plugin_dialog::FilePath,
+    writable: bool,
+) -> Result<PickedFsPath, String> {
+    let path = path
+        .into_path()
+        .map_err(|e| format!("无法解析系统对话框返回的路径: {e}"))?;
+    let is_dir = path.is_dir();
+    let (grant_token, canonical) = fs_policy::issue_grant(&path, writable)?;
+    // asset 协议也采用动态白名单：仅当前库或本会话原生对话框选中的路径可读。
+    if is_dir {
+        app.asset_protocol_scope()
+            .allow_directory(&canonical, true)
+            .map_err(|e| format!("授权目录资源访问失败: {e}"))?;
+    } else {
+        app.asset_protocol_scope()
+            .allow_file(&canonical)
+            .map_err(|e| format!("授权文件资源访问失败: {e}"))?;
+    }
+    Ok(PickedFsPath {
+        path: canonical.to_string_lossy().to_string(),
+        grant_token,
+        is_dir,
+    })
+}
+
+/// 通过后端原生文件对话框选择库外文件并签发只读 grant。
+#[tauri::command]
+pub fn fs_pick_files(app: AppHandle, multiple: Option<bool>) -> Result<Vec<PickedFsPath>, String> {
+    let dialog = app.dialog().file().set_title("选择文件");
+    let picked = if multiple.unwrap_or(false) {
+        dialog.blocking_pick_files().unwrap_or_default()
+    } else {
+        dialog.blocking_pick_file().into_iter().collect()
+    };
+    picked
+        .into_iter()
+        .map(|p| into_picked(&app, p, false))
+        .collect()
+}
+
+/// 选择外部目录（例如文件树“打开目录”）；授予该目录树在本会话内读写。
+#[tauri::command]
+pub fn fs_pick_folder(app: AppHandle) -> Result<Option<PickedFsPath>, String> {
+    let Some(p) = app
+        .dialog()
+        .file()
+        .set_title("选择目录")
+        .blocking_pick_folder()
+    else {
+        return Ok(None);
+    };
+    into_picked(&app, p, true).map(Some)
+}
+
+/// 通过后端原生保存对话框选择库外目标并签发仅该文件的写 grant。
+#[tauri::command]
+pub fn fs_pick_save_path(
+    app: AppHandle,
+    default_name: Option<String>,
+) -> Result<Option<PickedFsPath>, String> {
+    let mut dialog = app.dialog().file().set_title("保存文件");
+    if let Some(name) = default_name.filter(|n| !n.trim().is_empty()) {
+        dialog = dialog.set_file_name(name);
+    }
+    let Some(p) = dialog.blocking_save_file() else {
+        return Ok(None);
+    };
+    into_picked(&app, p, true).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,8 +673,14 @@ mod tests {
         let target = dir.path().join("sub").join("slide.pdf");
         let bytes = b"%PDF-1.4 test";
         let content = STANDARD.encode(bytes);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
 
-        write_file_base64(target.to_string_lossy().to_string(), content).unwrap();
+        write_file_base64(
+            target.to_string_lossy().to_string(),
+            content,
+            Some(fs_policy::issue_grant(&target, true).unwrap().0),
+        )
+        .unwrap();
 
         assert_eq!(fs::read(&target).unwrap(), bytes);
     }
@@ -618,10 +689,12 @@ mod tests {
     fn write_file_base64_rejects_bad_base64() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("bad.bin");
+        let (token, _) = fs_policy::issue_grant(&target, true).unwrap();
 
         let err = write_file_base64(
             target.to_string_lossy().to_string(),
             "not-base64!!".to_string(),
+            Some(token),
         )
         .unwrap_err();
 
@@ -630,7 +703,11 @@ mod tests {
 
     #[test]
     fn write_file_base64_rejects_parent_dir() {
-        let err = write_file_base64("../evil.bin".to_string(), STANDARD.encode(b"x")).unwrap_err();
-        assert!(err.contains("路径不安全"), "错误应拒绝 .. 路径: {err}");
+        let err =
+            write_file_base64("../evil.bin".to_string(), STANDARD.encode(b"x"), None).unwrap_err();
+        assert!(
+            err.contains("路径") || err.contains("知识库") || err.contains("授权"),
+            "错误应拒绝越界路径: {err}"
+        );
     }
 }

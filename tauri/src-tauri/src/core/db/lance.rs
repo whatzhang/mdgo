@@ -288,36 +288,50 @@ impl LanceStore {
         .await;
 
         if let Ok(Ok(table)) = open {
-            let schema = tokio::time::timeout(Duration::from_secs(30), table.schema())
-                .await
-                .map_err(|_| format!("读取表 {} 结构超时 (30s)", self.table_name))?
-                .map_err(|e| format!("读取表 {} 结构失败: {}", self.table_name, e))?;
-            let existing_dim = schema
-                .field_with_name("vector")
-                .ok()
-                .and_then(|f| match f.data_type() {
-                    DataType::FixedSizeList(_, n) => Some(*n),
-                    _ => None,
-                });
             let current_dim = get_local_embedding_dimension()? as i32;
-            if let Some(dim) = existing_dim {
-                if dim != current_dim {
-                    log::warn!(
-                        "[lance] 表 `{}` 向量维度 {} ≠ 当前模型 {}，重建该表（源数据可重建）",
-                        self.table_name,
-                        dim,
-                        current_dim
-                    );
-                    drop(table);
-                    let _ = db.drop_table(&self.table_name, &[]).await;
-                    self.create_table().await?;
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
+            return self
+                .ensure_open_table_for_dimension(&db, table, current_dim)
+                .await;
         }
 
         self.create_table().await?;
+        Ok(false)
+    }
+
+    /// 已存在的可重建表：维度一致时补齐旧版本缺失的可空列；维度或向量列不兼容时重建。
+    ///
+    /// 不能只在维度不一致时重建而跳过“维度一致”的旧表补列：对话表在升级到带
+    /// `source_json` 的版本后，旧表的向量维度往往仍与当前模型相同，但列集合不完整。
+    async fn ensure_open_table_for_dimension(
+        &self,
+        db: &lancedb::Connection,
+        table: lancedb::Table,
+        current_dim: i32,
+    ) -> Result<bool, String> {
+        let schema = tokio::time::timeout(Duration::from_secs(30), table.schema())
+            .await
+            .map_err(|_| format!("读取表 {} 结构超时 (30s)", self.table_name))?
+            .map_err(|e| format!("读取表 {} 结构失败: {}", self.table_name, e))?;
+        let existing_dim = schema
+            .field_with_name("vector")
+            .ok()
+            .and_then(|f| match f.data_type() {
+                DataType::FixedSizeList(_, n) => Some(*n),
+                _ => None,
+            });
+        if existing_dim != Some(current_dim) {
+            log::warn!(
+                "[lance] 表 `{}` 向量维度 {:?} ≠ 当前模型 {}，重建该表（源数据可重建）",
+                self.table_name,
+                existing_dim,
+                current_dim
+            );
+            drop(table);
+            let _ = db.drop_table(&self.table_name, &[]).await;
+            self.create_table().await?;
+            return Ok(true);
+        }
+        self.upgrade_legacy_schema(&table).await?;
         Ok(false)
     }
 
@@ -1682,6 +1696,84 @@ mod tests {
         assert!(
             empty_schema.field_with_name("source_kind").is_ok(),
             "空旧表也必须补齐 source_kind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **回归：维度相同的旧 chat_vectors 也必须补列。**
+    ///
+    /// `index_chat_session` 的入口是 `ensure_table_for_current_model`。旧实现对已存在的表
+    /// 只检查向量维度，维度相同时直接返回，绕过了 `upgrade_legacy_schema`；于是升级后
+    /// 首次索引会话报 `field 'source_json' does not exist in table schema`。
+    ///
+    /// 用与当前模型无关的 8 维旧表调用内部维度守卫，验证“维度相同”分支确实执行补列，
+    /// 且补列后可以走正常 `add_chunks` 写入。
+    #[tokio::test]
+    async fn dimension_guard_upgrades_matching_legacy_table_before_chat_write() {
+        let dim: i32 = 8;
+        let dir = std::env::temp_dir().join("mdgo_lance_dimension_guard_upgrade");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let uri = dir.to_string_lossy().to_string();
+        let legacy_fields = || {
+            vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("text", DataType::Utf8, false),
+                Field::new("doc_name", DataType::Utf8, false),
+                Field::new("chunk_index", DataType::UInt32, false),
+                Field::new("path_depth", DataType::UInt32, true),
+                Field::new("path_json", DataType::Utf8, true),
+                vector_field(dim),
+            ]
+        };
+        let conn = lancedb::connect(&uri).execute().await.expect("连接");
+        conn.create_empty_table("chat_vectors", Arc::new(ArrowSchema::new(legacy_fields())))
+            .execute()
+            .await
+            .expect("建不含 source_json 的旧表");
+        let old_table = conn
+            .open_table("chat_vectors")
+            .execute()
+            .await
+            .expect("打开旧表");
+        let store = LanceStore::new(&uri, "chat_vectors");
+
+        let rebuilt = store
+            .ensure_open_table_for_dimension(&conn, old_table, dim)
+            .await
+            .expect("维度相同的旧表应补列而不是跳过");
+        assert!(!rebuilt, "维度相同不应触发重建");
+
+        let schema = store
+            .open_table()
+            .await
+            .expect("打开补列后的表")
+            .schema()
+            .await
+            .expect("读取 schema");
+        assert!(
+            schema.field_with_name("source_json").is_ok(),
+            "维度守卫必须补齐 source_json"
+        );
+        assert!(
+            schema.field_with_name("table_headers").is_ok(),
+            "维度守卫也必须补齐其它可空历史列"
+        );
+
+        store
+            .add_chunks(&[sample_chunk("chat:s1:0")], &[vec![0.01f32; dim as usize]])
+            .await
+            .expect("维度守卫补列后写入应成功");
+        assert_eq!(
+            store
+                .open_table()
+                .await
+                .expect("打开表")
+                .count_rows(None)
+                .await
+                .expect("行数"),
+            1
         );
 
         let _ = std::fs::remove_dir_all(&dir);

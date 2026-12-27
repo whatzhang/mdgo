@@ -276,6 +276,7 @@ impl LLMClient {
         api_key: String,
         reasoning_effort: Option<String>,
     ) -> Result<Self, String> {
+        crate::core::http::validate_model_base_url(&endpoint)?;
         let base_url = normalize_base_url(&endpoint);
 
         // 非流式适配器（LlmAdapter seam；OpenAI 兼容，transport 与业务解耦）
@@ -447,7 +448,11 @@ impl LLMClient {
         request.max_tokens = Some(1024);
         let request = self.apply_common_params(request);
 
-        log::info!("[llm] [输入语义扩展] input: query='{}' history_count={} ", text, history.len());
+        log::info!(
+            "[llm] [输入语义扩展] query_chars={} history_count={}",
+            text.chars().count(),
+            history.len()
+        );
 
         // 直接非流式调用：expand_queries 只需要完整结果，无需流式体验。
         // 预检索预算从紧：重试 QUERY_EXPANSION_RETRY_MAX 次（总时限由调用方 timeout 包裹）。

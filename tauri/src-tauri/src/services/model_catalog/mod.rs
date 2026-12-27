@@ -109,8 +109,8 @@ pub struct ProbeOutcome {
 /// 探测错误（类型化；命令层再转成用户可读文本）。
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
-    /// 接口地址缺失或缺少协议前缀
-    #[error("接口地址无效：需以 http:// 或 https:// 开头")]
+    /// 接口地址缺失、不可解析，或非本机地址使用明文 HTTP
+    #[error("接口地址无效：请使用 https://（仅 localhost/127.0.0.1/::1 可使用 http://），且不要包含用户名密码、查询参数或片段")]
     InvalidEndpoint,
     /// 服务未实现 `GET /models`（404）
     #[error("该服务不支持模型列表接口（GET /models），请手动填写模型名称")]
@@ -183,9 +183,11 @@ pub async fn probe(protocol: LlmProtocol, req: &ProbeRequest) -> Result<ProbeOut
 /// 把 `/v1/models` 拼成 `/v1//models`。
 pub fn normalize_base(raw: &str) -> Result<String, CatalogError> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() || !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if trimmed.is_empty() {
         return Err(CatalogError::InvalidEndpoint);
     }
+    crate::core::http::validate_model_base_url(trimmed)
+        .map_err(|_| CatalogError::InvalidEndpoint)?;
     Ok(trimmed.to_string())
 }
 

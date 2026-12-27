@@ -1926,9 +1926,8 @@
       let html;
       if (typeof markedParse === 'function' && typeof parseWiki === 'function') {
         html = await markedParse(parseWiki(src), true);
-        if (typeof DOMPurify !== 'undefined') {
-          try { html = DOMPurify.sanitize(html); } catch (e) { /* 保留原 HTML */ }
-        }
+        if (typeof DOMPurify === 'undefined') { el.textContent = src; return; }
+        try { html = DOMPurify.sanitize(html); } catch (e) { el.textContent = src; return; }
       } else {
         html = esc(src).replace(/\n/g, '<br/>');
       }

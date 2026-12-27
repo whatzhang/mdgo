@@ -432,7 +432,11 @@ pub async fn kb_search(
     query: &str,
     top_k: u32,
 ) -> Result<(String, Option<serde_json::Value>), String> {
-    log::info!("[skill] kb_search: query={}, top_k={}", query, top_k);
+    log::info!(
+        "[skill] kb_search: query_chars={}, top_k={}",
+        query.chars().count(),
+        top_k
+    );
     let embedding = tokio::task::spawn_blocking({
         let query = query.to_string();
         move || call_embedding_query(&query)

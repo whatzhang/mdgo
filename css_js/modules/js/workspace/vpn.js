@@ -914,7 +914,7 @@
             <section class="vpn-card vpn-set-card">
                 <div class="vpn-set-head">${vpnIcon('M13 2L4 14h7l-1 8 9-12h-7l1-8z', 14)}启动</div>
                 <div class="vpn-set-body">
-                    ${rowSwitch('开机自启', '静默进入托盘', 'autostart', !!s.autostart)}
+                    ${rowSwitch('开机启动 mdgo（整应用）', '以托盘启动，同时运行邮件同步、定时任务等后台服务', 'autostart', !!s.autostart)}
                     ${rowSwitch('启动时自动连接代理', '', 'auto_connect', !!s.auto_connect)}
                 </div>
             </section>

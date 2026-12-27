@@ -159,12 +159,10 @@ ${selfRenderScript}
     async function saveTextFile(defaultName, content, mime, ext) {
         if (window.__TAURI__ && window.__TAURI__.dialog && window.__TAURI__.core) {
             try {
-                const p = await window.__TAURI__.dialog.save({
-                    defaultPath: defaultName,
-                    filters: [{ name: mime, extensions: [ext] }]
-                });
-                if (!p) return; // 用户取消
-                await window.__TAURI__.core.invoke('write_file', { path: p, content });
+                const picked = await window.__TAURI__.core.invoke('fs_pick_save_path', { defaultName });
+                if (!picked || !picked.path) return; // 用户取消
+                const p = picked.path;
+                await window.__TAURI__.core.invoke('write_file', { path: p, content, grantToken: picked.grantToken });
                 showNotify('✓ 已导出: ' + p, 'success');
                 // 在系统资源管理器中定位并高亮显示该文件
                 try {

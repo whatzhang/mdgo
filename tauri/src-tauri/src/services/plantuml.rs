@@ -38,7 +38,11 @@ pub async fn render_svg(encoded: &str) -> Result<String, String> {
         return Err("PlantUML 编码非法（只允许 base64 变体字符）".to_string());
     }
     let url = format!("{}{}", PLANTUML_SVG_ENDPOINT, encoded);
-    log::info!("[plantuml] GET {} (encoded_chars={})", url, encoded.chars().count());
+    // 编码串可还原图内文本/注释，不写入日志；只记录长度用于诊断。
+    log::info!(
+        "[plantuml] GET encode payload (encoded_chars={})",
+        encoded.chars().count()
+    );
 
     let resp = http::shared()
         .get(&url)
@@ -54,8 +58,11 @@ pub async fn render_svg(encoded: &str) -> Result<String, String> {
     log::info!("[plantuml] 响应 status={}", status);
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(200).collect();
-        log::warn!("[plantuml] 非 2xx status={} body={}", status.as_u16(), snippet);
+        log::warn!(
+            "[plantuml] 非 2xx status={} response_chars={}",
+            status.as_u16(),
+            body.chars().count()
+        );
         return Err(format!("植物 UML 渲染失败（HTTP {}）", status.as_u16()));
     }
 

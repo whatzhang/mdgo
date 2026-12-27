@@ -137,22 +137,95 @@ pub fn default_config_path() -> std::path::PathBuf {
     base.join("com.mdgo").join("web_search.json")
 }
 
-/// 读取配置（文件缺失/解析失败 → 默认（禁用态），不阻断启动）。
-pub fn load_config() -> WebSearchConfig {
-    match std::fs::read_to_string(default_config_path()) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(_) => WebSearchConfig::default(),
+fn secret_entry(p: SearchProvider) -> Result<keyring::Entry, String> {
+    let id = match p {
+        SearchProvider::Tavily => "tavily",
+        SearchProvider::Brave => "brave",
+        SearchProvider::Exa => "exa",
+    };
+    keyring::Entry::new("mdgo-web-search", id).map_err(|e| format!("打开搜索凭据库失败: {e}"))
+}
+
+fn load_secret(p: SearchProvider) -> Result<Option<String>, String> {
+    match secret_entry(p)?.get_password() {
+        Ok(v) => Ok(Some(v)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(format!("读取搜索凭据失败: {e}")),
     }
 }
 
-/// 保存配置（父目录不存在则创建；写失败返回 Err）。
+/// 读取配置（文件缺失/损坏 → 默认禁用，不阻断启动）。API key 只从系统凭据库读取；
+/// 旧 `web_search.json` 内的 keys 在成功迁入 keyring 后从文件清除。
+pub fn load_config() -> WebSearchConfig {
+    let path = default_config_path();
+    let raw_obj = match crate::core::config_io::read_json_object(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("[web_search] 配置读取失败，使用默认禁用配置: {e}");
+            return WebSearchConfig::default();
+        }
+    };
+    let mut cfg: WebSearchConfig = serde_json::from_value(serde_json::Value::Object(raw_obj))
+        .unwrap_or_else(|e| {
+            log::warn!("[web_search] 配置字段解析失败，使用默认值: {e}");
+            WebSearchConfig::default()
+        });
+    let legacy = std::mem::take(&mut cfg.keys);
+    let mut migrated = !legacy.is_empty();
+    for p in [SearchProvider::Tavily, SearchProvider::Brave, SearchProvider::Exa] {
+        match load_secret(p) {
+            Ok(Some(v)) => {
+                cfg.keys.insert(p, v);
+            }
+            Ok(None) => {
+                if let Some(v) = legacy.get(&p).filter(|v| !v.trim().is_empty()) {
+                    if let Err(e) = secret_entry(p).and_then(|entry| {
+                        entry
+                            .set_password(v.trim())
+                            .map_err(|e| format!("写入搜索凭据失败: {e}"))
+                    }) {
+                        log::warn!("[web_search] 旧搜索密钥迁移失败，保留内存值但未清理: {e}");
+                        cfg.keys.insert(p, v.clone());
+                        migrated = false;
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("[web_search] 读取系统凭据失败: {e}");
+                if let Some(v) = legacy.get(&p) {
+                    cfg.keys.insert(p, v.clone());
+                }
+                migrated = false;
+            }
+        }
+    }
+    if migrated {
+        if let Err(e) = save_config(&cfg) {
+            log::warn!("[web_search] 清理旧明文配置失败: {e}");
+        }
+    }
+    cfg
+}
+
+/// 保存非敏感配置到原子 JSON；key 只进系统凭据库，不出现在文件/备份。
 pub fn save_config(cfg: &WebSearchConfig) -> Result<(), String> {
     let path = default_config_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    for p in [SearchProvider::Tavily, SearchProvider::Brave, SearchProvider::Exa] {
+        let entry = secret_entry(p)?;
+        match cfg.key_for(p) {
+            Some(key) => entry.set_password(key.trim()).map_err(|e| format!("写入搜索凭据失败: {e}"))?,
+            None => match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => return Err(format!("删除搜索凭据失败: {e}")),
+            },
+        }
     }
-    let raw = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {}", e))?;
-    std::fs::write(&path, raw).map_err(|e| format!("写入配置失败: {}", e))
+    let mut v = serde_json::to_value(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("keys");
+    }
+    let obj = v.as_object().cloned().ok_or_else(|| "搜索配置不是对象".to_string())?;
+    crate::core::config_io::write_json_object(&path, &obj)
 }
 
 // ─────────────────────────── 搜索调用 ───────────────────────────

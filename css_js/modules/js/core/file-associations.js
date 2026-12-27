@@ -151,8 +151,8 @@
                 <div class="mdgo-assoc-rows"></div>
                 <div class="mdgo-assoc-hint"></div>
                 <div class="mdgo-assoc-actions">
-                    <button type="button" class="btn btn-sm" data-assoc-action="settings">打开系统设置</button>
-                    <button type="button" class="btn btn-sm btn-primary" data-assoc-action="apply">设为默认</button>
+                    <button type="button" class="git-commit-btn success" data-assoc-action="settings" style="flex: 0;">打开系统设置</button>
+                    <button type="button" class="git-commit-btn" data-assoc-action="apply" style="flex: 0;">设为默认</button>
                 </div>
             </div>`;
         body.appendChild(section);
