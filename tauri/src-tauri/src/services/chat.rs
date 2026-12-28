@@ -1,12 +1,18 @@
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::core::db::pool::DbPool;
+use crate::core::r#loop::PersistedEvent;
+use crate::core::subagent::SubagentRecord;
 use crate::core::{ChatMessage, ChatMessageSource, ChatSession, ChatSessionSearchResult};
 
 fn source_from_json(raw: Option<String>) -> Option<crate::core::document::provenance::SourceInfo> {
@@ -70,6 +76,13 @@ const AUTO_PRUNE_SESSIONS: bool = false;
 /// 评测结果是派生观测数据：保留 2 年 / 最多 5 万行。
 const EVAL_RETENTION_DAYS: i64 = 730;
 const EVAL_MAX_ROWS: i64 = 50_000;
+/// 子代理任务账本：按会话保留的终态任务上限（running 不参与淘汰）。
+const MAX_SUBAGENT_TASKS_PER_SESSION: i64 = 200;
+/// 单任务续跑事件快照上限：原始 JSON / gzip 后大小。
+const SUBAGENT_EVENT_RAW_CAP: usize = 8 * 1024 * 1024;
+const SUBAGENT_EVENT_GZIP_CAP: usize = 2 * 1024 * 1024;
+/// 单会话事件快照压缩总量上限；超限时只把最旧终态任务的快照降级为摘要续跑。
+const SUBAGENT_EVENT_SESSION_CAP: i64 = 32 * 1024 * 1024;
 
 // ─── 存储服务 ───
 
@@ -205,11 +218,53 @@ impl ChatStore {
             );
             CREATE INDEX IF NOT EXISTS idx_agent_eval_runs_created ON agent_eval_runs(created_at);
 
+            -- 子代理任务账本（Agent 控制台）：按项目库天然隔离，session_id 再限定会话。
+            -- 只保存元数据/摘要与有界续跑事件快照；完整输出仍在内存 LRU，不落库。
+            CREATE TABLE IF NOT EXISTS agent_subagent_tasks (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                dir_path TEXT NOT NULL,
+                parent_id TEXT,
+                title TEXT NOT NULL,
+                task_prompt TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                turns_used INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                continuation_mode TEXT NOT NULL DEFAULT 'summary'
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_subagent_tasks_scope
+                ON agent_subagent_tasks(session_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_subagent_tasks_status
+                ON agent_subagent_tasks(session_id, status);
+
+            CREATE TABLE IF NOT EXISTS agent_subagent_events (
+                subagent_id TEXT PRIMARY KEY,
+                encoding TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                gzip_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
             -- 消息按会话查询（增量索引、幂等筛查、消息读取）高频执行，必须走索引避免全表扫描
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id);
             ",
         )
         .map_err(|e| format!("建表失败: {}", e))?;
+
+        // 进程重启后，上一次遗留的 running 子代理任务不可能继续运行：统一收敛为中断。
+        // 外部行为：任务页明确显示“已中断”，且沿用既有规则不可续跑；不会伪装成功/失败。
+        let now_secs = (unix_timestamp_now() / 1000) as i64;
+        let _ = conn.execute(
+            "UPDATE agent_subagent_tasks
+                SET status = 'interrupted', finished_at = COALESCE(finished_at, ?1)
+              WHERE status = 'running'",
+            rusqlite::params![now_secs],
+        );
 
         // 清理历史遗留的孤儿派生数据（旧版本删除会话时未清 session_events/agent_eval_runs）。
         // 只删“会话已不存在”的行，不动任何现存会话内容；用 chat_config 标记只做一次，避免每次启动全表扫描。
@@ -437,6 +492,19 @@ impl ChatStore {
                 rusqlite::params![id],
             )
             .map_err(|e| format!("清理会话评测结果失败: {}", e))?;
+            // 子代理任务账本同属会话派生数据：事件快照先删，再删任务；避免遗留可被误读的任务。
+            conn.execute(
+                "DELETE FROM agent_subagent_events WHERE subagent_id IN (
+                    SELECT id FROM agent_subagent_tasks WHERE session_id = ?1
+                 )",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理会话子代理事件失败: {}", e))?;
+            conn.execute(
+                "DELETE FROM agent_subagent_tasks WHERE session_id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理会话子代理任务失败: {}", e))?;
 
             // 清理 chat_config 中该会话的索引计数条目
             let indexed_key = format!("indexed_msg_count_{}", id);
@@ -1229,6 +1297,365 @@ impl ChatStore {
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("读取评测结果失败: {}", e))
         })
+    }
+
+    // ─── 子代理任务账本（Agent 控制台） ──────────────────────────────
+
+    fn map_subagent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord> {
+        Ok(SubagentRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            task: row.get(2)?,
+            mode: row.get(3)?,
+            summary: row.get(4)?,
+            turns_used: row.get::<_, i64>(5)?.max(0) as u32,
+            status: row.get(6)?,
+            session_id: row.get(7)?,
+            dir_path: row.get(8)?,
+            parent_id: row.get(9)?,
+            created_at: row.get::<_, i64>(10)?.max(0) as u64,
+            updated_at: row.get::<_, i64>(11)?.max(0) as u64,
+            finished_at: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        })
+    }
+
+    fn session_exists(conn: &Connection, session_id: &str) -> Result<bool, String> {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE id = ?1)",
+                rusqlite::params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("检查会话存在失败: {}", e))?;
+        Ok(exists != 0)
+    }
+
+    fn write_subagent_task(conn: &Connection, record: &SubagentRecord) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO agent_subagent_tasks
+                (id, session_id, dir_path, parent_id, title, task_prompt, mode, status,
+                 summary, turns_used, created_at, updated_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                session_id = excluded.session_id,
+                dir_path = excluded.dir_path,
+                parent_id = excluded.parent_id,
+                title = excluded.title,
+                task_prompt = excluded.task_prompt,
+                mode = excluded.mode,
+                status = excluded.status,
+                summary = excluded.summary,
+                turns_used = excluded.turns_used,
+                updated_at = excluded.updated_at,
+                finished_at = excluded.finished_at",
+            rusqlite::params![
+                record.id,
+                record.session_id,
+                record.dir_path,
+                record.parent_id,
+                record.title,
+                record.task,
+                record.mode,
+                record.status,
+                record.summary,
+                record.turns_used as i64,
+                record.created_at as i64,
+                record.updated_at as i64,
+                record.finished_at.map(|v| v as i64),
+            ],
+        )
+        .map_err(|e| format!("写入子代理任务失败: {}", e))?;
+        Ok(())
+    }
+
+    fn prune_subagent_tasks(conn: &Connection, session_id: &str) -> Result<(), String> {
+        let ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM agent_subagent_tasks
+                      WHERE session_id = ?1 AND status != 'running'
+                      ORDER BY updated_at DESC, id DESC",
+                )
+                .map_err(|e| format!("准备子代理任务保留查询失败: {}", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("查询子代理任务保留失败: {}", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取子代理任务保留失败: {}", e))?
+        };
+        for id in ids
+            .into_iter()
+            .skip(MAX_SUBAGENT_TASKS_PER_SESSION as usize)
+        {
+            conn.execute(
+                "DELETE FROM agent_subagent_events WHERE subagent_id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理过期子代理事件失败: {}", e))?;
+            conn.execute(
+                "DELETE FROM agent_subagent_tasks WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("清理过期子代理任务失败: {}", e))?;
+        }
+        Ok(())
+    }
+
+    fn encode_subagent_events(
+        events: &[PersistedEvent],
+    ) -> Result<(Vec<u8>, usize, usize), String> {
+        let raw = serde_json::to_vec(events)
+            .map_err(|e| format!("序列化子代理事件失败: {}", e))?;
+        if raw.len() > SUBAGENT_EVENT_RAW_CAP {
+            return Err(format!(
+                "子代理事件原始体积 {} 超过上限 {}",
+                raw.len(),
+                SUBAGENT_EVENT_RAW_CAP
+            ));
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&raw)
+            .map_err(|e| format!("压缩子代理事件失败: {}", e))?;
+        let payload = encoder
+            .finish()
+            .map_err(|e| format!("完成子代理事件压缩失败: {}", e))?;
+        if payload.len() > SUBAGENT_EVENT_GZIP_CAP {
+            return Err(format!(
+                "子代理事件压缩体积 {} 超过上限 {}",
+                payload.len(),
+                SUBAGENT_EVENT_GZIP_CAP
+            ));
+        }
+        let gzip_len = payload.len();
+        Ok((payload, raw.len(), gzip_len))
+    }
+
+    fn decode_subagent_events(
+        encoding: &str,
+        payload: &[u8],
+    ) -> Result<Vec<PersistedEvent>, String> {
+        if encoding != "gzip+json" {
+            return Err(format!("不支持的子代理事件编码: {}", encoding));
+        }
+        let mut decoder = GzDecoder::new(payload);
+        let mut raw = Vec::new();
+        decoder
+            .by_ref()
+            .take((SUBAGENT_EVENT_RAW_CAP + 1) as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("解压子代理事件失败: {}", e))?;
+        if raw.len() > SUBAGENT_EVENT_RAW_CAP {
+            return Err("子代理事件解压后超过安全上限".to_string());
+        }
+        serde_json::from_slice(&raw)
+            .map_err(|e| format!("反序列化子代理事件失败: {}", e))
+    }
+
+    fn trim_subagent_event_budget(conn: &Connection, session_id: &str) -> Result<(), String> {
+        let mut total: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(e.gzip_bytes), 0)
+                   FROM agent_subagent_events e
+                   JOIN agent_subagent_tasks t ON t.id = e.subagent_id
+                  WHERE t.session_id = ?1",
+                rusqlite::params![session_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计子代理事件体积失败: {}", e))?;
+        if total <= SUBAGENT_EVENT_SESSION_CAP {
+            return Ok(());
+        }
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.subagent_id, e.gzip_bytes
+                       FROM agent_subagent_events e
+                       JOIN agent_subagent_tasks t ON t.id = e.subagent_id
+                      WHERE t.session_id = ?1 AND t.status != 'running'
+                      ORDER BY t.updated_at ASC, e.subagent_id ASC",
+                )
+                .map_err(|e| format!("准备子代理事件预算查询失败: {}", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| format!("查询子代理事件预算失败: {}", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取子代理事件预算失败: {}", e))?
+        };
+        for (id, bytes) in candidates {
+            if total <= SUBAGENT_EVENT_SESSION_CAP {
+                break;
+            }
+            conn.execute(
+                "DELETE FROM agent_subagent_events WHERE subagent_id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("淘汰子代理事件快照失败: {}", e))?;
+            conn.execute(
+                "UPDATE agent_subagent_tasks SET continuation_mode = 'summary' WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .map_err(|e| format!("降级子代理续跑模式失败: {}", e))?;
+            total -= bytes.max(0);
+        }
+        Ok(())
+    }
+
+    /// 写入/更新一条 running 任务快照（开始执行时调用；收尾写入走 finalize）。
+    pub fn upsert_subagent_task(&self, record: &SubagentRecord) -> Result<(), String> {
+        if record.session_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.pool.with_write_txn(|conn| {
+            if !Self::session_exists(conn, &record.session_id)? {
+                return Ok(());
+            }
+            Self::write_subagent_task(conn, record)?;
+            Self::prune_subagent_tasks(conn, &record.session_id)?;
+            Ok(())
+        })
+    }
+
+    /// 收尾事务：任务终态 + 可选事件快照 + 保留/预算裁剪一起提交，避免半写状态。
+    pub fn finalize_subagent_task(
+        &self,
+        record: &SubagentRecord,
+        events: Option<&[PersistedEvent]>,
+    ) -> Result<(), String> {
+        if record.session_id.trim().is_empty() {
+            return Ok(());
+        }
+        let encoded = events.and_then(|evs| match Self::encode_subagent_events(evs) {
+            Ok((payload, raw, gzip)) => Some((payload, raw, gzip)),
+            Err(e) => {
+                log::warn!(
+                    "[subagent] 事件快照不落库，续跑降级为摘要 task={} err={}",
+                    record.id,
+                    e
+                );
+                None
+            }
+        });
+        let now = (unix_timestamp_now() / 1000) as i64;
+        self.pool.with_write_txn(|conn| {
+            if !Self::session_exists(conn, &record.session_id)? {
+                return Ok(());
+            }
+            Self::write_subagent_task(conn, record)?;
+            let continuation_mode = if let Some((payload, raw, gzip)) = encoded.as_ref() {
+                conn.execute(
+                    "INSERT INTO agent_subagent_events
+                        (subagent_id, encoding, payload, raw_bytes, gzip_bytes, created_at)
+                     VALUES (?1, 'gzip+json', ?2, ?3, ?4, ?5)
+                     ON CONFLICT(subagent_id) DO UPDATE SET
+                        encoding = excluded.encoding,
+                        payload = excluded.payload,
+                        raw_bytes = excluded.raw_bytes,
+                        gzip_bytes = excluded.gzip_bytes,
+                        created_at = excluded.created_at",
+                    rusqlite::params![record.id, payload, *raw as i64, *gzip as i64, now],
+                )
+                .map_err(|e| format!("写入子代理续跑事件失败: {}", e))?;
+                "events"
+            } else {
+                conn.execute(
+                    "DELETE FROM agent_subagent_events WHERE subagent_id = ?1",
+                    rusqlite::params![record.id],
+                )
+                .map_err(|e| format!("清理子代理续跑事件失败: {}", e))?;
+                "summary"
+            };
+            conn.execute(
+                "UPDATE agent_subagent_tasks SET continuation_mode = ?1 WHERE id = ?2",
+                rusqlite::params![continuation_mode, record.id],
+            )
+            .map_err(|e| format!("更新子代理续跑模式失败: {}", e))?;
+            Self::trim_subagent_event_budget(conn, &record.session_id)?;
+            Self::prune_subagent_tasks(conn, &record.session_id)?;
+            Ok(())
+        })
+    }
+
+    pub fn mark_subagent_task_interrupted(&self, id: &str, now_secs: u64) -> Result<bool, String> {
+        self.pool.with_write_txn(|conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE agent_subagent_tasks
+                        SET status = 'interrupted',
+                            updated_at = ?1,
+                            finished_at = COALESCE(finished_at, ?1)
+                      WHERE id = ?2 AND status = 'running'",
+                    rusqlite::params![now_secs as i64, id],
+                )
+                .map_err(|e| format!("更新子代理中断状态失败: {}", e))?;
+            Ok(affected > 0)
+        })
+    }
+
+    /// 控制台任务页：按会话读取持久化任务（不含完整输出）。
+    pub fn list_subagent_tasks(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SubagentRecord>, String> {
+        let limit = limit.clamp(1, MAX_SUBAGENT_TASKS_PER_SESSION as usize) as i64;
+        self.pool.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, task_prompt, mode, summary, turns_used, status,
+                            session_id, dir_path, parent_id, created_at, updated_at, finished_at
+                       FROM agent_subagent_tasks
+                      WHERE session_id = ?1
+                      ORDER BY updated_at DESC, id DESC
+                      LIMIT ?2",
+                )
+                .map_err(|e| format!("准备子代理任务列表查询失败: {}", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session_id, limit], |row| {
+                    Self::map_subagent_row(row)
+                })
+                .map_err(|e| format!("查询子代理任务列表失败: {}", e))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("读取子代理任务列表失败: {}", e))
+        })
+    }
+
+    pub fn get_subagent_task(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<Option<SubagentRecord>, String> {
+        self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT id, title, task_prompt, mode, summary, turns_used, status,
+                        session_id, dir_path, parent_id, created_at, updated_at, finished_at
+                   FROM agent_subagent_tasks
+                  WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![session_id, id],
+                Self::map_subagent_row,
+            )
+            .optional()
+            .map_err(|e| format!("读取子代理任务失败: {}", e))
+        })
+    }
+
+    /// 读取续跑事件快照；缺失/损坏时调用方降级为摘要续跑。
+    pub fn load_subagent_events(&self, id: &str) -> Result<Option<Vec<PersistedEvent>>, String> {
+        let row: Option<(String, Vec<u8>)> = self.pool.with_read(|conn| {
+            conn.query_row(
+                "SELECT encoding, payload FROM agent_subagent_events WHERE subagent_id = ?1",
+                rusqlite::params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("读取子代理事件快照失败: {}", e))
+        })?;
+        match row {
+            Some((encoding, payload)) => Self::decode_subagent_events(&encoding, &payload).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// 读取会话事件日志（按 seq 升序；无记录返回空）。
@@ -2266,6 +2693,247 @@ mod session_events_tests {
         s.delete_session(&session.id).expect("delete");
         assert!(s.load_session_events(&session.id).expect("load").is_empty());
         assert!(s.recent_eval_outcomes(10).expect("eval list").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod subagent_task_tests {
+    use super::*;
+    use crate::core::r#loop::{PersistedEvent, SessionEvent};
+
+    fn store() -> (ChatStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ChatStore::new(dir.path().to_str().expect("temp path")).expect("ChatStore::new");
+        (store, dir)
+    }
+
+    fn sample_events() -> Vec<PersistedEvent> {
+        vec![
+            PersistedEvent { seq: 0, event: SessionEvent::TurnStart { turn: 1 } },
+            PersistedEvent {
+                seq: 1,
+                event: SessionEvent::UserMessage {
+                    id: "u1".into(),
+                    content: "继续整理路线图".into(),
+                    source: "chat".into(),
+                },
+            },
+        ]
+    }
+
+    fn record(id: &str, session_id: &str, status: &str, updated_at: u64) -> SubagentRecord {
+        SubagentRecord {
+            id: id.to_string(),
+            title: format!("title-{id}"),
+            task: format!("task-{id}"),
+            mode: "readonly".into(),
+            summary: format!("summary-{id}"),
+            turns_used: 1,
+            status: status.to_string(),
+            session_id: session_id.to_string(),
+            dir_path: "G:/project".into(),
+            parent_id: None,
+            created_at: updated_at,
+            updated_at,
+            finished_at: if status == "running" { None } else { Some(updated_at) },
+        }
+    }
+
+    fn scalar(s: &ChatStore, sql: &str, param: &str) -> i64 {
+        s.pool
+            .with_read(|conn| {
+                conn.query_row(sql, rusqlite::params![param], |row| row.get::<_, i64>(0))
+                    .map_err(|e| format!("查询失败: {e}"))
+            })
+            .expect("scalar query")
+    }
+
+    #[test]
+    fn ledger_round_trip_scopes_by_session_and_gzips_events() {
+        let (s, _dir) = store();
+        let (session_a, _) = s.create_session("账本 A", "regular").expect("create a");
+        let (session_b, _) = s.create_session("账本 B", "regular").expect("create b");
+        let mut rec = record("task-1", &session_a.id, "running", 100);
+        s.upsert_subagent_task(&rec).expect("upsert running");
+        let running = s.get_subagent_task(&session_a.id, "task-1").expect("get").expect("present");
+        assert_eq!(running.status, "running");
+        assert_eq!(running.title, "title-task-1");
+        assert_eq!(running.task, "task-task-1");
+
+        rec.status = "completed".into();
+        rec.summary = "完成摘要".into();
+        rec.turns_used = 3;
+        rec.updated_at = 200;
+        rec.finished_at = Some(200);
+        rec.parent_id = Some("parent-task".into());
+        let events = sample_events();
+        s.finalize_subagent_task(&rec, Some(&events)).expect("finalize");
+
+        let got = s.get_subagent_task(&session_a.id, "task-1").expect("get").expect("present");
+        assert_eq!(got.status, "completed");
+        assert_eq!(got.summary, "完成摘要");
+        assert_eq!(got.turns_used, 3);
+        assert_eq!(got.parent_id.as_deref(), Some("parent-task"));
+        assert_eq!(got.finished_at, Some(200));
+        assert_eq!(got.task, "task-task-1");
+        assert_eq!(got.dir_path, "G:/project");
+        let loaded = s.load_subagent_events("task-1").expect("load events").expect("events present");
+        assert_eq!(loaded, events, "事件快照 gzip 保存后应无损恢复");
+        assert_eq!(
+            scalar(&s, "SELECT COUNT(*) FROM agent_subagent_events WHERE subagent_id = ?1", "task-1"),
+            1
+        );
+        assert_eq!(
+            s.pool.with_read(|conn| {
+                conn.query_row(
+                    "SELECT encoding FROM agent_subagent_events WHERE subagent_id = ?1",
+                    rusqlite::params!["task-1"], |row| row.get::<_, String>(0),
+                ).map_err(|e| e.to_string())
+            }).expect("encoding"),
+            "gzip+json"
+        );
+        assert_eq!(
+            s.pool.with_read(|conn| {
+                conn.query_row(
+                    "SELECT continuation_mode FROM agent_subagent_tasks WHERE id = ?1",
+                    rusqlite::params!["task-1"], |row| row.get::<_, String>(0),
+                ).map_err(|e| e.to_string())
+            }).expect("mode"),
+            "events"
+        );
+
+        // 会话隔离：另一个会话看不到任何任务/事件。
+        assert!(s.list_subagent_tasks(&session_b.id, 10).expect("list b").is_empty());
+        assert!(s.get_subagent_task(&session_b.id, "task-1").expect("get b").is_none());
+
+        // 无事件重收尾：清掉旧快照并降级为摘要续跑。
+        s.finalize_subagent_task(&rec, None).expect("finalize summary");
+        assert!(s.load_subagent_events("task-1").expect("load events").is_none());
+        assert_eq!(
+            s.pool.with_read(|conn| {
+                conn.query_row(
+                    "SELECT continuation_mode FROM agent_subagent_tasks WHERE id = ?1",
+                    rusqlite::params!["task-1"], |row| row.get::<_, String>(0),
+                ).map_err(|e| e.to_string())
+            }).expect("mode after summary"),
+            "summary"
+        );
+        let after = s.get_subagent_task(&session_a.id, "task-1").expect("get").expect("present");
+        assert_eq!(after.status, "completed");
+    }
+
+    #[test]
+    fn ledger_ignores_missing_session_and_session_delete_clears_tasks_events() {
+        let (s, _dir) = store();
+        let orphan = record("orphan", "missing-session", "completed", 10);
+        s.upsert_subagent_task(&orphan).expect("upsert orphan");
+        s.finalize_subagent_task(&orphan, Some(&sample_events())).expect("finalize orphan");
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM agent_subagent_tasks WHERE id = ?1", "orphan"), 0);
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM agent_subagent_events WHERE subagent_id = ?1", "orphan"), 0);
+
+        let (session_a, _) = s.create_session("待删除", "regular").expect("create a");
+        let (session_b, _) = s.create_session("保留", "regular").expect("create b");
+        let task_a = record("task-a", &session_a.id, "completed", 30);
+        let task_b = record("task-b", &session_b.id, "completed", 31);
+        s.finalize_subagent_task(&task_a, Some(&sample_events())).expect("finalize a");
+        s.finalize_subagent_task(&task_b, Some(&sample_events())).expect("finalize b");
+
+        s.delete_session(&session_a.id).expect("delete session a");
+        assert!(s.list_subagent_tasks(&session_a.id, 10).expect("list a").is_empty());
+        assert!(s.get_subagent_task(&session_a.id, "task-a").expect("get a").is_none());
+        assert!(s.load_subagent_events("task-a").expect("events a").is_none());
+        assert!(s.get_subagent_task(&session_b.id, "task-b").expect("get b").is_some());
+        assert!(s.load_subagent_events("task-b").expect("events b").is_some());
+
+        // 会话删除后，即使运行中的收尾晚到，也不能把任务/事件写回来。
+        s.upsert_subagent_task(&task_a).expect("late upsert");
+        s.finalize_subagent_task(&task_a, Some(&sample_events())).expect("late finalize");
+        assert!(s.list_subagent_tasks(&session_a.id, 10).expect("list a after").is_empty());
+        assert_eq!(scalar(&s, "SELECT COUNT(*) FROM agent_subagent_events WHERE subagent_id = ?1", "task-a"), 0);
+    }
+
+    #[test]
+    fn reopen_marks_leftover_running_tasks_interrupted() {
+        let (s, dir) = store();
+        let (session, _) = s.create_session("重启", "regular").expect("create");
+        let running = record("task-running", &session.id, "running", 500);
+        s.upsert_subagent_task(&running).expect("upsert running");
+        assert_eq!(
+            s.get_subagent_task(&session.id, "task-running").expect("get").expect("present").status,
+            "running"
+        );
+        drop(s);
+
+        let reopened = ChatStore::new(dir.path().to_str().expect("temp path")).expect("reopen");
+        let recovered = reopened
+            .get_subagent_task(&session.id, "task-running")
+            .expect("get after reopen")
+            .expect("present after reopen");
+        assert_eq!(recovered.status, "interrupted", "应用重启后遗留 running 必须收敛为已中断");
+        assert!(recovered.finished_at.is_some(), "重启收敛应补充结束时间");
+        assert_eq!(recovered.title, "title-task-running");
+    }
+
+    #[test]
+    fn terminal_retention_keeps_running_and_prunes_old_events() {
+        let (s, _dir) = store();
+        let (session, _) = s.create_session("保留上限", "regular").expect("create");
+
+        let old = record("old-0", &session.id, "completed", 1);
+        s.finalize_subagent_task(&old, Some(&sample_events())).expect("finalize old");
+        for i in 1..=205u64 {
+            let rec = record(&format!("t-{i:03}"), &session.id, "completed", i + 10);
+            s.upsert_subagent_task(&rec).expect("upsert terminal");
+        }
+        let terminal = scalar(
+            &s,
+            "SELECT COUNT(*) FROM agent_subagent_tasks WHERE session_id = ?1 AND status != 'running'",
+            &session.id,
+        );
+        assert_eq!(terminal, MAX_SUBAGENT_TASKS_PER_SESSION, "单会话终态任务最多保留 200 条");
+        assert!(s.get_subagent_task(&session.id, "old-0").expect("get old").is_none());
+        assert!(s.load_subagent_events("old-0").expect("events old").is_none(), "淘汰任务应同时清理事件快照");
+        assert!(s.get_subagent_task(&session.id, "t-005").expect("get t5").is_none());
+        assert!(s.get_subagent_task(&session.id, "t-006").expect("get t6").is_some());
+
+        // running 即使时间戳最旧也不能被终态保留策略淘汰。
+        let running = record("run-old", &session.id, "running", 0);
+        s.upsert_subagent_task(&running).expect("upsert running");
+        let extra = record("t-extra", &session.id, "completed", 10_000);
+        s.upsert_subagent_task(&extra).expect("upsert extra terminal");
+        let terminal_after = scalar(
+            &s,
+            "SELECT COUNT(*) FROM agent_subagent_tasks WHERE session_id = ?1 AND status != 'running'",
+            &session.id,
+        );
+        assert_eq!(terminal_after, MAX_SUBAGENT_TASKS_PER_SESSION);
+        assert!(s.get_subagent_task(&session.id, "run-old").expect("get running").is_some(), "running 不得被保留策略淘汰");
+        assert!(s.get_subagent_task(&session.id, "t-006").expect("get t6 after").is_none(), "应继续淘汰最旧终态");
+        let total = scalar(&s, "SELECT COUNT(*) FROM agent_subagent_tasks WHERE session_id = ?1", &session.id);
+        assert_eq!(total, MAX_SUBAGENT_TASKS_PER_SESSION + 1, "终态 200 条 + running 1 条");
+    }
+
+    #[test]
+    fn persisted_interrupt_only_transitions_running_tasks() {
+        let (s, _dir) = store();
+        let (session, _) = s.create_session("中断持久化", "regular").expect("create");
+        let running = record("task-run", &session.id, "running", 100);
+        s.upsert_subagent_task(&running).expect("upsert running");
+        assert!(s.mark_subagent_task_interrupted("task-run", 777).expect("interrupt running"));
+        let interrupted = s.get_subagent_task(&session.id, "task-run").expect("get").expect("present");
+        assert_eq!(interrupted.status, "interrupted");
+        assert_eq!(interrupted.updated_at, 777);
+        assert_eq!(interrupted.finished_at, Some(777));
+        assert!(!s.mark_subagent_task_interrupted("task-run", 888).expect("second interrupt"), "已中断任务再次中断应返回 false");
+        assert!(!s.mark_subagent_task_interrupted("missing", 888).expect("missing interrupt"));
+
+        let completed = record("task-done", &session.id, "completed", 900);
+        s.upsert_subagent_task(&completed).expect("upsert completed");
+        assert!(!s.mark_subagent_task_interrupted("task-done", 999).expect("interrupt completed"));
+        assert_eq!(
+            s.get_subagent_task(&session.id, "task-done").expect("get done").expect("present").status,
+            "completed"
+        );
     }
 }
 

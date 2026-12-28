@@ -91,6 +91,7 @@ impl crate::core::r#loop::LoopHook for ScheduledReadOnlyHook {
     async fn on_tool_call(
         &self,
         _ctx: &crate::core::r#loop::HookCtx,
+        _call_id: &str,
         name: &str,
         args: &Value,
     ) -> crate::core::r#loop::ToolDecision {
@@ -261,10 +262,10 @@ mod tests {
         let hook = ScheduledReadOnlyHook;
         let ctx = HookCtx::new(1, 1, "mock", "run", 10);
         let read = hook
-            .on_tool_call(&ctx, "schedule", &json!({"action": "today_plan"}))
+            .on_tool_call(&ctx, "c1", "schedule", &json!({"action": "today_plan"}))
             .await;
         let write = hook
-            .on_tool_call(&ctx, "schedule", &json!({"action": "add"}))
+            .on_tool_call(&ctx, "c2", "schedule", &json!({"action": "add"}))
             .await;
         assert!(matches!(read, ToolDecision::Run));
         assert!(matches!(write, ToolDecision::Skip(_)));

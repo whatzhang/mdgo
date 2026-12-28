@@ -23,6 +23,7 @@ pub mod git_ai;
 pub mod git_types;
 pub mod githubstars;
 pub mod inline_completion;
+pub mod interaction;
 pub mod knowledge;
 pub mod llm;
 pub mod llm_chat;

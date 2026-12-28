@@ -918,6 +918,7 @@ pub async fn email_archive_sent(
         body: detail.body_text.clone(),
         body_html: detail.body_html.clone(),
         attachments,
+        operation_id: None,
     };
     let mid = detail.summary.message_id.trim();
     let message_id_header = if mid.is_empty() { None } else { Some(mid) };
@@ -1052,13 +1053,31 @@ pub async fn email_send(
     }
 
     let provider = provider_for(&state, &req.account_id).await?;
-    // 稳定 Message-ID：服务器副本与本地记录靠它去重/合并
-    let message_id_header = format!("<{}@mdgo.local>", uuid::Uuid::new_v4());
+    // 稳定 Message-ID：服务器副本与本地记录靠它去重/合并；
+    // 系统路径（定时任务通知等）传入 operation_id 时跨重试复用同一 Message-ID。
+    let message_id_header = match req
+        .operation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(op) => format!(
+            "<{}@mdgo.local>",
+            crate::core::interaction::args_digest(&serde_json::json!(op))
+        ),
+        None => format!("<{}@mdgo.local>", uuid::Uuid::new_v4()),
+    };
     let email = provider.build_message(&req, Some(&message_id_header))?;
     let raw = email.formatted();
 
     // 1) SMTP 发送（此后绝不重发）
-    provider.send_message(email).await?;
+    provider.send_message(email).await.map_err(|e| {
+        if e.uncertain {
+            format!("发送结果未知（邮件可能已发出，请先到已发送/服务器确认，切勿直接重发）：{}", e.message)
+        } else {
+            e.message
+        }
+    })?;
 
     // 2) 本地 Sent 记录（失败降级，不改变"已发送"结论）
     let local = store(&state);

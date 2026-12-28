@@ -800,7 +800,7 @@ async function saveWebSearchSettings() {
 }
 
 
-async function sendRagQuery(text) {
+async function sendRagQuery(text, planMode) {
     const dirHandle = getRootHandle();
     const path = dirHandle ? getDirPath(dirHandle) : null;
     if (!path) {
@@ -1172,6 +1172,8 @@ async function sendRagQuery(text) {
             includeMemory: typeof window.isChatMemoryEnabledForSession === 'function'
                 ? window.isChatMemoryEnabledForSession(ragSessionId)
                 : true,
+            // D2：仅显式“先规划”/ `/plan` 触发；默认关闭自动规划
+            planMode: !!planMode,
             pdfContext: (window.getCurrentViewerAgentContext?.()
                 || window.MdPdfViewer?.getAgentContext?.()
                 || window.__mdgoCurrentPdfAgentContext || null),

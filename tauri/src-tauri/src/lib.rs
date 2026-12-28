@@ -52,7 +52,7 @@ use tauri_plugin_window_state::{StateFlags, WindowExt};
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::prelude::*;
 
-use crate::core::approval::{ApprovalGate, ApprovalOutcome};
+use crate::core::approval::ApprovalGate;
 
 use std::sync::RwLock;
 use std::time::Duration;
@@ -170,14 +170,13 @@ pub struct AppState {
     /// 当前真正生效的权限模式（内存为准；不能通过重读磁盘伪装成已切换成功）
     pub approval_mode: std::sync::RwLock<crate::commands::approval::ApprovalMode>,
     /// 审批挂起表（IPC 审批通道与 approval_respond 共享，单一数据源）
-    pub approval_pending:
-        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalOutcome>>>>,
+    pub approval_pending: crate::core::approval::transport::PendingApprovals,
     /// 规划确认挂起表（plan:request 与 plan_respond 共享，单一数据源）
     pub plan_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<PlanDecision>>>>,
     /// 用户澄清提问挂起表（ask_user_question 工具与 question_respond 共享，单一数据源；
-    /// 应答值 = 用户回答文本，None = 用户取消/未回答）
+    /// 应答值 = 整组结构化答案，None = 用户取消/未回答）
     pub user_question_pending:
-        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<String>>>>>,
+        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<crate::core::agent::loop_tools::UserQuestionAnswerBatch>>>>>,
     /// 子代理完整输出存储（LRU 有界：最多保留 16 条，按最近访问淘汰）
     pub subagent_results: Arc<LruResultStore>,
     /// 跨会话长期记忆存储（系统级全局单例：`{系统数据目录}/com.mdgo/memory.db`）
@@ -226,6 +225,8 @@ pub struct AppState {
     pub schedule_scheduler: std::sync::Arc<crate::core::schedule::scheduler::ScheduleScheduler>,
     /// Agent 后台任务状态中心（Phase 1：任务快照，切出页面任务继续、切回恢复视图）
     pub agent_tasks: std::sync::Arc<crate::core::agent::task_store::AgentTaskStore>,
+    /// 待处理交互注册表（审批 / 计划评审 / 澄清提问；支持取消与页面刷新恢复）
+    pub interactions: std::sync::Arc<crate::core::interaction::InteractionRegistry>,
     /// Markdown 内联续写（Ghost Text）：在途请求注册表 + 遥测计数
     pub inline_completion:
         std::sync::Arc<crate::commands::inline_completion::InlineCompletionState>,
@@ -700,17 +701,21 @@ pub fn run() {
             };
             log::info!("[approval] 启动权限模式: {}", approval_mode.as_str());
             // 审批挂起表：IPC 通道与 approval_respond 共享（依赖注入，非全局静态）
-            let approval_pending: Arc<
-                Mutex<HashMap<String, tokio::sync::oneshot::Sender<ApprovalOutcome>>>,
-            > = Arc::new(Mutex::new(HashMap::new()));
+            let approval_pending: crate::core::approval::transport::PendingApprovals =
+                Arc::new(Mutex::new(HashMap::new()));
+            let interactions = Arc::new(crate::core::interaction::InteractionRegistry::new());
+            let agent_tasks = Arc::new(crate::core::agent::task_store::AgentTaskStore::new());
             let approval_gate = Arc::new(ApprovalGate::new(
                 policies,
                 Box::new(IpcApprovalTransport::new(
                     app.handle().clone(),
                     approval_pending.clone(),
+                    interactions.clone(),
+                    agent_tasks.clone(),
                 )),
                 Duration::from_secs(60),
             ));
+            approval_gate.set_task_store(agent_tasks.clone());
             // ── 书签知识资产：store 缓存与 Enrichment Worker 共享同一 Arc ──
             let bookmark_stores_shared: Arc<
                 std::sync::Mutex<
@@ -799,7 +804,8 @@ pub fn run() {
                 schedule_stores: crate::commands::schedule::empty_store_cache(),
                 schedule_day_info: crate::commands::schedule::build_day_info_provider(),
                 schedule_scheduler: Arc::new(crate::core::schedule::scheduler::ScheduleScheduler::new()),
-                agent_tasks: Arc::new(crate::core::agent::task_store::AgentTaskStore::new()),
+                agent_tasks,
+                interactions,
             });
             // 启动常驻邮件同步：不依赖邮件页面是否打开，托盘常驻期间持续收信。
             email_sync_service.start();
@@ -1205,9 +1211,12 @@ pub fn run() {
             // PlantUML 渲染（外部服务此前由 WebView 直连，受同源策略拦截）
             commands::plantuml::plantuml_render,
             commands::approval::approval_respond,
+            commands::approval::approval_revoke_session,
             commands::approval::approval_get_mode,
             commands::approval::approval_set_mode,
             commands::question::question_respond,
+            commands::interaction::interaction_list_pending,
+            commands::approval::approval_list_session_grants,
 
             commands::plan::plan_respond,
             // 前端通信桥命令（WebSocket）

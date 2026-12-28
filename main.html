@@ -99,6 +99,7 @@
     <link rel="stylesheet" href="./css_js/main.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/skill.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/agent.css" />
+    <link rel="stylesheet" href="./css_js/modules/css/ai/agent-console-v2.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/agent-schedule.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/ai-summay.css" />
     <link rel="stylesheet" href="./css_js/modules/css/documents/global-search.css" />
@@ -2450,6 +2451,7 @@
                                     </div>
                                 </div>
                                 <div id="chat-header-actions">
+                                    <span class="chat-session-grants" id="chat-session-grant-chips"></span>
                                     <button class="chat-switch-btn on" id="chat-memory-session-btn" role="switch"
                                         aria-checked="true" onclick="toggleChatMemoryForSession()"
                                         title="本会话记忆自动参考已开启；点击临时关闭">
@@ -2539,6 +2541,14 @@
                                             </button>
                                             <div class="chat-toolbar-popup" id="chat-approval-popup"
                                                 style="display:none;"></div>
+                                        </div>
+                                        <div class="chat-toolbar-icon" id="chat-plan-toggle-wrap">
+                                            <button class="chat-toolbar-btn" id="chat-plan-toggle"
+                                                aria-pressed="false"
+                                                title="先规划：先生成计划，确认后再执行（仅 Agent 模式生效）"
+                                                onclick="togglePlanMode(event)">
+                                                <span>先规划</span>
+                                            </button>
                                         </div>
                                         <div class="chat-toolbar-icon" id="chat-websearch-picker">
                                             <button class="chat-toolbar-btn" id="chat-websearch-trigger" title="网络搜索：关"

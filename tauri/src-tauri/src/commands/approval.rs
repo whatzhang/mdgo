@@ -6,9 +6,10 @@
 //!
 //! 另提供权限模式查询/切换命令(`approval_get_mode` / `approval_set_mode`),
 //! 对齐 DeepSeek Harness 的 permission preset 语义:
-//! - `ask`(默认):破坏性操作弹窗询问用户
-//! - `read-only`:写类工具直接拒绝(不弹窗)
-//! - `allow-all`:全部工具放行(无人值守/自动化)
+//! - `ask`(默认):普通本地写操作弹窗询问，高危/外部操作始终确认
+//! - `read-only`:除只读工具外直接拒绝(不弹窗)
+//! - `allow-all`(UI 显示“自动执行”):只跳过普通本地 Conditional 审批；
+//!   硬 deny、Mandatory（邮件/MCP/删除/敏感记忆等）仍生效
 
 use tauri::State;
 
@@ -28,6 +29,7 @@ pub async fn approval_respond(
     request_id: String,
     approved: bool,
     reason: Option<String>,
+    allow_session: Option<bool>,
 ) -> Result<(), String> {
     let outcome = if approved {
         ApprovalOutcome::Approved
@@ -37,17 +39,94 @@ pub async fn approval_respond(
             reason: reason.unwrap_or_else(|| "用户拒绝了此操作".to_string()),
         })
     };
-    let sender = state
+    let interaction = state.interactions.get(&request_id);
+    let pending = state
         .approval_pending
         .lock()
         .map_err(|e| format!("审批挂起表锁异常: {}", e))?
         .remove(&request_id);
-    match sender {
-        Some(tx) => tx
-            .send(outcome)
-            .map_err(|_| "审批请求已超时或已被处理".to_string()),
+    match pending {
+        Some(entry) => {
+            if approved && allow_session.unwrap_or(false) && entry.allow_session {
+                if let Some(gate) = &state.approval_gate {
+                    gate.grant_session(&entry.session_id, &entry.tool);
+                }
+            }
+            state.agent_tasks.record_governance(
+                &entry.request_id,
+                "interaction_decided",
+                serde_json::json!({
+                    "interaction_id": request_id,
+                    "kind": "approval",
+                    "call_id": interaction.as_ref().and_then(|i| i.call_id.clone()),
+                    "args_hash": interaction.as_ref().and_then(|i| i.args_hash.clone()),
+                    "tool": entry.tool,
+                    "decision": if approved { "approved" } else { "rejected" },
+                    "feedback": outcome_reason_for_audit(&outcome).map(|r| r.chars().take(200).collect::<String>()),
+                    "allow_session": approved && allow_session.unwrap_or(false) && entry.allow_session,
+                }),
+            );
+            state.interactions.resolve(&request_id);
+            crate::core::interaction::refresh_waiting_on(
+                &state.interactions,
+                &state.agent_tasks,
+                &entry.request_id,
+            );
+            entry
+                .sender
+                .send(outcome)
+                .map_err(|_| "审批请求已被处理".to_string())
+        }
+        None if state.interactions.was_resolved(&request_id) => {
+            Err("该审批请求已处理,请勿重复提交".to_string())
+        }
         None => Err(format!("未知的审批请求: {}", request_id)),
     }
+}
+
+fn outcome_reason_for_audit(outcome: &ApprovalOutcome) -> Option<&str> {
+    match outcome {
+        ApprovalOutcome::Denied(denial) => Some(denial.reason.as_str()),
+        ApprovalOutcome::Approved => None,
+    }
+}
+
+/// 查询指定会话当前显式授予的工具（前端恢复“本会话允许”chip 用）。
+#[tauri::command]
+pub async fn approval_list_session_grants(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<String>, String> {
+    let mut granted = Vec::new();
+    if let Some(gate) = &state.approval_gate {
+        for tool in [
+            "write",
+            "edit",
+            "move",
+            "copy",
+            "mkdir",
+            "replace_section",
+            "insert_after_heading",
+        ] {
+            if gate.has_session_grant(&session_id, tool) {
+                granted.push(tool.to_string());
+            }
+        }
+    }
+    Ok(granted)
+}
+
+/// 撤销当前会话中的显式工具授权（前端“本会话允许”chip 的撤销入口）。
+#[tauri::command]
+pub async fn approval_revoke_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    tool: String,
+) -> Result<(), String> {
+    if let Some(gate) = &state.approval_gate {
+        gate.revoke_session(&session_id, &tool);
+    }
+    Ok(())
 }
 
 // ─── 权限模式（对齐 DSH permission preset） ───
@@ -171,13 +250,13 @@ pub fn policies_for_mode(
             crate::core::approval::policy::ConfigApprovalPolicy::new(config_rules),
         ));
     }
+    // Mandatory/普通 Conditional 判定在三种模式下都必须存在，
+    // 否则“自动执行”会绕过邮件/MCP/删除等高危确认。
+    policies.push(Box::new(
+        crate::core::approval::policy::DestructiveWritePolicy::new(true),
+    ));
     match mode {
-        ApprovalMode::Ask => {
-            // 默认策略：edit/delete/write 等需确认
-            policies.push(Box::new(
-                crate::core::approval::policy::DestructiveWritePolicy::new(true),
-            ));
-        }
+        ApprovalMode::Ask => {}
         ApprovalMode::ReadOnly => {
             // 只读：写类工具 deny（不弹窗、直接拒绝）
             policies.push(Box::new(ReadOnlyPolicy));
@@ -267,10 +346,160 @@ pub async fn approval_set_mode(state: State<'_, AppState>, mode: String) -> Resu
     } else {
         log::warn!("[approval] 审批门未启用（approval_gate=None），仅持久化模式");
     }
+    // 策略版本递增：已通过但尚未执行的审批在复检时会看到版本变化。
+    state.interactions.bump_policy_revision();
     *state
         .approval_mode
         .write()
         .unwrap_or_else(|e| e.into_inner()) = mode;
     log::info!("[approval] 权限模式切换为 {}", mode.as_str());
     Ok(mode.as_str().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::approval::{
+        ApprovalDenial, ApprovalGate, ApprovalOutcome, ApprovalTransport, DenialCategory,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct CountingTransport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ApprovalTransport for CountingTransport {
+        async fn request_approval(
+            &self,
+            _req: &ApprovalRequest,
+            _timeout: Duration,
+            _request_id: &str,
+            _call_id: &str,
+            _session_id: &str,
+            _high_risk: bool,
+            _allow_session: bool,
+        ) -> ApprovalOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            ApprovalOutcome::Approved
+        }
+    }
+
+    async fn check(
+        mode: ApprovalMode,
+        rules: Vec<crate::core::approval::policy::ApprovalRule>,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> (Result<(), ApprovalDenial>, usize) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = ApprovalGate::new(
+            policies_for_mode(mode, rules),
+            Box::new(CountingTransport { calls: calls.clone() }),
+            Duration::from_secs(5),
+        );
+        let result = gate.check("run", "session", "call", tool, &args).await;
+        (result, calls.load(Ordering::SeqCst))
+    }
+
+    fn rule(tool: &str, action: &str) -> crate::core::approval::policy::ApprovalRule {
+        crate::core::approval::policy::ApprovalRule {
+            tool: tool.to_string(),
+            action: action.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mode_matrix_matches_d1_auto_execute_semantics() {
+        let edit = serde_json::json!({"rel_path": "a.md", "old_string": "x", "new_string": "y"});
+
+        // ask：普通编辑需要确认
+        let (r, calls) = check(ApprovalMode::Ask, vec![], "edit", edit.clone()).await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 1);
+
+        // 自动执行（allow-all）：跳过普通本地 Conditional 审批
+        let (r, calls) = check(ApprovalMode::AllowAll, vec![], "edit", edit.clone()).await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 0, "自动执行应跳过普通单文件编辑审批");
+
+        // 自动执行不能绕过 Mandatory
+        let mail = serde_json::json!({"to": "a@example.com", "subject": "s", "body": "b"});
+        let (r, calls) = check(ApprovalMode::AllowAll, vec![], "mail_send", mail).await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 1, "mail_send 在自动执行下仍必须确认");
+
+        // 硬性 deny 优先于 allow / 自动执行
+        let (r, calls) = check(
+            ApprovalMode::AllowAll,
+            vec![rule("delete", "deny")],
+            "delete",
+            serde_json::json!({"rel_path": "a.md"}),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().category, DenialCategory::PolicyDenied);
+        assert_eq!(calls, 0, "硬性 deny 不应弹窗");
+
+        // read-only：写操作直接拒绝、只读放行
+        let (r, calls) = check(
+            ApprovalMode::ReadOnly,
+            vec![],
+            "delete",
+            serde_json::json!({"rel_path": "a.md"}),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().category, DenialCategory::PolicyDenied);
+        assert_eq!(calls, 0);
+        let (r, calls) = check(
+            ApprovalMode::ReadOnly,
+            vec![],
+            "read",
+            serde_json::json!({"rel_path": "a.md"}),
+        )
+        .await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 0);
+
+        // 外部只读 ask/auto 不询问，但 read-only 拒绝（由统一只读门禁决定）
+        let (r, calls) = check(
+            ApprovalMode::Ask,
+            vec![],
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 0);
+        let (r, _calls) = check(
+            ApprovalMode::ReadOnly,
+            vec![],
+            "web_search",
+            serde_json::json!({"query": "x"}),
+        )
+        .await;
+        assert_eq!(r.unwrap_err().category, DenialCategory::PolicyDenied);
+
+        // 配置 allow 只能跳过 Conditional，不能绕过 Mandatory
+        let (r, calls) = check(
+            ApprovalMode::Ask,
+            vec![rule("mail_send", "allow")],
+            "mail_send",
+            serde_json::json!({"to": "a@example.com", "subject": "s", "body": "b"}),
+        )
+        .await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 1, "mail_send 是 Mandatory，配置 allow 不能跳过确认");
+
+        // 未声明的新工具按强制确认处理，自动执行也不能静默放行
+        let (r, calls) = check(
+            ApprovalMode::AllowAll,
+            vec![],
+            "future_tool",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(r.is_ok());
+        assert_eq!(calls, 1, "未声明工具必须确认");
+    }
 }

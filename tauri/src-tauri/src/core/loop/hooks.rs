@@ -51,6 +51,8 @@ pub struct HookCtx {
     pub step: u32,
     pub model: String,
     pub request_id: String,
+    /// 当前会话 ID（会话级授权按此隔离；测试或非会话调用可为空）
+    pub session_id: String,
     /// 剩余模型调用轮次（预算预警用；`max_turns - step`）
     pub remaining_turns: usize,
 }
@@ -68,8 +70,14 @@ impl HookCtx {
             step,
             model: model.into(),
             request_id: request_id.into(),
+            session_id: String::new(),
             remaining_turns,
         }
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self
     }
 }
 
@@ -83,7 +91,13 @@ pub trait LoopHook: Send + Sync {
 
     /// 工具执行前调用（短路序由 loop 保证：任一返回 Skip 即停止后续判断，与 rig 一致）。
     /// async 支持审批门等异步策略。
-    async fn on_tool_call(&self, _ctx: &HookCtx, _name: &str, _args: &Value) -> ToolDecision {
+    async fn on_tool_call(
+        &self,
+        _ctx: &HookCtx,
+        _call_id: &str,
+        _name: &str,
+        _args: &Value,
+    ) -> ToolDecision {
         ToolDecision::Run
     }
 

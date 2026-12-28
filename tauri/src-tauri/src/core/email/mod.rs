@@ -218,6 +218,7 @@ pub async fn save_draft_ext(
                 body: body.to_string(),
                 body_html: String::new(),
                 attachments: attachments.to_vec(),
+                operation_id: None,
             };
             match provider.build_message(&req, Some(&message_id_header)) {
                 Ok(email) => match provider

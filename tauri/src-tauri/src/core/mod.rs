@@ -12,6 +12,7 @@ pub mod eval;
 pub mod evidence;
 pub mod external_import;
 pub mod fs_policy;
+pub mod interaction;
 pub mod git;
 pub mod knowledge;
 pub mod mcp;

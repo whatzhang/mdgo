@@ -28,6 +28,21 @@ use super::store::EmailStore;
 
 type ImapSession = async_imap::Session<TlsStream<TcpStream>>;
 
+/// SMTP 发送失败：区分“确定未发送”和“结果未知（可能已送达）”。
+#[derive(Debug, Clone)]
+pub struct SmtpSendError {
+    pub uncertain: bool,
+    pub message: String,
+}
+
+impl std::fmt::Display for SmtpSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for SmtpSendError {}
+
 #[derive(Clone)]
 pub struct ImapSmtpProvider {
     account: EmailAccount,
@@ -879,7 +894,10 @@ impl ImapSmtpProvider {
     }
 
     /// 发送已构建的消息（SMTP）。
-    pub async fn send_message(&self, email: lettre::Message) -> Result<(), String> {
+    ///
+    /// 返回 [`SmtpSendError`]：永久性 5xx/TLS 握手失败可确认未发送；
+    /// 连接中断、超时、4xx/网络错误等可能发生在 DATA 之后，标记为 uncertain（结果未知）。
+    pub async fn send_message(&self, email: lettre::Message) -> Result<(), SmtpSendError> {
         let _op_guard = self.lock_account_ops().await;
         use lettre::transport::smtp::authentication::Credentials;
         use lettre::transport::smtp::client::{Tls, TlsParameters};
@@ -890,7 +908,10 @@ impl ImapSmtpProvider {
         )
         .port(self.account.smtp_port);
         let tls_params = TlsParameters::new(self.account.smtp_host.trim().to_string())
-            .map_err(|e| format!("初始化 SMTP TLS 失败: {}", e))?;
+            .map_err(|e| SmtpSendError {
+                uncertain: false,
+                message: format!("初始化 SMTP TLS 失败（未发送）: {}", e),
+            })?;
         let builder = if self.account.smtp_tls == "ssl" {
             builder.tls(Tls::Wrapper(tls_params))
         } else {
@@ -902,17 +923,16 @@ impl ImapSmtpProvider {
                 self.password.clone(),
             ))
             .build();
-        mailer
-            .send(email)
-            .await
-            .map_err(|e| format!("SMTP 发送失败: {}", e))?;
-        Ok(())
-    }
-
-    /// 发送邮件（无附件场景的便捷入口，Agent 工具复用）。
-    pub async fn send(&self, req: &SendRequest) -> Result<(), String> {
-        let email = self.build_message(req, None)?;
-        self.send_message(email).await
+        match mailer.send(email).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let uncertain = !(e.is_permanent() || e.is_tls());
+                Err(SmtpSendError {
+                    uncertain,
+                    message: format!("SMTP 发送失败: {}", e),
+                })
+            }
+        }
     }
 
     /// 清空文件夹：标记全部 \Deleted 并 EXPUNGE（垃圾箱清空）。

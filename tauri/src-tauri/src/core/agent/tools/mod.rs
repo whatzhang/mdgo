@@ -5044,7 +5044,7 @@ pub async fn todo_write(
 ///
 /// 通道与审批/规划确认同构：oneshot 挂起表（`AppState.user_question_pending`）
 /// + `question:request` 事件 → 前端弹窗 → `question_respond` IPC 回传。
-/// 超时（见 `limits::ASK_USER_TIMEOUT_SECS`）与父链取消均视为「未回答」，
+/// 交互等待不自动超时；父链取消/任务停止视为「未回答」，
 /// 返回引导让模型改用已有信息作答或如实说明缺口。
 
 /// 构建 remember 工具：写入一条跨会话长期记忆。
@@ -5069,13 +5069,51 @@ pub async fn todo_write(
 /// 返回 `(sub_request_id, outcome)`；deep_research / spawn_subagent /
 /// parallel_research 共用（单一职责，避免三处重复组装逻辑）。
 /// `pub(crate)`：loop_tools（新内核迁移工具）同样复用。
+fn subagent_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 子代理账本写入为旁路可观测性：失败只记录告警，不阻断真实执行。
+async fn persist_subagent_snapshot(
+    cfg: &KbSearchConfig,
+    record: crate::core::subagent::SubagentRecord,
+    events: Option<Vec<crate::core::r#loop::PersistedEvent>>,
+    finalize: bool,
+) {
+    let state = cfg.app_handle.state::<crate::AppState>();
+    let store = match state.get_chat_store(&cfg.dir_path) {
+        Ok(store) => store,
+        Err(e) => {
+            log::warn!("[subagent] 打开任务账本失败 task={} err={}", record.id, e);
+            return;
+        }
+    };
+    let task_id = record.id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if finalize {
+            store.finalize_subagent_task(&record, events.as_deref())
+        } else {
+            store.upsert_subagent_task(&record)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("[subagent] 任务账本写入失败 task={} err={}", task_id, e),
+        Err(e) => log::warn!("[subagent] 任务账本写入线程失败 task={} err={}", task_id, e),
+    }
+}
+
 pub(crate) async fn run_subagent_impl(
     cfg: &KbSearchConfig,
     task: String,
     mode: SubagentMode,
     max_turns: usize,
 ) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
-    run_subagent_with_prior(cfg, task, mode, max_turns, None).await
+    run_subagent_with_prior(cfg, task, mode, max_turns, None, None, None).await
 }
 
 async fn run_subagent_with_prior(
@@ -5084,6 +5122,8 @@ async fn run_subagent_with_prior(
     mode: SubagentMode,
     max_turns: usize,
     prior_events: Option<Vec<crate::core::r#loop::PersistedEvent>>,
+    record_title: Option<String>,
+    parent_id: Option<String>,
 ) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
     let state = cfg.app_handle.state::<crate::AppState>();
     let llm_cfg = state
@@ -5099,6 +5139,15 @@ async fn run_subagent_with_prior(
 
     // 独立 request_id：子代理工具轨迹/事件与父链完全隔离
     let sub_request_id = format!("sub-{}", uuid::Uuid::new_v4());
+    let mode_label = match mode {
+        SubagentMode::ReadOnly => "readonly",
+        SubagentMode::Write => "write",
+    };
+    let scope_dir = crate::core::subagent::normalize_scope_dir(&cfg.dir_path);
+    let created_at = subagent_now_secs();
+    let title = record_title
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| task.clone());
     let spec = SubagentSpec {
         request_id: sub_request_id.clone(),
         task,
@@ -5116,21 +5165,23 @@ async fn run_subagent_with_prior(
         .unwrap_or_else(tokio_util::sync::CancellationToken::new);
     run_cfg.cancel = Some(child_cancel.clone());
     crate::core::subagent::register_cancel(&sub_request_id, child_cancel.clone());
-    crate::core::subagent::remember(crate::core::subagent::SubagentRecord {
+    let running_record = crate::core::subagent::SubagentRecord {
         id: sub_request_id.clone(),
+        title: title.clone(),
         task: spec.task.clone(),
-        mode: match spec.mode {
-            SubagentMode::ReadOnly => "readonly".into(),
-            SubagentMode::Write => "write".into(),
-        },
+        mode: mode_label.to_string(),
         summary: String::new(),
         turns_used: 0,
         status: "running".into(),
-        updated_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
+        session_id: cfg.session_id.clone(),
+        dir_path: scope_dir.clone(),
+        parent_id: parent_id.clone(),
+        created_at,
+        updated_at: created_at,
+        finished_at: None,
+    };
+    crate::core::subagent::remember(running_record.clone());
+    persist_subagent_snapshot(cfg, running_record, None, false).await;
     let metrics_started = std::time::Instant::now();
     let outcome = if let Some(prior) = prior_events {
         crate::core::subagent::SubagentRunner::run_continued(
@@ -5166,21 +5217,29 @@ async fn run_subagent_with_prior(
             usage.completion_tokens
         );
     }
-    crate::core::subagent::remember(crate::core::subagent::SubagentRecord {
+    let finished_at = subagent_now_secs();
+    let final_record = crate::core::subagent::SubagentRecord {
         id: sub_request_id.clone(),
+        title: title.clone(),
         task: spec.task.clone(),
-        mode: match spec.mode {
-            SubagentMode::ReadOnly => "readonly".into(),
-            SubagentMode::Write => "write".into(),
-        },
+        mode: mode_label.to_string(),
         summary: outcome.summary.clone(),
         turns_used: outcome.turns_used,
         status: final_status.into(),
-        updated_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    });
+        session_id: cfg.session_id.clone(),
+        dir_path: scope_dir,
+        parent_id,
+        created_at,
+        updated_at: finished_at,
+        finished_at: Some(finished_at),
+    };
+    crate::core::subagent::remember(final_record.clone());
+    let events_for_db = if outcome.events.is_empty() {
+        None
+    } else {
+        Some(outcome.events.clone())
+    };
+    persist_subagent_snapshot(cfg, final_record, events_for_db, true).await;
     let duration_ms = metrics_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let (prompt_tokens, completion_tokens) = outcome
         .usage
@@ -5211,6 +5270,16 @@ async fn run_subagent_with_prior(
     Ok((sub_request_id, outcome))
 }
 
+/// 续跑任务在控制台的展示标题：单行化追加指令，避免换行/多空白把列表撑乱。
+fn followup_display_title(message: &str) -> String {
+    let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "续跑".to_string()
+    } else {
+        format!("续跑 · {collapsed}")
+    }
+}
+
 /// P1-3：续跑子代理。当前实现把「原任务 + 上一轮摘要」作为新任务上下文，
 /// 保留子代理隔离性；完整事件级续跑留给后续内核增强。
 pub(crate) async fn followup_subagent_impl(
@@ -5219,15 +5288,79 @@ pub(crate) async fn followup_subagent_impl(
     message: &str,
     max_turns: usize,
 ) -> Result<(String, crate::core::subagent::SubagentOutcome), String> {
-    let record = crate::core::subagent::get_record(subagent_id)
-        .ok_or_else(|| format!("subagent_id 不存在或已过期: {subagent_id}"))?;
+    let record = crate::core::subagent::get_record_for_scope(
+        subagent_id,
+        &cfg.session_id,
+        &cfg.dir_path,
+    )
+    .or_else(|| {
+        let state = cfg.app_handle.state::<crate::AppState>();
+        let store = match state.get_chat_store(&cfg.dir_path) {
+            Ok(store) => store,
+            Err(e) => {
+                log::warn!("[subagent] 续跑加载任务失败(打开账本): {}", e);
+                return None;
+            }
+        };
+        match store.get_subagent_task(&cfg.session_id, subagent_id) {
+            Ok(Some(record)) => {
+                // 数据库按项目打开，这里再校验一次记录自身的作用域，防止导入/复制的库中
+                // 同会话 id 的旧任务被当成本项目任务续跑。
+                let scope = crate::core::subagent::normalize_scope_dir(&cfg.dir_path);
+                if record.session_id == cfg.session_id && record.dir_path == scope {
+                    crate::core::subagent::remember(record.clone());
+                    Some(record)
+                } else {
+                    log::warn!(
+                        "[subagent] 续跑记录作用域不匹配 task={} record_session={} current_session={} record_dir={} current_dir={}",
+                        subagent_id,
+                        record.session_id,
+                        cfg.session_id,
+                        record.dir_path,
+                        scope
+                    );
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("[subagent] 续跑加载任务失败: {}", e);
+                None
+            }
+        }
+    })
+    .ok_or_else(|| format!("subagent_id 不存在、已过期或不属于当前会话: {subagent_id}"))?;
     if record.status == "interrupted" {
         return Err(format!("子代理 {subagent_id} 已被中断，不能续跑"));
     }
     if record.status == "running" {
         return Err(format!("子代理 {subagent_id} 仍在运行，请等待完成或先中断"));
     }
-    let prior_events = crate::core::subagent::get_events(subagent_id);
+    let prior_events = crate::core::subagent::get_events(subagent_id).or_else(|| {
+        let state = cfg.app_handle.state::<crate::AppState>();
+        let store = match state.get_chat_store(&cfg.dir_path) {
+            Ok(store) => store,
+            Err(e) => {
+                log::warn!("[subagent] 续跑加载事件失败(打开账本): {}", e);
+                return None;
+            }
+        };
+        match store.load_subagent_events(subagent_id) {
+            Ok(Some(events)) => {
+                crate::core::subagent::remember_events(subagent_id, events.clone());
+                Some(events)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!(
+                    "[subagent] 续跑事件快照损坏，降级为摘要续跑 subagent_id={} err={}",
+                    subagent_id,
+                    e
+                );
+                None
+            }
+        }
+    });
     let task = if prior_events.is_some() {
         format!(
             "【继续之前的子代理任务】\n新增指令：{}\n请基于已有上下文继续推进，不要重复已完成的工作。",
@@ -5244,7 +5377,31 @@ pub(crate) async fn followup_subagent_impl(
     } else {
         SubagentMode::ReadOnly
     };
-    run_subagent_with_prior(cfg, task, mode, max_turns.clamp(1, 30), prior_events).await
+    run_subagent_with_prior(
+        cfg,
+        task,
+        mode,
+        max_turns.clamp(1, 30),
+        prior_events,
+        Some(followup_display_title(message)),
+        Some(subagent_id.to_string()),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod followup_title_tests {
+    use super::followup_display_title;
+
+    #[test]
+    fn followup_title_is_single_line_and_never_empty() {
+        assert_eq!(
+            followup_display_title("补充 2025 年客户案例，并\n核对引用来源。"),
+            "续跑 · 补充 2025 年客户案例，并 核对引用来源。"
+        );
+        assert_eq!(followup_display_title("   "), "续跑", "纯空白指令也要有可展示标题");
+        assert_eq!(followup_display_title("继续"), "续跑 · 继续");
+    }
 }
 
 /// `read_document` / 二进制文档守卫的测试。

@@ -4,7 +4,7 @@
 //!
 //! - [`ApprovalPolicy`]:判定「是否需要审批」(单一职责,开闭——新规则 = 新实现)
 //! - [`ApprovalTransport`]:向用户请求决定的通道抽象(依赖倒置,实现可替换)
-//! - [`ApprovalGate`]:组合策略 + 会话内已决缓存(单一职责:编排)
+//! - [`ApprovalGate`]:组合策略 + 显式会话授权 + 执行前复检(单一职责:编排)
 //!
 //! 新增需要审批的工具类型 = 实现 [`ApprovalPolicy`] 并注册,无需改动门本身。
 //! 审批在 Agent 循环中的拦截由 `core::agent::loop_hooks::ApprovalHook` 承担
@@ -16,9 +16,11 @@
 //! 不同的反馈语义,避免模型把审批失败误读为"等待用户文字输入确认"。
 
 pub mod policy;
+pub mod preview;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -78,6 +80,11 @@ pub trait ApprovalPolicy: Send + Sync {
     /// 判定是否需要审批(返回请求则走用户确认通道;None = 放行)
     fn evaluate(&self, tool: &str, args: &Value) -> Option<ApprovalRequest>;
 
+    /// 强制审批（高危/外部/不可逆操作）：任何 allow 规则或自动执行都不能绕过。
+    fn mandatory(&self, _tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+        None
+    }
+
     /// 策略级放行(P2-19):命中直接放行并短路其余策略(如配置 allow 规则覆盖默认 ask)。
     fn allow(&self, _tool: &str, _args: &Value) -> bool {
         false
@@ -96,18 +103,34 @@ pub trait ApprovalPolicy: Send + Sync {
 /// 测试实现为 mock,无需任何真实通道。超时语义由通道保证:超时视为拒绝(fail-closed)。
 #[async_trait]
 pub trait ApprovalTransport: Send + Sync {
-    async fn request_approval(&self, req: &ApprovalRequest, timeout: Duration) -> ApprovalOutcome;
+    #[allow(clippy::too_many_arguments)]
+    async fn request_approval(
+        &self,
+        req: &ApprovalRequest,
+        timeout: Duration,
+        request_id: &str,
+        call_id: &str,
+        session_id: &str,
+        high_risk: bool,
+        allow_session: bool,
+    ) -> ApprovalOutcome;
 }
 
-/// 审批门:组合多个策略 + 同一 run 内已决缓存(避免多轮弹窗)。
+/// 审批门:组合多个策略 + 用户显式授予的会话级工具授权。
+///
+/// 隐式审批缓存已移除；只有用户在确认框明确选择“本会话允许”才会产生会话级授权。
 pub struct ApprovalGate {
     /// 策略集合(运行时可通过 [`Self::set_policies`] 热切换,支撑权限模式切换)
     policies: std::sync::Mutex<Vec<Box<dyn ApprovalPolicy>>>,
     transport: Box<dyn ApprovalTransport>,
     /// 默认超时
     timeout: Duration,
-    /// 缓存 key = (run_id, tool, canonical_args)
-    cache: Mutex<HashMap<(String, String, String), ApprovalOutcome>>,
+    /// 会话级显式授权：(session_id, tool)
+    session_grants: Mutex<HashSet<(String, String)>>,
+    /// 策略版本：每次模式/规则热切换递增，用于审批通过后的执行前复检
+    policy_revision: AtomicU64,
+    /// 任务审计出口（可选；测试环境可不注入）
+    tasks: std::sync::OnceLock<std::sync::Arc<crate::core::agent::task_store::AgentTaskStore>>,
 }
 
 impl std::fmt::Debug for ApprovalGate {
@@ -119,9 +142,10 @@ impl std::fmt::Debug for ApprovalGate {
             )
             .field("timeout", &self.timeout)
             .field(
-                "cache_size",
-                &self.cache.lock().map(|c| c.len()).unwrap_or(0),
+                "session_grant_count",
+                &self.session_grants.lock().map(|g| g.len()).unwrap_or(0),
             )
+            .field("policy_revision", &self.policy_revision.load(Ordering::SeqCst))
             .finish()
     }
 }
@@ -136,108 +160,232 @@ impl ApprovalGate {
             policies: std::sync::Mutex::new(policies),
             transport,
             timeout,
-            cache: Mutex::new(HashMap::new()),
+            session_grants: Mutex::new(HashSet::new()),
+            policy_revision: AtomicU64::new(1),
+            tasks: std::sync::OnceLock::new(),
         }
     }
 
     /// 运行时替换策略集合（权限模式切换：询问 / 只读 / 全放行）。
-    ///
-    /// 同时清空已决缓存（模式变化后旧决定不再适用，避免"放行过一次就不再询问"）。
     pub fn set_policies(&self, policies: Vec<Box<dyn ApprovalPolicy>>) {
         if let Ok(mut guard) = self.policies.lock() {
             *guard = policies;
         }
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.clear();
+        self.policy_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 注入任务审计出口（组装点调用一次；未注入时审计记录为空操作）。
+    pub fn set_task_store(&self, tasks: std::sync::Arc<crate::core::agent::task_store::AgentTaskStore>) {
+        let _ = self.tasks.set(tasks);
+    }
+
+    /// 记录授权失效（策略/资源在审批期间变化），供会话审计关联 request_id/call_id。
+    pub fn record_invalidation(&self, request_id: &str, call_id: &str, tool: &str, reason: &str) {
+        if let Some(tasks) = self.tasks.get() {
+            tasks.record_governance(
+                request_id,
+                "interaction_invalidated",
+                serde_json::json!({
+                    "call_id": call_id,
+                    "tool": tool,
+                    "reason": reason,
+                }),
+            );
         }
+    }
+
+    /// 用户显式授予本会话内某工具的低风险编辑授权。
+    pub fn grant_session(&self, session_id: &str, tool: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let mut grants = self.session_grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.insert((session_id.to_string(), tool.to_string()));
+    }
+
+    /// 撤销会话级授权。
+    pub fn revoke_session(&self, session_id: &str, tool: &str) {
+        let mut grants = self.session_grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.remove(&(session_id.to_string(), tool.to_string()));
+    }
+
+    /// 会话关闭/删除时撤销该会话的全部工具授权，避免授权残留。
+    pub fn revoke_all_session(&self, session_id: &str) {
+        let mut grants = self.session_grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.retain(|(sid, _)| sid != session_id);
+    }
+
+    /// 是否有会话级授权。
+    pub fn has_session_grant(&self, session_id: &str, tool: &str) -> bool {
+        if session_id.trim().is_empty() {
+            return false;
+        }
+        let grants = self.session_grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.contains(&(session_id.to_string(), tool.to_string()))
+    }
+
+    /// 系统主动发起强制确认（例如工具内部合并出最终敏感记忆内容）。
+    ///
+    /// 不信任模型传参：run_id / session_id / call_id 由运行上下文提供；
+    /// 仍先执行硬性 deny 检查与审批后的版本复检；不允许本会话允许或 allow 规则绕过。
+    pub async fn request_system_confirmation(
+        &self,
+        req: ApprovalRequest,
+        request_id: &str,
+        call_id: &str,
+        session_id: &str,
+    ) -> Result<(), ApprovalDenial> {
+        let policy_revision = self.policy_revision.load(Ordering::SeqCst);
+        if let Some(reason) = self.hard_deny(&req.tool, &req.args) {
+            return Err(ApprovalDenial {
+                category: DenialCategory::PolicyDenied,
+                reason,
+            });
+        }
+        let tool = req.tool.clone();
+        let args = req.args.clone();
+        self.await_approval(
+            req,
+            request_id,
+            &tool,
+            &args,
+            call_id,
+            session_id,
+            true,
+            false,
+            policy_revision,
+        )
+        .await
     }
 
     /// 检查一次工具调用。`Ok(())` = 放行;`Err(denial)` = 拒绝,携带原因类别。
     pub async fn check(
         &self,
-        run_id: &str,
+        _run_id: &str,
+        session_id: &str,
+        call_id: &str,
         tool: &str,
         args: &Value,
     ) -> Result<(), ApprovalDenial> {
-        // 0a. 策略级放行(配置 allow 规则直接放行并短路其余策略)
-        let allowed = {
-            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().any(|p| p.allow(tool, args))
-        };
-        if allowed {
-            return Ok(());
-        }
-        // 0b. 策略级拒绝(配置规则直接禁止,不弹窗、不缓存——每次调用都被拒)
-        let denied = {
-            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().find_map(|p| p.deny(tool, args))
-        };
-        if let Some(reason) = denied {
+        let policy_revision = self.policy_revision.load(Ordering::SeqCst);
+        // 1. 硬限制最高优先级：deny / 只读拒绝不能被 allow 或自动执行绕过。
+        if let Some(reason) = self.hard_deny(tool, args) {
             return Err(ApprovalDenial {
                 category: DenialCategory::PolicyDenied,
                 reason,
             });
         }
 
-        // 1. 策略判定:首个命中者决定是否需要审批(无命中 → 放行)
-        let req = {
-            // 策略集合是安全边界：锁中毒也继续使用其中状态，不能 fail-open 放行。
-            let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().find_map(|p| p.evaluate(tool, args))
-        };
-        let Some(req) = req else {
+        // 2. Mandatory：邮件发送、MCP、删除等始终需要用户确认，allow 规则不能绕过。
+        if let Some(req) = self.first_mandatory(tool, args) {
+            return self
+                .await_approval(
+                    req,
+                    _run_id,
+                    tool,
+                    args,
+                    call_id,
+                    session_id,
+                    true,
+                    false,
+                    policy_revision,
+                )
+                .await;
+        }
+
+        // 3. 配置 allow 或用户显式授予的本会话工具授权只跳过 Conditional 审批。
+        let allowed = self.first_allow(tool, args)
+            || (policy::is_session_grantable(tool) && self.has_session_grant(session_id, tool));
+        if allowed {
+            return Ok(());
+        }
+
+        // 4. 普通 Conditional 审批。
+        let Some(req) = self.first_evaluate(tool, args) else {
             return Ok(());
         };
+        self.await_approval(
+            req,
+            _run_id,
+            tool,
+            args,
+            call_id,
+            session_id,
+            false,
+            policy::is_session_grantable(tool),
+            policy_revision,
+        )
+        .await
+    }
 
-        // 2. 会话内已决缓存:同一 run 相同参数只询问一次
-        let key = (run_id.to_string(), tool.to_string(), canonical(args));
-        {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(outcome) = cache.get(&key) {
-                return match outcome {
-                    ApprovalOutcome::Approved => Ok(()),
-                    ApprovalOutcome::Denied(denial) => Err(denial.clone()),
-                };
-            }
-        }
+    fn hard_deny(&self, tool: &str, args: &Value) -> Option<String> {
+        let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|p| p.deny(tool, args))
+    }
 
-        // 3. 走通道请求用户决定(超时/通道异常默认拒绝,安全优先)
-        let outcome = self.transport.request_approval(&req, self.timeout).await;
+    fn first_mandatory(&self, tool: &str, args: &Value) -> Option<ApprovalRequest> {
+        let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|p| p.mandatory(tool, args))
+    }
 
-        // 4. 记录结果到缓存(有界:超过上限清空,避免长期运行缓存无限增长)
-        {
-            const MAX_CACHE_ENTRIES: usize = 256;
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= MAX_CACHE_ENTRIES {
-                cache.clear();
-            }
-            cache.insert(key, outcome.clone());
-        }
+    fn first_allow(&self, tool: &str, args: &Value) -> bool {
+        let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|p| p.allow(tool, args))
+    }
+
+    fn first_evaluate(&self, tool: &str, args: &Value) -> Option<ApprovalRequest> {
+        let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|p| p.evaluate(tool, args))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn await_approval(
+        &self,
+        req: ApprovalRequest,
+        request_id: &str,
+        tool: &str,
+        args: &Value,
+        call_id: &str,
+        session_id: &str,
+        high_risk: bool,
+        allow_session: bool,
+        policy_revision_at_request: u64,
+    ) -> Result<(), ApprovalDenial> {
+        let outcome = self
+            .transport
+            .request_approval(
+                &req,
+                self.timeout,
+                request_id,
+                call_id,
+                session_id,
+                high_risk,
+                allow_session,
+            )
+            .await;
         match outcome {
-            ApprovalOutcome::Approved => Ok(()),
+            ApprovalOutcome::Approved => {
+                // 审批等待期间切换了权限模式 / 重载了规则：授权失效，必须重新确认。
+                if self.policy_revision.load(Ordering::SeqCst) != policy_revision_at_request {
+                    self.record_invalidation(request_id, call_id, tool, "policy_changed");
+                    return Err(ApprovalDenial {
+                        category: DenialCategory::PolicyDenied,
+                        reason: "审批等待期间权限策略已变更，本次授权失效，请重新发起操作".to_string(),
+                    });
+                }
+                // 等待期间策略可能发生变化；执行前重新确认硬拒绝。
+                if let Some(reason) = self.hard_deny(tool, args) {
+                    self.record_invalidation(request_id, call_id, tool, "policy_changed");
+                    return Err(ApprovalDenial {
+                        category: DenialCategory::PolicyDenied,
+                        reason,
+                    });
+                }
+                Ok(())
+            }
             ApprovalOutcome::Denied(denial) => Err(denial),
         }
     }
-}
-
-/// 参数规范化(与 `tools::canonical_args` 同语义:键排序扁平化),用于缓存 key
-fn canonical(args: &Value) -> String {
-    fn canon(v: &Value) -> String {
-        match v {
-            Value::Object(map) => {
-                let mut entries: Vec<(String, String)> =
-                    map.iter().map(|(k, val)| (k.clone(), canon(val))).collect();
-                entries.sort();
-                entries
-                    .iter()
-                    .map(|(k, val)| format!("{k}={val}"))
-                    .collect::<Vec<_>>()
-                    .join("&")
-            }
-            _ => v.to_string(),
-        }
-    }
-    canon(args)
 }
 
 #[cfg(test)]
@@ -280,6 +428,11 @@ mod tests {
             &self,
             _req: &ApprovalRequest,
             _timeout: Duration,
+            _request_id: &str,
+            _call_id: &str,
+            _session_id: &str,
+            _high_risk: bool,
+            _allow_session: bool,
         ) -> ApprovalOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.outcome.clone()
@@ -309,7 +462,7 @@ mod tests {
             Duration::from_secs(5),
         );
         let denial = gate
-            .check("run1", "delete", &args(r#"{"rel_path":"a.md"}"#))
+            .check("run1", "s1", "call1", "delete", &args(r#"{"rel_path":"a.md"}"#))
             .await
             .unwrap_err();
         assert_eq!(denial.category, DenialCategory::UserRejected);
@@ -328,14 +481,14 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(
-            gate.check("run1", "edit", &args(r#"{"rel_path":"a.md"}"#))
+            gate.check("run1", "s1", "call1", "edit", &args(r#"{"rel_path":"a.md"}"#))
                 .await
                 .is_ok()
         );
     }
 
     #[tokio::test]
-    async fn gate_caches_same_args_per_run() {
+    async fn gate_does_not_implicitly_cache_and_honours_explicit_session_grant() {
         let t = MockTransport {
             calls: Arc::new(AtomicUsize::new(0)),
             outcome: ApprovalOutcome::Approved,
@@ -346,11 +499,17 @@ mod tests {
             Duration::from_secs(5),
         );
         let a = args(r#"{"rel_path":"a.md","old_string":"x","new_string":"y"}"#);
-        assert!(gate.check("run1", "edit", &a).await.is_ok());
-        // 同 run 同参数(键序不同)第二次不再询问
+        assert!(gate.check("run1", "s1", "c1", "edit", &a).await.is_ok());
         let b = args(r#"{"new_string":"y","old_string":"x","rel_path":"a.md"}"#);
-        assert!(gate.check("run1", "edit", &b).await.is_ok());
-        assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+        assert!(gate.check("run1", "s1", "c2", "edit", &b).await.is_ok());
+        // 取消隐式缓存：未显式授予时，同参数再次调用仍会询问。
+        assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+        gate.grant_session("s1", "edit");
+        assert!(gate.check("run1", "s1", "c3", "edit", &a).await.is_ok());
+        assert_eq!(t.calls.load(Ordering::SeqCst), 2, "本会话允许应跳过后续普通 edit 审批");
+        gate.revoke_session("s1", "edit");
+        assert!(gate.check("run1", "s1", "c4", "edit", &a).await.is_ok());
+        assert_eq!(t.calls.load(Ordering::SeqCst), 3, "撤销后应重新询问");
     }
 
     #[tokio::test]
@@ -364,9 +523,117 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(
-            gate.check("run1", "read", &args(r#"{"rel_path":"a.md"}"#))
+            gate.check("run1", "s1", "c1", "read", &args(r#"{"rel_path":"a.md"}"#))
                 .await
                 .is_ok()
         );
+    }
+
+    struct AllowEverything;
+    impl ApprovalPolicy for AllowEverything {
+        fn evaluate(&self, _tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+            None
+        }
+        fn allow(&self, _tool: &str, _args: &Value) -> bool {
+            true
+        }
+    }
+
+    struct DenyEverything;
+    impl ApprovalPolicy for DenyEverything {
+        fn evaluate(&self, _tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+            None
+        }
+        fn deny(&self, _tool: &str, _args: &Value) -> Option<String> {
+            Some("硬性禁止".to_string())
+        }
+    }
+
+    struct MandatoryEdit;
+    impl ApprovalPolicy for MandatoryEdit {
+        fn evaluate(&self, _tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+            None
+        }
+        fn mandatory(&self, tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+            Some(ApprovalRequest {
+                tool: tool.to_string(),
+                args: Value::Null,
+                summary: "强制确认".into(),
+                detail: String::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn hard_deny_beats_allow_and_mandatory_beats_allow() {
+        // deny 优先于 allow：自动执行也不能绕过硬性拒绝
+        let deny_gate = ApprovalGate::new(
+            vec![Box::new(AllowEverything), Box::new(DenyEverything)],
+            Box::new(MockTransport {
+                calls: Arc::new(AtomicUsize::new(0)),
+                outcome: ApprovalOutcome::Approved,
+            }),
+            Duration::from_secs(5),
+        );
+        let denial = deny_gate
+            .check("run1", "s1", "c1", "edit", &args(r#"{"rel_path":"a.md"}"#))
+            .await
+            .unwrap_err();
+        assert_eq!(denial.category, DenialCategory::PolicyDenied);
+
+        // mandatory 优先于 allow：allow-all 模式仍必须走用户确认
+        let t = MockTransport {
+            calls: Arc::new(AtomicUsize::new(0)),
+            outcome: ApprovalOutcome::Approved,
+        };
+        let mandatory_gate = ApprovalGate::new(
+            vec![Box::new(AllowEverything), Box::new(MandatoryEdit)],
+            Box::new(t.clone()),
+            Duration::from_secs(5),
+        );
+        assert!(mandatory_gate
+            .check("run1", "s1", "c1", "edit", &args(r#"{"rel_path":"a.md"}"#))
+            .await
+            .is_ok());
+        assert_eq!(t.calls.load(Ordering::SeqCst), 1, "mandatory 必须询问一次，不能被 allow 短路");
+    }
+
+    struct SlowApprovedTransport;
+    #[async_trait]
+    impl ApprovalTransport for SlowApprovedTransport {
+        async fn request_approval(
+            &self,
+            _req: &ApprovalRequest,
+            _timeout: Duration,
+            _request_id: &str,
+            _call_id: &str,
+            _session_id: &str,
+            _high_risk: bool,
+            _allow_session: bool,
+        ) -> ApprovalOutcome {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ApprovalOutcome::Approved
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_call_is_invalidated_when_policy_changes_while_waiting() {
+        let gate = Arc::new(ApprovalGate::new(
+            vec![Box::new(AlwaysAskPolicy)],
+            Box::new(SlowApprovedTransport),
+            Duration::from_secs(5),
+        ));
+        let waiting = {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.check("run1", "s1", "c1", "edit", &args(r#"{"rel_path":"a.md"}"#))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        gate.policy_revision.fetch_add(1, Ordering::SeqCst);
+        let denial = waiting.await.unwrap().unwrap_err();
+        assert_eq!(denial.category, DenialCategory::PolicyDenied);
+        assert!(denial.reason.contains("策略已变更"), "reason: {}", denial.reason);
     }
 }

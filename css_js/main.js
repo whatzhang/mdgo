@@ -1632,6 +1632,7 @@ async function initAll() {
         Promise.resolve().then(() => (typeof initAgentGlobalDialogs === 'function' ? initAgentGlobalDialogs() : null)),
         Promise.resolve().then(() => (typeof initAgentTaskObserver === 'function' ? initAgentTaskObserver() : null)),
         Promise.resolve().then(() => (typeof initApprovalPicker === 'function' ? initApprovalPicker() : null)),
+        Promise.resolve().then(() => (typeof refreshSessionGrants === 'function' ? refreshSessionGrants() : null)),
         Promise.resolve().then(() => (typeof updateWebSearchStatusDot === 'function' ? updateWebSearchStatusDot() : null)),
     ]);
 }
@@ -24096,10 +24097,22 @@ function togglePromptPicker(event) {
 
 // ─── 权限审批模式（对齐 DSH permission preset，UI 与模型选择器一致） ───
 const APPROVAL_MODES = [
-    { key: 'ask', label: '询问', desc: '破坏性操作（编辑/删除/写入等）执行前弹窗确认' },
+    { key: 'ask', label: '询问', desc: '普通本地操作需要确认；高危操作与外部调用始终确认' },
     { key: 'read-only', label: '只读', desc: '拒绝所有写操作（不弹窗，直接禁止）' },
-    { key: 'allow-all', label: '全放行', desc: '所有工具直接放行（无人值守/自动化）' },
+    { key: 'allow-all', label: '自动执行', desc: '只跳过普通本地操作审批；邮件/MCP/删除/敏感记忆与硬性 deny 仍需确认或拒绝' },
 ];
+
+/** 切换“先规划”显式入口（默认关闭；仅当前输入生效，不自动弹计划） */
+function togglePlanMode(event) {
+    if (event) event.stopPropagation();
+    const btn = document.getElementById('chat-plan-toggle');
+    if (!btn) return;
+    const active = btn.classList.toggle('active');
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.title = active
+        ? '先规划已开启：发送后将先生成计划并等待确认；再次点击关闭'
+        : '先规划：先生成计划，确认后再执行（仅 Agent 模式生效）';
+}
 
 /** 更新权限按钮 label（与模型选择器按钮显示当前值一致） */
 function updateApprovalBtnLabel(mode) {
@@ -24442,6 +24455,7 @@ async function ensureChatSession() {
         });
         chatSessions.unshift(session);
         currentSessionId = session.id;
+        if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
         await adoptPendingChatMemoryFlag(session.id);
         renderChatSessionList();
         recordNonFileOperation(
@@ -26940,8 +26954,29 @@ async function sendChatMessage() {
         return;
     }
     const input = document.getElementById('chat-input');
-    const text = input.value.trim();
+    let text = input.value.trim();
     if (!text || chatStreaming) return;
+    // 显式规划入口：/plan 前缀或工具栏“先规划”开关；默认不自动规划。
+    let planMode = false;
+    const planPrefix = /^\/plan(?:\s+|$)/i.exec(text);
+    if (planPrefix) {
+        planMode = true;
+        text = text.slice(planPrefix[0].length).trim();
+        if (!text) {
+            showNotification('请在 /plan 后输入要规划的任务', 'warning');
+            return;
+        }
+    }
+    const planToggle = document.getElementById('chat-plan-toggle');
+    if (planToggle && planToggle.classList.contains('active')) planMode = true;
+    if (planMode && chatMode !== 'rag') {
+        if (planPrefix) {
+            showNotification('请先切换到 Agent 模式再使用 /plan', 'warning');
+            return;
+        }
+        showNotification('“先规划”仅适用于 Agent 模式，将按普通对话发送', 'info', 2200);
+        planMode = false;
+    }
     if (!LOCAL_LLM_ENDPOINT) {
         showNotification('\u2717 请先在设置中配置 LLM API 端点', 'warning');
         return;
@@ -26955,6 +26990,7 @@ async function sendChatMessage() {
             const session = await window.__TAURI__.core.invoke('chat_session_create', { dirPath: currentRootPath, title: text, type: sessionType });
             chatSessions.unshift(session);
             currentSessionId = session.id;
+            if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
             await adoptPendingChatMemoryFlag(session.id);
             renderChatSessionList();
             recordNonFileOperation(
@@ -27025,7 +27061,7 @@ async function sendChatMessage() {
             showNotification('请先打开一个目录作为知识库', 'warning');
             return;
         }
-        await sendRagQuery(text);
+        await sendRagQuery(text, planMode);
     } else {
         await sendLlmQuery(text);
     }
@@ -27533,6 +27569,7 @@ async function createNewChatSession() {
         const session = await window.__TAURI__.core.invoke('chat_session_create', { dirPath: currentRootPath, title: '新对话', type: sessionType });
         chatSessions.unshift(session);
         currentSessionId = session.id;
+        if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
         await adoptPendingChatMemoryFlag(session.id);
         recordNonFileOperation(
             sessionType === 'rag' ? OPERATION_TYPES.AGENT : OPERATION_TYPES.CHAT,
@@ -27569,6 +27606,7 @@ async function switchChatSession(sessionId, skipFinalize = false) {
     chatMessages = [];
     resetChatRenderState();
     currentSessionId = sessionId;
+    if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
     await refreshChatNoRecordState(sessionId);
     const loadEpoch = chatRenderEpoch;
     const loadToken = ++chatSessionLoadSeq;

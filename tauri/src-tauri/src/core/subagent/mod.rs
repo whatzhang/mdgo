@@ -105,15 +105,31 @@ pub struct SubagentSpec {
 ///
 /// 完整输出仍在 `AppState.subagent_results`；这里保存续跑所需的原任务、上一轮摘要
 /// 与状态，避免把大段输出重复塞进内存。
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SubagentRecord {
     pub id: String,
+    /// 面向任务页的展示标题（普通任务=task；续跑=“续跑 · 追加指令”）
+    pub title: String,
+    /// 续跑提示词种子/完整任务描述（内部字段，不直接作为任务页标题）
     pub task: String,
     pub mode: String,
     pub summary: String,
     pub turns_used: u32,
     pub status: String,
+    /// 所属会话；空字符串表示无会话上下文
+    #[serde(default)]
+    pub session_id: String,
+    /// 所属知识库规范路径
+    #[serde(default)]
+    pub dir_path: String,
+    /// 续跑来源任务
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
 }
 
 static SUBAGENT_RECORDS: std::sync::OnceLock<
@@ -187,11 +203,33 @@ pub fn get_events(id: &str) -> Option<Vec<crate::core::r#loop::PersistedEvent>> 
     event_store().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
 }
 
-/// 保存/更新子代理记录（最多 32 条，超限淘汰最旧）。
+pub const MAX_SUBAGENT_RECORDS: usize = 32;
+
+/// 规范化子代理作用域目录（项目 DB 与内存记录共用同一口径）。
+pub fn normalize_scope_dir(dir_path: &str) -> String {
+    crate::core::db::global::sanitize_kb_dir(dir_path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| dir_path.trim().to_string())
+}
+
+/// 保存/更新子代理记录（最多 32 条；超限优先淘汰最旧的终态记录，running 不淘汰）。
 pub fn remember(record: SubagentRecord) {
     let mut map = records().lock().unwrap_or_else(|e| e.into_inner());
-    if map.len() >= 32 && !map.contains_key(&record.id) {
-        if let Some(oldest) = map.values().min_by_key(|r| r.updated_at).map(|r| r.id.clone()) {
+    remember_into(&mut map, record);
+}
+
+/// 记录淘汰策略的纯函数部分：独立出来便于单测，不依赖全局注册表。
+fn remember_into(
+    map: &mut std::collections::HashMap<String, SubagentRecord>,
+    record: SubagentRecord,
+) {
+    if map.len() >= MAX_SUBAGENT_RECORDS && !map.contains_key(&record.id) {
+        if let Some(oldest) = map
+            .values()
+            .filter(|r| r.status != "running")
+            .min_by_key(|r| r.updated_at)
+            .map(|r| r.id.clone())
+        {
             map.remove(&oldest);
         }
     }
@@ -202,6 +240,7 @@ pub fn get_record(id: &str) -> Option<SubagentRecord> {
     records().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
 }
 
+#[cfg(test)]
 pub fn list_records() -> Vec<SubagentRecord> {
     let mut all: Vec<_> = records()
         .lock()
@@ -213,14 +252,83 @@ pub fn list_records() -> Vec<SubagentRecord> {
     all
 }
 
-/// 标记中断；续跑时拒绝已中断的记录。
+/// 当前进程内、当前项目与会话匹配的记录（Agent 工具侧运行态视图）。
+pub fn list_records_for_scope(session_id: &str, dir_path: &str) -> Vec<SubagentRecord> {
+    if session_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let scope = normalize_scope_dir(dir_path);
+    let mut all: Vec<_> = records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|r| r.session_id == session_id && r.dir_path == scope)
+        .cloned()
+        .collect();
+    all.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+    all
+}
+
+/// 当前进程内的单条记录；返回前校验作用域，避免跨会话拿到同 id（理论上 id 唯一）。
+pub fn get_record_for_scope(
+    id: &str,
+    session_id: &str,
+    dir_path: &str,
+) -> Option<SubagentRecord> {
+    let rec = get_record(id)?;
+    let scope = normalize_scope_dir(dir_path);
+    if rec.session_id == session_id && rec.dir_path == scope {
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+/// 会话删除时清理当前进程内的子代理记录、事件与取消令牌。
+pub fn forget_session(session_id: &str) {
+    let ids: Vec<String> = {
+        let map = records().lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.id.clone())
+            .collect()
+    };
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = cancels().lock() {
+        for id in &ids {
+            if let Some(token) = map.remove(id) {
+                token.cancel();
+            }
+        }
+    }
+    if let Ok(mut map) = records().lock() {
+        for id in &ids {
+            map.remove(id);
+        }
+    }
+    if let Ok(mut map) = event_store().lock() {
+        for id in &ids {
+            map.remove(id);
+        }
+    }
+}
+
+/// 标记中断；仅 running 可中断，续跑时拒绝已中断的记录。
 pub fn mark_interrupted(id: &str) -> bool {
     let found = {
         let mut map = records().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(record) = map.get_mut(id) {
-            record.status = "interrupted".into();
-            record.updated_at = now_secs();
-            true
+            if record.status != "running" {
+                false
+            } else {
+                let now = now_secs();
+                record.status = "interrupted".into();
+                record.updated_at = now;
+                record.finished_at = Some(now);
+                true
+            }
         } else {
             false
         }
@@ -400,7 +508,10 @@ impl SubagentRunner {
             sub_cfg.clone(),
         )));
         if let Some(gate) = approval_gate {
-            agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook { gate }));
+            agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook {
+                gate,
+                dir_path: sub_cfg.dir_path.clone(),
+            }));
         }
 
         log::info!(
@@ -610,12 +721,18 @@ mod tests {
         let id = format!("sub-test-{}", std::process::id());
         remember(SubagentRecord {
             id: id.clone(),
+            title: "调研 X".into(),
             task: "调研 X".into(),
             mode: "readonly".into(),
             summary: "已完成一半".into(),
             turns_used: 3,
-            status: "completed".into(),
+            status: "running".into(),
+            session_id: String::new(),
+            dir_path: String::new(),
+            parent_id: None,
+            created_at: now_secs(),
             updated_at: now_secs(),
+            finished_at: None,
         });
         let got = get_record(&id).expect("记录应存在");
         assert_eq!(got.turns_used, 3);
@@ -637,12 +754,18 @@ mod tests {
         let id = format!("sub-cancel-{}", std::process::id());
         remember(SubagentRecord {
             id: id.clone(),
+            title: "running".into(),
             task: "running".into(),
             mode: "readonly".into(),
             summary: String::new(),
             turns_used: 0,
             status: "running".into(),
+            session_id: String::new(),
+            dir_path: String::new(),
+            parent_id: None,
+            created_at: now_secs(),
             updated_at: now_secs(),
+            finished_at: None,
         });
         let token = CancellationToken::new();
         register_cancel(&id, token.clone());
@@ -748,5 +871,124 @@ mod tests {
         assert_eq!(s.get("a"), Some("A2".into()));
         assert_eq!(s.get("c"), Some("C".into()));
         assert_eq!(s.len(), 2);
+    }
+
+    fn test_record(id: &str, session: &str, dir: &str, status: &str, updated_at: u64) -> SubagentRecord {
+        SubagentRecord {
+            id: id.to_string(),
+            title: format!("title-{id}"),
+            task: format!("task-{id}"),
+            mode: "readonly".into(),
+            summary: format!("summary-{id}"),
+            turns_used: 1,
+            status: status.to_string(),
+            session_id: session.to_string(),
+            dir_path: dir.to_string(),
+            parent_id: None,
+            created_at: updated_at,
+            updated_at,
+            finished_at: if status == "running" { None } else { Some(updated_at) },
+        }
+    }
+
+    #[test]
+    fn scope_queries_filter_by_session_and_project_dir() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let raw_a = dir_a.path().to_str().expect("path a");
+        let raw_b = dir_b.path().to_str().expect("path b");
+        let norm_a = normalize_scope_dir(raw_a);
+        let norm_b = normalize_scope_dir(raw_b);
+        let sid_a = format!("scope-a-{}", std::process::id());
+        let sid_b = format!("scope-b-{}", std::process::id());
+
+        let id_a1 = format!("{sid_a}-1");
+        let id_a2 = format!("{sid_a}-2");
+        let id_a_other_dir = format!("{sid_a}-other-dir");
+        let id_b1 = format!("{sid_b}-1");
+        remember(test_record(&id_a1, &sid_a, &norm_a, "completed", 10));
+        remember(test_record(&id_a2, &sid_a, &norm_a, "completed", 30));
+        remember(test_record(&id_a_other_dir, &sid_a, &norm_b, "completed", 40));
+        remember(test_record(&id_b1, &sid_b, &norm_a, "completed", 20));
+
+        let list = list_records_for_scope(&sid_a, raw_a);
+        let ids: Vec<&str> = list.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec![id_a2.as_str(), id_a1.as_str()], "只返回会话+项目匹配项且按更新时间倒序");
+        assert!(list_records_for_scope("", raw_a).is_empty(), "无会话上下文不返回任务");
+        assert!(get_record_for_scope(&id_a1, &sid_a, raw_a).is_some());
+        assert!(get_record_for_scope(&id_a1, &sid_b, raw_a).is_none(), "跨会话拒绝");
+        assert!(get_record_for_scope(&id_a_other_dir, &sid_a, raw_a).is_none(), "同会话不同项目拒绝");
+        assert!(get_record_for_scope(&id_b1, &sid_a, raw_a).is_none(), "不得串会话读取");
+        assert!(get_record_for_scope("no-such-id", &sid_a, raw_a).is_none());
+
+        forget_session(&sid_a);
+        forget_session(&sid_b);
+    }
+
+    #[test]
+    fn forget_session_removes_only_its_records_and_events() {
+        let sid_a = format!("forget-a-{}", std::process::id());
+        let sid_b = format!("forget-b-{}", std::process::id());
+        let id_a = format!("{sid_a}-task");
+        let id_b = format!("{sid_b}-task");
+        remember(test_record(&id_a, &sid_a, "", "completed", 1));
+        remember(test_record(&id_b, &sid_b, "", "completed", 2));
+        let one = |seq| vec![crate::core::r#loop::PersistedEvent {
+            seq,
+            event: crate::core::r#loop::SessionEvent::TurnStart { turn: 1 },
+        }];
+        remember_events(&id_a, one(1));
+        remember_events(&id_b, one(2));
+
+        forget_session(&sid_a);
+        assert!(get_record(&id_a).is_none(), "删除会话应释放内存记录");
+        assert!(get_events(&id_a).is_none(), "删除会话应释放事件快照");
+        assert!(get_record(&id_b).is_some(), "其它会话记录不得被误删");
+        assert!(get_events(&id_b).is_some(), "其它会话事件不得被误删");
+        forget_session(&sid_b);
+        assert!(get_record(&id_b).is_none());
+        assert!(get_events(&id_b).is_none());
+    }
+
+    #[test]
+    fn remember_eviction_never_drops_running_records() {
+        let mut map = std::collections::HashMap::new();
+        for i in 0..MAX_SUBAGENT_RECORDS {
+            remember_into(
+                &mut map,
+                test_record(&format!("run-{i}"), "evict-session", "", "running", i as u64),
+            );
+        }
+        // 全是 running：没有可淘汰项，插入终态记录后暂时多一条。
+        remember_into(&mut map, test_record("done-old", "evict-session", "", "completed", 1));
+        assert_eq!(map.len(), MAX_SUBAGENT_RECORDS + 1);
+        assert!(map.contains_key("done-old"));
+
+        // 再次超限时只淘汰最旧终态记录，不淘汰任何 running。
+        remember_into(&mut map, test_record("run-new", "evict-session", "", "running", 999));
+        assert!(!map.contains_key("done-old"), "应淘汰最旧的终态记录");
+        assert!(map.contains_key("run-new"));
+        for i in 0..MAX_SUBAGENT_RECORDS {
+            assert!(map.contains_key(&format!("run-{i}")), "running 记录 {i} 不得被淘汰");
+        }
+        assert_eq!(map.len(), MAX_SUBAGENT_RECORDS + 1);
+    }
+
+    #[test]
+    fn mark_interrupted_only_accepts_running_records() {
+        let sid = format!("interrupt-only-running-{}", std::process::id());
+        let done_id = format!("{sid}-done");
+        let run_id = format!("{sid}-run");
+        remember(test_record(&done_id, &sid, "", "completed", 10));
+        remember(test_record(&run_id, &sid, "", "running", 20));
+
+        assert!(!mark_interrupted(&done_id), "终态任务不可被标记中断");
+        assert_eq!(get_record(&done_id).unwrap().status, "completed");
+        assert!(mark_interrupted(&run_id));
+        let interrupted = get_record(&run_id).unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert!(interrupted.finished_at.is_some());
+        assert!(!mark_interrupted(&run_id), "已中断任务再次中断应返回 false");
+        forget_session(&sid);
     }
 }

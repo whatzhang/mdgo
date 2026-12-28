@@ -192,6 +192,9 @@ pub struct SendRequest {
     pub body_html: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// 可选幂等操作 ID：相同 ID 生成相同 Message-ID（定时通知等系统路径使用）
+    #[serde(default)]
+    pub operation_id: Option<String>,
 }
 
 /// 发送结果：SMTP 与服务器归档是两个独立状态（归档失败绝不允许重发）。

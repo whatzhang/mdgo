@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>Agent 交互层回归测试夹具</title>
+    <link rel="stylesheet" href="../../css_js/main.css">
+    <link rel="stylesheet" href="../../css_js/modules/css/ai/agent.css">
+    <style>
+        html, body { margin: 0; padding: 0; height: 100%; background: #f4f6fa; font-family: system-ui, sans-serif; }
+        #chat-container { min-height: 100%; padding: 24px; box-sizing: border-box; }
+        #chat-header-actions { display: flex; gap: 10px; align-items: center; }
+    </style>
+</head>
+<body>
+    <div id="chat-container" style="display:block;">
+        <div id="chat-header-actions">
+            <span class="chat-session-grants" id="chat-session-grant-chips"></span>
+            <button type="button" class="chat-toolbar-btn" id="chat-plan-toggle"><span>先规划</span></button>
+        </div>
+    </div>
+    <div id="agent-global-task-bar" class="agent-global-task-bar" style="display:none;"></div>
+
+    <script>
+        // 可编程的 Tauri IPC/事件 mock：测试只验证前端交互层，不连接真实后端。
+        window.__mockState = {
+            calls: [],
+            listeners: {},
+            pending: [],
+            tasks: [],
+            grants: [],
+            failNext: null,
+        };
+        window.isTauriVisit = () => true;
+        window.__mockEmit = (name, payload) => {
+            const list = window.__mockState.listeners[name] || [];
+            for (const cb of list) {
+                try { cb({ event: name, id: 0, payload }); } catch (e) { console.error(e); }
+            }
+        };
+        window.__TAURI__ = {
+            core: {
+                invoke: async (cmd, args) => {
+                    const st = window.__mockState;
+                    st.calls.push({ cmd, args: JSON.parse(JSON.stringify(args || {})) });
+                    if (st.failNext === cmd) {
+                        st.failNext = null;
+                        throw new Error('模拟 IPC 暂时失败');
+                    }
+                    switch (cmd) {
+                        case 'agent_task_list':
+                            return JSON.parse(JSON.stringify(st.tasks));
+                        case 'interaction_list_pending':
+                            return JSON.parse(JSON.stringify(st.pending));
+                        case 'approval_list_session_grants':
+                            return st.grants.slice();
+                        case 'approval_revoke_session': {
+                            const idx = st.grants.indexOf(args.tool);
+                            if (idx >= 0) st.grants.splice(idx, 1);
+                            return null;
+                        }
+                        case 'approval_respond': {
+                            if (args && args.approved && args.allowSession) st.grants.push('edit');
+                            return null;
+                        }
+                        case 'plan_respond':
+                        case 'question_respond':
+                        case 'kb_cancel_task':
+                            return null;
+                        default:
+                            return null;
+                    }
+                },
+                convertFileSrc: (p) => p,
+            },
+            event: {
+                listen: async (name, cb) => {
+                    const st = window.__mockState;
+                    (st.listeners[name] = st.listeners[name] || []).push(cb);
+                    return () => {
+                        st.listeners[name] = (st.listeners[name] || []).filter(x => x !== cb);
+                    };
+                },
+                emit: async () => {},
+            },
+        };
+    </script>
+    <script src="../../css_js/modules/js/ai/agent_global.js"></script>
+</body>
+</html>

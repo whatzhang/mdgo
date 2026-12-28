@@ -16,19 +16,65 @@ pub async fn plan_respond(
     plan_id: String,
     approved: bool,
     reason: Option<String>,
+    action: Option<String>,
+    feedback: Option<String>,
 ) -> Result<(), String> {
-    let decision = if approved {
-        PlanDecision::Approved
-    } else {
-        PlanDecision::Denied(reason.unwrap_or_else(|| "用户未批准计划".to_string()))
+    let decision = match action.as_deref() {
+        Some("revise") => {
+            let fb = feedback
+                .or(reason)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if fb.is_empty() {
+                return Err("修改意见不能为空".to_string());
+            }
+            PlanDecision::Revise(fb)
+        }
+        _ if approved => PlanDecision::Approved,
+        _ => PlanDecision::Denied(reason.unwrap_or_else(|| "用户未批准计划".to_string())),
     };
+    let audit = match &decision {
+        PlanDecision::Approved => serde_json::json!({"decision": "approved"}),
+        PlanDecision::Revise(fb) => {
+            serde_json::json!({"decision": "revise", "feedback": fb.chars().take(200).collect::<String>()})
+        }
+        PlanDecision::Denied(r) => {
+            serde_json::json!({"decision": "denied", "feedback": r.chars().take(200).collect::<String>()})
+        }
+    };
+    let interaction = state.interactions.get(&plan_id);
     let sender = state
         .plan_pending
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&plan_id);
     match sender {
-        Some(tx) => tx.send(decision).map_err(|_| "规划请求已超时或已被处理".to_string()),
+        Some(tx) => {
+            state.interactions.resolve(&plan_id);
+            if let Some(ix) = interaction {
+                state.agent_tasks.record_governance(
+                    &ix.request_id,
+                    "interaction_decided",
+                    serde_json::json!({
+                        "interaction_id": plan_id,
+                        "kind": "plan_review",
+                        "decision": audit["decision"],
+                        "feedback": audit.get("feedback").and_then(|v| v.as_str()),
+                    }),
+                );
+                crate::core::interaction::refresh_waiting_on(
+                    &state.interactions,
+                    &state.agent_tasks,
+                    &ix.request_id,
+                );
+            }
+            tx.send(decision)
+                .map_err(|_| "规划请求已被处理".to_string())
+        }
+        None if state.interactions.was_resolved(&plan_id) => {
+            Err("该规划请求已处理,请勿重复提交".to_string())
+        }
         None => Err(format!("未知的规划请求: {}", plan_id)),
     }
 }

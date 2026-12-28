@@ -710,7 +710,7 @@
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-2.9 8.3-7 10-4.1-1.7-7-5.5-7-10V6l7-3z"></path><path d="M9 12l2 2 4-4"></path></svg>
           </span>
           <div class="as-perm-copy">
-            <div class="as-perm-title">允许工具写入与外发</div>
+            <div class="as-perm-title">允许工具写入与外发（无人值守）</div>
           </div>
           <label class="as-perm-toggle" title="切换定时任务的执行权限">
             <input type="checkbox" data-as-field="allow_writes" aria-label="允许工具写入与外发"${allowWrites ? ' checked' : ''}>
@@ -916,7 +916,7 @@
       const permDesc = q('[data-as-perm-desc]');
       if (permDesc) {
         permDesc.textContent = allowWrites
-          ? '在授权范围内允许写入、删除、发送等操作；后台运行不会再次弹窗确认。'
+          ? '⚠ 无人值守允许外发邮件：在授权范围内允许写入、删除、发送等操作；后台运行不会再次弹窗确认（包括 mail_send）。'
           : '只允许读取和查询；写入、删除、发送、联网检索和子代理调用不可用。';
       }
       const permNote = q('[data-as-perm-note]');

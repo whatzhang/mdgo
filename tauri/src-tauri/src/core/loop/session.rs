@@ -144,6 +144,8 @@ pub enum SessionEvent {
     PlanChanged { plan_json: String },
     /// 压缩摘要（shadowed 为被遮蔽的事件 seq，供回放/统计）
     CompactionSummary { summary: String, shadowed_seqs: Vec<u64> },
+    /// 轻量治理审计事件（交互请求/决定/取消；只含摘要与哈希，不进入模型历史）
+    Governance { event_json: String },
 }
 
 impl SessionEvent {
@@ -162,12 +164,13 @@ impl SessionEvent {
             SessionEvent::GoalChanged { .. } => "goal_changed",
             SessionEvent::PlanChanged { .. } => "plan_changed",
             SessionEvent::CompactionSummary { .. } => "compaction_summary",
+            SessionEvent::Governance { .. } => "governance",
         }
     }
 }
 
 /// 一条带序号的事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedEvent {
     pub seq: u64,
     pub event: SessionEvent,

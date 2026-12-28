@@ -464,7 +464,8 @@ impl LoopAgent {
                 self.adapter.model(),
                 request_id,
                 remaining,
-            );
+            )
+            .with_session_id(self.session.id());
 
             // ── 组装请求：system 只含静态规约；工具 = 注册表（active_tools 窄化）──
             let (system, active_tools, extra_params, tail_notice) =

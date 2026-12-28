@@ -22,11 +22,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Manager;
 
 use crate::core::agent::limits::{
-    ASK_USER_TIMEOUT_SECS, KB_TOP_K_SCHEMA_MAX, MAX_GREP_FILES, MAX_LIST_ITEMS, MAX_TOP_K,
+    KB_TOP_K_SCHEMA_MAX, MAX_GREP_FILES, MAX_LIST_ITEMS, MAX_TOP_K,
     MAX_LIST_DEPTH, POMODORO_MINUTES_MAX, READ_PATHS_MAX, MAX_READ_RANGES,
 };
 use crate::core::r#loop::{
@@ -877,7 +878,17 @@ impl Tool for MailSaveToKbTool {
 }
 
 /// mail_send：发送邮件（写操作，必然审批）。
-pub struct MailSendTool;
+#[derive(Default)]
+pub struct MailSendTool {
+    /// 运行参数（AppState/任务审计用）；单元测试仅检查 schema 时可为 None
+    cfg: Option<KbSearchConfig>,
+}
+
+impl MailSendTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg: Some(cfg) }
+    }
+}
 
 #[async_trait]
 impl Tool for MailSendTool {
@@ -938,21 +949,125 @@ impl Tool for MailSendTool {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         let provider = crate::core::email::ImapSmtpProvider::new(account, password, data_dir);
+        let cc = args.get("cc").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        // 固定操作 ID / Message-ID：同一任务内同内容重试复用同一 Message-ID，避免重复投递。
+        let digest = crate::core::interaction::args_digest(&json!({
+            "request_id": ctx.request_id,
+            "account_id": account_id,
+            "to": to,
+            "cc": cc,
+            "subject": subject,
+            "body": body,
+        }));
+        let operation_id = format!("mail-{digest}");
+        let message_id_header = format!("<{digest}@mdgo.local>");
+        let tasks = self
+            .cfg
+            .as_ref()
+            .map(|c| c.app_handle.state::<crate::AppState>().agent_tasks.clone());
+        if let Some(tasks) = &tasks {
+            if let Some(prior) = tasks
+                .governance_events(ctx.request_id)
+                .into_iter()
+                .rev()
+                .find(|ev| {
+                    ev.kind == "external_operation"
+                        && ev.payload.get("operation_id").and_then(|v| v.as_str())
+                            == Some(operation_id.as_str())
+                })
+            {
+                match prior.payload.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "succeeded" => {
+                        return Ok(Value::String(format!(
+                            "该邮件在本任务中已成功发送过（Message-ID: {}），本次未重复发送。",
+                            message_id_header
+                        )));
+                    }
+                    "running" | "unknown" => {
+                        return Err(ToolError::Failed(format!(
+                            "上一次发送的结果未知（可能已送达，Message-ID: {}）。禁止自动重试；请先通过已发送/服务器确认，或让用户决定是否重试。",
+                            message_id_header
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let req = crate::core::email::SendRequest {
             account_id: account_id.to_string(),
             to: to.to_string(),
-            cc: args.get("cc").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            cc,
             subject: subject.to_string(),
             body: body.to_string(),
             body_html: String::new(),
             attachments: Vec::new(),
+            operation_id: Some(operation_id.clone()),
         };
-        provider
-            .send(&req)
-            .await
-            .map_err(|e| ToolError::Failed(format!("发送失败: {e}")))?;
-        ctx.sink.on_result(ctx.call_id, "mail_send", true, "已发送", None);
-        Ok(Value::String("邮件已发送。".into()))
+        let email = provider
+            .build_message(&req, Some(message_id_header.as_str()))
+            .map_err(|e| ToolError::Failed(format!("构建邮件失败（未发送）: {e}")))?;
+        if let Some(tasks) = &tasks {
+            tasks.record_governance(
+                ctx.request_id,
+                "external_operation",
+                json!({
+                    "operation_id": operation_id,
+                    "tool": "mail_send",
+                    "status": "running",
+                    "message_id": message_id_header,
+                    "account_id": account_id,
+                    "to_count": to.split(',').filter(|s| !s.trim().is_empty()).count(),
+                }),
+            );
+        }
+        match provider.send_message(email).await {
+            Ok(()) => {
+                if let Some(tasks) = &tasks {
+                    tasks.record_governance(
+                        ctx.request_id,
+                        "external_operation",
+                        json!({
+                            "operation_id": operation_id,
+                            "tool": "mail_send",
+                            "status": "succeeded",
+                            "message_id": message_id_header,
+                        }),
+                    );
+                }
+                ctx.sink.on_result(ctx.call_id, "mail_send", true, "已发送", None);
+                Ok(Value::String(format!(
+                    "邮件已发送（Message-ID: {}）。",
+                    message_id_header
+                )))
+            }
+            Err(e) => {
+                let status = if e.uncertain { "unknown" } else { "failed" };
+                if let Some(tasks) = &tasks {
+                    tasks.record_governance(
+                        ctx.request_id,
+                        "external_operation",
+                        json!({
+                            "operation_id": operation_id,
+                            "tool": "mail_send",
+                            "status": status,
+                            "message_id": message_id_header,
+                            "error": e.message.chars().take(160).collect::<String>(),
+                        }),
+                    );
+                }
+                if e.uncertain {
+                    Err(ToolError::Failed(format!(
+                        "发送结果未知：{}。邮件可能已发出，禁止自动重试；请先通过已发送/服务器确认，或让用户决定是否重试（Message-ID: {}）。",
+                        e.message, message_id_header
+                    )))
+                } else {
+                    Err(ToolError::Failed(format!(
+                        "邮件未发送：{}（Message-ID: {}）",
+                        e.message, message_id_header
+                    )))
+                }
+            }
+        }
     }
 }
 
@@ -1467,8 +1582,8 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(ReadSubagentResultTool::new(cfg.clone())));
     reg.register(Arc::new(SpawnSubagentTool::new(cfg.clone())));
     reg.register(Arc::new(SubagentFollowupTool::new(cfg.clone())));
-    reg.register(Arc::new(SubagentListTool));
-    reg.register(Arc::new(SubagentInterruptTool));
+    reg.register(Arc::new(SubagentListTool::new(cfg.clone())));
+    reg.register(Arc::new(SubagentInterruptTool::new(cfg.clone())));
     reg.register(Arc::new(ParallelResearchTool::new(cfg.clone())));
     reg.register(Arc::new(DocAgentTool::new(cfg.clone())));
     reg.register(Arc::new(ParallelDocAgentTool::new(cfg.clone())));
@@ -1488,7 +1603,7 @@ pub fn build_loop_tool_registry(cfg: KbSearchConfig) -> HashMapToolRegistry {
     reg.register(Arc::new(MailSearchTool));
     reg.register(Arc::new(MailGetTool));
     reg.register(Arc::new(MailRelatedDocsTool));
-    reg.register(Arc::new(MailSendTool));
+    reg.register(Arc::new(MailSendTool::new(cfg.clone())));
     reg.register(Arc::new(MailSaveDraftTool));
     reg.register(Arc::new(MailSaveToKbTool::new(cfg.clone())));
     // 前端桥接工具（pomodoro/raw-parse/open-ui，技能声明门控）+ 外部 HTTP 工具（配置驱动）
@@ -2111,8 +2226,16 @@ impl Tool for SubagentFollowupTool {
     }
 }
 
-/// subagent_list：列出当前进程内的可续跑子代理。
-pub struct SubagentListTool;
+/// subagent_list：列出当前项目/会话、当前进程内的可续跑子代理。
+pub struct SubagentListTool {
+    cfg: KbSearchConfig,
+}
+
+impl SubagentListTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
 
 #[async_trait]
 impl Tool for SubagentListTool {
@@ -2121,14 +2244,17 @@ impl Tool for SubagentListTool {
         SPEC.get_or_init(|| {
             read_only_spec(
                 "subagent_list",
-                "列出当前进程内保存的可续跑子代理（id、模式、状态、轮次、原任务摘要）。用于长任务中找回子代理并续跑/中断。",
+                "列出当前项目/会话、当前进程内保存的可续跑子代理（id、模式、状态、轮次、原任务摘要）。用于长任务中找回子代理并续跑/中断。",
                 json!({"type":"object","properties":{}}),
             )
         })
     }
 
     async fn execute(&self, _args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
-        let all = crate::core::subagent::list_records();
+        let all = crate::core::subagent::list_records_for_scope(
+            &self.cfg.session_id,
+            &self.cfg.dir_path,
+        );
         ctx.sink.on_call(ctx.call_id, "subagent_list", &format!("{} 条", all.len()), &Value::Null);
         if all.is_empty() {
             return Ok(Value::String("当前没有可续跑的子代理".into()));
@@ -2150,8 +2276,16 @@ impl Tool for SubagentListTool {
     }
 }
 
-/// subagent_interrupt：标记子代理中断，阻止后续续跑。
-pub struct SubagentInterruptTool;
+/// subagent_interrupt：中断当前项目/会话运行中的子代理，阻止后续续跑。
+pub struct SubagentInterruptTool {
+    cfg: KbSearchConfig,
+}
+
+impl SubagentInterruptTool {
+    pub fn new(cfg: KbSearchConfig) -> Self {
+        Self { cfg }
+    }
+}
 
 #[async_trait]
 impl Tool for SubagentInterruptTool {
@@ -2160,7 +2294,7 @@ impl Tool for SubagentInterruptTool {
         SPEC.get_or_init(|| {
             read_only_spec(
                 "subagent_interrupt",
-                "中断一个可续跑子代理，阻止后续续跑。已完成的输出仍可用 read_subagent_result 读取。",
+                "中断当前项目/会话中一个运行中的子代理，阻止后续续跑。已完成的输出仍可用 read_subagent_result 读取。",
                 json!({
                     "type": "object",
                     "properties": { "subagent_id": { "type": "string" } },
@@ -2175,6 +2309,20 @@ impl Tool for SubagentInterruptTool {
         ctx.sink.on_call(ctx.call_id, "subagent_interrupt", id, &args);
         if id.is_empty() {
             return Err(ToolError::InvalidArgs("subagent_id 不能为空".into()));
+        }
+        let Some(record) = crate::core::subagent::get_record_for_scope(
+            id,
+            &self.cfg.session_id,
+            &self.cfg.dir_path,
+        ) else {
+            let msg = format!("subagent_id 不存在、已过期或不属于当前会话: {id}");
+            ctx.sink.on_result(ctx.call_id, "subagent_interrupt", false, &msg, Some(&msg));
+            return Err(ToolError::Failed(msg));
+        };
+        if record.status != "running" {
+            let msg = format!("子代理 {id} 当前状态为 {}，仅运行中的任务可中断", record.status);
+            ctx.sink.on_result(ctx.call_id, "subagent_interrupt", false, &msg, Some(&msg));
+            return Err(ToolError::Failed(msg));
         }
         if crate::core::subagent::mark_interrupted(id) {
             let msg = format!("子代理 {id} 已标记中断");
@@ -2624,11 +2772,154 @@ impl Tool for SelfReviewTool {
     }
 }
 
+/// 一条澄清问题的回答。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserQuestionAnswerItem {
+    pub id: String,
+    #[serde(default)]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
+/// 一次 ask_user_question 调用的整组答案。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserQuestionAnswerBatch {
+    pub answers: Vec<UserQuestionAnswerItem>,
+}
+
+fn normalize_question_items(args: &Value) -> Result<Vec<Value>, ToolError> {
+    let mut questions: Vec<Value> = Vec::new();
+    if let Some(arr) = args.get("questions").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            return Err(ToolError::InvalidArgs("questions 不能为空".into()));
+        }
+        if arr.len() > 4 {
+            return Err(ToolError::InvalidArgs(
+                "一次最多提交 4 个问题，请按逻辑分批".into(),
+            ));
+        }
+        for (i, item) in arr.iter().enumerate() {
+            let question = item
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim();
+            if question.is_empty() {
+                return Err(ToolError::InvalidArgs(format!(
+                    "questions[{i}].question 不能为空"
+                )));
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("q{}", i + 1));
+            if questions.iter().any(|q| q.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
+                return Err(ToolError::InvalidArgs(format!("问题 id 重复: {id}")));
+            }
+            let options: Vec<String> = item
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut out = json!({
+                "id": id,
+                "question": question,
+                "options": options,
+                "multi_select": item
+                    .get("multi_select")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            });
+            if let Some(header) = item
+                .get("header")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out["header"] = json!(header);
+            }
+            if let Some(detail) = item
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out["detail"] = json!(detail);
+            }
+            questions.push(out);
+        }
+    } else {
+        // 旧单问题参数兼容：归一为一个问题。
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        if question.is_empty() {
+            return Err(ToolError::InvalidArgs("question 不能为空".into()));
+        }
+        let options: Vec<String> = args
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out = json!({
+            "id": "q1",
+            "question": question,
+            "options": options,
+            "multi_select": false,
+        });
+        if let Some(header) = args
+            .get("header")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out["header"] = json!(header);
+        }
+        questions.push(out);
+    }
+    Ok(questions)
+}
+
+fn normalize_question_answers(questions: &[Value], batch: UserQuestionAnswerBatch) -> UserQuestionAnswerBatch {
+    let mut answers = Vec::with_capacity(questions.len());
+    for q in questions {
+        let id = q.get("id").and_then(|v| v.as_str()).unwrap_or("q1");
+        let found = batch.answers.iter().find(|a| a.id == id).cloned();
+        answers.push(found.unwrap_or_else(|| UserQuestionAnswerItem {
+            id: id.to_string(),
+            selected: Vec::new(),
+            custom: None,
+            skipped: true,
+        }));
+    }
+    UserQuestionAnswerBatch { answers }
+}
+
 /// ask_user_question：任务信息不足时向用户提出澄清问题（对齐 DSH `ask_user_question` seam）。
 ///
 /// 通道与审批/规划确认同构：oneshot 挂起表（`AppState.user_question_pending`）
 /// + `question:request` 事件 → 前端弹窗 → `question_respond` IPC 回传。
-/// 超时（见 `limits::ASK_USER_TIMEOUT_SECS`）与父链取消均视为「未回答」，
+/// 交互等待不自动超时；父链取消/任务停止视为「未回答」，
 /// 返回引导让模型改用已有信息作答或如实说明缺口。
 /// 等待用户回答期间独占执行（`concurrency_safe=false`，不得与其他工具并行）。
 pub struct AskUserQuestionTool {
@@ -2648,15 +2939,39 @@ impl Tool for AskUserQuestionTool {
         SPEC.get_or_init(|| {
             ToolSpec::new(
                 "ask_user_question",
-                "向用户提出一个澄清问题（当任务需求含糊、存在多选一决策、或缺少关键参数时使用，不要猜测）。用户回答后，本工具返回其回答文本。问题应具体、可回答；options 可给候选选项（用户可选择或自由输入）；一次只问一个最关键的问题。",
+                "向用户提出 1-4 个澄清问题（当任务需求含糊、存在多选一决策、或缺少关键参数时使用，不要猜测）。相关的问题请放在同一次调用里一起提交，前端会在同一个模态框中一次收集整组答案。问题应具体、可回答；每题可给候选选项（可选/多选）和自由输入。用户回答后返回答案文本（多问题为紧凑 JSON）。",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
+                        "questions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "description": "一组相关问题；同一调用内一次提交",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "id": { "type": "string", "minLength": 1, "description": "稳定的问题 id；缺省按 q1/q2 生成" },
+                                    "question": { "type": "string", "minLength": 1, "description": "问题文本" },
+                                    "header": { "type": "string", "description": "可选的简短标题" },
+                                    "detail": { "type": "string", "description": "可选的补充说明" },
+                                    "options": {
+                                        "type": "array",
+                                        "maxItems": 6,
+                                        "items": { "type": "string", "minLength": 1 },
+                                        "description": "候选选项（用户可点选，也可自由输入）"
+                                    },
+                                    "multi_select": { "type": "boolean", "description": "是否允许多选，默认 false" }
+                                },
+                                "required": ["question"]
+                            }
+                        },
                         "question": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "要询问用户的具体问题"
+                            "description": "旧版单问题参数（兼容）；优先使用 questions"
                         },
                         "header": {
                             "type": "string",
@@ -2669,104 +2984,134 @@ impl Tool for AskUserQuestionTool {
                             "description": "可选候选选项（用户可点选，也可自由输入其他回答）"
                         }
                     },
-                    "required": ["question"]
+                    "required": []
                 }),
             )
         })
     }
 
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
-        let question = args
-            .get("question")
-            .and_then(|s| s.as_str())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if question.is_empty() {
-            return Err(ToolError::InvalidArgs("question 不能为空".into()));
-        }
-        let header = args
-            .get("header")
-            .and_then(|s| s.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let options: Vec<String> = args
-            .get("options")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                    .filter(|s| !s.is_empty())
-                    .take(6)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let questions = normalize_question_items(&args)?;
+        let preview = if questions.len() == 1 {
+            questions[0]
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            format!("{} 个问题", questions.len())
+        };
+        ctx.sink.on_call(ctx.call_id, "ask_user_question", &preview, &args);
 
-        ctx.sink.on_call(ctx.call_id, "ask_user_question", &question, &args);
-
-        // ── 请求用户回答：挂起表 + 事件 + oneshot + 超时/取消（语义与 rig 版一致） ──
+        // ── 请求用户回答：同一调用携带整组问题；等待用户或任务取消，不自动超时 ──
         use tauri::Emitter; // app.emit 需要 Emitter trait
         let app = self.cfg.app_handle.clone();
         let question_id = format!("q_{}", uuid::Uuid::new_v4());
         let state = app.state::<crate::AppState>();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<UserQuestionAnswerBatch>>();
         state
             .user_question_pending
             .lock()
             .map_err(|e| ToolError::Internal(format!("挂起表锁异常: {e}")))?
             .insert(question_id.clone(), tx);
-        let _ = app.emit(
-            "question:request",
+        let payload = serde_json::json!({
+            "question_id": question_id,
+            "request_id": self.cfg.request_id,
+            "session_id": self.cfg.session_id,
+            "call_id": ctx.call_id,
+            "questions": questions,
+            // 旧前端兼容字段（仅第一个问题）
+            "question": questions[0].get("question").and_then(|v| v.as_str()),
+            "header": questions[0].get("header").and_then(|v| v.as_str()),
+            "options": questions[0].get("options").cloned().unwrap_or_else(|| json!([])),
+        });
+        state.interactions.register(
+            crate::core::interaction::InteractionKind::Question,
+            &question_id,
+            &self.cfg.session_id,
+            &self.cfg.request_id,
+            Some(ctx.call_id),
+            Some("ask_user_question"),
+            false,
+            payload.clone(),
+            Some(crate::core::interaction::args_digest(&args)),
+        );
+        state
+            .agent_tasks
+            .set_waiting_on(&self.cfg.request_id, Some("question"));
+        state.agent_tasks.record_governance(
+            &self.cfg.request_id,
+            "interaction_requested",
             serde_json::json!({
-                "question_id": question_id,
-                "request_id": self.cfg.request_id,
-                "question": question,
-                "header": header,
-                "options": options,
+                "interaction_id": question_id,
+                "kind": "question",
+                "call_id": ctx.call_id,
+                "question_count": questions.len(),
             }),
         );
-        // rx 已 move 进 select；超时/取消时从挂起表清理（防泄漏）
+        if let Err(e) = app.emit("question:request", payload) {
+            let _ = state
+                .user_question_pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&question_id);
+            state.interactions.resolve(&question_id);
+            crate::core::interaction::refresh_waiting_on(
+                &state.interactions,
+                &state.agent_tasks,
+                &self.cfg.request_id,
+            );
+            let msg = format!("无法向前端发送提问请求: {e}");
+            ctx.sink.on_result(ctx.call_id, "ask_user_question", false, &msg, Some(&msg));
+            return Err(ToolError::Failed(msg));
+        }
         let pending = state.user_question_pending.clone();
         let mut cancel_fut = Box::pin(ctx.cancel.cancelled());
-        let mut timeout = Box::pin(tokio::time::timeout(
-            std::time::Duration::from_secs(ASK_USER_TIMEOUT_SECS),
-            rx,
-        ));
-        let answer: Option<String> = tokio::select! {
+        let answer: Option<UserQuestionAnswerBatch> = tokio::select! {
             _ = &mut cancel_fut => {
                 let _ = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&question_id);
                 None
             }
-            res = &mut timeout => match res {
-                Ok(Ok(ans)) => ans,
-                Ok(Err(_)) => None, // 通道关闭（异常路径）
-                Err(_) => {
-                    let _ = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&question_id);
-                    None
-                }
+            res = rx => match res {
+                Ok(ans) => ans,
+                Err(_) => None, // 通道关闭（异常路径）
             },
         };
+        state.interactions.resolve(&question_id);
+        crate::core::interaction::refresh_waiting_on(
+            &state.interactions,
+            &state.agent_tasks,
+            &self.cfg.request_id,
+        );
         match answer {
-            Some(text) if !text.trim().is_empty() => {
-                let trimmed = text.trim().to_string();
-                ctx.sink.on_result(
-                    ctx.call_id,
-                    "ask_user_question",
-                    true,
-                    &format!("用户回答：{}", trimmed),
-                    Some(&trimmed),
-                );
-                Ok(Value::String(format!("用户回答：{}", trimmed)))
+            Some(batch) => {
+                let normalized = normalize_question_answers(&questions, batch);
+                let text = if questions.len() == 1 {
+                    let a = &normalized.answers[0];
+                    if a.skipped {
+                        "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string()
+                    } else if let Some(custom) = a.custom.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("用户回答：{custom}")
+                    } else if !a.selected.is_empty() {
+                        format!("用户回答：{}", a.selected.join("、"))
+                    } else {
+                        "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string()
+                    }
+                } else {
+                    serde_json::to_string(&normalized).unwrap_or_else(|_| "{\"answers\":[]}".to_string())
+                };
+                ctx.sink.on_result(ctx.call_id, "ask_user_question", true, &truncate_text(&text, 400), Some(&text));
+                Ok(Value::String(text))
             }
             _ => {
-                let msg = "用户未在限时内回答或取消了提问，请基于已有信息继续，或如实告知用户信息不足"
+                let msg = "用户取消了提问或未回答，请基于已有信息继续，或如实告知用户信息不足"
                     .to_string();
                 ctx.sink.on_result(
                     ctx.call_id,
                     "ask_user_question",
                     false,
-                    "用户未回答（取消或超时）",
-                    Some("用户未回答（取消或超时）"),
+                    "用户未回答（已取消）",
+                    Some("用户未回答（已取消）"),
                 );
                 Err(ToolError::Failed(msg))
             }
@@ -4208,7 +4553,7 @@ impl Tool for RememberTool {
                         "scope": { "type": "string", "enum": ["project", "global"], "description": "作用域：project=当前知识库，global=全部（默认 project）" },
                         "kind": { "type": "string", "enum": ["fact", "preference", "reference"], "description": "记忆类型（默认 fact）" },
                         "pinned": { "type": "boolean", "description": "是否钉住为常驻记忆（不依赖查询命中固定注入，默认 false）" },
-                        "confirm_sensitive": { "type": "boolean", "description": "内容包含敏感信息时，经用户确认后设为 true 才能写入" },
+                        "confirm_sensitive": { "type": "boolean", "description": "已废弃：敏感内容由系统确认，不信任模型传参" },
                         "expires_in_days": { "type": "integer", "minimum": 1, "description": "过期天数（可选；过期后不再召回与注入）" }
                     },
                     "required": ["title", "body"]
@@ -4239,24 +4584,9 @@ impl Tool for RememberTool {
         }
 
         let expires_in_days = args.get("expires_in_days").and_then(|v| v.as_u64());
-        let confirm_sensitive = args.get("confirm_sensitive").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut input: crate::core::memory::MemoryInput =
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
-        if !confirm_sensitive {
-            let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
-                &input.title,
-                &input.body,
-                &input.keywords,
-            );
-            if !sensitive.is_empty() {
-                let msg = format!(
-                    "写入内容包含敏感信息（{}）。请先向用户确认；确认后在参数中设置 confirm_sensitive=true 再调用。未写入。",
-                    sensitive.join("、")
-                );
-                ctx.sink.on_result(ctx.call_id, "remember", false, &msg, Some(&msg));
-                return Err(ToolError::Failed(msg));
-            }
-        }
+        // 敏感内容不再信任模型传入的 confirm_sensitive：由审批策略检测参数并弹出系统确认。
         // 记忆来源：记录本次 Agent 会话与请求，便于记忆中心追溯；后续 UI 编辑保留原来源。
         let source_session = if self.cfg.session_id.trim().is_empty() {
             self.cfg.request_id.as_str()
@@ -4540,7 +4870,7 @@ impl Tool for UpdateMemoryTool {
                         "scope": { "type": "string", "enum": ["project", "global"], "description": "新作用域（不传则保留）" },
                         "kind": { "type": "string", "enum": ["fact", "preference", "reference"], "description": "新类型（不传则保留）" },
                         "pinned": { "type": "boolean", "description": "是否钉住为常驻记忆（不传则保留）" },
-                        "confirm_sensitive": { "type": "boolean", "description": "内容包含敏感信息时，经用户确认后设为 true 才能更新" },
+                        "confirm_sensitive": { "type": "boolean", "description": "已废弃：敏感内容由系统确认，不信任模型传参" },
                         "expires_in_days": { "type": "integer", "minimum": 0, "description": "新过期天数；0 表示清除过期时间，不传则保留" }
                     },
                     "required": ["id", "expected_revision"]
@@ -4590,13 +4920,120 @@ impl Tool for UpdateMemoryTool {
         let scope_opt = parsed.scope;
         let kind_opt = parsed.kind;
         let pinned_opt = parsed.pinned;
-        let confirm_sensitive = parsed.confirm_sensitive.unwrap_or(false);
         let expires_in_days = parsed.expires_in_days;
         let expected_revision = parsed.expected_revision;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+
+        // 敏感更新由系统确认：先合并出最终 title/body/keywords，再弹窗展示实际写入内容。
+        // 模型无法通过 confirm_sensitive 或只传部分字段绕过；拒绝/未确认则不写入。
+        let preflight = {
+            let store = store.clone();
+            let id = id.clone();
+            let dir_path = dir_path.clone();
+            let title_opt = title_opt.clone();
+            let body_opt = body_opt.clone();
+            let keywords_opt = keywords_opt.clone();
+            tokio::task::spawn_blocking(move || -> Result<Option<(String, String, String)>, String> {
+                if !store.is_visible(&id, &dir_path)? {
+                    return Err("记忆不存在或不在当前知识库的可见域内".into());
+                }
+                let existing = store.get(&id)?.ok_or_else(|| "记忆不存在".to_string())?;
+                if existing.revision != expected_revision {
+                    return Err(format!(
+                        "更新失败：revision 不匹配（expected={}，当前={}）；请先 search_memory 获取最新版本后重试",
+                        expected_revision, existing.revision
+                    ));
+                }
+                let title = title_opt
+                    .unwrap_or_else(|| existing.title.clone())
+                    .trim()
+                    .to_string();
+                let body = body_opt
+                    .unwrap_or_else(|| existing.body.clone())
+                    .trim()
+                    .to_string();
+                let keywords = keywords_opt.unwrap_or_else(|| existing.keywords.clone());
+                if title.is_empty() {
+                    return Err("记忆标题不能为空".into());
+                }
+                if title.chars().count() > 60 {
+                    return Err("记忆标题最多 60 个字符".into());
+                }
+                if body.is_empty() {
+                    return Err("记忆内容不能为空".into());
+                }
+                if body.chars().count() > 2000 {
+                    return Err("记忆内容最多 2000 个字符".into());
+                }
+                let content_changed = title != existing.title
+                    || body != existing.body
+                    || keywords != existing.keywords;
+                let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
+                    &title, &body, &keywords,
+                );
+                if content_changed && !sensitive.is_empty() {
+                    Ok(Some((title, body, keywords)))
+                } else {
+                    Ok(None)
+                }
+            })
+            .await
+        };
+        match preflight {
+            Ok(Ok(Some((title, body, keywords)))) => {
+                let gate = self
+                    .cfg
+                    .app_handle
+                    .state::<crate::AppState>()
+                    .approval_gate
+                    .clone();
+                let Some(gate) = gate else {
+                    let msg = "审批通道不可用，无法确认敏感记忆更新，已取消写入".to_string();
+                    ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                    return Err(ToolError::Failed(msg));
+                };
+                let req = crate::core::approval::ApprovalRequest {
+                    tool: "update_memory".to_string(),
+                    args: json!({
+                        "id": id,
+                        "title": title,
+                        "body": body,
+                        "keywords": keywords,
+                    }),
+                    summary: format!(
+                        "更新敏感长期记忆「{}」（系统检测到敏感内容）",
+                        title.chars().take(30).collect::<String>()
+                    ),
+                    detail: "请核对合并后的最终标题、正文与关键词；内容变化后需要重新确认。".to_string(),
+                };
+                if let Err(denial) = gate
+                    .request_system_confirmation(
+                        req,
+                        &ctx.request_id,
+                        ctx.call_id,
+                        &self.cfg.session_id,
+                    )
+                    .await
+                {
+                    let msg = format!("敏感记忆更新未获确认：{}", denial.reason);
+                    ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                    return Err(ToolError::Failed(msg));
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &e, Some(&e));
+                return Err(ToolError::Failed(e));
+            }
+            Err(e) => {
+                let msg = format!("检查更新内容失败: {e}");
+                ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                return Err(ToolError::Failed(msg));
+            }
+        }
 
         match tokio::task::spawn_blocking(move || -> Result<crate::core::memory::MemoryItem, String> {
             if !store.is_visible(&id, &dir_path)? {
@@ -4635,20 +5072,6 @@ impl Tool for UpdateMemoryTool {
                 None => existing.expires_at,
             };
             let dir_for_item = if scope == "global" { String::new() } else { dir_path.clone() };
-            let content_changed = title != existing.title
-                || body != existing.body
-                || keywords != existing.keywords;
-            let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
-                &title,
-                &body,
-                &keywords,
-            );
-            if content_changed && !confirm_sensitive && !sensitive.is_empty() {
-                return Err(format!(
-                    "更新内容包含敏感信息（{}）。请先向用户确认；确认后在参数中设置 confirm_sensitive=true 再调用。",
-                    sensitive.join("、")
-                ));
-            }
             let input = crate::core::memory::MemoryInput {
                 title,
                 body,
@@ -5100,6 +5523,64 @@ impl crate::core::r#loop::ToolEventSink for BusToolEventSink {
             }
         }
         super::tools::record_tool_result_for_call(&self.cfg, call_id, tool, ok, summary, result);
+        // 轻量治理审计：只记录有副作用工具的最终状态与结果摘要哈希（不复制正文）。
+        let governed = matches!(
+            tool,
+            "write"
+                | "edit"
+                | "doc_edit"
+                | "multi_edit"
+                | "apply_patch"
+                | "delete"
+                | "move"
+                | "copy"
+                | "mkdir"
+                | "rmdir"
+                | "replace_section"
+                | "insert_after_heading"
+                | "mail_send"
+                | "mail_save_draft"
+                | "mail_save_to_kb"
+                | "git_commit"
+                | "git_checkout"
+                | "schedule"
+                | "agent_schedule"
+                | "remember"
+                | "update_memory"
+                | "forget"
+                | "open-ui"
+        ) || tool.starts_with("mcp_");
+        if governed {
+            let lower = summary.to_lowercase();
+            let status = if ok {
+                "succeeded"
+            } else if lower.contains("未知") || lower.contains("unknown") {
+                "unknown"
+            } else if lower.contains("取消") || lower.contains("cancel") {
+                "cancelled"
+            } else if lower.contains("拒绝") || lower.contains("reject") {
+                "rejected"
+            } else {
+                "failed"
+            };
+            let tasks = self
+                .cfg
+                .app_handle
+                .state::<crate::AppState>()
+                .agent_tasks
+                .clone();
+            tasks.record_governance(
+                &self.cfg.request_id,
+                "tool_execution_finished",
+                json!({
+                    "call_id": call_id,
+                    "tool": tool,
+                    "status": status,
+                    "result_hash": crate::core::interaction::args_digest(&json!(summary)),
+                    "result_len": summary.chars().count(),
+                }),
+            );
+        }
     }
     fn on_metric(&self, call_id: &str, tool: &str, ok: bool, duration_ms: u64, error_code: Option<&str>) {
         // 调度器只在 `run_one` 真实执行完成后调用一次；缓存回放路径不会触发这里。
@@ -6450,6 +6931,59 @@ mod tests {
         assert!(!skill_gated(true, None, "kb_search"));
     }
 
+    #[test]
+    fn question_normalization_supports_multi_legacy_limits_and_skipped_answers() {
+        // 多问题：按 id 保持顺序；缺省 id 自动生成 q1/q2
+        let multi = json!({
+            "questions": [
+                {"question": "目标库？", "options": ["个人", "团队"], "multi_select": true},
+                {"id": "fmt", "question": "输出格式？", "options": ["Markdown"], "detail": "可选"}
+            ]
+        });
+        let items = normalize_question_items(&multi).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "q1");
+        assert_eq!(items[0]["multi_select"], true);
+        assert_eq!(items[1]["id"], "fmt");
+        assert_eq!(items[1]["detail"], "可选");
+
+        // 旧单问题字段仍归一为 1 个问题，保持兼容
+        let legacy = normalize_question_items(&json!({
+            "question": "继续吗？", "header": "确认", "options": ["继续", "停止"]
+        }))
+        .unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0]["id"], "q1");
+        assert_eq!(legacy[0]["options"], json!(["继续", "停止"]));
+
+        // 空问题 / 超过 4 个 / 重复 id 均拒绝
+        assert!(normalize_question_items(&json!({"questions": []})).is_err());
+        assert!(normalize_question_items(&json!({"questions": [
+            {"question": "1"}, {"question": "2"}, {"question": "3"},
+            {"question": "4"}, {"question": "5"}
+        ]})).is_err());
+        assert!(normalize_question_items(&json!({"questions": [
+            {"id": "same", "question": "1"}, {"id": "same", "question": "2"}
+        ]})).is_err());
+
+        // 缺少回答的题自动补 skipped=true，不丢题、不串位
+        let batch = normalize_question_answers(
+            &items,
+            UserQuestionAnswerBatch {
+                answers: vec![UserQuestionAnswerItem {
+                    id: "fmt".into(),
+                    selected: vec![],
+                    custom: Some("纯文本".into()),
+                    skipped: false,
+                }],
+            },
+        );
+        assert_eq!(batch.answers.len(), 2);
+        assert!(batch.answers[0].skipped, "缺失的 q1 应补为跳过");
+        assert_eq!(batch.answers[1].id, "fmt");
+        assert_eq!(batch.answers[1].custom.as_deref(), Some("纯文本"));
+    }
+
     /// `read_document` 的**模型可见契约**：工具名、必填参数、只读并行标记。
     /// 改这些等于改 LLM 侧接口，必须被拦住（且必须在 BASE_TOOLS 里，否则模型看不到）。
     #[test]
@@ -6625,7 +7159,8 @@ mod tests {
         assert_eq!(MailSearchTool.spec().name, "mail_search");
         assert_eq!(MailSearchTool.spec().parameters["required"], json!(["query"]));
 
-        let send = MailSendTool.spec();
+        let send_tool = MailSendTool::default();
+        let send = send_tool.spec();
         assert_eq!(send.name, "mail_send");
         assert!(!send.concurrency_safe, "mail_send 必须独占");
 

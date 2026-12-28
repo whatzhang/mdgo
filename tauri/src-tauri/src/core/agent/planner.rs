@@ -56,6 +56,7 @@ pub fn validate_plan_json(text: &str) -> Result<Value, Vec<String>> {
 /// P1-9：从「先/再」等高频连词中剥离——「先……再……」是常见叙述结构，
 /// 与"需要规划"相关性弱（原表把它们当多意图信号导致误报）。本表只保留
 /// 明确的「任务/交付型」动词。
+#[allow(dead_code)]
 const PLAN_VERBS: &[&str] = &[
     "重构", "设计", "分析", "总结", "迁移", "调研", "实现", "搭建",
     "规划", "计划", "优化", "评估", "对比", "架构", "方案", "步骤",
@@ -66,12 +67,15 @@ const PLAN_VERBS: &[&str] = &[
 ///
 /// P1-9：移除 "先"/"再"（误报源）——"先看 A 再看 B" 这类一次性指令不需要
 /// 规划确认；保留真正表示「多任务并行/串行编排」的连接词。
+#[allow(dead_code)]
 const MULTI_INTENT_MARKERS: &[&str] = &["并且", "同时", "以及", "然后", "还要"];
 
 /// 长问题判定阈值（字符）：超过即直接视为复杂任务。
+#[allow(dead_code)]
 const LONG_QUERY_CHARS: usize = 120;
 
 /// 短问题判定阈值（字符）：低于且无任务动词时不规划。
+#[allow(dead_code)]
 const SHORT_QUERY_CHARS: usize = 40;
 
 /// 判定是否为需要规划的复杂任务（纯规则，零 LLM 开销）。
@@ -84,6 +88,7 @@ const SHORT_QUERY_CHARS: usize = 40;
 /// P1-9 反例守卫（显式抑制误报）：
 /// - 纯提问型（疑问句结尾「?/？/吗/呢」）且长度中等 → 不规划（用户要答案，不是要计划）
 /// - 单文件/单主题的轻量操作（"读取/查看/翻译/解释 X"）→ 不规划
+#[allow(dead_code)]
 pub fn should_plan(query: &str) -> bool {
     let q = query.trim();
     let chars = q.chars().count();
@@ -132,6 +137,8 @@ pub fn should_plan(query: &str) -> bool {
 pub enum PlanDecision {
     /// 批准计划，继续执行
     Approved,
+    /// 提交修改意见，回到规划阶段重新生成计划（不进入执行）
+    Revise(String),
     /// 拒绝计划（带原因）
     Denied(String),
 }

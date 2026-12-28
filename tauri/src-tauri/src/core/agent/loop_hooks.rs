@@ -125,7 +125,13 @@ pub struct SkillGateHook {
 
 #[async_trait]
 impl LoopHook for SkillGateHook {
-    async fn on_tool_call(&self, ctx: &HookCtx, name: &str, args: &Value) -> ToolDecision {
+    async fn on_tool_call(
+        &self,
+        ctx: &HookCtx,
+        _call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> ToolDecision {
         // 防重复调用熔断：同一请求内「连续相同 (工具, 参数)」≥2 次后，第 3 次起跳过引导
         if let Some(warning) =
             crate::core::agent::tools::guard_duplicate_call(&ctx.request_id, name, &args.to_string())
@@ -150,13 +156,140 @@ impl LoopHook for SkillGateHook {
 /// 审批门 Hook（loop 版）：破坏性写操作须经用户确认，fail-closed。
 pub struct ApprovalHook {
     pub gate: Arc<ApprovalGate>,
+    /// 当前 Agent 的知识库根目录（空则跳过文件版本复检；测试/非文件场景可为空）
+    pub dir_path: String,
+}
+
+/// 提取本次工具调用会触碰的知识库相对文件路径（仅用于审批等待期间的版本复检）。
+fn touched_files(tool: &str, args: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |p: Option<&str>| {
+        if let Some(p) = p {
+            let p = p.trim();
+            if !p.is_empty() && !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    };
+    let s = |k: &str| args.get(k).and_then(|v| v.as_str());
+    match tool {
+        "write" | "edit" | "delete" | "doc_edit" => {
+            add(s("rel_path"));
+            add(s("path"));
+        }
+        "replace_section" | "insert_after_heading" => add(s("path")),
+        "move" | "copy" => {
+            add(s("from"));
+            add(s("to"));
+            add(s("source"));
+            add(s("target"));
+        }
+        "multi_edit" => {
+            if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                for e in edits {
+                    add(e.get("rel_path").and_then(|v| v.as_str()));
+                }
+            }
+        }
+        "apply_patch" => {
+            if let Some(patch) = s("patch") {
+                for line in patch.lines() {
+                    if let Some(rest) = line.strip_prefix("+++ ") {
+                        let p = rest.split_whitespace().next().unwrap_or("").trim_start_matches("b/");
+                        if !p.is_empty() && p != "/dev/null" {
+                            add(Some(p));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 文件内容摘要（≤4MB 做内容哈希；更大文件退化到大小+修改时间），避免审批期间外部改动被忽略。
+fn file_fingerprint(root: &str, rel: &str) -> String {
+    if root.trim().is_empty() {
+        return String::new();
+    }
+    let full = std::path::Path::new(root).join(rel);
+    let meta = match std::fs::metadata(&full) {
+        Ok(m) => m,
+        Err(_) => return "missing".to_string(),
+    };
+    if !meta.is_file() {
+        return format!("nonfile:{}", meta.len());
+    }
+    const HASH_LIMIT: u64 = 4 * 1024 * 1024;
+    if meta.len() > HASH_LIMIT {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return format!("large:{}:{mtime}", meta.len());
+    }
+    match std::fs::read(&full) {
+        Ok(bytes) => {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in &bytes {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            format!("{}:{hash:016x}", bytes.len())
+        }
+        Err(_) => "unreadable".to_string(),
+    }
+}
+
+fn snapshot_files(root: &str, files: &[String]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|f| (f.clone(), file_fingerprint(root, f)))
+        .collect()
 }
 
 #[async_trait]
 impl LoopHook for ApprovalHook {
-    async fn on_tool_call(&self, ctx: &HookCtx, name: &str, args: &Value) -> ToolDecision {
-        match self.gate.check(&ctx.request_id, name, args).await {
-            Ok(()) => ToolDecision::Run,
+    async fn on_tool_call(
+        &self,
+        ctx: &HookCtx,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> ToolDecision {
+        // 审批前记录目标文件版本；批准后执行前复检，覆盖“审批期间文件被外部修改”。
+        let files = touched_files(name, args);
+        let before = snapshot_files(&self.dir_path, &files);
+        match self
+            .gate
+            .check(&ctx.request_id, &ctx.session_id, call_id, name, args)
+            .await
+        {
+            Ok(()) => {
+                if !files.is_empty() {
+                    let after = snapshot_files(&self.dir_path, &files);
+                    if after != before {
+                        log::warn!(
+                            "[approval] 审批期间文件已变化，取消本次执行: tool={} files={:?}",
+                            name, files
+                        );
+                        self.gate.record_invalidation(
+                            &ctx.request_id,
+                            call_id,
+                            name,
+                            "resource_changed",
+                        );
+                        return ToolDecision::Skip(format!(
+                            "文件在审批等待期间已被修改，本次 {} 操作已取消（未执行）。请重新读取最新内容，核对后再次发起操作。",
+                            name
+                        ));
+                    }
+                }
+                ToolDecision::Run
+            }
             Err(denial) => {
                 log::warn!(
                     "[approval] 工具调用被拒绝: tool={} category={:?} reason={}",
@@ -247,14 +380,14 @@ mod tests {
             allow_extra: extra,
         };
         assert_eq!(
-            hook.on_tool_call(&ctx(), "read", &serde_json::json!({})).await,
+            hook.on_tool_call(&ctx(), "c1", "read", &serde_json::json!({})).await,
             ToolDecision::Run
         );
         assert_eq!(
-            hook.on_tool_call(&ctx(), "mcp_fs", &serde_json::json!({})).await,
+            hook.on_tool_call(&ctx(), "c2", "mcp_fs", &serde_json::json!({})).await,
             ToolDecision::Run
         );
-        match hook.on_tool_call(&ctx(), "kb_search", &serde_json::json!({})).await {
+        match hook.on_tool_call(&ctx(), "c3", "kb_search", &serde_json::json!({})).await {
             ToolDecision::Skip(reason) => assert!(reason.contains("不可用")),
             other => panic!("expected Skip, got {other:?}"),
         }
@@ -284,6 +417,11 @@ mod tests {
                 &self,
                 _req: &ApprovalRequest,
                 _timeout: Duration,
+                _request_id: &str,
+                _call_id: &str,
+                _session_id: &str,
+                _high_risk: bool,
+                _allow_session: bool,
             ) -> ApprovalOutcome {
                 ApprovalOutcome::Denied(ApprovalDenial {
                     category: DenialCategory::UserRejected,
@@ -296,8 +434,11 @@ mod tests {
             Box::new(DenyTransport),
             Duration::from_secs(60),
         ));
-        let hook = ApprovalHook { gate };
-        match hook.on_tool_call(&ctx(), "delete", &serde_json::json!({"rel_path": "a.md"})).await {
+        let hook = ApprovalHook { gate, dir_path: String::new() };
+        match hook
+            .on_tool_call(&ctx(), "call-del", "delete", &serde_json::json!({"rel_path": "a.md"}))
+            .await
+        {
             ToolDecision::Skip(reason) => {
                 assert!(reason.contains("用户拒绝了删除文件操作"), "reason: {reason}");
                 // UserRejected 分支：明确不可重试 + 提供替代方案（与 rig 版文案一致）
@@ -325,5 +466,76 @@ mod tests {
         assert!(visible.contains(&"kb_search".to_string()), "软门禁应含 kb_search");
         assert!(visible.contains(&"mcp_fs".to_string()), "MCP 工具应可见");
         assert!(visible.contains(&"write".to_string()));
+    }
+
+    #[tokio::test]
+    async fn file_change_during_approval_cancels_execution() {
+        use crate::core::approval::{
+            ApprovalOutcome, ApprovalPolicy, ApprovalRequest, ApprovalTransport,
+        };
+
+        struct AskAll;
+        impl ApprovalPolicy for AskAll {
+            fn evaluate(&self, tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+                Some(ApprovalRequest {
+                    tool: tool.to_string(),
+                    args: Value::Null,
+                    summary: "确认".into(),
+                    detail: String::new(),
+                })
+            }
+        }
+        struct MutatingTransport {
+            path: std::path::PathBuf,
+        }
+        #[async_trait]
+        impl ApprovalTransport for MutatingTransport {
+            async fn request_approval(
+                &self,
+                _req: &ApprovalRequest,
+                _timeout: Duration,
+                _request_id: &str,
+                _call_id: &str,
+                _session_id: &str,
+                _high_risk: bool,
+                _allow_session: bool,
+            ) -> ApprovalOutcome {
+                // 模拟审批等待期间外部编辑器改写了目标文件。
+                std::fs::write(&self.path, "changed by external editor").unwrap();
+                ApprovalOutcome::Approved
+            }
+        }
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mdgo_approval_guard_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.md");
+        std::fs::write(&file, "original").unwrap();
+        let gate = Arc::new(ApprovalGate::new(
+            vec![Box::new(AskAll)],
+            Box::new(MutatingTransport { path: file.clone() }),
+            Duration::from_secs(60),
+        ));
+        let hook = ApprovalHook {
+            gate,
+            dir_path: dir.to_string_lossy().to_string(),
+        };
+        let decision = hook
+            .on_tool_call(
+                &ctx(),
+                "call-edit",
+                "edit",
+                &serde_json::json!({
+                    "rel_path": "a.md",
+                    "old_string": "original",
+                    "new_string": "new"
+                }),
+            )
+            .await;
+        match decision {
+            ToolDecision::Skip(reason) => assert!(reason.contains("已被修改"), "reason: {reason}"),
+            other => panic!("expected Skip, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

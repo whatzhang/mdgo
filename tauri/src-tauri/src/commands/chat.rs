@@ -299,6 +299,11 @@ pub async fn chat_session_delete(
     // 2. 清理会话级内存状态（goal / todo），再清理对话索引
     crate::core::agent::goal::clear(&id_for_index);
     crate::core::agent::tools::clear_session_todo(&id_for_index);
+    // 子代理记录/事件/取消令牌：数据库侧由 delete_session 事务清理，运行态在此释放。
+    crate::core::subagent::forget_session(&id_for_index);
+    if let Some(gate) = &state.approval_gate {
+        gate.revoke_all_session(&id_for_index);
+    }
     // 3. 清理该会话的后端「勿记」标记，避免会话 ID 残留
     let memory_store = state.memory_store.clone();
     let session_id_for_memory = id_for_index.clone();

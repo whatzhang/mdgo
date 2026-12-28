@@ -153,6 +153,7 @@ async fn send_email_notifications(app: &AppHandle, run: &AgentScheduleRun) {
             body: body.clone(),
             body_html: String::new(),
             attachments: Vec::new(),
+            operation_id: Some(format!("schedule-notify:{}:{}", run.id, recipient)),
         };
         match email_send(app.state(), req).await {
             Ok(outcome) => {

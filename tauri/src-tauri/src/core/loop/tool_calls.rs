@@ -72,14 +72,16 @@ pub async fn execute_tool_calls(
 ) -> Vec<ToolExecution> {
     let n = calls.len();
     let mut out: Vec<Option<ToolExecution>> = vec![None; n];
+    // 参数只解析一次，Hook 裁决与执行器复用同一份参数，避免审批/门禁与执行看到不同参数。
+    let parsed_args: Vec<Value> = calls.iter().map(|c| parse_args(&c.arguments)).collect();
 
     // ── Phase 1：ordered pre（Hook 裁决，模型序短路）──
     let mut decisions: Vec<ToolDecision> = Vec::with_capacity(n);
-    for call in &calls {
-        let args = parse_args(&call.arguments);
+    for (idx, call) in calls.iter().enumerate() {
+        let args = &parsed_args[idx];
         let mut decision = ToolDecision::Run;
         for h in hooks {
-            match h.on_tool_call(hook_ctx, &call.name, &args).await {
+            match h.on_tool_call(hook_ctx, &call.id, &call.name, args).await {
                 ToolDecision::Skip(reason) => {
                     decision = ToolDecision::Skip(reason);
                     break;
@@ -130,6 +132,7 @@ pub async fn execute_tool_calls(
                 let result = run_one(
                     tools.clone(),
                     calls[i].clone(),
+                    parsed_args[i].clone(),
                     request_id.to_string(),
                     call_cancel,
                     sink.clone(),
@@ -149,19 +152,20 @@ pub async fn execute_tool_calls(
         let mut pending = FuturesUnordered::new();
         let mut abort_guard = AbortOnDrop(Vec::new());
         for i in group {
-            let call = calls[i].clone();
-            let task_tools = tools.clone();
+                let call = calls[i].clone();
+                let args = parsed_args[i].clone();
+                let task_tools = tools.clone();
             let task_sink = sink.clone();
             let task_cancel = cancel.child_token();
             let run_cancel = task_cancel.clone();
             let task_request_id = request_id.to_string();
             let task_semaphore = semaphore.clone();
-            let handle = tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                 let _permit = task_semaphore
                     .acquire_owned()
                     .await
                     .expect("工具并行信号量不会关闭");
-                run_one(task_tools, call, task_request_id, run_cancel, task_sink).await
+                    run_one(task_tools, call, args, task_request_id, run_cancel, task_sink).await
             });
             abort_guard.0.push((task_cancel, handle.abort_handle()));
             pending.push(async move { (i, handle.await) });
@@ -194,11 +198,11 @@ pub async fn execute_tool_calls(
 async fn run_one(
     tools: Arc<dyn ToolRegistry>,
     call: ToolCall,
+    args: Value,
     request_id: String,
     cancel: CancellationToken,
     sink: Arc<dyn ToolEventSink>,
 ) -> ToolExecution {
-    let args = parse_args(&call.arguments);
     let args_preview = preview(&args);
     sink.on_call(&call.id, &call.name, &args_preview, &args);
     let metric_started = Instant::now();
@@ -425,7 +429,13 @@ mod tests {
         struct DenyHook;
         #[async_trait]
         impl LoopHook for DenyHook {
-            async fn on_tool_call(&self, _ctx: &HookCtx, name: &str, _args: &Value) -> ToolDecision {
+            async fn on_tool_call(
+                &self,
+                _ctx: &HookCtx,
+                _call_id: &str,
+                name: &str,
+                _args: &Value,
+            ) -> ToolDecision {
                 if name == "secret" {
                     ToolDecision::Skip("该工具不可用".into())
                 } else {

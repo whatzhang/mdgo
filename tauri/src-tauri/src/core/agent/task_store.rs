@@ -15,6 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+/// 会话治理审计事件（仅摘要/哈希；由会话保存路径转为 SessionEvent::Governance 持久化）。
+#[derive(Debug, Clone, Serialize)]
+pub struct GovernanceEvent {
+    pub kind: String,
+    pub request_id: String,
+    pub ts: u64,
+    pub payload: serde_json::Value,
+}
+
 /// 任务状态（生命周期终态保留快照，供切回页面恢复查看）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +96,12 @@ pub struct BackgroundAgentTask {
     /// 结束时间（终态非空）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+    /// 等待用户交互的子状态：approval / plan_review / question（None = 未等待）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    /// 治理审计事件（内存累积，任务结束时由会话保存路径落库）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub governance_events: Vec<GovernanceEvent>,
     /// 内部治理时间戳（不序列化）
     #[serde(skip)]
     last_active: Instant,
@@ -158,6 +173,8 @@ impl AgentTaskStore {
                 created_at: ts,
                 updated_at: ts,
                 finished_at: None,
+                waiting_on: None,
+                governance_events: Vec::new(),
                 last_active: Instant::now(),
             },
         );
@@ -274,9 +291,56 @@ impl AgentTaskStore {
                 t.status = status;
                 t.updated_at = ts;
                 t.finished_at = Some(ts);
+                t.waiting_on = None;
                 t.last_active = Instant::now();
             }
         }
+    }
+
+    /// 标记/清除“等待用户交互”子状态（任务主状态仍为 running）。
+    pub fn set_waiting_on(&self, request_id: &str, waiting_on: Option<&str>) {
+        if let Ok(mut map) = self.inner.lock() {
+            if let Some(t) = map.get_mut(request_id) {
+                t.waiting_on = waiting_on.map(str::to_string);
+                t.updated_at = now_ms();
+                t.last_active = Instant::now();
+            }
+        }
+    }
+
+    /// 清除等待状态（仅当任务当前仍为 running；终态已清理过）。
+    pub fn clear_waiting_on(&self, request_id: &str) {
+        if let Ok(mut map) = self.inner.lock() {
+            if let Some(t) = map.get_mut(request_id) {
+                if t.waiting_on.is_some() {
+                    t.waiting_on = None;
+                    t.updated_at = now_ms();
+                }
+            }
+        }
+    }
+
+    /// 追加一条治理审计事件（只保存摘要/哈希；不写敏感正文）。
+    pub fn record_governance(&self, request_id: &str, kind: &str, payload: serde_json::Value) {
+        if let Ok(mut map) = self.inner.lock() {
+            if let Some(t) = map.get_mut(request_id) {
+                t.governance_events.push(GovernanceEvent {
+                    kind: kind.to_string(),
+                    request_id: request_id.to_string(),
+                    ts: now_ms(),
+                    payload,
+                });
+                t.updated_at = now_ms();
+                t.last_active = Instant::now();
+            }
+        }
+    }
+
+    /// 读取某任务的治理审计事件快照。
+    pub fn governance_events(&self, request_id: &str) -> Vec<GovernanceEvent> {
+        self.get(request_id)
+            .map(|t| t.governance_events)
+            .unwrap_or_default()
     }
 
     /// 移除任务（显式清理；终态保留期内通常不调用）。
@@ -384,6 +448,19 @@ mod tests {
         assert!(s.get("r1").is_some());
         s.remove("r1");
         assert!(s.get("r1").is_none());
+    }
+
+    #[test]
+    fn waiting_on_set_and_cleared_by_finish() {
+        let s = AgentTaskStore::new();
+        s.register("r1", None, "/tmp", "rag", "用户消息");
+        s.set_waiting_on("r1", Some("approval"));
+        assert_eq!(s.get("r1").unwrap().waiting_on.as_deref(), Some("approval"));
+        s.clear_waiting_on("r1");
+        assert_eq!(s.get("r1").unwrap().waiting_on, None);
+        s.set_waiting_on("r1", Some("question"));
+        s.finish("r1", AgentTaskStatus::Done);
+        assert_eq!(s.get("r1").unwrap().waiting_on, None);
     }
 
     #[test]
