@@ -626,8 +626,8 @@ SystemProxyGuard
 | 开机自启（Run 键 / LaunchAgent） | ✅ | `core/vpn/settings.rs`、`lib.rs`（`--autostart` 静默进托盘） |
 | 关于信息 | ✅ | 设置页仅显示「内置 mihomo 内核」 |
 
-**未实现（明确超出本期范围）**：运行期自动下载/更新内核、启动前 SHA-256 强校验、Windows PAC 改写、TUN。
-（构建期已在 `tauri/scripts/fetch-mihomo.mjs` 中按下发的目标平台下载并校验内核。）
+**未实现（明确超出本期范围）**：内核自动更新、启动前强校验、Windows PAC 改写、TUN。
+（应用启动后后台自动下载固定版本内核并校验 SHA-256，内核不随安装包分发。）
 
 ## 23. 回归要求：全量、闭环、可验收
 

@@ -5,8 +5,15 @@
  *            前端只做展示；到点提醒由 Rust 调度器经 schedule:reminder 事件推送，本模块监听弹窗。
  * 【依赖的全局服务】（来自 main.html 主脚本，加载顺序：主脚本 → 本模块）
  *   - window.__TAURI__ / currentRootPath / showNotification / TimerManager / switchToView
- *   - Lunar（lunar.min.js 全局）/ HOLIDAY_API / paySound / escapeHtml / markedMd
+ *   - Lunar（lunar.min.js 全局）/ paySound / escapeHtml / markedMd
  */
+const HOLIDAY_SOURCES = [
+    (year) => `https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
+    (year) => `https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/${year}.json`,
+    (year) => `https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/${year}.json`,
+];
+const HOLIDAY_CACHE_VERSION = 2;
+
 function _saveLunarCache() {
     try {
         const payload = { _expire: Date.now() + CACHE_EXPIRE_DAYS * 86400000, data: _lunarCache };
@@ -53,7 +60,13 @@ function _loadLunarCache() {
 // 节假日缓存 → localStorage
 function _saveHolidayCache(year, data) {
     try {
-        const payload = { _year: year, _expire: Date.now() + CACHE_EXPIRE_DAYS * 86400000, holiday: data };
+        const payload = {
+            _year: year,
+            _expire: Date.now() + CACHE_EXPIRE_DAYS * 86400000,
+            _source: 'holiday-cn',
+            _version: HOLIDAY_CACHE_VERSION,
+            holiday: data,
+        };
         safeLocalStorageSet(HOLIDAY_CACHE_KEY, JSON.stringify(payload));
     } catch (e) { /* ignore quota */
     }
@@ -65,7 +78,8 @@ function _loadHolidayCache(year) {
         const raw = safeLocalStorageGet(HOLIDAY_CACHE_KEY);
         if (!raw) return false;
         const payload = JSON.parse(raw);
-        if (!payload || payload._expire < Date.now() || payload._year !== year) {
+        if (!payload || payload._expire < Date.now() || payload._year !== year
+            || payload._source !== 'holiday-cn' || payload._version !== HOLIDAY_CACHE_VERSION) {
             localStorage.removeItem(HOLIDAY_CACHE_KEY);
             return false;
         }
@@ -77,80 +91,99 @@ function _loadHolidayCache(year) {
     }
 }
 
-// 加载某年节假日（优先走缓存，没有再调 API）
+/** 加载某年节假日（优先走缓存，没有再请求 holiday-cn 的多个镜像）。 */
 async function _ensureHolidayData(year) {
-    if (_holidayCache && _holidayCache._year === year) return;
-    if (_loadHolidayCache(year)) return;
+    if (_holidayCache && _holidayCache._year === year) return true;
+    if (_loadHolidayCache(year)) return true;
     if (_holidayLoading) {
         await _holidayLoading;
-        return;
+        if (_holidayCache && _holidayCache._year === year) return true;
     }
     _holidayLoading = (async () => {
-        try {
-            const resp = await fetch(HOLIDAY_API + year);
-            const result = await resp.json();
-            if (result.code === 0) {
-                // API 返回的 key 是 MM-DD 格式，转为 YYYY-MM-DD 格式存储（与 _getDayLunarInfo 查找一致）
-                const apiData = result.holiday || {};
+        for (const buildUrl of HOLIDAY_SOURCES) {
+            const url = buildUrl(year);
+            try {
+                const resp = await fetch(url, { cache: 'no-store' });
+                if (!resp.ok) continue;
+                const result = await resp.json();
+                const days = result && Array.isArray(result.days) ? result.days : null;
+                if (!days) continue;
                 const normalized = {};
-                for (const mmdd of Object.keys(apiData)) {
-                    const fullKey = `${year}-${mmdd}`;
-                    normalized[fullKey] = apiData[mmdd];
+                for (const item of days) {
+                    if (!item || typeof item.date !== 'string' || !item.date.startsWith(`${year}-`)) continue;
+                    normalized[item.date] = {
+                        name: item.name || '',
+                        holiday: item.isOffDay === true,
+                        date: item.date,
+                    };
                 }
+                if (!Object.keys(normalized).length) continue;
                 _holidayCache = normalized;
                 _holidayCache._year = year;
                 _saveHolidayCache(year, normalized);
+                return true;
+            } catch (e) {
+                console.warn('节假日数据源加载失败:', url, e);
             }
-        } catch (e) {
-            console.warn('节假日数据加载失败:', e);
-        } finally {
-            _holidayLoading = false;
         }
+        console.warn('节假日数据加载失败：所有数据源均不可用');
+        return false;
     })();
     await _holidayLoading;
+    _holidayLoading = false;
+    return !!(_holidayCache && _holidayCache._year === year);
 }
 
 /** 获取某天的农历信息 + 节假日 */
 function _getDayLunarInfo(year, month, day) {
     const key = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    if (_lunarCache[key]) return _lunarCache[key];
-
-    const info = { lunarDay: '', lunarMonth: '', festival: '', holiday: null, isHoliday: false, isWeekend: false };
-    // 先获取农历基础数据
-    try {
-        if (typeof Lunar !== 'undefined') {
-            const lunar = Lunar.fromDate(new Date(year, month - 1, day));
-            info.lunarDay = lunar.getDayInChinese();
-            if (info.lunarDay === '初一') {
-                info.lunarMonth = (lunar.isLeapMonth() ? '闰' : '') + lunar.getMonthInChinese() + '月';
+    let info = _lunarCache[key];
+    if (!info) {
+        info = { lunarDay: '', lunarMonth: '', festival: '', holiday: null, isHoliday: false, isWeekend: false };
+        // 先获取农历基础数据
+        try {
+            if (typeof Lunar !== 'undefined') {
+                const lunar = Lunar.fromDate(new Date(year, month - 1, day));
+                info.lunarDay = lunar.getDayInChinese();
+                if (info.lunarDay === '初一') {
+                    info.lunarMonth = (lunar.isLeapMonth() ? '闰' : '') + lunar.getMonthInChinese() + '月';
+                }
+                info._lunarFestivals = [...lunar.getFestivals(), ...lunar.getOtherFestivals()];
             }
-            info._lunarFestivals = [...lunar.getFestivals(), ...lunar.getOtherFestivals()];
+        } catch (e) { /* ignore */
         }
-    } catch (e) { /* ignore */
+        _lunarCache[key] = info;
+        _lunarCacheDirty = true;
     }
 
-    // 节假日（优先 API 数据，若无则按周末判断）
+    // 节假日状态始终基于当前 _holidayCache 重新计算，不把旧结果永久固化在农历缓存里。
     const d = new Date(year, month - 1, day);
     const dow = d.getDay();
     const isWeekend = (dow === 0 || dow === 6);
     info.isWeekend = isWeekend;
 
-    if (_holidayCache && _holidayCache[key]) {
-        const h = _holidayCache[key];
+    const h = _holidayCache && _holidayCache[key];
+    if (h) {
         info.holiday = h;
         info.isHoliday = h.holiday === true;
         // API 有数据时，农历节日不要覆盖（避免端午节假期每天都显示"端午节"）
+        info.festival = '';
     } else {
+        info.holiday = null;
         info.isHoliday = isWeekend;
         // 仅当 API 无数据时，使用农历节日
-        if (info._lunarFestivals && info._lunarFestivals.length > 0) {
-            info.festival = info._lunarFestivals[0];
-        }
+        info.festival = info._lunarFestivals && info._lunarFestivals.length > 0 ? info._lunarFestivals[0] : '';
     }
-
-    _lunarCache[key] = info;
-    _lunarCacheDirty = true;
     return info;
+}
+
+/** 加载指定年份的节假日数据，完成后重绘当前日历（跨年切换时也能及时刷新）。 */
+function _refreshHolidayYear(year) {
+    _ensureHolidayData(year).then((ok) => {
+        if (!ok || todoCurrentDate.getFullYear() !== year) return;
+        todoRenderAll();
+        _flushLunarCache();
+    });
 }
 
 /** 格式化农历显示文本（仅农历数据，不含 API 节假日名） */
@@ -199,11 +232,7 @@ async function openCalendar() {
     _loadLunarCache();
     // 异步加载当年节假日数据（优先 localStorage）
     const year = new Date().getFullYear();
-    _ensureHolidayData(year).then(() => {
-        if (todoCurrentDate.getFullYear() !== year) return;
-        todoRenderAll();
-        _flushLunarCache(); // 初始渲染完成后持久化农历缓存
-    });
+    _refreshHolidayYear(year); // 初始渲染完成后持久化农历缓存
     todoInit();
     const timeDisplay = calendarContainer.querySelector('#todo-display-time');
     if (timeDisplay) {
@@ -1257,7 +1286,7 @@ function todoChangeDate(delta) {
     }
     todoRenderAll();
     // 异步加载切换后年份的节假日数据
-    _ensureHolidayData(todoCurrentDate.getFullYear());
+    _refreshHolidayYear(todoCurrentDate.getFullYear());
 }
 // 迷你日历月份切换
 function todoChangeMiniMonth(delta) {
@@ -1267,6 +1296,7 @@ function todoChangeMiniMonth(delta) {
     // 同步主日历到迷你日历选中的月份
     todoCurrentDate = new Date(todoMiniCalendarDate);
     todoRenderAll();
+    _refreshHolidayYear(todoCurrentDate.getFullYear());
 }
 // 跳转到今天
 function todoGoToToday() {
@@ -1279,7 +1309,7 @@ function todoGoToToday() {
     todoSelectedDate = new Date();
     todoMiniCalendarDate = new Date();
     todoRenderAll();
-    _ensureHolidayData(todoCurrentDate.getFullYear());
+    _refreshHolidayYear(todoCurrentDate.getFullYear());
 }
 function todoUpdateDay(el) {
     const now = new Date();

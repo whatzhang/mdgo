@@ -9,6 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub mod api;
 pub mod config;
+pub mod core_download;
 pub mod diagnostics;
 pub mod paths;
 pub mod process;
@@ -395,8 +396,26 @@ impl VpnManager {
             log::warn!("[vpn] 连接前清理了 {stale} 个遗留内核进程");
         }
         let settings = self.timeout_settings();
-        let bin = paths::resolve_core_bin(&self.app, &settings.bin_path)
-            .ok_or_else(|| "未找到 mihomo 内核（请检查安装包资源或设置里的内核路径）".to_string())?;
+        let bin = match paths::resolve_core_bin(&self.app, &settings.bin_path) {
+            Some(bin) => bin,
+            None => {
+                // 安装包不再内置内核：首次使用按需下载到用户数据目录并校验 SHA-256。
+                if let Ok(mut g) = self.lock() {
+                    g.state.core = CoreState::starting();
+                    g.state.core.message = "正在准备 VPN 内核…".into();
+                }
+                self.refresh_derived();
+                self.publish();
+                self.emit_progress("core-download", "下载 VPN 内核…", true, None);
+                match core_download::ensure_core_downloaded(&self.app).await {
+                    Ok(bin) => bin,
+                    Err(e) => {
+                        self.fail_core("内核下载失败", &e);
+                        return Err(e);
+                    }
+                }
+            }
+        };
 
         let (profile_id, _profile_name) = self.active_profile_data()?;
         let raw = profiles::read_raw(&profile_id).map_err(|e| format!("读取配置失败: {e}"))?;
@@ -1927,4 +1946,3 @@ impl Default for Profile {
         }
     }
 }
-

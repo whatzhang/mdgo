@@ -3,7 +3,7 @@
 //! - [`DayInfo`]：某日期的展示信息（农历日/月、节日、是否休息日/调休班日）。
 //! - [`DayInfoProvider`]：抽象接口，命令层与规划器只依赖此 trait。
 //! - [`HolidayService`]：实现——农历用 `chinese-lunisolar-calendar`（现成框架，离线纯计算），
-//!   节假日/调休用 timor.tech API（现成服务）+ 本地文件缓存。
+//!   节假日/调休用 holiday-cn 的年度 JSON（多镜像）+ 本地文件缓存。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -33,7 +33,7 @@ pub trait DayInfoProvider: Send + Sync {
     fn day_info(&self, date: NaiveDate) -> DayInfo;
 }
 
-/// 节假日服务：农历（chinese-lunisolar-calendar）+ timor.tech API + 文件缓存
+/// 节假日服务：农历（chinese-lunisolar-calendar）+ holiday-cn 年度数据 + 文件缓存
 pub struct HolidayService {
     client: reqwest::blocking::Client,
     cache_dir: PathBuf,
@@ -83,37 +83,27 @@ impl HolidayService {
                 return map;
             }
         }
-        // 网络拉取 timor.tech
-        let url = format!("https://timor.tech/api/holiday/year/{}", year);
-        let map = self
-            .client
-            .get(&url)
-            .send()
-            .ok()
-            .and_then(|r| r.json::<serde_json::Value>().ok())
-            .and_then(|v| v.get("holiday").cloned())
-            .and_then(|h| {
-                let mut m = HashMap::new();
-                if let Some(obj) = h.as_object() {
-                    for (date, item) in obj {
-                        // date 形如 "2026-01-01"
-                        if let Some(mmdd) = date.strip_prefix(&format!("{}-", year)) {
-                            let holiday = item
-                                .get("holiday")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let name = item
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            m.insert(mmdd.to_string(), (holiday, name));
-                        }
-                    }
-                }
-                Some(m)
-            })
-            .unwrap_or_default();
+        // 网络拉取 holiday-cn（逐镜像降级；timor.tech 已启用 Cloudflare 校验，不能再作为数据源）
+        let mut map = HashMap::new();
+        for url in [
+            format!("https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json"),
+            format!("https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json"),
+            format!("https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"),
+        ] {
+            let Some(parsed) = self
+                .client
+                .get(&url)
+                .send()
+                .ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.json::<serde_json::Value>().ok())
+                .and_then(|v| parse_holiday_cn_days(&v, year))
+            else {
+                continue;
+            };
+            map = parsed;
+            break;
+        }
         // 写文件缓存
         if !map.is_empty() {
             if let Ok(json) = serde_json::to_string(&map) {
@@ -123,6 +113,42 @@ impl HolidayService {
         }
         self.year_cache.lock().unwrap().insert(year, map.clone());
         map
+    }
+}
+
+/// 解析 holiday-cn 年度数据：`days: [{name, date, isOffDay}]`。
+fn parse_holiday_cn_days(
+    value: &serde_json::Value,
+    year: i32,
+) -> Option<HashMap<String, (bool, String)>> {
+    if value.get("year").and_then(|v| v.as_i64()) != Some(year as i64) {
+        return None;
+    }
+    let days = value.get("days")?.as_array()?;
+    let prefix = format!("{}-", year);
+    let mut map = HashMap::new();
+    for item in days {
+        let Some(date) = item.get("date").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(mmdd) = date.strip_prefix(&prefix) else {
+            continue;
+        };
+        let holiday = item
+            .get("isOffDay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        map.insert(mmdd.to_string(), (holiday, name));
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
     }
 }
 
@@ -201,5 +227,23 @@ mod tests {
         // 未命中节假日/周末：8/15 周六为休息日
         let sat = svc.day_info(NaiveDate::from_ymd_opt(2026, 8, 15).unwrap());
         assert!(sat.is_rest_day);
+    }
+
+    #[test]
+    fn parse_holiday_cn_maps_holidays_and_workdays() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{
+                "year": 2026,
+                "days": [
+                    {"name": "元旦", "date": "2026-01-01", "isOffDay": true},
+                    {"name": "春节", "date": "2026-02-14", "isOffDay": false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let map = parse_holiday_cn_days(&value, 2026).unwrap();
+        assert_eq!(map.get("01-01"), Some(&(true, "元旦".to_string())));
+        assert_eq!(map.get("02-14"), Some(&(false, "春节".to_string())));
+        assert!(parse_holiday_cn_days(&value, 2025).is_none());
     }
 }

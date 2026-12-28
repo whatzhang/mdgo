@@ -826,6 +826,8 @@ async function sendRagQuery(text) {
     // Phase 2：快照会话 ID——视图切换后 cleanupChatState 会清空全局 currentSessionId，
     // 但后台任务完成（rag:done）时仍需按原会话落库，故固化到局部变量。
     const ragSessionId = currentSessionId;
+    // 发送前估算的上下文规模：仅在后端未返回 context_tokens 时作为兜底
+    let ragSentContextEstimate = 0;
     let ragDone = false;
     let partialSaved = false; // 防止错误/断联路径重复保存半截消息
     _partialAutoSaved = false; // 新一轮请求重置自动保存防重
@@ -936,8 +938,12 @@ async function sendRagQuery(text) {
                 const promptTokens = e.payload.prompt_tokens || 0;
                 const completionTokens = e.payload.completion_tokens || 0;
                 // 上下文占用用"最后一个 step 的输入 token"：promptTokens 是**全轮累计**（成本口径，
-                // 多 step 时是单步的数倍），直接当占用率会虚高
-                const contextTokens = e.payload.context_tokens || promptTokens;
+                // 多 step 时是单步的数倍），不能直接当占用率。优先使用后端的 context_tokens；
+                // 旧后端缺失该字段时，用发送前估算兜底，避免误把多 step 累计 prompt 当占用率。
+                const reportedContextTokens = Number(e.payload.context_tokens) || 0;
+                const contextTokens = reportedContextTokens > 0
+                    ? reportedContextTokens
+                    : (ragSentContextEstimate > 0 ? ragSentContextEstimate : promptTokens);
                 const cachedInputTokens = e.payload.cached_input_tokens || 0;
                 const cacheCreationInputTokens = e.payload.cache_creation_input_tokens || 0;
                 // 模型未上报 usage 时用内容长度估算兜底，避免会话/热力图 token 恒为 0
@@ -1042,7 +1048,11 @@ async function sendRagQuery(text) {
                     try {
                         // 更新上下文使用率（模型上下文窗口占用率）
                         if (contextTokens > 0) {
-                            updateContextUsage(contextTokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+                            if (currentSessionId === ragSessionId) {
+                                updateContextUsage(contextTokens, contextWindowLimit());
+                            }
+                            // 真实 usage 按会话持久化，切换/刷新后恢复；估算值不写入
+                            saveContextUsageSnapshot(ragSessionId, contextTokens);
                         }
                         // 更新缓存命中率（DSH 口径；provider 未上报缓存字段时显示占位）
                         updateCacheRate({
@@ -1140,10 +1150,12 @@ async function sendRagQuery(text) {
 
     try {
         const histMessages = trimChatHistory(expandToolHistory(chatMessages), 0.4);
-        // 发送前使用裁剪后的消息估算 token，展示实际发送给 LLM 的上下文占比
+        // 发送前估算只用于该会话尚无真实快照时的首次展示
+        // （系统提示/工具 schema/RAG 上下文由后端追加，前端估算天然偏低）。
         const estTokens = estimateMessagesTokens(histMessages);
-        if (estTokens > 0) {
-            updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || 10000);
+        ragSentContextEstimate = estTokens;
+        if (estTokens > 0 && !getContextUsageSnapshot(ragSessionId)) {
+            updateContextUsage(estTokens, contextWindowLimit());
         }
         // 发送前确保后端 LLM 配置最新：刚切换接入层/模型时，异步同步可能尚未落定，
         // 否则后端仍用旧 key（典型表现：界面测试通过，首条消息 401）。

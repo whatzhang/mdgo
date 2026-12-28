@@ -7,7 +7,6 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/minify-dist-assets.mjs",
-    "fetch:mihomo": "node scripts/fetch-mihomo.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "clean:target": "cd src-tauri ; cargo clean",

@@ -833,11 +833,28 @@ pub fn run() {
             vpn_manager.cleanup_stale_cores();
             app.manage(vpn_manager.clone());
             {
+                let vpn_download_app = app.handle().clone();
                 let manager = vpn_manager.clone();
                 tauri::async_runtime::spawn(async move {
                     manager.recover_after_crash().await;
                     manager.ensure_monitors();
                     let settings = manager.settings();
+                    // 启动后自动准备 mihomo 内核（不随安装包分发，避免增大包体）：
+                    // 已存在且 SHA-256 校验通过则直接复用，否则后台下载/修复；
+                    // 不阻塞窗口显示。用户显式配置了自定义内核时尊重其配置。
+                    let has_custom_core = !settings.bin_path.trim().is_empty()
+                        || std::env::var("MDGO_MIHOMO_BIN")
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false);
+                    if !has_custom_core {
+                        if let Err(e) = crate::core::vpn::core_download::ensure_core_downloaded(
+                            &vpn_download_app,
+                        )
+                        .await
+                        {
+                            log::warn!("[vpn] 启动时自动准备 mihomo 内核失败: {e}");
+                        }
+                    }
                     if settings.auto_connect {
                         manager.prepare_last_profile();
                         let _ = manager.connect().await;

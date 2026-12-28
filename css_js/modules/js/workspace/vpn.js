@@ -19,8 +19,8 @@
     // ─────────────────────────── 常量 ───────────────────────────
     const VPN_VERSION = '1.0.0';
     const VPN_TABS = [
-        ['profiles', '订阅'],
         ['proxies', '代理'],
+        ['profiles', '订阅'],
         ['rules', '规则'],
         ['connections', '连接'],
         ['logs', '日志'],
@@ -45,7 +45,7 @@
         logsDropped: 0,
         logsActive: false,
         diag: null,
-        tab: 'profiles',
+        tab: 'proxies',
         groupIdx: 0,
         pickerGroup: null,
         testingGroup: '',
@@ -518,6 +518,52 @@
         </div>`;
     }
 
+    /** 代理页尚无策略组时的空态（代理未开启 / 启动中 / 启动异常 / 运行中待加载）。 */
+    function vpnRenderProxiesEmpty() {
+        const s = vpnState.state || {};
+        const core = s.core || {};
+        const conn = s.connection || {};
+        const coreState = core.state || 'stopped';
+        const busy = !!vpnState.busy || conn.state === 'connecting'
+            || coreState === 'starting' || coreState === 'stopping';
+        const failed = coreState === 'error';
+        const running = coreState === 'running';
+        const title = failed ? '代理启动异常'
+            : busy ? (coreState === 'stopping' ? '正在关闭代理' : '正在开启代理')
+            : running ? '策略组尚未加载'
+            : '代理尚未开启';
+        const description = failed
+            ? (core.message || '代理启动失败，请查看诊断结果或日志。')
+            : busy
+                ? '正在启动内核并加载策略组，稍等片刻即可选择节点。'
+                : running
+                    ? '代理正在运行，但还没有读取到策略组。可以刷新重试，或检查当前订阅配置。'
+                    : '开启代理后会加载策略组和节点。你可以在这里选择节点、测速，并随时查看规则与连接状态。';
+        const action = running ? 'refresh-proxies' : 'connect';
+        const actionLabel = failed ? '重新开启'
+            : busy ? (coreState === 'stopping' ? '正在关闭…' : '正在开启…')
+            : running ? '刷新策略组'
+            : '开启代理';
+        const steps = (!failed && !busy && !running) ? `
+            <div class="vpn-empty-steps">
+                <div class="vpn-empty-step"><b>① 开启代理</b><span>启动内核并接管系统代理（macOS 需授权一次）</span></div>
+                <div class="vpn-empty-step"><b>② 选择节点</b><span>切换节点、测速或按延迟排序</span></div>
+                <div class="vpn-empty-step"><b>③ 观察流量</b><span>在规则、连接、日志中查看分流与状态</span></div>
+            </div>` : '';
+        return `<div class="vpn-empty">
+            <div class="vpn-empty-ic">${vpnIcon('M12 3v9 M6.3 6.3a8 8 0 1 0 11.4 0', 28)}</div>
+            <h2>${vpnEsc(title)}</h2>
+            <p>${vpnEsc(description)}</p>
+            <div class="vpn-empty-actions">
+                <button class="btn btn-primary btn-ss" data-vpn-act="${action}" ${busy ? 'disabled' : ''}>${vpnEsc(actionLabel)}</button>
+                <button class="btn btn-primary btn-ss" data-vpn-tab="profiles">管理订阅</button>
+                ${failed ? `<button class="btn btn-primary" data-vpn-act="diag">诊断</button>
+                    <button class="btn btn-primary" data-vpn-tab="logs">查看日志</button>` : ''}
+            </div>
+            ${steps}
+        </div>`;
+    }
+
     // ─────────────────────────── 代理页 ───────────────────────────
     function vpnFilteredNodes(group) {
         let list = (group.nodes || []).slice();
@@ -568,7 +614,7 @@
         if (!vpnState.profiles.length) return vpnRenderEmpty();
         const groups = vpnState.proxies;
         if (!groups.length) {
-            return `<div class="vpn-muted" style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;">尚未读取到策略组。请先开启代理。</div>`;
+            return vpnRenderProxiesEmpty();
         }
         vpnState.groupIdx = Math.min(vpnState.groupIdx, groups.length - 1);
         const group = groups[vpnState.groupIdx];
@@ -669,9 +715,9 @@
                 </div>
                 <div class="vpn-profile-actions">
                     ${active ? '' : `<button class="btn btn-success btn-sm" data-vpn-act="activate" data-vpn-id="${profile.id}">使用</button>`}
-                    <button class="btn btn-primary btn-sm" data-vpn-act="update" data-vpn-id="${profile.id}">更新</button>
-                    <button class="btn btn-primary btn-sm" data-vpn-act="versions" data-vpn-id="${profile.id}">版本</button>
-                    <button class="btn btn-danger btn-sm" data-vpn-act="remove" data-vpn-id="${profile.id}">删除</button>
+                    <button class="btn btn-primary btn-ss" data-vpn-act="update" data-vpn-id="${profile.id}">更新</button>
+                    <button class="btn btn-primary btn-ss" data-vpn-act="versions" data-vpn-id="${profile.id}">版本</button>
+                    <button class="btn btn-danger btn-ss" data-vpn-act="remove" data-vpn-id="${profile.id}">删除</button>
                 </div>
             </div>`;
         }).join('')}
@@ -1187,7 +1233,8 @@
         vpnState.progress = closing ? '正在关闭…' : '正在启动…';
         vpnRenderStatus();
         try {
-            await vpnInvoke(closing ? 'vpn_disconnect' : 'vpn_connect', {}, closing ? 60000 : 90000);
+            // 启动后应在后台自动准备内核；若连接时仍在下载/需兜底重试，给足下载+校验+启动时间
+            await vpnInvoke(closing ? 'vpn_disconnect' : 'vpn_connect', {}, closing ? 60000 : 600000);
             recordVpnOperation(closing ? '断开成功' : '连接成功');
             vpnToast(closing ? '已关闭代理' : '代理已开启');
         } catch (e) {
@@ -1198,6 +1245,11 @@
             vpnState.busy = false;
             vpnState.progress = '';
             await vpnRefreshState();
+            // 首次在代理页空态点击“开启代理”：内核就绪后立即拉取策略组，无需手动刷新
+            if (!closing && vpnState.tab === 'proxies' && vpnState.state
+                && vpnState.state.core && vpnState.state.core.state === 'running') {
+                await vpnLoadProxies();
+            }
             if (vpnMounted) vpnRender();
         }
     }
@@ -1498,6 +1550,10 @@
         const id = element.getAttribute('data-vpn-id') || (vpnState.modalData && vpnState.modalData.id);
         switch (action) {
             case 'mode': vpnSetMode(element.getAttribute('data-vpn-mode')); break;
+            case 'connect': vpnToggleConnect(); break;
+            case 'refresh-proxies':
+                vpnLoadProxies().then(() => { if (vpnMounted) vpnRender(); });
+                break;
             case 'pick-group':
                 vpnState.pickerGroup = element.getAttribute('data-vpn-group') || null;
                 vpnRefreshNodePicker();
@@ -1713,7 +1769,7 @@
             vpnState.diag = null;
             vpnState.modal = '';
             vpnState.modalData = null;
-            vpnState.tab = 'profiles';
+            vpnState.tab = 'proxies';
             vpnState.groupIdx = 0;
             vpnState.pickerGroup = null;
             vpnState.testingGroup = '';

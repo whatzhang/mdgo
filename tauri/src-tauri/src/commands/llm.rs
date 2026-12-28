@@ -3602,8 +3602,11 @@ async fn agent_generate_loop_v2(
                     acc.cache_creation_input_tokens = acc
                         .cache_creation_input_tokens
                         .saturating_add(u.cache_creation_input_tokens);
-                    // 覆盖（非累加）：取最后一个 step 的输入规模作为上下文占用
-                    context_tokens = u.prompt_tokens;
+                    // 覆盖（非累加）：取最后一个有效 step 的输入规模作为上下文占用。
+                    // 若网关在末步未上报 usage（prompt_tokens=0），保留前面有效值，避免把真实占用覆盖成 0。
+                    if u.prompt_tokens > 0 {
+                        context_tokens = u.prompt_tokens;
+                    }
                 }
                 LoopEvent::Steer { content } => {
                     let _ = app_emit.emit(

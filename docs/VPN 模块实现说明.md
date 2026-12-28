@@ -64,16 +64,16 @@ main.html
 
 ### 内核二进制
 
-不随仓库提交。开发/打包前由 `tauri/scripts/fetch-mihomo.mjs` 按目标平台下载
-mihomo（当前固定 `v1.19.36`），同时校验压缩包与解压后可执行文件的 SHA-256，
-写入 `tauri/src-tauri/resources/vpn/`，再通过 `bundle.resources` 随安装包分发。
+不随仓库提交，也不随安装包分发（避免安装包增加约 20MB）。**应用启动后**由
+`core/vpn/core_download.rs` 在后台自动准备内核：按固定版本（当前 `v1.19.36`）
+下载对应平台压缩包，校验压缩包与解压后可执行文件的 SHA-256 后，原子写入
+用户数据目录的 `bin/`；已存在且校验通过则直接复用。连接时若仍无可用内核会兜底再触发
+（与启动任务串行，避免重复下载），下载失败会在提示中返回具体原因。
 
-- Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 会先执行该脚本；
-- 本地打包直接使用 `tauri/build.bat build` 或 `tauri/build.sh build` 即可；
-- 交叉编译时用 `MDGO_MIHOMO_TARGET`（或 `--target`）指定目标三元组，
-  CI 已按构建矩阵传入；
-- 升级内核时同步更新脚本中的版本号与各平台校验值；
-- 下载的文件位于 `.gitignore`，不会提交进仓库。
+- 下载会先尝试系统网络配置（可走系统代理），失败后再尝试直连；
+- 启动下载不阻塞窗口显示；连接等待下载时通过 `vpn://progress` 的事件显示进度，前端连接请求超时已放宽到 10 分钟；
+- 升级内核时同步更新 `core_download.rs` 中的版本号与各平台校验值；
+- 内核文件位于用户数据目录，不进入仓库和安装包。
 
 `tauri/src-tauri/resources/vpn/geodata/` 内置 `geoip.metadb` 与 `geosite.dat`
 数据快照（随仓库提交、随安装包分发）。`mihomo -t` 首次校验缺少地理数据时会自行

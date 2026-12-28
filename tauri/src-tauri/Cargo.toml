@@ -128,6 +128,8 @@ anydoc = "=0.2.4"
 rbook = { version = "0.7.10", default-features = false, features = ["threadsafe"] }
 # EPUB 内嵌图片导出与 `<img src>` 重写 
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
+# VPN 内核按需下载：macOS/Linux 发行包使用 gzip
+flate2 = "1"
 # 内容哈希 
 sha2 = "0.11"
 async-trait = "0.1"

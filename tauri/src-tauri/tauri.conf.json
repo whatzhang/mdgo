@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "node scripts/fetch-mihomo.mjs && npm run dev",
-    "beforeBuildCommand": "node scripts/fetch-mihomo.mjs && npm run build"
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
   },
   "app": {
     "withGlobalTauri": false,
@@ -49,7 +49,7 @@
     "macOS": {
       "minimumSystemVersion": "13.4"
     },
-    "resources": ["resources/skills", "resources/agent", "resources/prompt", "resources/vpn"],
+    "resources": ["resources/skills", "resources/agent", "resources/prompt", "resources/vpn/geodata"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

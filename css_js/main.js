@@ -24,7 +24,6 @@ window.mdgo.core = window.mdgo.core || {};
 })(window.mdgo.core);
 
 // ====== 后端服务地址 ======
-let HOLIDAY_API = 'https://timor.tech/api/holiday/year/'; // 节假日接口，拼接年份使用
 // ====== 本地 LLM 配置 ======
 let LOCAL_LLM_ENDPOINT = '';
 let LOCAL_LLM_TOKEN = '';
@@ -310,6 +309,11 @@ async function saveModelProfiles() {
     }
     // 同步聊天区模型下拉（若已初始化）
     if (typeof renderChatModelSelector === 'function') renderChatModelSelector();
+    // 模型上下文窗口可能被编辑：聊天栏已显示时立即重算占用率
+    const ctxUsageElForModel = document.getElementById('chat-context-usage');
+    if (ctxUsageElForModel && ctxUsageElForModel.style.display !== 'none') {
+        refreshContextUsageForModel();
+    }
     return pushed;
 }
 /** 切换当前活跃接入层 */
@@ -24328,6 +24332,8 @@ async function chatSelectModel(trigger) {
     // 切换后应用 think 档位（独立于模型）
     applyChatThinkLevel();
     renderChatModelSelector();
+    // 不同模型的上下文窗口可能不同：切换后立即用当前用量重算百分比
+    refreshContextUsageForModel();
     const popup = document.getElementById('chat-model-select-popup');
     if (popup) popup.style.display = 'none';
     showNotification('✓ 已切换模型', 'success', 1000);
@@ -24918,7 +24924,7 @@ async function openAiChat() {
     // L34：仅当工具栏当前隐藏时才重置为 0，避免覆盖已有会话的真实用量显示。
     const ctxUsageEl = document.getElementById('chat-context-usage');
     if (ctxUsageEl && ctxUsageEl.style.display === 'none') {
-        updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+        updateContextUsage(0, contextWindowLimit());
     }
     const lastMode = chatMode;
     let activeTasks = [];
@@ -25142,7 +25148,7 @@ async function setChatMode(mode) {
         resetChatRenderState();
         updateTurnCounter();
         // 重置上下文使用率，避免残留上个模式（如 Agent/RAG）的用量显示
-        updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+        updateContextUsage(0, contextWindowLimit());
         // 切换模式：渲染目标模式各自的缓存命中率（不清空另一模式记录）
         renderCacheRate();
         renderChatSessionList();
@@ -25592,6 +25598,8 @@ async function clearChatMessages(silent = false) {
     chatMessages = [];
     resetChatRenderState();
     updateTurnCounter();
+    if (currentSessionId) clearContextUsageSnapshot(currentSessionId);
+    updateContextUsage(0, contextWindowLimit());
     // 清空后端数据库消息（await 完成后再刷新会话列表，避免竞态导致 message_count 不一致）
     if (isTauriVisit() && currentSessionId) {
         try {
@@ -25793,7 +25801,9 @@ async function deleteChatMessage(messageEl) {
 
     // 5. 收尾：轮次/用量/会话列表刷新
     updateTurnCounter();
-    updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+    // 删除消息后上下文已变化：作废旧的真实用量快照，并按剩余消息重新估算
+    if (currentSessionId) clearContextUsageSnapshot(currentSessionId);
+    updateContextUsage(estimateContextTokensFromMessages(chatMessages), contextWindowLimit());
     // 删除消息仅清空当前模式的缓存命中率记录
     updateCacheRate(null, cacheRateModeKey());
     renderChatSessionList();
@@ -26882,14 +26892,11 @@ function estimateTokenCount(text) {
     return Math.ceil(cjkTokens + asciiTokens);
 }
 
-/** 估算 chatMessages 数组的 token 总量（带缓存：消息数与末条内容未变时复用，
- * 避免每次发送对全量历史正则重算；发送/切换会话/删除消息后 key 变化自动失效） */
-let _estTokensCache = { key: '', value: 0 };
+/** 估算 chatMessages 数组的 token 总量。
+ * 不做缓存：旧缓存 key 只看消息数与末条内容，编辑/重载历史或工具参数变化时会复用陈旧值；
+ * 该函数只在发送、加载会话等低频路径调用，直接重算更可靠。 */
 function estimateMessagesTokens(messages) {
     if (!messages || messages.length === 0) return 0;
-    const last = messages[messages.length - 1];
-    const key = messages.length + ':' + (last?.content?.length || 0) + ':' + String(last?.content || '').slice(0, 32);
-    if (_estTokensCache.key === key) return _estTokensCache.value;
     let total = 0;
     for (const m of messages) {
         total += 4 + estimateTokenCount(m.content);
@@ -26903,7 +26910,6 @@ function estimateMessagesTokens(messages) {
             }
         }
     }
-    _estTokensCache = { key, value: total };
     return total;
 }
 
@@ -27038,6 +27044,8 @@ async function sendLlmQuery(text) {
 
     const requestId = crypto.randomUUID();
     _chatActiveRequestId = requestId; // P1-2：流式期间 agent_steer 使用
+    // 固化本次请求所属会话，避免回复期间切会话/离开视图导致用量与落库串到别的会话
+    const llmSessionId = currentSessionId;
     let usageData = null;
     let llmDone = false;
     let partialSaved = false; // 防止错误/断联路径重复保存半截消息
@@ -27160,9 +27168,8 @@ async function sendLlmQuery(text) {
                     if (dirty) tl.dirty = true;
                     renderProcessTimeline(streamingDiv);
                 }
-                // 快照会话 id：落库/列表刷新/重命名用快照，避免回复期间切换会话导致落错会话
-                // （与 rag 路径 ragSessionId 快照语义一致）
-                const doneSessionId = currentSessionId;
+                // 使用发送前固化的会话 id（与 rag 路径 ragSessionId 快照语义一致）
+                const doneSessionId = llmSessionId || currentSessionId;
                 // 内存态（当前会话立即可见，不依赖落库结果）
                 if (fullContent) {
                     const assistantMessageIndex = chatMessages.length;
@@ -27231,8 +27238,14 @@ async function sendLlmQuery(text) {
                         }
                         removeChatTyping();
                         // 更新上下文使用率（模型上下文窗口占用率）
-                        if (usageData && usageData.prompt_tokens) {
-                            updateContextUsage(usageData.prompt_tokens, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+                        const contextUsed = usageData && Number(usageData.prompt_tokens) > 0
+                            ? Number(usageData.prompt_tokens)
+                            : 0;
+                        if (contextUsed > 0) {
+                            saveContextUsageSnapshot(doneSessionId, contextUsed);
+                            if (currentSessionId === doneSessionId) {
+                                updateContextUsage(contextUsed, contextWindowLimit());
+                            }
                         }
                         // 更新缓存命中率（DSH 口径；provider 未上报缓存字段时显示占位）
                         updateCacheRate(usageData, 'normal');
@@ -27276,10 +27289,11 @@ async function sendLlmQuery(text) {
     try {
         let messages = expandToolHistory(chatMessages);
         messages = trimChatHistory(messages);
-        // 发送前使用裁剪后的消息估算 token，展示实际发送给 LLM 的上下文占比
+        // 发送前的估算只用于首次展示（系统提示/工具 schema/RAG 上下文由后端追加，
+        // 前端无法精确估算）；已有真实快照时不覆盖，等 done 用 provider 的真实值更新。
         const estTokens = estimateMessagesTokens(messages);
-        if (estTokens > 0) {
-            updateContextUsage(estTokens, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+        if (estTokens > 0 && !getContextUsageSnapshot(llmSessionId)) {
+            updateContextUsage(estTokens, contextWindowLimit());
         }
         // 发送前确保后端 LLM 配置最新（同 agent 路径）
         if (typeof ensureLlmConfigSynced === 'function') {
@@ -27289,8 +27303,8 @@ async function sendLlmQuery(text) {
             messages,
             requestId,
             dirPath: currentRootPath,
-            sessionId: currentSessionId,
-            includeMemory: isChatMemoryEnabledForSession(currentSessionId),
+            sessionId: llmSessionId,
+            includeMemory: isChatMemoryEnabledForSession(llmSessionId),
             pdfContext: (window.getCurrentViewerAgentContext?.()
                 || window.MdPdfViewer?.getAgentContext?.()
                 || window.__mdgoCurrentPdfAgentContext || null),
@@ -27613,14 +27627,16 @@ async function switchChatSession(sessionId, skipFinalize = false) {
         updateTurnCounter();
         // 加载后立即显示上下文使用率。
         // ⚠️ 不能用 session.token_usage：那是全会话 prompt+completion 的**累计消耗**，
-        // 语义不是"当前上下文占用"——会随轮次虚高、甚至超过模型窗口总数。
-        // 上下文占用 = 下一次请求将要发送的历史规模（估算），与流式期间
-        // rag:done/llm:done 用"最后一个 step 的 prompt_tokens"口径对齐。
+        // 语义不是"当前上下文占用"。优先恢复该会话上一次请求的真实 context_tokens 快照；
+        // 没有快照的旧会话才用展开工具历史后的消息估算兜底。
         if (chatMessages.length > 0) {
-            updateContextUsage(estimateMessagesTokens(chatMessages), LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+            const savedUsed = getContextUsageSnapshot(sessionId);
+            const initialUsed = savedUsed > 0 ? savedUsed : estimateContextTokensFromMessages(chatMessages);
+            updateContextUsage(initialUsed, contextWindowLimit());
         } else {
-            // 空会话：重置为 0，避免残留上个模式/会话的用量显示
-            updateContextUsage(0, LOCAL_LLM_CONTEXT_LENGTH || AGENT_LIMITS.contextLength);
+            // 空会话：清理可能残留的快照并重置显示
+            clearContextUsageSnapshot(sessionId);
+            updateContextUsage(0, contextWindowLimit());
         }
         renderChatSessionList();
         // 6. 记录最后会话
@@ -27648,6 +27664,7 @@ async function deleteChatSession(sessionId) {
     }
     try {
         await window.__TAURI__.core.invoke('chat_session_delete', { dirPath: currentRootPath, id: sessionId });
+        clearContextUsageSnapshot(sessionId);
         chatSessions = chatSessions.filter(s => s.id !== sessionId);
         chatMemoryDisabledSessions.delete(sessionId);
         chatNoRecordSessions.delete(sessionId);
@@ -27762,10 +27779,102 @@ async function saveMessageToFile(content) {
 }
 
 // ── 上下文使用率 ──
-/** token 数量千位分隔显示（1234567 → 1,234,567） */
+/** token 数量紧凑显示：1234 → 1.2K，128000 → 128K，12000000 → 12M。 */
 function formatTokenCount(value) {
-    const n = Number(value) || 0;
-    return n.toLocaleString('en-US');
+    const n = Math.max(0, Number(value) || 0);
+    if (n < 1000) return String(Math.round(n));
+    const units = ['K', 'M', 'B', 'T'];
+    let v = n;
+    let idx = -1;
+    while (v >= 1000 && idx < units.length - 1) {
+        v /= 1000;
+        idx += 1;
+    }
+    // 小于 100 保留 1 位小数；>= 100 取整，避免 128.0K 这类冗余小数
+    let text = v >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10);
+    // 四舍五入后满 1000（如 999999 → 1000K）时进位到下一单位
+    if (Number(text) >= 1000 && idx < units.length - 1) {
+        idx += 1;
+        v = n / Math.pow(1000, idx + 1);
+        text = v >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10);
+    }
+    return text + units[idx];
+}
+
+/** 当前模型上下文窗口（token）；配置缺失时回退到统一默认值。 */
+function contextWindowLimit() {
+    const configured = Number(typeof LOCAL_LLM_CONTEXT_LENGTH !== 'undefined' ? LOCAL_LLM_CONTEXT_LENGTH : 0);
+    if (Number.isFinite(configured) && configured > 0) return configured;
+    return AGENT_LIMITS.contextLength || 1048576;
+}
+
+// 按会话保存"上一次真实请求的上下文 token 数"（done 时由 provider usage 得到）。
+// 新会话打开/刷新后优先恢复真实值，避免只靠正文估算导致百分比偏低。
+const CONTEXT_USAGE_SNAPSHOT_KEY = 'chat_context_usage_by_session';
+let _contextUsageTokens = 0;
+
+function _readContextUsageSnapshots() {
+    try {
+        const raw = safeLocalStorageGet(CONTEXT_USAGE_SNAPSHOT_KEY);
+        if (!raw) return {};
+        const data = JSON.parse(raw);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+        const out = {};
+        for (const [sid, rec] of Object.entries(data)) {
+            const used = Number(rec && rec.used);
+            if (sid && Number.isFinite(used) && used > 0) {
+                out[sid] = { used: Math.round(used), at: Number(rec.at) || 0 };
+            }
+        }
+        return out;
+    } catch (e) {
+        return {};
+    }
+}
+
+function saveContextUsageSnapshot(sessionId, used) {
+    const n = Number(used);
+    if (!sessionId || !Number.isFinite(n) || n <= 0) return;
+    const map = _readContextUsageSnapshots();
+    map[sessionId] = { used: Math.round(n), at: Date.now() };
+    const entries = Object.entries(map)
+        .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+        .slice(0, 200);
+    try {
+        safeLocalStorageSet(CONTEXT_USAGE_SNAPSHOT_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch (e) { /* ignore quota */ }
+}
+
+function getContextUsageSnapshot(sessionId) {
+    if (!sessionId) return 0;
+    const rec = _readContextUsageSnapshots()[sessionId];
+    return rec && rec.used > 0 ? rec.used : 0;
+}
+
+function clearContextUsageSnapshot(sessionId) {
+    if (!sessionId) return;
+    const map = _readContextUsageSnapshots();
+    if (!map[sessionId]) return;
+    delete map[sessionId];
+    try {
+        safeLocalStorageSet(CONTEXT_USAGE_SNAPSHOT_KEY, JSON.stringify(map));
+    } catch (e) { /* ignore quota */ }
+}
+
+/** 从内存消息估算上下文规模：展开工具调用参数与工具结果，避免漏算。 */
+function estimateContextTokensFromMessages(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+    const expanded = (window.chatHistory && typeof window.chatHistory.expandToolHistory === 'function')
+        ? window.chatHistory.expandToolHistory(messages)
+        : messages;
+    return estimateMessagesTokens(expanded);
+}
+
+/** 模型上下文窗口变化时，用已记录的 token 数重算百分比。 */
+function refreshContextUsageForModel() {
+    const el = document.getElementById('chat-context-usage');
+    if (!el) return;
+    updateContextUsage(_contextUsageTokens, contextWindowLimit());
 }
 
 function updateContextUsage(used, total) {
@@ -27775,14 +27884,21 @@ function updateContextUsage(used, total) {
     const tooltipEl = document.getElementById('context-ring-container');
     // L34：tooltipEl 缺失时直接返回（chat-context-ring-container 不存在时不再抛错中断 openAiChat）
     if (!el || !percentEl || !ringEl || !tooltipEl) return;
-    if (total <= 0) {
+    const nTotal = Number(total) > 0 ? Number(total) : contextWindowLimit();
+    const nUsed = Math.max(0, Number(used) || 0);
+    if (nTotal <= 0) {
         el.style.display = 'none';
         return;
     }
+    _contextUsageTokens = nUsed;
     el.style.display = 'flex';
-    const pct = Math.min(100, Math.round((used / total) * 100));
+    // 大于 0 但四舍五入不足 1% 的，视觉下限按 1% 显示；真实用量为 0 时仍显示 0%。
+    const rawPct = nUsed > 0 ? Math.round((nUsed / nTotal) * 100) : 0;
+    const pct = nUsed > 0 ? Math.max(1, Math.min(100, rawPct)) : 0;
     percentEl.textContent = pct + '%';
-    tooltipEl.title = '已使用 ' + formatTokenCount(used) + ' / ' + formatTokenCount(total) + ' tokens';
+    tooltipEl.title = nUsed > 0
+        ? '当前上下文已使用 ' + formatTokenCount(nUsed) + ' / ' + formatTokenCount(nTotal) + ' tokens（' + pct + '%）'
+        : '当前上下文尚未使用（窗口 ' + formatTokenCount(nTotal) + ' tokens）';
 
     const circumference = 40.84;
     const offset = circumference - (pct / 100) * circumference;
@@ -27845,7 +27961,10 @@ function updateCacheRate(usage, mode) {
         const promptTokens = usage.prompt_tokens || 0;
         _cacheRateByMode[mode] = {
             // DSH：denominator===0 → null（不显示百分比，走占位）
-            pct: promptTokens > 0 ? Math.min(100, Math.round((cached / promptTokens) * 100)) : null,
+            // cached > 0 但四舍五入不足 1% 时同样按 1% 显示；cached=0 仍为 0%
+            pct: promptTokens > 0
+                ? (cached > 0 ? Math.max(1, Math.min(100, Math.round((cached / promptTokens) * 100))) : 0)
+                : null,
             cached,
             created,
             promptTokens,

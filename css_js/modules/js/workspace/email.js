@@ -322,29 +322,40 @@
       </div>
 
       <div class="mail-modal-mask" id="mail-account-mask">
-        <div class="mail-modal">
+        <div class="mail-modal mail-account-modal">
           <div class="mail-modal-head">
-            <span id="mail-account-title">添加邮箱账号</span>
+            <div>
+              <span class="mail-modal-kicker">邮箱账号</span>
+              <span class="mail-account-title" id="mail-account-title">添加邮箱账号</span>
+            </div>
             <button class="setting-modal-close" id="mail-account-close">×</button>
           </div>
-          <div class="mail-form">
+          <div class="mail-form mail-account-form">
             <label>显示名称<input id="f-name" placeholder="工作邮箱" /></label>
             <label>邮箱地址<input id="f-email" placeholder="you@example.com" /></label>
-            <label>密码 / 应用专用密码<input id="f-pass" type="password" placeholder="不会写入本地数据库" /></label>
-            <div class="mail-form-grid">
-              <label>IMAP 服务器<input id="f-imap-host" placeholder="imap.example.com" /></label>
-              <label>端口<input id="f-imap-port" type="number" value="993" /></label>
-            </div>
-            <div class="mail-form-grid">
-              <label>SMTP 服务器<input id="f-smtp-host" placeholder="smtp.example.com" /></label>
-              <label>端口<input id="f-smtp-port" type="number" value="465" /></label>
-            </div>
-            <div class="mail-form-tip">密码只写入系统凭据库（keyring），不写入数据库。当前支持 163 邮箱、Gmail、QQ 邮箱（均使用 993/465 隐式 TLS）。</div>
-      <div class="mail-form-tip">Gmail：请在 Gmail 设置中启用 IMAP，开启两步验证后生成 16 位「应用专用密码」。163/QQ：请开启 IMAP/SMTP 并使用邮箱生成的「授权码」，不要填写网页登录密码。</div>
-            <div class="mail-form-actions">
-              <button class="btn btn-sm" id="mail-account-cancel">取消</button>
-              <button class="btn btn-sm btn-primary" id="mail-account-save">测试并保存</button>
-            </div>
+            <div class="mail-account-recognized" id="f-recognized"></div>
+            <div id="f-guide"></div>
+            <label><span id="f-pass-label">密码 / 应用专用密码</span><input id="f-pass" type="password" placeholder="不会写入本地数据库" autocomplete="new-password" /></label>
+            <div class="mail-form-tip">密码只写入系统凭据库（keyring），不写入本地数据库。</div>
+            <details class="mail-account-advanced" id="f-advanced">
+              <summary>
+                <span>高级设置 · IMAP / SMTP 服务器与端口</span>
+                <span class="mail-account-pill" id="f-advanced-pill">手动填写</span>
+              </summary>
+              <div class="mail-form-grid">
+                <label>IMAP 服务器<input id="f-imap-host" placeholder="imap.example.com" /></label>
+                <label>端口<input id="f-imap-port" type="number" value="993" /></label>
+              </div>
+              <div class="mail-form-grid">
+                <label>SMTP 服务器<input id="f-smtp-host" placeholder="smtp.example.com" /></label>
+                <label>端口<input id="f-smtp-port" type="number" value="465" /></label>
+              </div>
+            </details>
+            <div class="mail-account-error" id="f-error" hidden></div>
+          </div>
+          <div class="mail-form-actions mail-account-footer">
+            <button class="btn btn-sm" id="mail-account-cancel">取消</button>
+            <button class="btn btn-sm btn-primary" id="mail-account-save">测试并保存</button>
           </div>
         </div>
       </div>
@@ -453,7 +464,20 @@
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => loadMessages(), 350);
     });
-    $('#f-email').addEventListener('blur', () => applyProviderPreset($('#f-email').value));
+    let accountEmailTimer = null;
+    $('#f-email').addEventListener('input', () => {
+      clearTimeout(accountEmailTimer);
+      accountEmailTimer = setTimeout(refreshAccountProvider, 220);
+    });
+    $('#f-email').addEventListener('blur', () => {
+      clearTimeout(accountEmailTimer);
+      refreshAccountProvider();
+    });
+    ['f-email', 'f-name', 'f-pass', 'f-imap-host', 'f-imap-port', 'f-smtp-host', 'f-smtp-port']
+      .forEach((id) => {
+        const input = $('#' + id);
+        if (input) input.addEventListener('input', hideAccountError);
+      });
 
     document.addEventListener('visibilitychange', () => {
       const app = $('#mail-app');
@@ -466,19 +490,204 @@
     });
   }
 
-  function applyProviderPreset(email) {
-    const domain = String(email || '').split('@')[1] || '';
-    const presets = {
-      'gmail.com': ['imap.gmail.com', 993, 'smtp.gmail.com', 465],
-      'qq.com': ['imap.qq.com', 993, 'smtp.qq.com', 465],
-      '163.com': ['imap.163.com', 993, 'smtp.163.com', 465],
-    };
-    const preset = presets[domain.toLowerCase()];
-    if (!preset) return;
-    if (!$('#f-imap-host').value) $('#f-imap-host').value = preset[0];
-    if (!$('#f-imap-port').value) $('#f-imap-port').value = preset[1];
-    if (!$('#f-smtp-host').value) $('#f-smtp-host').value = preset[2];
-    if (!$('#f-smtp-port').value) $('#f-smtp-port').value = preset[3];
+  const MAIL_PROVIDERS = {
+    '163': {
+      name: '163 邮箱',
+      badge: '163',
+      guideTitle: '163 邮箱配置指引',
+      lead: '163 邮箱需要「客户端授权码」，不是网页登录密码。',
+      steps: [
+        { text: '打开 <b>163 邮箱</b>并登录', link: { label: '打开 163 邮箱', url: 'https://mail.163.com/' } },
+        { text: '进入 <b>设置 → 账户与安全 → 客户端设置</b><span class="mail-guide-extra">（旧版界面：设置 → POP3/SMTP/IMAP）</span>' },
+        { text: '开启 <b>IMAP/SMTP 服务</b>，按页面提示完成验证' },
+        { text: '新增或生成<b>客户端授权码</b>，复制后粘贴到下方密码框' },
+      ],
+      serverNote: '服务器已自动填好：<b>imap.163.com:993</b> · <b>smtp.163.com:465</b>',
+      passwordLabel: '授权码 / 客户端授权码',
+      passwordPlaceholder: '粘贴 163 客户端授权码（不是登录密码）',
+      failure: '连接失败：请确认填写的是 163 客户端授权码，而不是网页登录密码；并确认邮箱网页中已开启 IMAP/SMTP 服务。',
+      failureLink: { label: '打开 163 邮箱', url: 'https://mail.163.com/' },
+      servers: {
+        'f-imap-host': 'imap.163.com', 'f-imap-port': '993',
+        'f-smtp-host': 'smtp.163.com', 'f-smtp-port': '465',
+      },
+    },
+    'gmail': {
+      name: 'Gmail',
+      badge: 'Google',
+      guideTitle: 'Gmail 配置指引',
+      lead: 'Gmail 需要「应用专用密码」，不能填写 Google 登录密码。',
+      steps: [
+        { text: '开启 <b>Google 两步验证</b>', link: { label: '打开两步验证', url: 'https://myaccount.google.com/signinoptions/two-step-verification' } },
+        { text: '创建<b>应用专用密码</b>（应用名称可填写 mdgo）', link: { label: '打开应用专用密码', url: 'https://myaccount.google.com/apppasswords' } },
+        { text: '复制生成的 <b>16 位密码</b>，粘贴到下方密码框' },
+        { text: '如连接失败，检查 Gmail <b>设置 → 转发和 POP/IMAP</b> 中已启用 IMAP', link: { label: '打开 IMAP 设置', url: 'https://mail.google.com/mail/u/0/#settings/fwdandpop' } },
+      ],
+      serverNote: '服务器已自动填好：<b>imap.gmail.com:993</b> · <b>smtp.gmail.com:465</b>',
+      passwordLabel: '应用专用密码',
+      passwordPlaceholder: '粘贴 16 位 Google 应用专用密码',
+      failure: '连接失败：请确认填写的是 16 位 Google 应用专用密码，并已开启两步验证。若应用专用密码页面不可用，账号可能尚未开启两步验证，或 Workspace 管理员未允许应用专用密码。',
+      failureLink: { label: '重新打开应用专用密码', url: 'https://myaccount.google.com/apppasswords' },
+      servers: {
+        'f-imap-host': 'imap.gmail.com', 'f-imap-port': '993',
+        'f-smtp-host': 'smtp.gmail.com', 'f-smtp-port': '465',
+      },
+    },
+    'qq': {
+      name: 'QQ 邮箱',
+      badge: 'QQ',
+      guideTitle: 'QQ 邮箱配置指引',
+      lead: 'QQ 邮箱需要「授权码」，不是 QQ 密码或网页登录密码。',
+      steps: [
+        { text: '打开 <b>QQ 邮箱</b>并登录', link: { label: '打开 QQ 邮箱', url: 'https://mail.qq.com/' } },
+        { text: '进入 <b>设置 → 账户</b>，找到 POP3/IMAP/SMTP 服务' },
+        { text: '开启 <b>IMAP/SMTP 服务</b>，按页面提示完成验证并生成授权码' },
+        { text: '复制授权码，粘贴到下方密码框' },
+      ],
+      serverNote: '服务器已自动填好：<b>imap.qq.com:993</b> · <b>smtp.qq.com:465</b>',
+      passwordLabel: '授权码',
+      passwordPlaceholder: '粘贴 QQ 邮箱授权码（不是 QQ 密码）',
+      failure: '连接失败：请确认填写的是 QQ 邮箱授权码，而不是 QQ 登录密码或网页登录密码；并确认邮箱网页中已开启 IMAP/SMTP 服务。',
+      failureLink: { label: '打开 QQ 邮箱', url: 'https://mail.qq.com/' },
+      servers: {
+        'f-imap-host': 'imap.qq.com', 'f-imap-port': '993',
+        'f-smtp-host': 'smtp.qq.com', 'f-smtp-port': '465',
+      },
+    },
+  };
+  const ACCOUNT_SERVER_IDS = ['f-imap-host', 'f-imap-port', 'f-smtp-host', 'f-smtp-port'];
+  let accountAutoServers = {};
+  let accountLastProvider;
+  let accountLastMode;
+
+  function detectMailProvider(email) {
+    const value = String(email || '').trim().toLowerCase();
+    const at = value.lastIndexOf('@');
+    if (at < 0) return null;
+    const domain = value.slice(at + 1);
+    if (domain === '163.com' || domain.endsWith('.163.com')) return '163';
+    if (domain === 'gmail.com' || domain === 'googlemail.com') return 'gmail';
+    if (domain === 'qq.com' || domain.endsWith('.qq.com') || domain === 'foxmail.com' || domain.endsWith('.foxmail.com')) return 'qq';
+    return null;
+  }
+
+  function mailGuideLink(link) {
+    return `<a class="mail-guide-link" href="${esc(link.url)}" target="_blank" rel="noopener noreferrer">${esc(link.label)}</a>`;
+  }
+
+  function mailGuideFrame(badge, title, lead, steps, serverNote, neutral) {
+    const stepsHtml = steps.length
+      ? `<ol class="mail-guide-steps">${steps.map((step, index) => `
+          <li>
+            <span class="mail-guide-step-no">${index + 1}</span>
+            <div class="mail-guide-step-main">${step.text}${step.link ? mailGuideLink(step.link) : ''}</div>
+          </li>`).join('')}</ol>`
+      : '';
+    return `<div class="mail-account-guide">
+      <div class="mail-guide-head">
+        <span class="mail-guide-badge">${esc(badge)}</span>
+        <span class="mail-guide-title">${esc(title)}</span>
+      </div>
+      <p class="mail-guide-lead">${esc(lead)}</p>
+      ${stepsHtml}
+      ${serverNote ? `<p class="mail-guide-server"><span class="mail-guide-dot${neutral ? ' neutral' : ''}"></span><span>${serverNote}</span></p>` : ''}
+    </div>`;
+  }
+
+  function renderMailGuide(key, email) {
+    if (!email) {
+      return mailGuideFrame(
+        '提示',
+        '配置指引',
+        '请输入完整邮箱地址，系统会自动识别服务商并显示对应的授权码获取步骤。',
+        [],
+        '当前支持：<b>163 邮箱</b> · <b>Gmail</b> · <b>QQ 邮箱</b>',
+        true
+      );
+    }
+    if (!key) {
+      return mailGuideFrame(
+        '提示',
+        '暂未识别该邮箱服务商',
+        '请检查邮箱地址是否正确。当前支持 163 邮箱、Gmail、QQ 邮箱。',
+        [
+          { text: '确认完整邮箱地址，例如 <b>name@163.com</b>、<b>name@gmail.com</b>、<b>name@qq.com</b>' },
+          { text: '如果是其他邮箱，请展开下方「高级设置」手动填写 IMAP / SMTP 服务器与端口' },
+        ],
+        '',
+        true
+      );
+    }
+    const p = MAIL_PROVIDERS[key];
+    return mailGuideFrame(p.badge, p.guideTitle, p.lead, p.steps, p.serverNote, false);
+  }
+
+  function applyAccountAutoServers(key) {
+    const preset = key ? MAIL_PROVIDERS[key].servers : null;
+    for (const id of ACCOUNT_SERVER_IDS) {
+      const input = $('#' + id);
+      if (!input) continue;
+      const oldAuto = accountAutoServers[id] || '';
+      if (!preset) {
+        if (oldAuto && input.value === oldAuto) input.value = '';
+        accountAutoServers[id] = '';
+        continue;
+      }
+      const next = preset[id];
+      if (!input.value.trim() || input.value === oldAuto) input.value = next;
+      accountAutoServers[id] = next;
+    }
+  }
+
+  function hideAccountError() {
+    const box = $('#f-error');
+    if (!box) return;
+    box.hidden = true;
+    box.innerHTML = '';
+  }
+
+  function showAccountError(message, link) {
+    const box = $('#f-error');
+    if (!box) {
+      toast(message, 'error');
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = esc(message) + (link ? ' ' + mailGuideLink(link) : '');
+  }
+
+  function refreshAccountProvider() {
+    const emailEl = $('#f-email');
+    if (!emailEl) return;
+    const email = emailEl.value.trim();
+    const key = detectMailProvider(email);
+    const mode = !email ? 'empty' : (key || 'unsupported');
+
+    if (key !== accountLastProvider) {
+      applyAccountAutoServers(key);
+      accountLastProvider = key;
+    }
+    if (mode !== accountLastMode) {
+      const advanced = $('#f-advanced');
+      if (advanced) advanced.open = mode === 'unsupported';
+      accountLastMode = mode;
+    }
+
+    const p = key ? MAIL_PROVIDERS[key] : null;
+    const recognized = $('#f-recognized');
+    if (recognized) {
+      recognized.className = 'mail-account-recognized' + (p ? ' ok' : (email ? ' warn' : ''));
+      recognized.textContent = !email ? '' : (p ? `✓ 已识别为 ${p.name}` : '暂未识别该邮箱服务商，当前支持 163 邮箱、Gmail、QQ 邮箱');
+    }
+    const guide = $('#f-guide');
+    if (guide) guide.innerHTML = renderMailGuide(key, email);
+    const passLabel = $('#f-pass-label');
+    if (passLabel) passLabel.textContent = p ? p.passwordLabel : '密码 / 应用专用密码';
+    const pass = $('#f-pass');
+    if (pass) pass.placeholder = p ? p.passwordPlaceholder : '不会写入本地数据库';
+    const advancedPill = $('#f-advanced-pill');
+    if (advancedPill) advancedPill.textContent = p ? '已自动填好' : '手动填写';
+    hideAccountError();
   }
 
   /* ───────── 账号 ───────── */
@@ -699,6 +908,11 @@
     ['f-name', 'f-email', 'f-pass', 'f-imap-host', 'f-smtp-host'].forEach((id) => { $('#' + id).value = ''; });
     $('#f-imap-port').value = '993';
     $('#f-smtp-port').value = '465';
+    accountAutoServers = {};
+    accountLastProvider = undefined;
+    accountLastMode = undefined;
+    hideAccountError();
+    refreshAccountProvider();
   }
 
   function hideAccountForm() {
@@ -719,16 +933,12 @@
       smtpTls: Number($('#f-smtp-port').value) === 587 ? 'starttls' : 'ssl',
     };
     if (!req.email || !req.password || !req.imapHost || !req.smtpHost) {
-      toast('请填写邮箱、密码、IMAP/SMTP 服务器', 'error');
+      showAccountError('请填写邮箱地址、密码 / 授权码以及 IMAP、SMTP 服务器后再测试。');
       return;
     }
-    const mailDomain = req.email.split('@').pop().toLowerCase();
-    const supportedMail = mailDomain === 'gmail.com' || mailDomain === 'googlemail.com'
-      || mailDomain === '163.com' || mailDomain.endsWith('.163.com')
-      || mailDomain === 'qq.com' || mailDomain.endsWith('.qq.com')
-      || mailDomain === 'foxmail.com';
-    if (!supportedMail) {
-      toast('当前仅支持 163 邮箱、Gmail、QQ 邮箱', 'error');
+    const providerKey = detectMailProvider(req.email);
+    if (!providerKey) {
+      showAccountError('当前仅支持 163 邮箱、Gmail、QQ 邮箱，请检查邮箱地址是否正确。');
       return;
     }
     const btn = $('#mail-account-save');
@@ -741,7 +951,9 @@
       hideAccountForm();
       await reloadAccounts();
     } catch (e) {
-      toast('添加失败：' + e, 'error');
+      const p = MAIL_PROVIDERS[providerKey];
+      const detail = e == null ? '' : String(e);
+      showAccountError(p.failure + (detail ? '（' + detail + '）' : ''), p.failureLink);
     } finally {
       btn.disabled = false;
       btn.textContent = '测试并保存';

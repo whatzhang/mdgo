@@ -254,7 +254,7 @@ reasonix.toml
 # Intel macOS 打包时由 scripts/fetch-ort-intel-macos.sh 下载的 ORT 动态库
 tauri/src-tauri/resources/onnxruntime/
 
-# VPN 内核：由 tauri/scripts/fetch-mihomo.mjs 在开发/打包前下载并校验，不提交到仓库
+# VPN 内核改为首次使用时下载到用户数据目录，不随仓库/安装包分发。
 # geodata 为随包内置的 GeoIP/GeoSite 数据快照，需要提交，避免首次 mihomo -t 联网下载超时
 tauri/src-tauri/resources/vpn/*
 !tauri/src-tauri/resources/vpn/geodata/
