@@ -638,6 +638,33 @@ impl GoogleClient {
         self.ensure_folder(&self.root_folder).await
     }
 
+    /// 查找任务云端根文件夹的现有 ID，不创建任何文件夹。
+    /// 用于「打开云盘」：尚未首次同步（文件夹还不存在）时返回 None，由调用方回退到 Drive 首页。
+    pub async fn existing_root_id(&self) -> Result<Option<String>, String> {
+        let root_folder = self.root_folder.trim_matches('/');
+        if root_folder.is_empty() {
+            return Ok(None);
+        }
+        let mut parent = "root".to_string();
+        let mut current = String::new();
+        for part in root_folder.split('/').filter(|p| !p.is_empty()) {
+            if !current.is_empty() {
+                current.push('/');
+            }
+            current.push_str(part);
+            if let Some(id) = self.folder_cache.lock().await.get(&current).cloned() {
+                parent = id;
+                continue;
+            }
+            let Some(id) = self.find_child(&parent, part, true).await? else {
+                return Ok(None);
+            };
+            self.folder_cache.lock().await.insert(current.clone(), id.clone());
+            parent = id;
+        }
+        Ok(Some(parent))
+    }
+
     async fn list_children(&self, parent: &str, rel: &str) -> Result<Vec<RemoteEntry>, String> {
         let token = self.access_token().await?;
         let q = format!("'{}' in parents and trashed = false", parent);

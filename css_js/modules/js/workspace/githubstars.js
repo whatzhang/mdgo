@@ -1702,9 +1702,7 @@
             window.showInputModal('添加标签（逗号分隔可一次多个）', '', submit);
             return;
         }
-        let val = null;
-        try { val = window.prompt('添加标签（逗号分隔可一次多个）：'); } catch (e) { val = null; }
-        if (val !== null) submit(val);
+        notify('当前环境无法显示输入弹窗，无法添加标签', 'error');
     }
 
     async function removeTag(id, tag) {

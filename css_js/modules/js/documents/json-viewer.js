@@ -141,7 +141,7 @@
                     }
                     if (e.shiftKey) {
                         document.getSelection().removeAllRanges();
-                        alert(getJSONPathFromNode(nodeElement));
+                        showNotification('JSON 路径：' + getJSONPathFromNode(nodeElement), 'info', 4000);
                         return;
                     }
                     // 点击 label / show-more 展开折叠（Ctrl/Cmd 递归展开）

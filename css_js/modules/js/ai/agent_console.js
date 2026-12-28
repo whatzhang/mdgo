@@ -21,6 +21,20 @@
         else console.log('[agent-console]', msg);
     }
 
+    /** 页面级单行输入框：替代 window.prompt，返回 Promise<string|null>。 */
+    function inputInPage(title, defaultValue) {
+        return new Promise((resolve) => {
+            const modal = window.showInputModal;
+            if (typeof modal !== 'function') {
+                notify('当前环境无法显示输入弹窗', 'error');
+                resolve(null);
+                return;
+            }
+            modal(title, defaultValue == null ? '' : String(defaultValue),
+                (value) => resolve(value), () => resolve(null));
+        });
+    }
+
     function invoke(cmd, args) {
         if (!window.__TAURI__ || !window.__TAURI__.core) {
             return Promise.reject(new Error('仅 Tauri 模式可用'));
@@ -264,9 +278,9 @@
         if (!sid) return;
         const g = await invoke('goal_get', { sessionId: sid });
         if (!g) { notify('当前没有 goal', 'warning'); return; }
-        const objective = window.prompt('目标描述', g.objective);
+        const objective = await inputInPage('目标描述', g.objective);
         if (objective == null) return;
-        const roundsRaw = window.prompt('最大轮次（1-100）', String(g.max_rounds));
+        const roundsRaw = await inputInPage('最大轮次（1-100）', String(g.max_rounds));
         if (roundsRaw == null) return;
         const maxRounds = parseInt(roundsRaw, 10);
         if (!objective.trim() || !Number.isFinite(maxRounds)) { notify('目标或轮次不合法', 'warning'); return; }
@@ -303,7 +317,7 @@
         const sid = currentSid();
         const dir = currentDir();
         if (!sid || !dir) { notify('需要会话和目录', 'warning'); return; }
-        const message = window.prompt('给任务追加指令：');
+        const message = await inputInPage('给任务追加指令：', '');
         if (!message || !message.trim()) return;
         try {
             notify('任务续跑中…', 'info');

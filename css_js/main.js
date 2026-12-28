@@ -14427,7 +14427,7 @@ function renderBookmarkPage(rootNode, deadLinks, hasReselect = false) {
     let html = `<div class="bookmark-header">
                     <div class="bookmark-title">🔖 书签</div>
                     <div class="bookmark-tree-search-box">
-                        <input type="text" id="bookmark-search-input" class="jsonpath-input" placeholder="搜索书签..." style="width: 280px;" oninput="filterBookmarks(this.value)" autocomplete="off">
+                        <input type="text" id="bookmark-search-input" class="jsonpath-input" placeholder="搜索书签..." style="width: 15rem;" oninput="filterBookmarks(this.value)" autocomplete="off">
                     </div>
                     <div class="bookmark-toolbar">
                         <button class="btn btn-sm json-btn" onclick="bookmarkExpandAll()" title="展开所有目录">展开全部</button>
@@ -16825,9 +16825,9 @@ async function openLocalDir() {
         const isEdge = navigator.userAgent.includes('Edg');
         const isChrome = navigator.userAgent.includes('Chrome');
         if (!isEdge && !isChrome) {
-            alert('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge');
+            showNotification('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge', 'warning');
         } else {
-            alert('请确保您的浏览器已更新到最新版本');
+            showNotification('请确保您的浏览器已更新到最新版本', 'warning');
         }
         return;
     }
@@ -16985,8 +16985,6 @@ async function initFromStorage(refresh = false) {
     }
     return true;
 }
-
-
 
 function handleBBMenuClick(e) {
     const btn = e.currentTarget;
@@ -17238,9 +17236,6 @@ function closeCommonSaveModal() {
         _saveModalEscHandler = null;
     }
 }
-
-
-
 
 // ===== 全局文件保存队列系统（per-file 串行化，避免竞态） =====
 const _fileSaveQueues = new WeakMap();
@@ -21584,14 +21579,14 @@ var _wcPageSize = 300;      // 每页条数
 function _renderWordCloud(items, isNewPage) {
     if (!contentCommonContainer) return;
     var width = contentCommonContainer.clientWidth || 900;
-    var height = contentCommonContainer.clientHeight || 600;
+    var height = contentCommonContainer.clientHeight - 4 || 600;
 
     // 复用或创建 SVG 包装层，避免清除按钮
     var wrap = document.getElementById('wc-svg-wrap');
     if (!wrap) {
         wrap = document.createElement('div');
         wrap.id = 'wc-svg-wrap';
-        wrap.style.cssText = 'width:100%;height:100%;';
+        wrap.style.cssText = 'width:100%;height:100%;box-sizing: border-box;';
         contentCommonContainer.appendChild(wrap);
     }
     wrap.innerHTML = '';
@@ -21615,7 +21610,7 @@ function _renderWordCloud(items, isNewPage) {
         .attr('height', height)
         .attr('viewBox', [0, 0, width, height])
         .attr('class', 'wc-svg')
-        .attr('style', 'max-width:100%;height:100%;font-family: var(--font-family);');
+        .attr('style', 'font-family: var(--font-family);box-sizing: border-box;');
 
     var priority = 0;
     var PAD = 20;
@@ -27645,7 +27640,7 @@ async function switchChatSession(sessionId, skipFinalize = false) {
 }
 
 async function deleteChatSession(sessionId) {
-    if (!confirm('确定要删除这个对话吗？')) return;
+    if (!await showConfirmModalAsync('删除对话', '确定要删除这个对话吗？')) return;
     if (currentSessionId === sessionId && !(await confirmInterruptStreaming('删除会话'))) return;
     // 如果删除的是当前会话，先收尾
     if (currentSessionId === sessionId) {
@@ -28298,7 +28293,7 @@ async function llmDeleteProfileConfirm(trigger) {
     const id = trigger && trigger.dataset ? trigger.dataset.id : '';
     const p = llmGetProfileById(id);
     if (!p) return;
-    if (!window.confirm(`确定删除接入层「${p.name}」？该层下的 ${llmProfileModels(p).length} 个模型会一并删除。`)) return;
+    if (!await showConfirmModalAsync('删除模型接入层', `确定删除接入层「${p.name}」？该层下的 ${llmProfileModels(p).length} 个模型会一并删除。`)) return;
     try {
         if (!await llmDeleteProfile(id)) return;
         renderSettingModelList();
@@ -28948,8 +28943,9 @@ function normalizeLlmEndpoint(url) {
 document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === '+') {
         e.preventDefault();
-        const level = prompt('设置日志级别 (off / error / warn / info / debug / trace):', 'info');
-        if (level) setLogLevel(level.trim());
+        showInputModal('设置日志级别 (off / error / warn / info / debug / trace)', 'info', (level) => {
+            if (level) setLogLevel(level.trim());
+        });
     }
 });
 

@@ -152,6 +152,14 @@ pub fn is_auth_error(err: &str) -> bool {
     .any(|needle| err.contains(needle) || lower.contains(needle))
 }
 
+/// 服务器明确回答“邮箱不存在”：Gmail 的 `[NONEXISTENT] Unknown Mailbox` 等。
+/// 这类错误通常来自本地缓存的旧文件夹名（Gmail 标签被删除/重命名或界面语言切换），
+/// 应刷新文件夹列表并清理本地缓存，而不是当作同步故障反复重试。
+pub fn is_nonexistent_mailbox(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("nonexistent") || lower.contains("unknown mailbox")
+}
+
 /// 账号级连接失败的统一退避：
 /// - 网络/服务器临时错误：5,10,20,... 最大 300 秒，无限重试；
 /// - 认证错误：首次短退避 30 秒；连续第二次认证失败暂停自动重试（next_retry_at=0），
@@ -1020,6 +1028,11 @@ mod tests {
         assert_eq!((wait4, paused4), (0, true));
         assert!(is_auth_error("IMAP 登录失败"));
         assert!(!is_auth_error("connection reset"));
+        assert!(is_nonexistent_mailbox(
+            "选择文件夹失败: no response: info: Some(\"[NONEXISTENT] Unknown Mailbox: &kc2JgQ-\")"
+        ));
+        assert!(is_nonexistent_mailbox("Unknown Mailbox: [Gmail]/Foo"));
+        assert!(!is_nonexistent_mailbox("选择文件夹超时"));
         clear_account_failure(&store, "acc").unwrap();
         let state = store.sync_state("acc", "").unwrap().unwrap();
         assert_eq!(state.consecutive_failures, 0);

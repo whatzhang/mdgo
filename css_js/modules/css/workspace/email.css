@@ -193,9 +193,13 @@
 .mail-empty { flex: 1; display: grid; place-items: center; color: var(--t3); font-size: 12.5px; }
 .mail-empty-icon { font-size: 34px; opacity: .35; text-align: center; margin-bottom: 6px; }
 .mail-reader-toolbar {
-  height: 40px; flex-shrink: 0;
+  /* 窄宽度下工具条会换行：用 min-height 保持单行 40px，同时让多行时按内容自动增高，
+     避免固定 height 导致第二行溢出轨、压住下方邮件正文。 */
+  min-height: 40px;
+  box-sizing: border-box;
+  flex-shrink: 0;
   display: flex; align-items: center; gap: 6px;
-  padding: 0 12px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--color-border-light);
 }
 .mail-reader-scroll {

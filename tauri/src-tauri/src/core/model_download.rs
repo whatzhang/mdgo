@@ -445,8 +445,7 @@ fn ensure_model_downloaded_impl(
     const MIN_MODEL_SIZE: u64 = 10 * 1024 * 1024; // 大权重最小 10 MB，防 CDN 错误页
     for (hf_path, local_name, expected_sha256) in files {
         let dest = tmp_dir.join(local_name);
-        // 权重及其外部数据文件（model.onnx / model.onnx_data）都要按大文件处理
-        let is_weight = local_name.starts_with("model.");
+        let is_weight = is_large_weight_file(name, local_name);
         let min_size = if is_weight { MIN_MODEL_SIZE } else { 1 };
         // 大权重放宽整体超时，避免慢网下 600s 读不完而失败
         let timeout = if is_weight {
@@ -504,6 +503,20 @@ fn ensure_model_downloaded_impl(
         cache_dir.display()
     );
     Ok(cache_dir.to_path_buf())
+}
+
+/// 是否为需要按“大权重”处理（10MB 最小体积 + 30 分钟超时）的文件。
+///
+/// 不能按 `model.` 前缀一刀切：bge-m3 的 ONNX 使用外部数据格式，
+/// `model.onnx` 只是约 0.6MB 的图入口，真正的权重在同目录的
+/// `model.onnx_data`（约 2.1GB）；误把入口文件当大权重会令正常下载被
+/// “文件大小异常”拒绝。reranker 则是单文件 `model.onnx`（约 1GB）。
+fn is_large_weight_file(model_name: &str, local_name: &str) -> bool {
+    match model_name {
+        MODEL_NAME => local_name == "model.onnx_data",
+        RERANKER_MODEL_NAME => local_name == "model.onnx",
+        _ => local_name.starts_with("model."),
+    }
 }
 
 // ─── 辅助函数 ───
@@ -804,4 +817,20 @@ fn hex_lower(bytes: &[u8]) -> String {
         s.push_str(&format!("{:02x}", b));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_data_onnx_entry_is_not_treated_as_large_weight() {
+        // bge-m3：model.onnx 是 0.6MB 图入口，大权重是外部数据 model.onnx_data。
+        assert!(!is_large_weight_file(MODEL_NAME, "model.onnx"));
+        assert!(is_large_weight_file(MODEL_NAME, "model.onnx_data"));
+        assert!(!is_large_weight_file(MODEL_NAME, "config.json"));
+        // reranker：单文件 model.onnx 才是大权重。
+        assert!(is_large_weight_file(RERANKER_MODEL_NAME, "model.onnx"));
+        assert!(!is_large_weight_file(RERANKER_MODEL_NAME, "config.json"));
+    }
 }

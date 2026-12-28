@@ -980,6 +980,7 @@ impl VpnManager {
             // 没有内核时无法做 mihomo -t；结构校验已通过，连接阶段会给出明确错误
             return Ok(());
         };
+        paths::ensure_geodata(&self.app)?;
         let candidate = paths::data_dir()
             .join(format!("import.candidate.{}-{}.yaml", std::process::id(), paths::now_ms()));
         paths::atomic_write(&candidate, built.as_bytes())
@@ -1330,11 +1331,20 @@ impl VpnManager {
     ) -> Result<std::path::PathBuf, String> {
         // 唯一候选文件名：并发热重载/连接时不会互相 rename 走对方正在写的文件
         let candidate = paths::data_dir().join(format!("config.candidate.{}-{}.yaml", std::process::id(), paths::now_ms()));
+        paths::ensure_geodata(&self.app)?;
         paths::atomic_write(&candidate, config_text.as_bytes())
             .map_err(|e| format!("写入配置失败: {e}"))?;
-        if let Some(err) = config::config_test(bin, &candidate, &paths::cache_dir()).await? {
-            let _ = std::fs::remove_file(&candidate);
-            return Err(format!("配置校验失败：{err}"));
+        match config::config_test(bin, &candidate, &paths::cache_dir()).await {
+            Ok(None) => {}
+            Ok(Some(err)) => {
+                let _ = std::fs::remove_file(&candidate);
+                return Err(format!("配置校验失败：{err}"));
+            }
+            Err(err) => {
+                // 失败/超时同样清理候选文件，避免残留
+                let _ = std::fs::remove_file(&candidate);
+                return Err(err);
+            }
         }
         let final_path = paths::config_path();
         #[cfg(target_os = "windows")]
@@ -1917,5 +1927,4 @@ impl Default for Profile {
         }
     }
 }
-
 

@@ -145,3 +145,34 @@ pub struct GoogleTokens {
     pub refresh_token: String,
     pub expires_at: i64,
 }
+
+/// Google OAuth 授权会话的可查询状态（供向导/设置页展示等待、失败与取消）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleAuthView {
+    pub task_id: String,
+    /// idle | pending | success | error | cancelled
+    pub state: String,
+    pub message: String,
+    /// 仅 pending 时返回；用于「重新打开授权页面」
+    pub auth_url: Option<String>,
+}
+
+impl GoogleAuthView {
+    pub fn idle(task_id: &str) -> Self {
+        Self {
+            task_id: task_id.to_string(),
+            state: "idle".to_string(),
+            message: String::new(),
+            auth_url: None,
+        }
+    }
+}
+
+/// 「打开云盘」目标：优先精确跳转到任务根文件夹，无法定位时回退到 Drive 首页。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoogleDriveLink {
+    pub url: String,
+    pub exact: bool,
+}

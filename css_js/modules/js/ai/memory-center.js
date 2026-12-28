@@ -926,7 +926,8 @@
       const prefix = 'SENSITIVE_CONFIRM_REQUIRED:';
       if (!confirmSensitive && msg.startsWith(prefix)) {
         const reasons = msg.slice(prefix.length);
-        const allow = window.confirm(
+        const allow = await showConfirmModalAsync(
+          '确认保存敏感记忆',
           `检测到可能敏感的内容：${reasons || '个人敏感信息'}\n` +
           '保存后会写入本机长期记忆，并可能被后续对话自动参考。确认仍要保存吗？'
         );
@@ -1248,7 +1249,8 @@
         const msg = err && err.message ? err.message : String(err);
         const prefix = 'SENSITIVE_CONFIRM_REQUIRED:';
         if (!msg.startsWith(prefix)) throw err;
-        const allow = window.confirm(
+        const allow = await showConfirmModalAsync(
+          '确认采纳敏感记忆',
           `候选记忆包含可能敏感的内容：${msg.slice(prefix.length) || '个人敏感信息'}\n` +
           '采纳后会写入本机长期记忆。确认继续吗？'
         );
@@ -1294,7 +1296,7 @@
     const message = s.action === 'dedupe'
       ? `将删除 ${Math.max(0, count - 1)} 条重复记忆（保留建议中的那一条）。此操作无法撤销，确认应用吗？`
       : `将删除 ${count} 条过期记忆。此操作无法撤销，确认应用吗？`;
-    if (!window.confirm(message)) return;
+    if (!await showConfirmModalAsync('确认清理记忆', message)) return;
     const busyKey = `suggestion:${id}`;
     if (reviewBusy.has(busyKey)) return;
     reviewBusy.add(busyKey);

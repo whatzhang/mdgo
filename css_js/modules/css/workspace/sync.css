@@ -38,7 +38,7 @@
     align-items: center;
     gap: 8px;
     min-height: 24px;
-    padding: 3px 0 10px;
+    padding: 3px 0 3px;
     color: #667085;
     font-size: 12px;
 }
@@ -708,6 +708,9 @@
 .sync-view .sync-provider-actions {
     display: flex;
     flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
     gap: 5px;
     margin-left: auto;
 }
@@ -1323,7 +1326,7 @@
     border-radius: 8px;
     background: #fffbf0;
     color: #7a5a16;
-    font-size: 12px;
+    font-size: 11px;
     line-height: 1.6;
 }
 .sync-view .notice.info {
@@ -1331,6 +1334,157 @@
     background: #f5f9ff;
     color: #345d8a;
 }
+.sync-view .notice a {
+    color: #165bfa;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.sync-view .notice a:hover { color: #0b45d0; }
+.sync-view .sync-google-guide-title {
+    margin-bottom: 3px;
+    color: #264e78;
+    font-weight: 700;
+}
+.sync-view .sync-google-guide-steps {
+    margin: 0;
+    padding-left: 18px;
+}
+.sync-view .sync-google-guide-steps li { margin: 2px 0; }
+.sync-view .sync-google-guide-note {
+    margin-top: 6px;
+    color: #4d6f95;
+    font-size: 11.5px;
+}
+.sync-view .sync-auth-panel {
+    margin-top: 10px;
+    padding: 9px 10px;
+    border: 1px solid #cfe1fa;
+    border-radius: 8px;
+    background: #f5f9ff;
+    color: #345d8a;
+    font-size: 12px;
+    line-height: 1.6;
+}
+.sync-view .sync-auth-panel.error {
+    border-color: #f3c1c1;
+    background: #fff7f7;
+    color: #9b2c2c;
+}
+.sync-view .sync-auth-inline {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+}
+.sync-view .sync-auth-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+}
+.sync-view .sync-spinner {
+    display: inline-block;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    margin-top: 2px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: sync-spin .8s linear infinite;
+}
+@keyframes sync-spin {
+    to { transform: rotate(360deg); }
+}
+.sync-view .sync-auth-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    padding: 11px 13px;
+    border: 1px solid #f0dfb8;
+    border-radius: 10px;
+    background: #fffbf0;
+    color: #7a5a16;
+}
+.sync-view .sync-auth-banner-main { flex: 1; min-width: 220px; }
+.sync-view .sync-auth-banner-title { font-size: 12.5px; font-weight: 700; }
+.sync-view .sync-auth-banner-sub { margin-top: 2px; color: #8a6a2a; font-size: 12px; }
+.sync-view .sync-auth-banner > .btn { flex: none; }
+.sync-view .sync-auth-banner .sync-auth-panel {
+    flex-basis: 100%;
+    margin-top: 0;
+    background: #fff;
+}
+.sync-view .sync-google-auth-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    padding: 9px 10px;
+    border: 1px solid #e6ebf2;
+    border-radius: 8px;
+    background: #fbfcfe;
+}
+.sync-view .sync-google-auth-summary > div { display: flex; align-items: center; gap: 8px; }
+.sync-view .sync-google-auth-summary span { color: #697386; font-size: 12px; }
+.sync-view .sync-google-auth-summary b { color: #263445; font-size: 12px; }
+.sync-view .sync-google-auth-summary small { color: #98a2b3; font-size: 11.5px; text-align: right; }
+.sync-view .sync-exec-panel { padding: 4px 0 2px; }
+.sync-view .sync-exec-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 14px 0 0;
+    padding: 0;
+    list-style: none;
+}
+.sync-view .sync-exec-step {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 12px;
+    border: 1px solid #e6ebf2;
+    border-radius: 10px;
+    background: #fbfcfe;
+}
+.sync-view .sync-exec-dot {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: #eef2f7;
+    color: #8b949e;
+    font-size: 11px;
+    font-weight: 700;
+}
+.sync-view .sync-exec-step.done .sync-exec-dot { background: #e8f8ee; color: #1a7f37; }
+.sync-view .sync-exec-step.active { border-color: #cfe1fa; background: #f5f9ff; }
+.sync-view .sync-exec-step.active .sync-exec-dot { background: #e8f0fe; color: #165bfa; }
+.sync-view .sync-exec-step.error { border-color: #f3c1c1; background: #fff7f7; }
+.sync-view .sync-exec-step.error .sync-exec-dot { background: #fde8e8; color: #c53030; }
+.sync-view .sync-exec-main { flex: 1; min-width: 0; }
+.sync-view .sync-exec-title { color: #263445; font-size: 12.5px; font-weight: 700; }
+.sync-view .sync-exec-detail { margin-top: 3px; color: #697386; font-size: 12px; line-height: 1.6; word-break: break-word; }
+.sync-view .sync-exec-error {
+    margin-top: 12px;
+    padding: 11px 12px;
+    border: 1px solid #f3c1c1;
+    border-radius: 10px;
+    background: #fff7f7;
+    color: #9b2c2c;
+    font-size: 12px;
+    line-height: 1.65;
+}
+.sync-view .sync-exec-error-title { margin-bottom: 2px; font-weight: 700; }
+.sync-view .sync-exec-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.sync-view .sync-exec-note { margin-top: 12px; color: #98a2b3; font-size: 11.5px; line-height: 1.6; }
 .sync-view .preview-pair {
     display: flex;
     align-items: center;

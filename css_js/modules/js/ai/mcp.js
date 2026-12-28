@@ -859,7 +859,7 @@ async function mcpRestart(name) {
     await mcpLoadList();
 }
 async function mcpDeleteConfirm(name) {
-    if (!window.confirm(`确定删除服务器「${name}」？`)) return;
+    if (!await showConfirmModalAsync('删除 MCP 服务器', `确定删除服务器「${name}」？`)) return;
     try {
         await window.__mdgoMcp.mcpDelete(mcpDirPath, name);
         showNotification('✓ 已删除', 'success');

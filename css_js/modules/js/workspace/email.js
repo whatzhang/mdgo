@@ -325,7 +325,7 @@
         <div class="mail-modal">
           <div class="mail-modal-head">
             <span id="mail-account-title">添加邮箱账号</span>
-            <button class="btn btn-sm" id="mail-account-close">×</button>
+            <button class="setting-modal-close" id="mail-account-close">×</button>
           </div>
           <div class="mail-form">
             <label>显示名称<input id="f-name" placeholder="工作邮箱" /></label>
@@ -681,10 +681,12 @@
         status.textContent = p.lastError ? ('同步异常：' + String(p.lastError).slice(0, 80)) : '正在重连…';
         state.syncing = false;
       } else if (p.mode === 'idle') {
+        const wasSyncing = state.syncing;
         status.textContent = p.lastError ? ('部分邮件同步失败：' + String(p.lastError).slice(0, 60))
           : (p.lastSuccessAt ? '已同步' : '');
         state.syncing = false;
-        if (!state.folders.length && state.accountId) scheduleMailRefresh();
+        // 手动同步前会刷新服务器文件夹列表并清理失效文件夹，完成后同步一次前端文件夹缓存。
+        if (state.accountId && (wasSyncing || !state.folders.length)) scheduleMailRefresh();
       } else if (p.mode === 'stopped') {
         status.textContent = '';
       }

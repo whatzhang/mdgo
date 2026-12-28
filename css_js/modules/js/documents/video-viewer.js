@@ -533,9 +533,9 @@
                 const isEdge = navigator.userAgent.includes('Edg');
                 const isChrome = navigator.userAgent.includes('Chrome');
                 if (!isEdge && !isChrome) {
-                    alert('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge');
+                    showNotification('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge', 'warning');
                 } else {
-                    alert('请确保您的浏览器已更新到最新版本');
+                    showNotification('请确保您的浏览器已更新到最新版本', 'warning');
                 }
                 return;
             }

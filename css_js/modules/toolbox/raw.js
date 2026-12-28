@@ -157,7 +157,7 @@
                             downloadBlob(blob, filename.replace(/\.[^.]+$/, '_preview.jpg'));
                             showNotification('预览已下载', 'success');
                         } else {
-                            alert('此文件不包含内嵌 JPEG 预览');
+                            showNotification('此文件不包含内嵌 JPEG 预览', 'warning');
                         }
                     };
                     // 重置按钮

@@ -175,6 +175,8 @@ pub async fn config_test(
         .arg(cache)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // 超时后丢弃 future 时一并终止 mihomo -t，避免后台残留进程继续下载/占用文件。
+    cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -197,9 +199,9 @@ pub async fn config_test(
             Ok(Some(detail))
         }
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(15), fut).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
         Ok(res) => res,
-        Err(_) => Err("配置测试超时（15s）".into()),
+        Err(_) => Err("配置测试超时（30s）".into()),
     }
 }
 

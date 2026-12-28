@@ -204,6 +204,18 @@ fn make_provider(store: &EmailStore, account_id: &str) -> Result<ImapSmtpProvide
     Ok(ImapSmtpProvider::new(account, password, data_dir))
 }
 
+/// 尽力刷新服务器文件夹列表并清理本地已不存在的文件夹（失败不影响主流程）。
+async fn refresh_folders_best_effort(store: &EmailStore, account_id: &str, context: &str) {
+    match make_provider(store, account_id) {
+        Ok(provider) => {
+            if let Err(e) = sync::refresh_folders(&provider, account_id, store).await {
+                log::warn!("[email-sync] 刷新文件夹列表失败（{}）: {}", context, e);
+            }
+        }
+        Err(e) => log::warn!("[email-sync] 创建 IMAP 客户端失败（{}）: {}", context, e),
+    }
+}
+
 async fn ensure_connection(
     conn: &mut Option<ImapSyncSession>,
     store: &EmailStore,
@@ -422,6 +434,15 @@ async fn run_delta_for_folders(
                 }
             }
             Err(e) => {
+                if sync::is_nonexistent_mailbox(&e) {
+                    log::warn!(
+                        "[email-sync] 文件夹 {} 在服务器已不存在，刷新文件夹列表并跳过: {}",
+                        folder.path,
+                        e
+                    );
+                    refresh_folders_best_effort(store, account_id, "清理失效文件夹").await;
+                    continue;
+                }
                 failures.push(format!("{}: {}", folder.path, e));
                 sync::record_failure(store, account_id, &folder.path, &e);
                 log::warn!("[email-sync] 同步文件夹 {} 失败: {}", folder.path, e);
@@ -479,6 +500,16 @@ async fn run_periodic(
                 }
             }
             Err(e) => {
+                if sync::is_nonexistent_mailbox(&e) {
+                    log::warn!(
+                        "[email-sync] 文件夹 {} 在服务器已不存在，刷新文件夹列表: {}",
+                        folder.path,
+                        e
+                    );
+                    session.reset();
+                    refresh_folders_best_effort(store, account_id, "清理失效文件夹").await;
+                    continue;
+                }
                 log::warn!("[email-sync] 重试队列失败 {}: {}", folder.path, e);
                 sync::record_failure(store, account_id, &folder.path, &e);
                 let _ = sync::record_account_failure(store, account_id, &e);
@@ -515,6 +546,16 @@ async fn run_periodic(
                     }
                 }
                 Err(e) => {
+                    if sync::is_nonexistent_mailbox(&e) {
+                        log::warn!(
+                            "[email-sync] 文件夹 {} 在服务器已不存在，刷新文件夹列表: {}",
+                            folder.path,
+                            e
+                        );
+                        session.reset();
+                        refresh_folders_best_effort(store, account_id, "清理失效文件夹").await;
+                        continue;
+                    }
                     log::warn!("[email-sync] 低频增量失败 {}: {}", folder.path, e);
                     sync::record_failure(store, account_id, &folder.path, &e);
                     let _ = sync::record_account_failure(store, account_id, &e);
@@ -547,6 +588,16 @@ async fn run_periodic(
             match sync::reconcile_folder(session, &folder, store, true, true).await {
                 Ok(outcome) => emit_reconcile(app, store, account_id, &folder, &outcome),
                 Err(e) => {
+                    if sync::is_nonexistent_mailbox(&e) {
+                        log::warn!(
+                            "[email-sync] 文件夹 {} 在服务器已不存在，刷新文件夹列表: {}",
+                            folder.path,
+                            e
+                        );
+                        session.reset();
+                        refresh_folders_best_effort(store, account_id, "清理失效文件夹").await;
+                        continue;
+                    }
                     log::warn!("[email-sync] 后台核对失败 {}: {}", folder.path, e);
                     sync::record_failure(store, account_id, &folder.path, &e);
                     let _ = sync::record_account_failure(store, account_id, &e);
@@ -600,6 +651,12 @@ async fn handle_command(
             }
             if manual {
                 let _ = sync::clear_account_failure(store, account_id);
+            }
+            // 手动“同步”先刷新文件夹列表：Gmail 的本地化文件夹名会随界面语言变化，
+            // 已删除的标签也可能短暂残留；直接按旧缓存 SELECT 会报 [NONEXISTENT]。
+            // LIST 成功后 refresh_folders 会 prune 掉服务器已不存在的本地文件夹与同步状态。
+            if manual {
+                refresh_folders_best_effort(store, account_id, "手动同步前").await;
             }
             emit_state(app, store, account_id, "syncing", "delta");
             let result = if all {
@@ -834,6 +891,14 @@ async fn account_worker(
                     }
                 }
                 Err(e) => {
+                    if sync::is_nonexistent_mailbox(&e) {
+                        log::warn!("[email-sync] 首次全量遇到失效文件夹，刷新后重试: {}", e);
+                        refresh_folders_best_effort(&store, &account_id, "清理失效文件夹").await;
+                        if let Some(session) = conn.as_mut() {
+                            session.reset();
+                        }
+                        continue;
+                    }
                     log::warn!("[email-sync] 首次全量同步失败: {}", e);
                     let folders = store.folders(&account_id).unwrap_or_default();
                     for folder in &folders {

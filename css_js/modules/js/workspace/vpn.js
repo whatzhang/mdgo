@@ -69,6 +69,7 @@
     let vpnMounted = false;
     let vpnToken = 0;
     let vpnUnlisten = [];
+    let vpnLastToast = { text: '', at: 0 };
     let vpnTimers = [];
 
 
@@ -159,6 +160,10 @@
     function vpnToast(message, type) {
         const text = String(message || '');
         const tone = type || 'info';
+        // 同一错误可能同时来自后台事件和 invoke reject，短时间内只提示一次。
+        const now = Date.now();
+        if (text && text === vpnLastToast.text && now - vpnLastToast.at < 2000) return;
+        vpnLastToast = { text, at: now };
         if (typeof window.showNotification === 'function') {
             window.showNotification(text, tone);
             return;
@@ -400,13 +405,13 @@
         if (!bar) return;
         const m = vpnStatusModel();
         bar.innerHTML = `
+            <div class="vpn-status-inner">
             <div class="vpn-status-group">
                 <button class="vpn-power ${m.powerOn ? 'is-on' : ''} ${m.powerBusy ? 'is-busy' : ''}" id="vpn-power" ${vpnState.busy ? 'disabled' : ''} aria-label="${vpnEsc(m.powerTitle)}">
                     <span class="vpn-switch ${m.powerOn ? 'on' : ''}"></span>
                     <span class="vpn-power-label">代理开关</span>
                     <span class="vpn-power-state">${vpnEsc(m.stateText)}</span>
                 </button>
-                <span class="vpn-vsep"></span>
                 <div class="vpn-meta">
                     <span class="vpn-meta-item ${m.coreCls}"><i class="vpn-dot"></i>内核<b>${vpnEsc(m.coreText)}</b></span>
                     <span class="vpn-meta-item ${m.sysCls}"><i class="vpn-dot"></i>系统代理<b>${vpnEsc(m.sysText)}</b></span>
@@ -422,12 +427,12 @@
                 <span class="vpn-now" data-vpn-act="locate" title="点击到代理页定位当前节点；悬停选择节点">当前节点 <b>${vpnEsc(m.node)}</b>${vpnIcon('M9 6l6 6-6 6', 12)}</span>
                 <div class="vpn-node-picker" id="vpn-node-picker">${vpnNodePickerHtml()}</div>
             </div>
-            <div class="vpn-spacer"></div>
             <div class="vpn-rate">
                 <span class="vpn-rate-up">↑ <b id="vpn-rate-up">${vpnFmtRate(vpnState.traffic.up)}</b></span>
                 <span class="vpn-rate-down">↓ <b id="vpn-rate-down">${vpnFmtRate(vpnState.traffic.down)}</b></span>
             </div>
-            <button class="btn btn-primary btn-sm" data-vpn-act="diag">诊断</button>`;
+            <button class="btn btn-primary btn-sm vpn-diag-btn" data-vpn-act="diag">诊断</button>
+            </div>`;
         const power = vpnEl('vpn-power');
         if (power) power.addEventListener('click', vpnToggleConnect);
     }
@@ -1566,7 +1571,9 @@
                 if (payload.ok === false) {
                     vpnState.progress = '';
                     vpnRenderStatus();
-                    vpnToast(payload.error || payload.label || '操作失败');
+                    // 开关操作进行中时由 vpnToggleConnect 的 catch 统一提示（红色）；
+                    // 后台自动连接/托盘连接失败时没有调用方 catch，这里才用事件提示。
+                    if (!vpnState.busy) vpnToast(payload.error || payload.label || '操作失败', 'error');
                     return;
                 }
                 if (payload.label) {

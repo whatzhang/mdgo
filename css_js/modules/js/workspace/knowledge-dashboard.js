@@ -565,6 +565,8 @@
 
         // ── 资产分析：记忆中心 / Agent 定时任务 / Prompt / 会话 ──
         const ASSET_DAY_MS = 24 * 60 * 60 * 1000;
+        let _assetInsightsResizeObserver = null;
+        let _assetInsightsChartRaf = 0;
 
         function _assetPad2(n) {
             return String(n).padStart(2, '0');
@@ -800,13 +802,21 @@
             return { memory, agent, prompt, session };
         }
 
-        function _assetSessionChartSvg(series) {
+        function _assetSessionChartSvg(series, chartWidth) {
             const list = Array.isArray(series) ? series : [];
             if (!list.length) return '';
+            // 使用容器实际宽度作为 viewBox 宽度：SVG 不再整体缩放，字号/圆点保持固定，
+            // 高度始终为 54（绘图区 4~34.5，X 轴数字基线 50，留出明确间隔），
+            // 坐标随卡片宽度重新计算。
+            const width = Math.max(140, Math.round(Number(chartWidth) || 220));
+            const left = 8;
+            const right = width - 8;
+            const top = 4;
+            const bottom = 34.5;
             const max = Math.max(1, ...list.map(d => Math.max(0, Number(d.messages) || 0)));
             const points = list.map((d, i) => {
-                const x = list.length > 1 ? 8 + (204 * i) / (list.length - 1) : 110;
-                const y = 38.5 - (Math.max(0, Number(d.messages) || 0) / max) * 34.5;
+                const x = list.length > 1 ? left + ((right - left) * i) / (list.length - 1) : width / 2;
+                const y = bottom - (Math.max(0, Number(d.messages) || 0) / max) * (bottom - top);
                 return {
                     x: Math.round(x * 10) / 10,
                     y: Math.round(y * 10) / 10,
@@ -816,23 +826,25 @@
                 };
             });
             const line = points.map((p, i) => (i ? 'L' : 'M') + p.x + ' ' + p.y).join(' ');
-            const area = line + ' L' + points[points.length - 1].x + ' 38.5 L' + points[0].x + ' 38.5 Z';
+            const area = line + ' L' + points[points.length - 1].x + ' ' + bottom + ' L' + points[0].x + ' ' + bottom + ' Z';
             const dots = points.map((p, i) => {
                 const last = i === points.length - 1;
                 return `<circle class="${last ? 'dot-last' : 'dot'}" cx="${p.x}" cy="${p.y}" r="${last ? 2.5 : 1.9}"><title>${escapeHtml(p.key)}：${p.value} 条</title></circle>`;
             }).join('');
-            const labels = points.map(p => `<text x="${p.x}" y="46">${escapeHtml(String(p.label))}</text>`).join('');
-            return `<svg class="asset-session-chart" viewBox="0 0 220 48" role="img" aria-label="近7天消息趋势">
+            const labels = points.map(p => `<text x="${p.x}" y="50">${escapeHtml(String(p.label))}</text>`).join('');
+            const gridStep = (bottom - top) / 3;
+            const gridLines = [0, 1, 2, 3].map(i => {
+                const y = Math.round((top + gridStep * i) * 100) / 100;
+                return `<line class="grid" x1="${left}" y1="${y}" x2="${right}" y2="${y}"/>`;
+            }).join('');
+            return `<svg class="asset-session-chart" data-chart-width="${width}" viewBox="0 0 ${width} 54" role="img" aria-label="近7天消息趋势">
                 <defs>
                     <linearGradient id="assetSessionArea" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stop-color="#0d9488" stop-opacity="0.24"/>
                         <stop offset="100%" stop-color="#0d9488" stop-opacity="0.02"/>
                     </linearGradient>
                 </defs>
-                <line class="grid" x1="8" y1="4" x2="212" y2="4"/>
-                <line class="grid" x1="8" y1="15.5" x2="212" y2="15.5"/>
-                <line class="grid" x1="8" y1="27" x2="212" y2="27"/>
-                <line class="grid" x1="8" y1="38.5" x2="212" y2="38.5"/>
+                ${gridLines}
                 <path d="${area}" fill="url(#assetSessionArea)"/>
                 <path class="line" d="${line}"/>
                 ${dots}
@@ -840,11 +852,48 @@
             </svg>`;
         }
 
+        function _syncAssetSessionChart(container) {
+            if (!container) return;
+            const series = container._assetSessionSeries;
+            const svg = container.querySelector('.asset-session-chart');
+            if (!svg || !Array.isArray(series) || !series.length) return;
+            const host = svg.parentElement;
+            const width = Math.max(140, Math.floor(host ? host.clientWidth : 220));
+            if (Number(svg.getAttribute('data-chart-width')) === width) return;
+            svg.outerHTML = _assetSessionChartSvg(series, width);
+        }
+
+        function _scheduleSyncAssetSessionChart(container) {
+            if (_assetInsightsChartRaf) return;
+            _assetInsightsChartRaf = requestAnimationFrame(() => {
+                _assetInsightsChartRaf = 0;
+                _syncAssetSessionChart(container);
+            });
+        }
+
+        function _bindAssetSessionChart(container, series) {
+            container._assetSessionSeries = Array.isArray(series) ? series : [];
+            if (_assetInsightsResizeObserver) {
+                _assetInsightsResizeObserver.disconnect();
+                _assetInsightsResizeObserver = null;
+            }
+            _syncAssetSessionChart(container);
+            if (typeof ResizeObserver === 'function') {
+                _assetInsightsResizeObserver = new ResizeObserver(() => _scheduleSyncAssetSessionChart(container));
+                _assetInsightsResizeObserver.observe(container);
+            }
+        }
+
         function renderAssetInsights(insights) {
             const container = document.getElementById('kb-asset-insights');
             if (!container) return;
             if (!insights) {
                 // 读取失败或切换知识库后加载失败：不保留上一个知识库的旧卡片
+                if (_assetInsightsResizeObserver) {
+                    _assetInsightsResizeObserver.disconnect();
+                    _assetInsightsResizeObserver = null;
+                }
+                container._assetSessionSeries = null;
                 container.innerHTML = '';
                 return;
             }
@@ -983,6 +1032,7 @@
                 '</article>';
 
             container.innerHTML = memCard + agentCard + promptCard + sessionCard;
+            _bindAssetSessionChart(container, ss.weekSeries);
         }
 
         // ── 索引结果（全宽报告卡）：最近一次索引的结果 + 当前问题文件 ──

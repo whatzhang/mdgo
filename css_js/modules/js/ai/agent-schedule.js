@@ -210,9 +210,12 @@
 
   async function confirmDanger(title, message) {
     if (typeof showConfirmModalAsync === 'function') {
-      return await showConfirmModalAsync(title, message, { okText: '删除' });
+      return await showConfirmModalAsync(title, message);
     }
-    return window.confirm(message);
+    if (typeof showConfirmModal === 'function') {
+      return await new Promise((resolve) => showConfirmModal(title, message, (confirmed) => resolve(!!confirmed)));
+    }
+    return false;
   }
 
   function skillKey(s) { return `${s.scope}:${s.id}`; }

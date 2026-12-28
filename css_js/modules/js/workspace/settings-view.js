@@ -655,6 +655,12 @@
 
             document.getElementById(inputId('save')).addEventListener('click', async () => {
                 try {
+                    // 保存前的可见性规则快照：只有目录/文件黑名单变化才需要刷新文件树。
+                    // 排序后比较，避免仅调整标签顺序也触发整树重建。
+                    const prevTreeBlacklists = JSON.stringify([
+                        Array.isArray(DIR_BLACKLIST) ? [...DIR_BLACKLIST].sort() : [],
+                        Array.isArray(FILE_BLACKLIST) ? [...FILE_BLACKLIST].sort() : [],
+                    ]);
                     if (isInit) {
                         const dirDom = document.getElementById(inputId('currentRootPath'))
                         let trimmedPath = dirDom.value.trim();
@@ -734,6 +740,10 @@
                     RANDOM_DIR_BLACKLIST = randomDirItems;
                     DOC_INDEX_EXCLUDE = docIndexExcludeItems;
                     HTML_CODE_SHOW_BLACKLIST = htmlShowItems;
+                    const treeBlacklistsChanged = JSON.stringify([
+                        Array.isArray(DIR_BLACKLIST) ? [...DIR_BLACKLIST].sort() : [],
+                        Array.isArray(FILE_BLACKLIST) ? [...FILE_BLACKLIST].sort() : [],
+                    ]) !== prevTreeBlacklists;
                     // 持久化设置到 .mdgo/setting.json
                     // 先做前端校验：空值/越界直接拦下，避免"提交了但后端 clamp/拒绝"
                     if (ragHydrated) {
@@ -801,17 +811,20 @@
                         try { await startWatcherIfNeeded(); } catch (e) { console.warn('[settings] 同步 watcher 黑名单失败:', e); }
                     }
                     await closeModal(true);
-                    const data = await scanDashboardData(true);
-                    if (window.__exitTreeSearchIfActive) await window.__exitTreeSearchIfActive();
-                    if (isInit) {
-                        if (treeElement && treeElement.children.length && window.TreeView) {
-                            await Promise.all([window.TreeView.reconcileDirectory(''), toggleDashboardView(true, data)]);
-                        } else {
-                            await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                    // 只有首次选目录，或目录/文件黑名单真的变化时才重扫并对账文件树。
+                    // 模型、RAG、内联建议等设置与文件树无关，保存后不再强制重扫/重建左侧菜单。
+                    if (isInit || treeBlacklistsChanged) {
+                        const data = await scanDashboardData(true);
+                        if (window.__exitTreeSearchIfActive) await window.__exitTreeSearchIfActive();
+                        if (isInit) {
+                            if (treeElement && treeElement.children.length && window.TreeView) {
+                                await Promise.all([window.TreeView.reconcileDirectory(''), toggleDashboardView(true, data)]);
+                            } else {
+                                await Promise.all([renderDirectory(getRootHandle(), data), toggleDashboardView(true, data)]);
+                            }
+                        } else if (treeElement && treeElement.children.length && window.TreeView) {
+                            await window.TreeView.reconcileDirectory('');
                         }
-                    } else if (treeElement && treeElement.children.length && window.TreeView) {
-                        // 目录排除规则/显示设置可能改变可见性，普通设置保存后也需对账当前根。
-                        await window.TreeView.reconcileDirectory('');
                     }
                 } catch (e) {
                     showNotification('✗ 保存设置参数失败', 'error');

@@ -64,12 +64,31 @@ main.html
 
 ### 内核二进制
 
-不随仓库提交，也不放在 `bundle.resources`。`paths::resolve_core_bin` 查找顺序：
+不随仓库提交。开发/打包前由 `tauri/scripts/fetch-mihomo.mjs` 按目标平台下载
+mihomo（当前固定 `v1.19.36`），同时校验压缩包与解压后可执行文件的 SHA-256，
+写入 `tauri/src-tauri/resources/vpn/`，再通过 `bundle.resources` 随安装包分发。
+
+- Tauri 的 `beforeDevCommand` / `beforeBuildCommand` 会先执行该脚本；
+- 本地打包直接使用 `tauri/build.bat build` 或 `tauri/build.sh build` 即可；
+- 交叉编译时用 `MDGO_MIHOMO_TARGET`（或 `--target`）指定目标三元组，
+  CI 已按构建矩阵传入；
+- 升级内核时同步更新脚本中的版本号与各平台校验值；
+- 下载的文件位于 `.gitignore`，不会提交进仓库。
+
+`tauri/src-tauri/resources/vpn/geodata/` 内置 `geoip.metadb` 与 `geosite.dat`
+数据快照（随仓库提交、随安装包分发）。`mihomo -t` 首次校验缺少地理数据时会自行
+联网下载，网络慢时容易触发配置测试超时；现在校验前会由
+`paths::ensure_geodata` 把内置数据复制到 `cache/`，首次校验无需联网。
+升级地理数据时替换这两个文件并随版本提交。
+
+`paths::resolve_core_bin` 查找顺序：
 
 1. 设置里的「内核路径」（`settings.json` 的 `bin_path`）
 2. 环境变量 `MDGO_MIHOMO_BIN`
-3. 数据目录 `bin/mihomo-windows-x64.exe` / `bin/mihomo-darwin-arm64` / `bin/mihomo[.exe]`
-4. `PATH` 中的 `mihomo`
+3. 开发环境源码资源 `resources/vpn/`（优先于安装包副本，便于本地替换）
+4. 安装包资源目录 `vpn/` 或 `resources/vpn/`（Windows 打包产物保留 `resources` 相对路径）
+5. 数据目录 `bin/mihomo-windows-x64.exe` / `bin/mihomo-darwin-arm64` / `bin/mihomo[.exe]`
+6. `PATH` 中的 `mihomo`
 
 数据目录：
 
@@ -94,6 +113,7 @@ main.html
 
 - 调试模式 Ctrl+C：`lib.rs` 注册 `tokio::signal::ctrl_c()`，先 `shutdown()`（恢复系统代理 + 停内核）再退出；`spawn` 后写 `mihomo.pid`，各停止路径清理。
 - 孤儿兜底：启动时与每次连接前扫描「进程名含 mihomo 且命令行包含本数据目录 cache/config」的进程并强杀，避免上次 Ctrl+C/强杀遗留的内核与新内核同时存在。
+- 本地控制器 API：`ApiClient` 的 HTTP 客户端必须显式 `.no_proxy()`。reqwest 0.12 默认启用 system-proxy，系统代理开启时会把 `127.0.0.1:控制器端口` 的请求错误地转发给系统代理，造成内核已监听但 `/version` 轮询失败、误报「内核启动超时」。
 
 崩溃自愈（每 3s 检查 pid）：
 `检测到进程消失 → 先恢复系统代理 → intent=connected 且允许恢复 → 3s 后重启（连续 3 次；稳定运行 120s 才清零计数）`

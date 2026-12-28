@@ -35351,9 +35351,9 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                 const isEdge = navigator.userAgent.includes('Edg');
                 const isChrome = navigator.userAgent.includes('Chrome');
                 if (!isEdge && !isChrome) {
-                    alert('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge');
+                    showNotification('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge', 'warning');
                 } else {
-                    alert('请确保您的浏览器已更新到最新版本');
+                    showNotification('请确保您的浏览器已更新到最新版本', 'warning');
                 }
                 return;
             }
@@ -43397,9 +43397,9 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                 const isEdge = navigator.userAgent.includes('Edg');
                 const isChrome = navigator.userAgent.includes('Chrome');
                 if (!isEdge && !isChrome) {
-                    alert('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge');
+                    showNotification('您的浏览器不支持此功能，请使用最新版 Chrome 或 Edge', 'warning');
                 } else {
-                    alert('请确保您的浏览器已更新到最新版本');
+                    showNotification('请确保您的浏览器已更新到最新版本', 'warning');
                 }
                 return;
             }
@@ -44315,7 +44315,7 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
                             showNotification('预览已下载', 'success');
                             setTimeout(() => URL.revokeObjectURL(url), 5000);
                         } else {
-                            alert('此文件不包含内嵌 JPEG 预览');
+                            showNotification('此文件不包含内嵌 JPEG 预览', 'warning');
                         }
                     };
                     // 重置按钮
@@ -50058,11 +50058,11 @@ ${individualResults.INDEX_OPER_FILE || '无数据'}`;
         }
 
         /** 删除模型（带确认；删除活跃项自动切换）。trigger 为内联点击元素，从 data-id 读取 */
-        function llmDeleteProfileConfirm(trigger) {
+        async function llmDeleteProfileConfirm(trigger) {
             const id = trigger && trigger.dataset ? trigger.dataset.id : '';
             const p = llmGetProfileById(id);
             if (!p) return;
-            if (!window.confirm(`确定删除模型「${p.model}」？`)) return;
+            if (!await showConfirmModalAsync('删除模型', `确定删除模型「${p.model}」？`)) return;
             llmDeleteProfile(id);
             renderSettingModelList();
             showNotification('✓ 模型已删除', 'success');

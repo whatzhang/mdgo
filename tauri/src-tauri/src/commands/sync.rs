@@ -1,6 +1,8 @@
 use tauri::AppHandle;
 
-use crate::core::sync::types::{CreateTaskInput, SyncSnapshot, UpdateTaskInput};
+use crate::core::sync::types::{
+    CreateTaskInput, GoogleAuthView, GoogleDriveLink, SyncSnapshot, UpdateTaskInput,
+};
 use crate::core::sync::manager;
 
 #[tauri::command]
@@ -63,10 +65,36 @@ pub async fn sync_cancel(app: AppHandle, dir_path: String) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn sync_google_auth(
+pub async fn sync_google_auth_start(
     app: AppHandle,
     dir_path: String,
     task_id: String,
-) -> Result<(), String> {
-    manager(&app).google_auth(&dir_path, &task_id).await
+) -> Result<GoogleAuthView, String> {
+    manager(&app).google_auth_start(&dir_path, &task_id).await
+}
+
+#[tauri::command]
+pub fn sync_google_auth_state(
+    app: AppHandle,
+    dir_path: String,
+    task_id: String,
+) -> Result<GoogleAuthView, String> {
+    manager(&app).google_auth_state(&dir_path, &task_id)
+}
+
+#[tauri::command]
+pub fn sync_google_auth_cancel(
+    app: AppHandle,
+    dir_path: String,
+    task_id: String,
+) -> Result<GoogleAuthView, String> {
+    manager(&app).google_auth_cancel(&dir_path, &task_id)
+}
+
+#[tauri::command]
+pub async fn sync_google_drive_link(
+    app: AppHandle,
+    dir_path: String,
+) -> Result<GoogleDriveLink, String> {
+    manager(&app).google_drive_link(&dir_path).await
 }

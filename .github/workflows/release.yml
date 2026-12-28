@@ -183,7 +183,13 @@ jobs:
         run: cargo metadata --locked --no-deps --format-version 1 >/dev/null
         working-directory: tauri/src-tauri
 
-      # ── 10. 构建 Tauri 桌面应用 ──
+      # ── 10. 准备 mihomo 内核（按目标平台下载并校验，写入 resources/vpn 随包分发）──
+      - name: 准备 mihomo 内核
+        env:
+          MDGO_MIHOMO_TARGET: ${{ matrix.target }}
+        run: node tauri/scripts/fetch-mihomo.mjs --target "$MDGO_MIHOMO_TARGET"
+
+      # ── 11. 构建 Tauri 桌面应用 ──
       #    此步骤会自动：先执行 vite build（前端），再执行 cargo build --release（后端）
       #    `-- --locked` 把 --locked 传给 cargo，强制使用仓库里的 Cargo.lock，
       #    避免 CI 静默更新依赖（Cargo.lock 与 Cargo.toml 不一致时直接失败）。
@@ -193,6 +199,8 @@ jobs:
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # beforeBuildCommand 中的 fetch-mihomo 会再次执行；传入目标平台后命中已校验的内核并跳过下载
+          MDGO_MIHOMO_TARGET: ${{ matrix.target }}
         with:
           # 指定 Tauri 项目目录（包含 tauri.conf.json 的目录）
           projectPath: tauri
@@ -200,7 +208,7 @@ jobs:
           # 并用 --locked 锁定 Cargo 依赖。不要传 universal-apple-darwin。
           args: --target ${{ matrix.target }} --config tauri.release.conf.json ${{ matrix.extra_config }} -- --locked
 
-      # ── 11. 校验 macOS 产物：单架构，且 Intel CPU dylib 只出现在 Intel 包内 ──
+      # ── 12. 校验 macOS 产物：单架构，且 Intel CPU dylib 只出现在 Intel 包内 ──
       - name: 校验 macOS 包架构与 ORT 隔离
         if: startsWith(matrix.os, 'macos')
         shell: bash
@@ -227,7 +235,7 @@ jobs:
             echo "OK: x86_64 单架构包，仅在 Frameworks 内嵌 x86_64 官方 CPU ORT 动态库"
           fi
 
-      # ── 12. 上传构建产物作为 Actions Artifact ──
+      # ── 13. 上传构建产物作为 Actions Artifact ──
       #    注意：使用 --target 构建时，产物在 target/<target>/release/bundle/ 下
       - name: 上传构建产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

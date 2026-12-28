@@ -188,6 +188,68 @@ pub fn resolve_core_bin<R: Runtime>(app: &AppHandle<R>, manual: &str) -> Option<
     None
 }
 
+const GEOIP_METADB: &str = "geoip.metadb";
+const GEOSITE_DAT: &str = "geosite.dat";
+
+/// 内置地理数据目录：开发环境用源码目录，打包后兼容两种资源布局。
+fn bundled_geodata_dir<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("vpn")
+            .join("geodata");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        for candidate in [
+            res.join("vpn").join("geodata"),
+            res.join("resources").join("vpn").join("geodata"),
+        ] {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 把内置 GeoIP/GeoSite 数据同步到 mihomo 的 `-d` 缓存目录。
+///
+/// 首次连接时 `mihomo -t` 会自行下载缺失的地理数据；网络较慢时下载超过
+/// 测试超时时间就会表现为「配置测试超时」。内置数据后首次校验无需联网。
+/// 只补齐缺失或大小异常的文件，缓存里已有且大小一致的文件不覆盖。
+pub fn sync_geodata_files(source_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(target_dir).map_err(|e| format!("创建 VPN 缓存目录失败: {e}"))?;
+    for name in [GEOIP_METADB, GEOSITE_DAT] {
+        let source = source_dir.join(name);
+        let meta = std::fs::metadata(&source)
+            .map_err(|_| format!("内置地理数据缺失: {}", source.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("内置地理数据无效: {}", source.display()));
+        }
+        let target = target_dir.join(name);
+        let same_size = std::fs::metadata(&target)
+            .map(|m| m.is_file() && m.len() == meta.len())
+            .unwrap_or(false);
+        if same_size {
+            continue;
+        }
+        std::fs::copy(&source, &target)
+            .map_err(|e| format!("复制内置地理数据失败（{}）: {e}", source.display()))?;
+    }
+    Ok(())
+}
+
+/// 确保 mihomo 的缓存目录内已有内置 GeoIP/GeoSite 数据。
+pub fn ensure_geodata<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let source = bundled_geodata_dir(app).ok_or_else(|| {
+        "未找到内置地理数据目录（resources/vpn/geodata），请重新构建/安装应用".to_string()
+    })?;
+    sync_geodata_files(&source, &cache_dir())
+}
+
 /// 端口是否可绑定。
 pub fn port_available(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -234,5 +296,48 @@ mod tests {
     #[test]
     fn core_stem_not_empty() {
         assert!(!core_file_stem().is_empty());
+    }
+
+    #[test]
+    fn sync_geodata_copies_missing_and_repairs_size_mismatch() {
+        let root = std::env::temp_dir().join(format!(
+            "mdgo-vpn-geodata-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(GEOIP_METADB), b"geoip-data").unwrap();
+        std::fs::write(src.join(GEOSITE_DAT), b"geosite-data").unwrap();
+
+        sync_geodata_files(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join(GEOIP_METADB)).unwrap(), b"geoip-data");
+        assert_eq!(std::fs::read(dst.join(GEOSITE_DAT)).unwrap(), b"geosite-data");
+
+        // 残缺缓存大小不同时必须用内置数据修复
+        std::fs::write(dst.join(GEOIP_METADB), b"broken").unwrap();
+        std::fs::write(dst.join(GEOSITE_DAT), b"geosite-data").unwrap();
+        sync_geodata_files(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join(GEOIP_METADB)).unwrap(), b"geoip-data");
+        assert_eq!(std::fs::read(dst.join(GEOSITE_DAT)).unwrap(), b"geosite-data");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_geodata_rejects_missing_bundled_file() {
+        let root = std::env::temp_dir().join(format!(
+            "mdgo-vpn-geodata-missing-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(GEOIP_METADB), b"geoip-data").unwrap();
+        let err = sync_geodata_files(&src, &dst).unwrap_err();
+        assert!(err.contains(GEOSITE_DAT));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

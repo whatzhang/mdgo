@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -48,6 +49,14 @@ struct KbSync {
     running: AtomicBool,
 }
 
+#[derive(Clone)]
+struct GoogleAuthHandle {
+    session_id: String,
+    view: Arc<Mutex<GoogleAuthView>>,
+    cancel: Arc<tokio::sync::Notify>,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// 进程级同步管理器：按知识库目录缓存各自的同步上下文，互不串库。
 pub struct SyncManager {
     app: AppHandle,
@@ -55,6 +64,9 @@ pub struct SyncManager {
     /// 全局只允许一个同步任务同时运行（避免同一时刻大量 IO 与远端冲突）
     running: AtomicBool,
     run_lock: tokio::sync::Mutex<()>,
+    /// Google OAuth 会话：key = (规范化知识库目录, task_id)
+    google_auth: Mutex<HashMap<(String, String), GoogleAuthHandle>>,
+    google_auth_start_lock: tokio::sync::Mutex<()>,
 }
 
 impl SyncManager {
@@ -65,6 +77,8 @@ impl SyncManager {
             kbs: Mutex::new(std::collections::HashMap::new()),
             running: AtomicBool::new(false),
             run_lock: tokio::sync::Mutex::new(()),
+            google_auth: Mutex::new(HashMap::new()),
+            google_auth_start_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -189,6 +203,320 @@ impl SyncManager {
         store.insert_run(run)
     }
 
+    pub fn google_auth_state(&self, dir_path: &str, task_id: &str) -> Result<GoogleAuthView, String> {
+        let kb = self.kb(dir_path)?;
+        let map = self.google_auth.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = map.get(&(kb.dir_path.clone(), task_id.to_string())) {
+            return Ok(handle.view.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        }
+        Ok(GoogleAuthView::idle(task_id))
+    }
+
+    pub fn google_auth_cancel(&self, dir_path: &str, task_id: &str) -> Result<GoogleAuthView, String> {
+        let kb = self.kb(dir_path)?;
+        let key = (kb.dir_path.clone(), task_id.to_string());
+        let map = self.google_auth.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = map.get(&key) else {
+            return Ok(GoogleAuthView::idle(task_id));
+        };
+        handle.cancelled.store(true, Ordering::SeqCst);
+        handle.cancel.notify_one();
+        let mut view = handle.view.lock().unwrap_or_else(|e| e.into_inner());
+        if view.state == "pending" {
+            view.state = "cancelled".into();
+            view.message = "已取消 Google 授权".into();
+            view.auth_url = None;
+        }
+        Ok(view.clone())
+    }
+
+    /// 任务被删除/重新配置时，终止并移除该任务的授权会话。
+    fn cancel_google_auth_for_task(&self, kb: &KbSync, task_id: &str) {
+        let mut map = self.google_auth.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = map.remove(&(kb.dir_path.clone(), task_id.to_string())) {
+            handle.cancelled.store(true, Ordering::SeqCst);
+            handle.cancel.notify_one();
+        }
+    }
+
+    /// 只有仍属于当前会话且未取消时才写入 token，避免旧授权结果覆盖新授权。
+    fn commit_google_tokens(
+        &self,
+        kb_dir: &str,
+        task_id: &str,
+        session_id: &str,
+        raw: &str,
+    ) -> bool {
+        let map = self.google_auth.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(handle) = map.get(&(kb_dir.to_string(), task_id.to_string())) else {
+            return false;
+        };
+        if handle.session_id != session_id || handle.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        if set_secret(task_id, "google_tokens", raw).is_err() {
+            return false;
+        }
+        if let Ok(mut view) = handle.view.lock() {
+            view.state = "success".into();
+            view.message = "Google 授权成功".into();
+            view.auth_url = None;
+        }
+        true
+    }
+
+    fn mark_google_account(&self, kb_dir: &str, task_id: &str) {
+        let Ok(kb) = self.kb(kb_dir) else {
+            return;
+        };
+        let changed = {
+            let mut g = kb.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match g.task.as_mut() {
+                Some(task)
+                    if task.id == task_id
+                        && task.provider == "google"
+                        && task.account.trim().is_empty() =>
+                {
+                    task.account = "Google 已授权".into();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            let _ = Self::save_task(&kb);
+        }
+    }
+
+    fn finish_google_auth(
+        &self,
+        kb_dir: &str,
+        task_id: &str,
+        session_id: &str,
+        state: &str,
+        message: &str,
+    ) {
+        {
+            let map = self.google_auth.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(handle) = map.get(&(kb_dir.to_string(), task_id.to_string())) else {
+                return;
+            };
+            if handle.session_id != session_id {
+                return;
+            }
+            let mut view = handle.view.lock().unwrap_or_else(|e| e.into_inner());
+            // 已取消的会话不能把结果改回 success；成功提交时会话状态已是 success。
+            if view.state == "cancelled" && state != "success" {
+                return;
+            }
+            view.state = state.to_string();
+            view.message = message.to_string();
+            view.auth_url = None;
+        }
+        if let Ok(kb) = self.kb(kb_dir) {
+            if state == "success" {
+                let can_mark_idle = if !kb.running.load(Ordering::SeqCst) {
+                    let g = kb.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.status == "idle"
+                        || (g.status == "error"
+                            && Self::is_google_auth_error_message(&g.message))
+                } else {
+                    false
+                };
+                if can_mark_idle {
+                    self.set_status(&kb, "idle", "Google 授权成功，可以开始同步");
+                } else {
+                    self.publish(&kb);
+                }
+            } else {
+                self.publish(&kb);
+            }
+        }
+    }
+
+    /// 仅当同步错误确实与 Google 授权/token 相关时，重新授权成功才清理错误状态。
+    fn is_google_auth_error_message(message: &str) -> bool {
+        let lower = message.to_lowercase();
+        lower.contains("google") && (message.contains("授权") || lower.contains("token"))
+    }
+
+    /// 启动（或复用）Google OAuth 会话。立即返回授权链接，浏览器由前端打开；
+    /// 后台等待本地回调并交换 token，前端通过 `google_auth_state` 轮询结果。
+    pub async fn google_auth_start(
+        self: &Arc<Self>,
+        dir_path: &str,
+        task_id: &str,
+    ) -> Result<GoogleAuthView, String> {
+        let _start_guard = self.google_auth_start_lock.lock().await;
+        let kb = self.kb(dir_path)?;
+        let task = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            let task = g.task.clone().ok_or_else(|| "尚未创建同步任务".to_string())?;
+            if task.id != task_id {
+                return Err("同步任务不存在".into());
+            }
+            if task.provider != "google" {
+                return Err("当前任务不是 Google Drive".into());
+            }
+            task
+        };
+        let key = (kb.dir_path.clone(), task_id.to_string());
+        let existing = self
+            .google_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        if let Some(handle) = existing {
+            let view = handle.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if view.state == "pending" && !handle.cancelled.load(Ordering::SeqCst) {
+                return Ok(view);
+            }
+            handle.cancelled.store(true, Ordering::SeqCst);
+            handle.cancel.notify_one();
+        }
+
+        let client_id = task.google_client_id.trim().to_string();
+        if client_id.is_empty() {
+            return Err("请填写 Google OAuth Client ID".into());
+        }
+        let client_secret = get_secret(&task.id, "google_client_secret")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("无法启动 Google 授权回调端口: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let redirect = format!("http://127.0.0.1:{port}/");
+        let verifier = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(verifier.as_bytes());
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize());
+        let oauth_state = uuid::Uuid::new_v4().simple().to_string();
+        let auth_url = format!(
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent&state={}",
+            url_encode(&client_id),
+            url_encode(&redirect),
+            url_encode("https://www.googleapis.com/auth/drive.file"),
+            url_encode(&challenge),
+            url_encode(&oauth_state)
+        );
+        let session_id = uuid::Uuid::new_v4().simple().to_string();
+        let view = GoogleAuthView {
+            task_id: task_id.to_string(),
+            state: "pending".into(),
+            message: "等待 Google 授权…".into(),
+            auth_url: Some(auth_url),
+        };
+        let handle = GoogleAuthHandle {
+            session_id: session_id.clone(),
+            view: Arc::new(Mutex::new(view.clone())),
+            cancel: Arc::new(tokio::sync::Notify::new()),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        self.google_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, handle.clone());
+
+        let manager = Arc::clone(self);
+        let dir_key = kb.dir_path.clone();
+        let task_id_owned = task_id.to_string();
+        let session_for_task = session_id;
+        let cancel = handle.cancel.clone();
+        let cancelled = handle.cancelled.clone();
+        tauri::async_runtime::spawn(async move {
+            let outcome = wait_for_google_oauth(
+                listener,
+                redirect,
+                oauth_state,
+                verifier,
+                client_id,
+                client_secret,
+                cancelled.clone(),
+                cancel,
+            )
+            .await;
+            let (state, message) = match outcome {
+                Ok(tokens) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        ("cancelled", "已取消 Google 授权".to_string())
+                    } else {
+                        match serde_json::to_string(&tokens) {
+                            Ok(raw) => {
+                                if manager.commit_google_tokens(
+                                    &dir_key,
+                                    &task_id_owned,
+                                    &session_for_task,
+                                    &raw,
+                                ) {
+                                    manager.mark_google_account(&dir_key, &task_id_owned);
+                                    ("success", "Google 授权成功".to_string())
+                                } else if cancelled.load(Ordering::SeqCst) {
+                                    ("cancelled", "已取消 Google 授权".to_string())
+                                } else {
+                                    (
+                                        "error",
+                                        "授权会话已失效或保存 Google 凭据失败，请重新授权"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                            Err(e) => {
+                                ("error", format!("保存 Google 授权信息失败: {e}"))
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if cancelled.load(Ordering::SeqCst) {
+                        ("cancelled", "已取消 Google 授权".to_string())
+                    } else {
+                        ("error", e)
+                    }
+                }
+            };
+            manager.finish_google_auth(
+                &dir_key,
+                &task_id_owned,
+                &session_for_task,
+                &state,
+                &message,
+            );
+        });
+        Ok(view)
+    }
+
+    /// 返回「打开云盘」地址：优先任务云端根文件夹，无法定位时回退 Drive 首页。
+    pub async fn google_drive_link(&self, dir_path: &str) -> Result<GoogleDriveLink, String> {
+        let kb = self.kb(dir_path)?;
+        let task = {
+            let g = kb.inner.lock().map_err(|e| e.to_string())?;
+            g.task
+                .clone()
+                .ok_or_else(|| "尚未创建同步任务".to_string())?
+        };
+        if task.provider != "google" {
+            return Err("当前任务不是 Google Drive".into());
+        }
+        let folder_id = match self.build_provider(&task).await {
+            Ok(RemoteClient::Google(client)) => client.existing_root_id().await.ok().flatten(),
+            _ => None,
+        };
+        Ok(match folder_id {
+            Some(id) if !id.is_empty() => GoogleDriveLink {
+                url: format!("https://drive.google.com/drive/folders/{}", id),
+                exact: true,
+            },
+            _ => GoogleDriveLink {
+                url: "https://drive.google.com/drive/my-drive".to_string(),
+                exact: false,
+            },
+        })
+    }
+
     pub async fn create_task(&self, dir_path: &str, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
         let kb = self.kb(dir_path)?;
         {
@@ -279,11 +607,15 @@ impl SyncManager {
 
     pub async fn reconfigure_task(&self, dir_path: &str, input: CreateTaskInput) -> Result<SyncSnapshot, String> {
         let kb = self.kb(dir_path)?;
+        if kb.running.load(Ordering::SeqCst) {
+            return Err("同步正在运行，请先取消或等待完成后再修改设置".into());
+        }
         let (task_id, old_provider, old_google_client_id) = {
             let g = kb.inner.lock().map_err(|e| e.to_string())?;
             let task = g.task.as_ref().ok_or_else(|| "尚未创建同步任务".to_string())?;
             (task.id.clone(), task.provider.clone(), task.google_client_id.clone())
         };
+        self.cancel_google_auth_for_task(&kb, &task_id);
         let root = input.root_path.trim().to_string();
         if root.is_empty() || !Path::new(&root).is_dir() {
             return Err("当前文档库路径无效".into());
@@ -308,6 +640,10 @@ impl SyncManager {
             } else {
                 get_secret(&task_id, "webdav_password")?;
             }
+            if old_provider != "webdav" {
+                delete_secret(&task_id, "google_tokens");
+                delete_secret(&task_id, "google_client_secret");
+            }
         } else {
             if input.google_client_id.as_deref().unwrap_or("").is_empty() {
                 return Err("请填写 Google OAuth Client ID".into());
@@ -321,6 +657,9 @@ impl SyncManager {
             if old_provider != "google" || old_google_client_id != new_client {
                 delete_secret(&task_id, "google_tokens");
             }
+            if old_provider != "google" {
+                delete_secret(&task_id, "webdav_password");
+            }
         }
         {
             let mut g = kb.inner.lock().map_err(|e| e.to_string())?;
@@ -333,9 +672,9 @@ impl SyncManager {
             task.provider = provider.clone();
             task.account = input.account.unwrap_or_default();
             task.remote_root = input.remote_root.trim().to_string();
-            task.webdav_url = input.webdav_url.unwrap_or_default();
-            task.webdav_username = input.webdav_username.unwrap_or_default();
-            task.google_client_id = input.google_client_id.unwrap_or_default();
+            task.webdav_url = if provider == "webdav" { input.webdav_url.unwrap_or_default() } else { String::new() };
+            task.webdav_username = if provider == "webdav" { input.webdav_username.unwrap_or_default() } else { String::new() };
+            task.google_client_id = if provider == "google" { input.google_client_id.unwrap_or_default() } else { String::new() };
             task.ignore_dirs = uniq(input.ignore_dirs);
             task.ignore_files = uniq(input.ignore_files);
             task.mode = engine::normalize_mode(input.mode.as_deref());
@@ -400,6 +739,9 @@ impl SyncManager {
             if let Some(v) = input.mode {
                 let normalized = engine::normalize_mode(Some(v.as_str()));
                 if normalized != task.mode {
+                    if kb.running.load(Ordering::SeqCst) {
+                        return Err("同步正在运行，请先取消或等待完成后再切换同步方向".into());
+                    }
                     task.mode = normalized;
                     reset_index_root = Some(task.root_path.clone());
                     g.message = "同步方向已切换：已重置同步索引，下次同步只复制不删除".into();
@@ -433,6 +775,7 @@ impl SyncManager {
             g.task.as_ref().map(|t| t.id.clone())
         };
         if let Some(id) = id {
+            self.cancel_google_auth_for_task(&kb, &id);
             delete_secret(&id, "webdav_password");
             delete_secret(&id, "google_client_secret");
             delete_secret(&id, "google_tokens");
@@ -660,33 +1003,6 @@ impl SyncManager {
         self.publish(kb);
     }
 
-    pub async fn google_auth(&self, dir_path: &str, task_id: &str) -> Result<(), String> {
-        let kb = self.kb(dir_path)?;
-        let task = {
-            let g = kb.inner.lock().map_err(|e| e.to_string())?;
-            g.task.clone().ok_or_else(|| "尚未创建同步任务".to_string())?
-        };
-        if task.id != task_id {
-            return Err("同步任务不存在".into());
-        }
-        if task.provider != "google" {
-            return Err("当前任务不是 Google Drive".into());
-        }
-        let client_secret = get_secret(&task.id, "google_client_secret")?;
-        let tokens = run_google_oauth(&task.google_client_id, &client_secret).await?;
-        let raw = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
-        set_secret(&task.id, "google_tokens", &raw)?;
-        if let Ok(mut g) = kb.inner.lock() {
-            if let Some(t) = g.task.as_mut() {
-                if t.id == task_id && t.account.trim().is_empty() {
-                    t.account = "Google 已授权".into();
-                }
-            }
-        }
-        let _ = Self::save_task(&kb);
-        self.set_status(&kb, "idle", "Google 授权成功，可以开始同步");
-        Ok(())
-    }
 }
 
 // ─────────────────────────── 旧版数据迁移 ───────────────────────────
@@ -755,85 +1071,172 @@ fn migrate_legacy_sync_storage() {
 
 // ─────────────────────────── OAuth / 存储 ───────────────────────────
 
-async fn run_google_oauth(client_id: &str, client_secret: &str) -> Result<GoogleTokens, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("无法启动本地授权回调: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect = format!("http://127.0.0.1:{port}/");
-    let verifier = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
+async fn write_google_callback(stream: &mut tokio::net::TcpStream, success: bool) {
+    use tokio::io::AsyncWriteExt;
+    let (status, body) = if success {
+        (
+            "200 OK",
+            "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:32px;line-height:1.7\"><h3>mdgo 已完成 Google 授权</h3><p>请返回 mdgo 应用，此页面可以关闭。</p></body></html>",
+        )
+    } else {
+        (
+            "400 Bad Request",
+            "<!doctype html><html><body style=\"font-family:system-ui,sans-serif;padding:32px;line-height:1.7\"><h3>Google 授权未完成</h3><p>请返回 mdgo 应用查看原因，此页面可以关闭。</p></body></html>",
+        )
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
-    let mut hasher = Sha256::new();
-    hasher.update(verifier.as_bytes());
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize());
-    let oauth_state = uuid::Uuid::new_v4().simple().to_string();
-    let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent&state={}",
-        url_encode(client_id),
-        url_encode(&redirect),
-        url_encode("https://www.googleapis.com/auth/drive.file"),
-        url_encode(&challenge),
-        url_encode(&oauth_state)
-    );
-    open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {e}"))?;
-    let accept = tokio::time::timeout(std::time::Duration::from_secs(180), listener.accept())
-        .await
-        .map_err(|_| "Google 授权超时".to_string())?
-        .map_err(|e| e.to_string())?;
-    let (mut stream, _) = accept;
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+fn query_params(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (
+                percent_decode(&key.replace('+', " ")),
+                percent_decode(&value.replace('+', " ")),
+            )
+        })
+        .collect()
+}
+
+async fn wait_for_google_oauth(
+    listener: tokio::net::TcpListener,
+    redirect: String,
+    expected_state: String,
+    verifier: String,
+    client_id: String,
+    client_secret: String,
+    cancelled: Arc<AtomicBool>,
+    cancel: Arc<tokio::sync::Notify>,
+) -> Result<GoogleTokens, String> {
+    use tokio::io::AsyncReadExt;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("已取消 Google 授权".into());
+    }
+    let accept = tokio::time::timeout(std::time::Duration::from_secs(180), listener.accept());
+    tokio::pin!(accept);
+    let accepted = tokio::select! {
+        _ = cancel.notified() => return Err("已取消 Google 授权".into()),
+        result = &mut accept => result
+            .map_err(|_| "等待 Google 授权超时（3 分钟）；请确认 OAuth 客户端类型为「桌面应用」，并已在浏览器中完成登录和允许访问".to_string())?
+            .map_err(|e| e.to_string())?,
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("已取消 Google 授权".into());
+    }
+    let (mut stream, _) = accepted;
     let mut buf = vec![0u8; 8192];
     let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
     let request = String::from_utf8_lossy(&buf[..n]).to_string();
     let first = request.lines().next().unwrap_or("");
-    let path = first.split_whitespace().nth(1).unwrap_or("");
-    let returned_state = path
-        .split(['?', '&'])
-        .find_map(|p| p.strip_prefix("state="))
-        .map(percent_decode)
-        .unwrap_or_default();
-    let code = path
-        .split(['?', '&'])
-        .find_map(|p| p.strip_prefix("code="))
-        .map(|v| percent_decode(v))
-        .ok_or_else(|| "Google 授权未返回 code".to_string())?;
-    if returned_state != oauth_state {
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-        return Err("Google 授权 state 校验失败".into());
+    let target = first.split_whitespace().nth(1).unwrap_or("");
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let params = query_params(query);
+    let returned_state = params.get("state").cloned().unwrap_or_default();
+    if returned_state != expected_state {
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err("Google 授权 state 校验失败，请重试".into());
     }
-    let body = "<html><body>mdgo 已完成 Google 授权，可以关闭此页面。</body></html>";
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let client = reqwest::Client::new();
+    if let Some(err) = params.get("error") {
+        let message = match err.as_str() {
+            "access_denied" => "你已取消或拒绝了 Google 授权".to_string(),
+            _ => {
+                let desc = params
+                    .get("error_description")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(err.as_str());
+                format!("Google 授权失败: {desc}")
+            }
+        };
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err(message);
+    }
+    let Some(code) = params.get("code").cloned() else {
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err("Google 授权未返回 code".into());
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err("已取消 Google 授权".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
     let resp = client
         .post("https://oauth2.googleapis.com/token")
         .form(&[
-            ("client_id", client_id),
-            ("client_secret", client_secret),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
             ("code", code.as_str()),
             ("code_verifier", verifier.as_str()),
             ("grant_type", "authorization_code"),
             ("redirect_uri", redirect.as_str()),
         ])
         .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("Google token 交换失败 HTTP {}", resp.status()));
+        .await;
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(e) => {
+            let _ = write_google_callback(&mut stream, false).await;
+            return Err(format!("Google token 交换请求失败: {e}"));
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        let message = match detail.as_str() {
+            "invalid_client" | "unauthorized_client" => {
+                "Google Client ID 或 Client Secret 不正确，请检查后重新填写".to_string()
+            }
+            "invalid_grant" => "Google 授权已失效或已被取消，请重新授权".to_string(),
+            "" => format!("Google token 交换失败 HTTP {status}"),
+            other => format!("Google token 交换失败（{other}），请检查 OAuth 客户端配置"),
+        };
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err(message);
     }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let access = json.get("access_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let refresh = json.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(json) => json,
+        Err(e) => {
+            let _ = write_google_callback(&mut stream, false).await;
+            return Err(format!("解析 Google token 响应失败: {e}"));
+        }
+    };
+    let access = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let refresh = json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if access.is_empty() || refresh.is_empty() {
-        return Err("Google 未返回完整 token（请确认已启用 offline access）".into());
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err(
+            "Google 未返回完整 token，请确认已在 OAuth 同意屏幕配置测试用户后重新授权"
+                .to_string(),
+        );
     }
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = write_google_callback(&mut stream, false).await;
+        return Err("已取消 Google 授权".into());
+    }
+    let _ = write_google_callback(&mut stream, true).await;
     Ok(GoogleTokens {
         access_token: access,
         refresh_token: refresh,
@@ -888,4 +1291,52 @@ fn percent_decode(value: &str) -> String {
     percent_encoding::percent_decode_str(value)
         .decode_utf8_lossy()
         .to_string()
+}
+
+#[cfg(test)]
+mod oauth_state_tests {
+    use super::*;
+
+    #[test]
+    fn query_params_decodes_percent_and_plus() {
+        let params = query_params("code=a%2Fb%2Bc&state=abc+def&empty=");
+        assert_eq!(params.get("code").map(String::as_str), Some("a/b+c"));
+        assert_eq!(params.get("state").map(String::as_str), Some("abc def"));
+        assert_eq!(params.get("empty").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn identifies_google_auth_errors_for_status_recovery() {
+        assert!(SyncManager::is_google_auth_error_message(
+            "Google 授权已过期，请重新授权"
+        ));
+        assert!(SyncManager::is_google_auth_error_message(
+            "Google token 刷新失败 HTTP 401"
+        ));
+        assert!(!SyncManager::is_google_auth_error_message("网络连接超时"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_oauth_wait_returns_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let notify = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            notify.notify_one();
+        });
+        let result = wait_for_google_oauth(
+            listener,
+            "http://127.0.0.1/".into(),
+            "state".into(),
+            "verifier".into(),
+            "client".into(),
+            "secret".into(),
+            cancelled,
+            cancel,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("已取消"));
+    }
 }

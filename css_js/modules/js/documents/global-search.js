@@ -1442,12 +1442,12 @@ ${body}
             left = '<span>正在建立索引…</span><span class="gs-progress on"><span class="gs-progress-bar" id="gs-bar"></span></span><span id="gs-bar-text"></span>';
         } else if (!st.status || st.status === 'unknown' || !(Number(st.chunk_count) > 0)) {
             left = '<span class="gs-meta-warn">知识库尚未建索引：当前仅文件名检索</span>' +
-                '<button class="gs-btn" data-gs-act="build">立即建立索引</button>';
+                '<button class="gs-chip" data-gs-act="build">立即建立索引</button>';
         } else {
             const stale = st.stale ? '<span class="gs-meta-warn">索引已过期' +
                 (Array.isArray(st.stale_kinds) && st.stale_kinds.length ? '（' + st.stale_kinds.join('/') + '）' : '') + '</span>' : '';
             left = '<span>索引 <b>' + (st.file_count || 0) + '</b> 文件 / <b>' + (st.chunk_count || 0) + '</b> 文本块</span>' +
-                stale + '<button class="gs-btn" data-gs-act="refresh" style="padding: 1px 4px;">刷新状态</button>';
+                stale + '<button class="gs-chip" data-gs-act="refresh" style="padding: 1px 4px;">刷新状态</button>';
         }
         box.innerHTML = left + '<span class="gs-spacer"></span>';
     }

@@ -85,16 +85,25 @@
     position: relative;
     z-index: 5;
     flex: none;
+    background: var(--color-bg);
+    container-type: inline-size;
+    container-name: vpnbar;
+}
+
+.vpn-status-inner {
     height: 42px;
-    display: flex;
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto auto;
     align-items: center;
-    gap: 14px;
+    column-gap: 8px;
     padding: 0 10px;
+    box-sizing: border-box;
     background: var(--color-bg);
 }
 
 .vpn-status-group {
     position: relative;
+    flex: none;
     height: 30px;
     display: flex;
     align-items: center;
@@ -112,8 +121,7 @@
     height: 26px;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 0 8px 0 6px;
+    gap: 4px;
     border: 0;
     border-radius: 7px;
     background: transparent;
@@ -207,13 +215,6 @@
 
 .vpn-power .vpn-switch {
     pointer-events: none;
-}
-
-.vpn-vsep {
-    width: 1px;
-    height: 18px;
-    background: var(--color-border-light);
-    margin: 0 3px;
 }
 
 .vpn-meta {
@@ -345,16 +346,19 @@
 .vpn-mode-seg {
     display: inline-flex;
     align-items: center;
+    flex: none;
     gap: 2px;
     height: 30px;
     padding: 2px 4px;
     border-radius: 8px;
     background: #f1f4f8;
+    white-space: nowrap;
 }
 
 .vpn-mode-seg button {
+    flex: none;
     height: 26px;
-    padding: 0 11px;
+    padding: 0 8px;
     border: 0;
     border-radius: 6px;
     background: transparent;
@@ -362,6 +366,7 @@
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    white-space: nowrap;
 }
 
 .vpn-mode-seg button:hover {
@@ -382,6 +387,8 @@
 .vpn-now {
     display: inline-flex;
     align-items: center;
+    min-width: 0;
+    max-width: 100%;
     gap: 5px;
     font-size: 12px;
     color: var(--color-text-tertiary);
@@ -390,12 +397,17 @@
 }
 
 .vpn-now b {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--todo-event-purple-text);
     font-weight: 600;
     font-size: 12.5px;
 }
 
 .vpn-now svg {
+    flex: none;
     width: 12px;
     height: 12px;
     color: var(--color-text-tertiary);
@@ -409,6 +421,8 @@
     position: relative;
     display: inline-flex;
     align-items: center;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .vpn-node-picker {
@@ -533,6 +547,7 @@
 .vpn-rate {
     display: flex;
     align-items: center;
+    flex: none;
     gap: 14px;
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
@@ -555,6 +570,32 @@
 
 .vpn-rate-down {
     color: var(--color-primary);
+}
+
+.vpn-status-inner > .vpn-diag-btn {
+    flex: none;
+    white-space: nowrap;
+}
+
+/* 窗口较窄时改为两行：第一行开关/模式/诊断，第二行当前节点/速率。
+   以顶栏自身宽度判断，侧边栏展开或收起时也能正确适配。 */
+@container vpnbar (max-width: 960px) {
+    .vpn-status-inner {
+        height: auto;
+        min-height: 42px;
+        grid-template-columns: auto auto minmax(0, 1fr) auto;
+        grid-template-areas:
+            "status mode . diag"
+            "now now now rate";
+        row-gap: 6px;
+        padding: 6px 10px;
+    }
+
+    .vpn-status-inner > .vpn-status-group { grid-area: status; }
+    .vpn-status-inner > .vpn-mode-seg { grid-area: mode; }
+    .vpn-status-inner > .vpn-now-wrap { grid-area: now; }
+    .vpn-status-inner > .vpn-rate { grid-area: rate; justify-self: end; }
+    .vpn-status-inner > .vpn-diag-btn { grid-area: diag; justify-self: end; }
 }
 
 /* ───────── Tab ───────── */

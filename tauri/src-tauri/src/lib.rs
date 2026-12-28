@@ -1295,7 +1295,10 @@ pub fn run() {
             commands::sync::sync_remove_task,
             commands::sync::sync_start,
             commands::sync::sync_cancel,
-            commands::sync::sync_google_auth,
+            commands::sync::sync_google_auth_start,
+            commands::sync::sync_google_auth_state,
+            commands::sync::sync_google_auth_cancel,
+            commands::sync::sync_google_drive_link,
             // ── Dashboard 左卡片快捷面板聚合 ──
             commands::dashboard::dashboard_quick_overview,
             // ── Dashboard 右卡片 Agent 总览 ──

@@ -118,11 +118,17 @@ struct ConnMeta {
 
 impl ApiClient {
     pub fn new(ports: &Ports, secret: &str, timeout: Duration) -> Self {
+        // 本地控制器只监听 127.0.0.1，必须绕过系统代理。
+        // reqwest 0.12 默认启用 system-proxy；Windows 的 ProxyOverride（127.* 等）
+        // 不一定能挡住该模式，系统代理开启时请求会被转给代理（实测 502），
+        // 导致 mihomo 已就绪但 /version 一直失败、最终误报「内核启动超时」。
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let stream_http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

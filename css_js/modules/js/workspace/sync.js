@@ -66,6 +66,8 @@
     let unlistenProgress = null;
     let syncStarting = false;
     let progressTimer = null;
+    let authSeq = 0;
+    let execSeq = 0;
     // Tauri v2 默认注入 window.__TAURI__；部分打包配置只暴露 __TAURI_INTERNALS__。
     // 两种入口都探测，避免桌面端被误判成 Web 预览。
     const tauriInvoke =
@@ -87,6 +89,10 @@
         backendStatus: '',
         backendMessage: '',
         progress: null,
+        // 当前 Google OAuth 交互会话：{ scope, taskId, state, message, authUrl, timer, token, autoStart }
+        auth: null,
+        // 向导执行面板：{ token, provider, taskId, stage, saved, authorized, errorStage, error, message }
+        exec: null,
         recentFilter: 'all',
         recentSearch: '',
         recentLimit: 20,
@@ -151,6 +157,16 @@
         state.backendAuthorized = !!snap.authorized;
         state.progress = snap.progress || state.progress;
         state.task = normalizeTask(snap.task);
+        if (state.auth && (!state.task || state.auth.taskId !== state.task.id)) {
+            stopAuthTimer(state.auth);
+            state.auth = null;
+        }
+        if (state.exec && state.exec.taskId && (!state.task || state.task.id !== state.exec.taskId)) {
+            if (state.auth) stopAuthTimer(state.auth);
+            state.auth = null;
+            state.exec = null;
+            state.modal = '';
+        }
         state.backendHistory = (snap.history || []).map((r) => ({
             id: r.id,
             startedAt: r.started_at,
@@ -176,6 +192,207 @@
         } catch (e) {
             notify('读取同步状态失败：' + (e && e.message ? e.message : e), 'error');
         }
+    }
+
+    function authForTask(taskId) {
+        return state.auth && state.auth.taskId === taskId ? state.auth : null;
+    }
+
+    function stopAuthTimer(auth) {
+        if (auth && auth.timer) {
+            clearInterval(auth.timer);
+            auth.timer = null;
+        }
+    }
+
+    function clearAuthState() {
+        if (state.auth) stopAuthTimer(state.auth);
+        state.auth = null;
+    }
+
+    function newAuthSession(scope, taskId, autoStart) {
+        if (state.auth) stopAuthTimer(state.auth);
+        const auth = {
+            scope,
+            taskId,
+            state: 'pending',
+            message: '正在打开 Google 授权页面…',
+            authUrl: '',
+            autoStart: !!autoStart,
+            timer: null,
+            token: ++authSeq,
+            failures: 0,
+        };
+        state.auth = auth;
+        return auth;
+    }
+
+    function cancelOrphanAuthSession(taskId) {
+        // 同一任务已有新会话时不能按 taskId 取消，否则会误杀新会话。
+        if (!taskId || !hasBackend) return;
+        if (state.auth && state.auth.taskId === taskId) return;
+        invoke('sync_google_auth_cancel', { taskId }).catch(() => {});
+    }
+
+    function isGoogleAuthFailure() {
+        if (!state.task || state.task.provider !== 'google') return false;
+        if (state.backendStatus !== 'error') return false;
+        return /Google.*(授权|token)|(授权|token).*Google|Google token/i.test(String(state.backendMessage || ''));
+    }
+
+    function startAuthPolling(auth) {
+        stopAuthTimer(auth);
+        const token = auth.token;
+        auth.timer = setInterval(async () => {
+            if (!mounted || state.auth !== auth || auth.token !== token || auth.state !== 'pending') {
+                stopAuthTimer(auth);
+                return;
+            }
+            try {
+                const view = await invoke('sync_google_auth_state', { taskId: auth.taskId });
+                if (!mounted || state.auth !== auth || auth.token !== token) {
+                    stopAuthTimer(auth);
+                    return;
+                }
+                auth.failures = 0;
+                if (view && view.state && view.state !== 'pending') {
+                    stopAuthTimer(auth);
+                    auth.state = view.state;
+                    auth.message = view.message || '';
+                    auth.authUrl = view.authUrl || '';
+                    await handleAuthTerminal(auth);
+                }
+            } catch (e) {
+                auth.failures = (auth.failures || 0) + 1;
+                if (auth.failures >= 3) {
+                    stopAuthTimer(auth);
+                    auth.state = 'error';
+                    auth.message = '读取 Google 授权状态失败：' + errorMessage(e);
+                    await handleAuthTerminal(auth);
+                }
+            }
+        }, 700);
+    }
+
+    async function handleAuthTerminal(auth) {
+        if (state.auth !== auth) return;
+        if (auth.scope === 'wizard') {
+            await handleWizardAuthResult(auth);
+            return;
+        }
+        if (auth.state === 'success') {
+            const autoStart = auth.autoStart;
+            clearAuthState();
+            await refreshBackend();
+            const task = state.task;
+            const canAuto = autoStart && task && task.provider === 'google' && !task.paused
+                && state.backendStatus !== 'running' && state.backendStatus !== 'cancelling';
+            render();
+            if (canAuto) {
+                await startSyncFromAuth();
+            } else {
+                notify('Google 授权已更新', 'success');
+            }
+            return;
+        }
+        if (auth.state === 'cancelled') {
+            clearAuthState();
+            render();
+            notify('已取消 Google 授权', 'info');
+            return;
+        }
+        // error：保留 state.auth，供页面内联展示错误与重试入口
+        render();
+    }
+
+    async function startGoogleAuthForTask(taskId, scope, autoStart) {
+        if (!hasBackend) {
+            notify('未检测到 Tauri 桌面端命令：请从 mdgo 桌面应用运行', 'error');
+            return null;
+        }
+        const auth = newAuthSession(scope, taskId, autoStart);
+        render();
+        try {
+            const view = await invoke('sync_google_auth_start', { taskId });
+            if (state.auth !== auth) {
+                // 请求返回前用户已取消/关闭：终止刚创建的会话，避免遗留 3 分钟后台等待。
+                if (view && view.state === 'pending') {
+                    cancelOrphanAuthSession(taskId);
+                }
+                return null;
+            }
+            auth.state = view.state || 'pending';
+            auth.authUrl = view.authUrl || '';
+            if (auth.state === 'pending') {
+                const ok = auth.authUrl ? await openExternalUrl(auth.authUrl) : false;
+                if (state.auth !== auth) {
+                    cancelOrphanAuthSession(taskId);
+                    return null;
+                }
+                auth.message = ok
+                    ? '已在系统浏览器打开 Google 授权页面，请登录并允许 mdgo 访问 Google Drive。'
+                    : '无法自动打开浏览器，请点击「重新打开授权页面」。';
+                render();
+                startAuthPolling(auth);
+                return auth;
+            }
+            auth.message = view.message || '';
+            await handleAuthTerminal(auth);
+            return auth;
+        } catch (e) {
+            if (state.auth !== auth) return null;
+            auth.state = 'error';
+            auth.authUrl = '';
+            auth.message = '启动 Google 授权失败：' + errorMessage(e);
+            if (scope === 'wizard') {
+                await handleWizardAuthResult(auth);
+            } else {
+                render();
+            }
+            return auth;
+        }
+    }
+
+    async function reopenGoogleAuth() {
+        const auth = state.auth;
+        if (!auth) return;
+        if (auth.state === 'pending' && auth.authUrl) {
+            const ok = await openExternalUrl(auth.authUrl);
+            if (!ok) notify('无法打开浏览器，请重试', 'error');
+            return;
+        }
+        if (auth.state === 'error') {
+            await startGoogleAuthForTask(auth.taskId, auth.scope, auth.autoStart);
+        }
+    }
+
+    async function cancelGoogleAuthFlow() {
+        const auth = state.auth;
+        if (!auth) return;
+        stopAuthTimer(auth);
+        auth.state = 'cancelled';
+        if (hasBackend && auth.taskId) {
+            try {
+                await invoke('sync_google_auth_cancel', { taskId: auth.taskId });
+            } catch (e) {
+                console.warn('[云同步] 取消 Google 授权失败:', e);
+            }
+        }
+        if (state.auth === auth) state.auth = null;
+        render();
+        notify('已取消 Google 授权', 'info');
+    }
+
+    function resetTransientFlows() {
+        const auth = state.auth;
+        if (auth) {
+            stopAuthTimer(auth);
+            if (auth.state === 'pending' && hasBackend && auth.taskId) {
+                invoke('sync_google_auth_cancel', { taskId: auth.taskId }).catch(() => {});
+            }
+            state.auth = null;
+        }
+        state.exec = null;
     }
 
     function scheduleProgressRender() {
@@ -233,6 +450,39 @@
             window.showNotification(msg, type || 'info');
         } else {
             console.log('[云同步]', msg);
+        }
+    }
+
+    function errorMessage(e) {
+        if (!e) return '未知错误';
+        return String(e.message || e);
+    }
+
+    /** 页面级确认框（不调用 window.confirm，避免 Tauri WebView2 弹出系统原生对话框）。 */
+    function confirmInPage(title, message, options) {
+        return new Promise((resolve) => {
+            const modal = window.showConfirmModal;
+            if (typeof modal !== 'function') {
+                notify('当前环境无法显示确认弹窗，操作已取消', 'error');
+                resolve(false);
+                return;
+            }
+            modal(title, message, (confirmed) => resolve(!!confirmed), options || {});
+        });
+    }
+
+    async function openExternalUrl(url) {
+        const target = String(url || '').trim();
+        if (!target) return false;
+        try {
+            if (tauriInvoke) {
+                await tauriInvoke('open_url', { url: target });
+                return true;
+            }
+            return !!window.open(target, '_blank', 'noopener,noreferrer');
+        } catch (e) {
+            console.warn('[云同步] 打开外部链接失败:', e);
+            return false;
         }
     }
 
@@ -446,14 +696,46 @@
         </div>`;
     }
 
+    function googleAuthInline(taskId) {
+        const auth = authForTask(taskId);
+        if (!auth) return '';
+        if (auth.state === 'pending') {
+            return `<div class="sync-auth-panel pending">
+                <div class="sync-auth-inline"><span class="sync-spinner"></span><span>${esc(auth.message || '等待 Google 授权…')}</span></div>
+                <div class="sync-auth-actions">
+                    ${auth.authUrl ? '<button class="btn btn-purple btn-sm" data-sync-act="auth-reopen">重新打开授权页面</button>' : ''}
+                    <button class="btn btn-sm" data-sync-act="auth-cancel">取消</button>
+                </div>
+            </div>`;
+        }
+        if (auth.state === 'error') {
+            return `<div class="sync-auth-panel error">
+                <div>${esc(auth.message || 'Google 授权失败')}</div>
+                <div class="sync-auth-actions">
+                    <button class="btn btn-primary btn-sm" data-sync-act="auth-retry">重试授权</button>
+                    <button class="btn btn-sm" data-sync-act="auth-cancel">取消</button>
+                </div>
+            </div>`;
+        }
+        return '';
+    }
+
     function settingsPage() {
         const task = state.task;
+        const google = task.provider === 'google';
+        const auth = google ? authForTask(task.id) : null;
+        const authBusy = !!(auth && auth.state === 'pending');
+        const googleActions = google
+            ? `<button class="btn btn-purple btn-sm" data-sync-act="google-auth" ${authBusy ? 'disabled' : ''}>${authBusy ? '等待授权…' : (state.backendAuthorized ? '重新授权' : '授权 Google')}</button>
+               <button class="btn btn-sm btn-success" data-sync-act="open-drive" ${!state.backendAuthorized || authBusy ? 'disabled' : ''} title="${state.backendAuthorized ? '在系统浏览器中打开 Google Drive 云端文件夹' : '完成授权后可打开云盘'}" aria-label="打开云盘">打开云盘</button>`
+            : '';
         return `<div class="sync-settings-layout">
             <div class="sync-settings-main">
                 <section class="sync-card">
                     <div class="sync-card-head"><span class="sync-card-title">云盘连接</span><span class="pill ${state.backendAuthorized ? 'green' : 'warn'}">${state.backendAuthorized ? '已连接' : '待授权'}</span><span class="spacer"></span><span class="card-sub">Google 与 WebDAV 只能选择一个</span></div>
                     <div class="sync-card-body">
-                        <div class="sync-provider-row">${providerIcon(task.provider, 34)}<div><div class="sync-provider-name">${PROVIDERS[task.provider].name}</div><div class="sync-provider-sub">${esc(task.account || (state.backendAuthorized ? '已授权' : '待授权'))} · ${esc(task.provider === 'webdav' ? (task.webdavUrl || '未设置') : (task.remote || '待设置'))}</div></div><div class="sync-provider-actions">${task.provider === 'google' ? `<button class="btn btn-purple btn-sm" data-sync-act="google-auth">${state.backendAuthorized ? '重新授权' : '授权 Google'}</button>` : ''}</div></div>
+                        <div class="sync-provider-row">${providerIcon(task.provider, 34)}<div><div class="sync-provider-name">${PROVIDERS[task.provider].name}</div><div class="sync-provider-sub">${esc(task.account || (state.backendAuthorized ? '已授权' : '待授权'))} · ${esc(task.provider === 'webdav' ? (task.webdavUrl || '未设置') : (task.remote || '待设置'))}</div></div><div class="sync-provider-actions">${googleActions}</div></div>
+                        ${google ? googleAuthInline(task.id) : ''}
                         <div class="sync-mutual-note">切换云盘会清除当前授权与连接，需要重新完成 1–4 步设置。</div>
                     </div>
                 </section>
@@ -543,11 +825,21 @@
                     ${formInput('sync-webdav-pass', '密码', state.form.password, '••••••••', 'password')}
                     <div class="notice info">URL 指向要同步的云端文件夹（需已存在）；密码保存到系统钥匙串，不写入配置文件。</div>`;
             }
-            return `${stepHead('连接 Google Drive', '填写 Google OAuth 桌面客户端信息；账户授权在任务创建后完成。')}
+            return `${stepHead('配置 Google OAuth 应用', '填写 Google Cloud 桌面应用凭据。完成后面的范围设置后，点击「授权并开始同步」会自动打开浏览器完成账号授权。')}
                 ${formInput('sync-google-client-id', 'OAuth Client ID', state.form.googleClientId, 'xxxxx.apps.googleusercontent.com')}
                 ${formInput('sync-google-client-secret', 'OAuth Client Secret', state.form.googleClientSecret, '••••••••', 'password')}
                 ${formInput('sync-google-account', '账号标识（可选）', state.form.account, 'me@example.com', 'email')}
-                <div class="notice info">在 Google Cloud Console 创建「桌面应用」OAuth 客户端并启用 Drive API。凭据只保存到系统钥匙串；任务创建后再点击「授权 Google」。</div>`;
+                <div class="notice info sync-google-guide">
+                    <div class="sync-google-guide-title">如何获取 Client ID 和 Client Secret</div>
+                    <ol class="sync-google-guide-steps">
+                        <li>打开 <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">Google Cloud Console</a>，选择或新建一个项目。</li>
+                        <li>进入 <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">Google Drive API</a> 页面并点击「启用」。</li>
+                        <li>在 <a href="https://console.cloud.google.com/apis/credentials/consent" target="_blank" rel="noopener noreferrer">OAuth 同意屏幕</a> 按页面提示完成配置；测试阶段请把自己的 Google 账号加入「测试用户」。</li>
+                        <li>打开 <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener noreferrer">Google Cloud 凭据页面</a>，点击「创建凭据 → OAuth 客户端 ID」，应用类型选择「桌面应用」。</li>
+                        <li>创建后复制生成的 Client ID 和 Client Secret，填入上方输入框。</li>
+                    </ol>
+                    <div class="sync-google-guide-note">以上链接会在系统浏览器中打开。凭据只保存到系统钥匙串；最后一步点击「授权并开始同步」后，会自动在系统浏览器中完成账号授权。</div>
+                </div>`;
         }
         if (state.step === 3) {
             return `${stepHead('确认文档库与忽略规则', '同步范围固定为当前文档库的全部文件和文件夹。你只需要设置云端目标与忽略规则。')}
@@ -564,41 +856,191 @@
                 <div class="hint" style="margin-top:8px">忽略文件夹和忽略文件默认取自设置中的目录/文件黑名单，可增删。支持类似 .gitignore 的写法，以 / 结尾表示文件夹。</div>`;
         }
         const reset = state.modalMode === 'reset';
+        const google = state.form.provider === 'google';
+        const googleAuthorized = google && !!(state.task && state.task.provider === 'google' && state.backendAuthorized);
         return `${stepHead(reset ? '确认并保存设置' : '确认创建系统同步任务', reset ? '保存后替换当前同步配置；不会删除本地或云端文件。' : '创建后立即开始同步；同步过程中可以取消。')}
             <div class="preview-pair">
                 ${providerIcon(state.form.provider, 28)}
                 <div><div style="font-size:12px;font-weight:650">${esc(state.form.name || baseName(state.rootPath))} <span style="color:#9aa4b2">${normalizeMode(state.form.mode) === 'remote' ? '←' : '→'}</span> ${PROVIDERS[state.form.provider].name} · ${esc(state.form.provider === 'webdav' ? (state.form.url || 'WebDAV') : (state.form.remote || 'mdgo/' + baseName(state.rootPath)))}</div><div class="hint" style="margin-top:3px">${esc(state.rootPath)}</div></div>
                 <div class="spacer"></div><span class="pill sync">${MODE_META[normalizeMode(state.form.mode)].label}</span>
             </div>
+            ${google ? `<div class="sync-google-auth-summary">
+                <div><span>Google 账号</span><b>${googleAuthorized ? '已授权' : '尚未授权'}</b></div>
+                <small>${googleAuthorized ? '点击后直接开始同步。' : '点击「授权并开始同步」后将在系统浏览器中完成授权。'}</small>
+            </div>` : ''}
             <div class="hint" style="margin:8px 0 0">同步方向：<b>${modeShort(state.form.mode)}</b></div>
-            <div class="notice">${MODE_META[normalizeMode(state.form.mode)].desc} 同步只以所选方向复制与更新；目标端从未同步过的文件不会被删除（首次同步安全）。</div>`;
+            <div class="notice">${MODE_META[normalizeMode(state.form.mode)].desc} 同步只以所选方向复制与更新；目标端从未同步过的文件不会被删除（首次同步安全）。</div>
+            <div class="sync-exec-note">${google
+                ? (googleAuthorized ? '将自动完成：保存配置 → 开始同步，无需再次点击。' : '将自动完成：保存配置 → 打开浏览器授权 → 开始首次同步，无需再次点击。')
+                : '点击后保存配置并开始同步。'}</div>`;
+    }
+
+    function stepperHtml() {
+        const labels = ['选择云盘', state.form.provider === 'webdav' ? '连接 WebDAV' : '配置 Google 应用', '同步范围与规则', '确认并开始'];
+        return `<div class="stepper">${labels.map((label, i) => {
+            const n = i + 1;
+            return `<span class="step ${state.step === n ? 'active' : state.step > n ? 'done' : ''}"><span class="num">${state.step > n ? '✓' : n}</span>${label}</span>${i < labels.length - 1 ? '<span class="step-line"></span>' : ''}`;
+        }).join('')}</div>`;
+    }
+
+    function primaryActionLabel() {
+        const reset = state.modalMode === 'reset';
+        const google = state.form.provider === 'google';
+        const googleAuthorized = google && !!(state.task && state.task.provider === 'google' && state.backendAuthorized);
+        if (google && !googleAuthorized) return '授权并开始同步';
+        return reset ? '保存并开始同步' : '开始同步';
+    }
+
+    function wizardFooterHtml() {
+        return `<button class="btn btn-purple btn-sm" data-sync-act="close">取消</button><div class="spacer"></div>
+            ${state.step > 1 ? '<button class="btn btn-purple btn-sm" data-sync-act="step-back">上一步</button>' : ''}
+            ${state.step < 4
+                ? '<button class="btn btn-primary btn-sm" data-sync-act="step-next">下一步</button>'
+                : `<button class="btn btn-primary btn-sm" data-sync-act="create-task">${primaryActionLabel()}</button>`}`;
+    }
+
+    function execRow(num, title, stepState, detail) {
+        const dot = stepState === 'done' ? '✓'
+            : stepState === 'active' ? '<span class="sync-spinner"></span>'
+            : stepState === 'error' ? '!' : String(num);
+        return `<li class="sync-exec-step ${stepState}">
+            <span class="sync-exec-dot">${dot}</span>
+            <div class="sync-exec-main">
+                <div class="sync-exec-title">${title}</div>
+                ${detail ? `<div class="sync-exec-detail">${detail}</div>` : ''}
+            </div>
+        </li>`;
+    }
+
+    function executionBody() {
+        const exec = state.exec;
+        if (!exec) return '';
+        const google = exec.provider === 'google';
+        const auth = google && state.auth && state.auth.scope === 'wizard' && state.auth.taskId === exec.taskId
+            ? state.auth : null;
+        const saveState = exec.stage === 'saving' ? 'active' : (exec.errorStage === 'save' ? 'error' : 'done');
+        let authState = 'pending';
+        let authDetail = '';
+        if (google) {
+            if (exec.authorized) {
+                authState = 'done';
+                authDetail = '已连接 Google 账号';
+            } else if (exec.stage === 'authorizing') {
+                authState = 'active';
+                if (auth && auth.state === 'pending') {
+                    authDetail = `<div class="sync-auth-inline"><span class="sync-spinner"></span><span>${esc(auth.message || '等待 Google 授权…')}</span></div>
+                        <div class="sync-auth-actions">
+                            ${auth.authUrl ? '<button class="btn btn-purple btn-sm" data-sync-act="auth-reopen">重新打开授权页面</button>' : ''}
+                            <button class="btn btn-sm" data-sync-act="auth-cancel">取消</button>
+                        </div>`;
+                } else {
+                    authDetail = '<div class="sync-auth-inline"><span class="sync-spinner"></span><span>等待 Google 授权…</span></div>';
+                }
+            } else if (exec.errorStage === 'auth') {
+                authState = 'error';
+                authDetail = esc(exec.error || 'Google 授权失败');
+            }
+        }
+        let startState = 'pending';
+        let startDetail = '';
+        if (exec.stage === 'starting') {
+            startState = 'active';
+            startDetail = google ? '正在启动首次同步…' : '正在启动同步…';
+        } else if (exec.stage === 'success') {
+            startState = 'done';
+        } else if (exec.errorStage === 'start') {
+            startState = 'error';
+            startDetail = esc(exec.error || '开始同步失败');
+        }
+
+        const rows = [];
+        rows.push(execRow(1, '保存同步配置', saveState,
+            exec.stage === 'saving' ? '正在保存同步配置…'
+                : (exec.errorStage === 'save' ? esc(exec.error || '保存失败') : '配置已保存')));
+        if (google) {
+            rows.push(execRow(rows.length + 1, '授权 Google 账号', authState,
+                authDetail || (authState === 'error' ? esc(exec.error || 'Google 授权失败') : '等待上一步')));
+        }
+        rows.push(execRow(rows.length + 1, google ? '开始首次同步' : '开始同步', startState,
+            startDetail || (startState === 'pending' ? '等待上一步' : '')));
+
+        let errorBox = '';
+        if (exec.stage === 'error') {
+            if (exec.errorStage === 'save') {
+                errorBox = `<div class="sync-exec-error">
+                    <div class="sync-exec-error-title">保存失败</div>
+                    <div>${esc(exec.error || '请检查配置后重试')}</div>
+                    <div class="sync-exec-actions">
+                        <button class="btn btn-primary btn-sm" data-sync-act="exec-back-save">返回修改</button>
+                        <button class="btn btn-sm" data-sync-act="exec-later">关闭</button>
+                    </div>
+                </div>`;
+            } else if (exec.errorStage === 'auth') {
+                errorBox = `<div class="sync-exec-error">
+                    <div class="sync-exec-error-title">Google 授权未完成</div>
+                    <div>${esc(exec.error || '请重试授权')}</div>
+                    <div class="sync-exec-actions">
+                        <button class="btn btn-primary btn-sm" data-sync-act="exec-retry-auth">重试授权</button>
+                        <button class="btn btn-purple btn-sm" data-sync-act="exec-back-auth">返回修改凭据</button>
+                        <button class="btn btn-sm" data-sync-act="exec-later">稍后处理</button>
+                    </div>
+                </div>`;
+            } else {
+                errorBox = `<div class="sync-exec-error">
+                    <div class="sync-exec-error-title">首次同步未启动</div>
+                    <div>${esc(exec.error || '开始同步失败')}</div>
+                    <div class="sync-exec-actions">
+                        <button class="btn btn-primary btn-sm" data-sync-act="exec-retry-start">重试开始同步</button>
+                        <button class="btn btn-sm" data-sync-act="exec-later">稍后处理</button>
+                    </div>
+                </div>`;
+            }
+        }
+        const title = exec.stage === 'saving' ? '正在完成同步设置'
+            : (google && exec.stage === 'authorizing' ? '连接 Google Drive'
+                : (exec.stage === 'error' ? '同步设置未完成' : '正在启动同步'));
+        const desc = google
+            ? (exec.stage === 'authorizing'
+                ? '请在系统浏览器中完成 Google 授权，授权成功后会自动继续，无需再次点击。'
+                : '正在按顺序完成配置、授权与首次同步。')
+            : '正在保存配置并启动同步。';
+        return `<div class="sync-exec-panel">
+            <h2 class="sync-wizard-title">${title}</h2>
+            <p class="sync-wizard-desc">${desc}</p>
+            <ol class="sync-exec-steps">${rows.join('')}</ol>
+            ${errorBox}
+            <div class="sync-exec-note">请保持 mdgo 运行；关闭弹窗后可在云同步页继续未完成的步骤。</div>
+        </div>`;
     }
 
     function dialog() {
         if (state.modal !== 'add') return '';
         const reset = state.modalMode === 'reset';
+        if (state.exec) {
+            const title = state.exec.provider === 'google' ? '连接 Google Drive'
+                : (state.exec.wasReset ? '重新设置同步' : '开始同步');
+            return `<div class="sync-dialog-overlay" data-sync-close="1">
+                <section class="sync-dialog" role="dialog" aria-modal="true" aria-label="同步设置">
+                    <header class="sync-dialog-head"><span>${title}</span><button class="icon-x" data-sync-act="close" aria-label="关闭">×</button></header>
+                    <div class="sync-dialog-body">${executionBody()}</div>
+                </section>
+            </div>`;
+        }
         return `<div class="sync-dialog-overlay" data-sync-close="1">
             <section class="sync-dialog" role="dialog" aria-modal="true" aria-label="同步设置">
                 <header class="sync-dialog-head"><span>${reset ? '重新设置同步' : '添加同步'}</span><button class="icon-x" data-sync-act="close" aria-label="关闭">×</button></header>
                 <div class="sync-dialog-body">
-                    <div class="stepper">${[1, 2, 3, 4].map((n, i) => `<span class="step ${state.step === n ? 'active' : state.step > n ? 'done' : ''}"><span class="num">${state.step > n ? '✓' : n}</span>${['选择云盘', '连接账户', '文档库与忽略', '确认'][i]}</span>${i < 3 ? '<span class="step-line"></span>' : ''}`).join('')}</div>
+                    ${stepperHtml()}
                     ${wizardBody()}
                 </div>
-                <footer class="sync-dialog-foot">
-                    <button class="btn btn-purple btn-sm" data-sync-act="close">取消</button><div class="spacer"></div>
-                    ${state.step > 1 ? '<button class="btn btn-purple btn-sm" data-sync-act="step-back">上一步</button>' : ''}
-                    ${state.step < 4 ? '<button class="btn btn-primary btn-sm" data-sync-act="step-next">下一步</button>' : `<button class="btn btn-primary btn-sm" data-sync-act="create-task">${reset ? '保存设置' : '同步开始'}</button>`}
-                </footer>
+                <footer class="sync-dialog-foot">${wizardFooterHtml()}</footer>
             </section>
         </div>`;
     }
 
     function updateDialog() {
         if (!root || state.modal !== 'add') return;
-        const body = root.querySelector('.sync-dialog-body');
-        if (body) body.innerHTML = `<div class="stepper">${[1, 2, 3, 4].map((n, i) => `<span class="step ${state.step === n ? 'active' : state.step > n ? 'done' : ''}"><span class="num">${state.step > n ? '✓' : n}</span>${['选择云盘', '连接账户', '文档库与忽略', '确认'][i]}</span>${i < 3 ? '<span class="step-line"></span>' : ''}`).join('')}</div>${wizardBody()}`;
-        const foot = root.querySelector('.sync-dialog-foot');
-        if (foot) foot.innerHTML = `<button class="btn btn-purple btn-sm" data-sync-act="close">取消</button><div class="spacer"></div>${state.step > 1 ? '<button class="btn btn-purple btn-sm" data-sync-act="step-back">上一步</button>' : ''}${state.step < 4 ? '<button class="btn btn-primary btn-sm" data-sync-act="step-next">下一步</button>' : `<button class="btn btn-primary btn-sm" data-sync-act="create-task">${state.modalMode === 'reset' ? '保存设置' : '同步开始'}</button>`}`;
+        render();
     }
 
     // ─────────────────────────── 渲染 ───────────────────────────
@@ -673,6 +1115,12 @@
     function overviewPageV2() {
         const task = state.task;
         const paused = task.paused;
+        const google = task.provider === 'google';
+        const authFailed = google && isGoogleAuthFailure();
+        const needsAuth = google && (!state.backendAuthorized || authFailed);
+        const authExpired = google && state.backendAuthorized && authFailed;
+        const taskAuth = google ? authForTask(task.id) : null;
+        const authBusy = !!(taskAuth && taskAuth.state === 'pending');
         const history = state.backendHistory || [];
         const latest = history[0] || null;
         const files = state.backendFiles || 0;
@@ -696,14 +1144,27 @@
             : phase === 'sync' ? '正在处理文件…'
             : '正在连接云端…';
         const lastAt = (state.backend && state.backend.last_sync_at) || (latest ? latest.finishedAt : 0);
-        const summaryTitle = paused ? '同步已暂停' : cancelling ? '正在取消同步' : running ? '正在同步' : (latest ? '同步状态正常' : '尚未开始同步');
-        const summarySub = paused ? '继续后才会扫描文档库' : cancelling ? '等待当前文件操作结束并中断同步…' : running ? ((state.progress && state.progress.current) ? `正在处理 ${state.progress.current}` : phaseLabel) : (state.backendMessage || (latest ? `上次同步 ${relativeTime(lastAt)}完成` : '配置已完成，点击「立即同步」开始'));
+        const summaryTitle = paused ? '同步已暂停' : cancelling ? '正在取消同步' : running ? '正在同步' : (needsAuth ? (authExpired ? 'Google 授权已失效' : '等待 Google 授权') : (latest ? '同步状态正常' : '尚未开始同步'));
+        const summarySub = paused ? '继续后才会扫描文档库' : cancelling ? '等待当前文件操作结束并中断同步…' : running ? ((state.progress && state.progress.current) ? `正在处理 ${state.progress.current}` : phaseLabel) : (needsAuth ? (state.backendMessage || '完成 Google 授权后会自动开始同步') : (state.backendMessage || (latest ? `上次同步 ${relativeTime(lastAt)}完成` : '配置已完成，点击「立即同步」开始')));
         const runButton = cancelling
             ? '<button class="btn btn-danger btn-sm" disabled>正在取消…</button>'
             : running
                 ? '<button class="btn btn-danger btn-sm" data-sync-act="cancel">取消同步</button>'
-                : '<button class="btn btn-primary btn-sm" data-sync-act="run">立即同步</button>';
+                : needsAuth
+                    ? `<button class="btn btn-primary btn-sm" data-sync-act="google-auth">${authBusy ? '查看授权' : (authExpired ? '重新授权' : '授权 Google')}</button>`
+                    : '<button class="btn btn-primary btn-sm" data-sync-act="run">立即同步</button>';
+        const authInline = google ? googleAuthInline(task.id) : '';
+        const pendingAuthBanner = needsAuth
+            ? `<section class="sync-auth-banner">
+                <div class="sync-auth-banner-main">
+                    <div class="sync-auth-banner-title">${authExpired ? 'Google 授权已失效，同步已中断' : 'Google Drive 尚未授权，同步尚未开始'}</div>
+                    <div class="sync-auth-banner-sub">${authBusy ? '请完成浏览器中的 Google 授权，完成后会自动继续同步。' : (authExpired ? '请重新授权，完成后会自动继续同步。' : '完成 Google 授权后会自动开始同步。')}</div>
+                </div>
+                ${authInline || `<button class="btn btn-primary btn-sm" data-sync-act="google-auth">${authExpired ? '重新授权' : '授权 Google'}</button>`}
+            </section>`
+            : '';
         return `<div class="sync-overview">
+            ${pendingAuthBanner}
             <section class="sync-summary">
                 <div class="sync-summary-main"><span class="sync-health ${paused || (!latest && !running) ? 'muted' : 'ok'}">${icon(running ? '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>' : '<path d="m5 12 4 4L19 6"/>', 17)}</span><div><div class="sync-summary-title">${summaryTitle}</div></div></div>
                 <div class="sync-summary-facts"><div><span>云盘</span><b>${PROVIDERS[task.provider].name}</b></div><div><span>上次同步</span><b>${relativeTime(lastAt)}</b></div></div>
@@ -786,6 +1247,7 @@
         if (state.task) { notify('系统只允许一个同步任务，请编辑或解除现有任务', 'warning'); return; }
         if (!hasBackend) { notify('未检测到 Tauri 桌面端命令，请从 mdgo 桌面应用打开云同步', 'error'); return; }
         if (!state.rootPath) { notify('请先打开一个文档库', 'warning'); return; }
+        resetTransientFlows();
         state.form = {
             provider: 'google',
             account: '',
@@ -809,7 +1271,12 @@
     function openReset() {
         if (!state.task) { notify('尚未配置同步任务', 'warning'); return; }
         if (!hasBackend) { notify('未检测到 Tauri 桌面端命令，请从 mdgo 桌面应用打开云同步', 'error'); return; }
+        if (state.backendStatus === 'running' || state.backendStatus === 'cancelling') {
+            notify('同步正在运行，请先取消或等待完成后再修改设置', 'warning');
+            return;
+        }
         const task = state.task;
+        resetTransientFlows();
         state.form = {
             provider: task.provider,
             account: task.account || '',
@@ -830,73 +1297,350 @@
         render();
     }
 
+    function clearFormSecrets() {
+        state.form.googleClientSecret = '';
+        state.form.password = '';
+    }
+
+    function currentExec(token) {
+        return state.exec && state.exec.token === token ? state.exec : null;
+    }
+
     function closeModal() {
+        if (state.exec) {
+            abortWizardExecution();
+            return;
+        }
+        clearFormSecrets();
         state.modal = '';
         render();
+    }
+
+    async function handleWizardAuthResult(auth) {
+        if (auth.scope !== 'wizard') return;
+        const exec = state.exec;
+        if (!exec) {
+            clearAuthState();
+            return;
+        }
+        const token = exec.token;
+        if (auth.state === 'success') {
+            clearAuthState();
+            if (!currentExec(token)) return;
+            exec.authorized = true;
+            exec.stage = 'starting';
+            exec.errorStage = '';
+            exec.error = '';
+            render();
+            await startWizardSync(token);
+        } else {
+            clearAuthState();
+            if (!currentExec(token)) return;
+            exec.stage = 'error';
+            exec.errorStage = 'auth';
+            exec.error = auth.message || 'Google 授权失败';
+            render();
+        }
+    }
+
+    async function startWizardAuth(exec) {
+        if (!state.exec || state.exec.token !== exec.token) return;
+        exec.authPerformed = true;
+        exec.stage = 'authorizing';
+        exec.errorStage = '';
+        exec.error = '';
+        render();
+        await startGoogleAuthForTask(exec.taskId, 'wizard', false);
+    }
+
+    async function startWizardSync(token) {
+        const exec = currentExec(token);
+        if (!exec) return;
+        if (!hasBackend) {
+            exec.stage = 'error';
+            exec.errorStage = 'start';
+            exec.error = '未检测到 Tauri 桌面端命令';
+            render();
+            return;
+        }
+        exec.stage = 'starting';
+        exec.errorStage = '';
+        exec.error = '';
+        render();
+        try {
+            await refreshBackend();
+            if (!currentExec(token)) return;
+            if (!state.task) {
+                exec.stage = 'error';
+                exec.errorStage = 'start';
+                exec.error = '尚未创建同步任务';
+                render();
+                return;
+            }
+            if (exec.provider === 'google' && !state.backendAuthorized) {
+                exec.stage = 'error';
+                exec.errorStage = 'auth';
+                exec.error = 'Google 授权尚未生效，请重新授权';
+                render();
+                return;
+            }
+            if (state.backendStatus === 'running' || state.backendStatus === 'cancelling') {
+                finishWizardSuccess(token, false);
+                return;
+            }
+            await invoke('sync_start');
+            if (!currentExec(token)) {
+                await refreshBackend();
+                return;
+            }
+            finishWizardSuccess(token, true);
+        } catch (e) {
+            if (!currentExec(token)) return;
+            exec.stage = 'error';
+            exec.errorStage = 'start';
+            exec.error = '开始同步失败：' + errorMessage(e);
+            render();
+        }
+    }
+
+    function finishWizardSuccess(token, notifySuccess) {
+        const exec = currentExec(token);
+        if (!exec) return;
+        clearAuthState();
+        state.exec = null;
+        clearFormSecrets();
+        state.modal = '';
+        state.tab = 'overview';
+        render();
+        if (notifySuccess) {
+            if (exec.provider === 'google' && exec.authPerformed) {
+                notify(exec.wasReset ? 'Google 账号已连接，已开始同步' : 'Google 账号已连接，首次同步已开始', 'success');
+            } else if (exec.wasReset) {
+                notify('同步设置已保存，已开始同步', 'success');
+            } else {
+                notify('同步任务已创建，已开始同步', 'success');
+            }
+        }
+        setTimeout(refreshBackend, 300);
+        startSyncPolling();
+    }
+
+    function abortWizardExecution() {
+        const exec = state.exec;
+        if (!exec) return;
+        if (exec.stage === 'saving' || exec.stage === 'starting') {
+            notify(exec.stage === 'saving' ? '正在保存同步配置，请稍候…' : '正在启动同步，请稍候…', 'info');
+            return;
+        }
+        const provider = exec.provider;
+        const saved = exec.saved;
+        const authorized = exec.authorized;
+        const auth = state.auth && state.auth.scope === 'wizard' ? state.auth : null;
+        if (auth) {
+            stopAuthTimer(auth);
+            if (auth.state === 'pending' && hasBackend && auth.taskId) {
+                invoke('sync_google_auth_cancel', { taskId: auth.taskId }).catch(() => {});
+            }
+            state.auth = null;
+        }
+        state.exec = null;
+        clearFormSecrets();
+        state.modal = '';
+        render();
+        if (saved && provider === 'google' && !authorized) {
+            notify('同步配置已保存，稍后可在概览页继续授权', 'info');
+        }
+    }
+
+    function returnToWizardEdit(step) {
+        const exec = state.exec;
+        if (!exec || exec.stage === 'saving') return;
+        const auth = state.auth && state.auth.scope === 'wizard' ? state.auth : null;
+        if (auth) {
+            stopAuthTimer(auth);
+            if (auth.state === 'pending' && hasBackend && auth.taskId) {
+                invoke('sync_google_auth_cancel', { taskId: auth.taskId }).catch(() => {});
+            }
+            state.auth = null;
+        }
+        const error = exec.error || '';
+        state.exec = null;
+        state.step = step || 4;
+        render();
+        if (error) notify(error, 'error');
+    }
+
+    function retryWizardAuth() {
+        const exec = state.exec;
+        if (!exec || !exec.saved) return;
+        if (state.auth) {
+            stopAuthTimer(state.auth);
+            if (state.auth.state === 'pending' && hasBackend && state.auth.taskId) {
+                invoke('sync_google_auth_cancel', { taskId: state.auth.taskId }).catch(() => {});
+            }
+            state.auth = null;
+        }
+        startWizardAuth(exec);
+    }
+
+    function retryWizardStart() {
+        const exec = state.exec;
+        if (!exec || !exec.saved) return;
+        startWizardSync(exec.token);
+    }
+
+    function laterAfterWizardError() {
+        const exec = state.exec;
+        if (!exec) return;
+        if (exec.stage === 'saving') {
+            notify('正在保存同步配置，请稍候…', 'info');
+            return;
+        }
+        if (state.auth && state.auth.scope === 'wizard' && state.auth.state === 'pending') return;
+        const provider = exec.provider;
+        const saved = exec.saved;
+        const authorized = exec.authorized || state.backendAuthorized;
+        state.exec = null;
+        clearAuthState();
+        clearFormSecrets();
+        state.modal = '';
+        render();
+        if (saved && provider === 'google' && !authorized) {
+            notify('同步配置已保存，稍后可在概览页继续授权', 'info');
+        }
+    }
+
+    function validateWizardBeforeSave() {
+        const f = state.form;
+        const isReset = state.modalMode === 'reset';
+        if (f.provider === 'google') {
+            const id = String(f.googleClientId || '').trim();
+            if (!id) {
+                notify('请填写 Google OAuth Client ID', 'warning');
+                state.step = 2;
+                updateDialog();
+                return false;
+            }
+            const secret = String(f.googleClientSecret || '').trim();
+            const taskGoogleId = state.task && state.task.provider === 'google'
+                ? String(state.task.googleClientId || '').trim() : '';
+            const clientChanged = isReset && taskGoogleId !== id;
+            if (!secret && (!isReset || clientChanged)) {
+                notify('请填写 Google OAuth Client Secret', 'warning');
+                state.step = 2;
+                updateDialog();
+                return false;
+            }
+        } else {
+            if (!String(f.url || '').trim()) {
+                notify('请填写 WebDAV 地址', 'warning');
+                state.step = 2;
+                updateDialog();
+                return false;
+            }
+            if (!String(f.username || '').trim()) {
+                notify('请填写 WebDAV 用户名', 'warning');
+                state.step = 2;
+                updateDialog();
+                return false;
+            }
+            const sameWebdavTask = isReset && state.task && state.task.provider === 'webdav';
+            if (!String(f.password || '').trim() && !sameWebdavTask) {
+                notify('请填写 WebDAV 密码', 'warning');
+                state.step = 2;
+                updateDialog();
+                return false;
+            }
+        }
+        if (!String(f.remote || '').trim()) {
+            notify('请填写云端文件夹', 'warning');
+            state.step = 3;
+            updateDialog();
+            return false;
+        }
+        return true;
     }
 
     async function createTask() {
         if (state.modalMode !== 'reset' && state.task) { notify('系统只允许一个同步任务', 'warning'); return; }
         if (!hasBackend) { notify('未检测到 Tauri 桌面端命令，请从 mdgo 桌面应用打开云同步', 'error'); return; }
         if (!state.rootPath) { notify('请先打开一个文档库', 'warning'); return; }
+        if (state.exec) return;
+        if (!validateWizardBeforeSave()) return;
         const f = state.form;
-        if (hasBackend) {
-            const input = {
-                root_path: state.rootPath,
-                name: f.name,
-                provider: f.provider,
-                account: f.provider === 'google' ? f.account : f.username,
-                remote_root: f.remote || ('mdgo/' + baseName(state.rootPath)),
-                webdav_url: f.url,
-                webdav_username: f.username,
-                webdav_password: f.password,
-                google_client_id: f.googleClientId,
-                google_client_secret: f.googleClientSecret,
-                ignore_dirs: uniq(f.ignoreDirs),
-                ignore_files: uniq(f.ignoreFiles),
-                mode: f.mode,
-            };
-            try {
-                const wasReset = state.modalMode === 'reset';
-                const command = wasReset ? 'sync_reconfigure_task' : 'sync_create_task';
-                await invoke(command, { input });
-                state.form.password = '';
-                state.form.googleClientSecret = '';
-                state.modal = '';
-                state.tab = 'overview';
-                await refreshBackend();
-                state.tab = 'overview';
-                render();
-                if (wasReset) {
-                    notify('同步设置已保存，请点击“立即同步”开始', 'success');
-                } else if (state.backendAuthorized) {
-                    notify('同步任务已创建，开始同步', 'success');
-                    await startSync();
-                } else {
-                    notify('同步任务已创建，请先完成 Google 授权', 'success');
-                }
-            } catch (e) {
-                notify('保存同步任务失败：' + (e && e.message ? e.message : e), 'error');
-            }
-            return;
-        }
-        state.task = {
-            id: 'system_' + Date.now().toString(36),
+        const wasReset = state.modalMode === 'reset';
+        const token = ++execSeq;
+        const exec = {
+            token,
             provider: f.provider,
-            account: f.provider === 'google' ? (f.account || 'me@example.com') : (f.username || f.url),
-            name: f.name || baseName(state.rootPath),
-            rootPath: state.rootPath,
-            remote: f.remote || 'mdgo/' + baseName(state.rootPath),
-            mode: f.mode,
-            ignoreDirs: uniq(f.ignoreDirs),
-            ignoreFiles: uniq(f.ignoreFiles),
-            paused: false,
+            taskId: wasReset && state.task ? state.task.id : '',
+            stage: 'saving',
+            saved: false,
+            authorized: false,
+            authPerformed: false,
+            wasReset,
+            errorStage: '',
+            error: '',
         };
-        saveState();
-        state.modal = '';
-        state.tab = 'overview';
+        state.exec = exec;
         render();
-        notify('系统同步任务已创建；请点击“立即同步”开始', 'success');
+        const input = {
+            root_path: state.rootPath,
+            name: f.name,
+            provider: f.provider,
+            account: f.provider === 'google' ? f.account : f.username,
+            remote_root: f.remote || ('mdgo/' + baseName(state.rootPath)),
+            webdav_url: f.url,
+            webdav_username: f.username,
+            webdav_password: f.password,
+            google_client_id: f.googleClientId,
+            google_client_secret: f.googleClientSecret,
+            ignore_dirs: uniq(f.ignoreDirs),
+            ignore_files: uniq(f.ignoreFiles),
+            mode: f.mode,
+        };
+        try {
+            const command = wasReset ? 'sync_reconfigure_task' : 'sync_create_task';
+            const snapshot = await invoke(command, { input });
+            if (!currentExec(token)) {
+                if (snapshot) {
+                    applyBackendSnapshot(snapshot);
+                    render();
+                } else {
+                    await refreshBackend();
+                }
+                return;
+            }
+            if (snapshot) applyBackendSnapshot(snapshot);
+            else await refreshBackend();
+            if (!currentExec(token)) return;
+            const task = state.task;
+            if (!task) {
+                exec.stage = 'error';
+                exec.errorStage = 'save';
+                exec.error = '保存后未读取到同步任务';
+                render();
+                return;
+            }
+            exec.saved = true;
+            exec.taskId = task.id;
+            exec.authorized = !!state.backendAuthorized;
+            state.modalMode = 'reset';
+            if (exec.provider === 'google' && !exec.authorized) {
+                await startWizardAuth(exec);
+            } else {
+                await startWizardSync(token);
+            }
+        } catch (e) {
+            if (!currentExec(token)) {
+                await refreshBackend();
+                return;
+            }
+            exec.stage = 'error';
+            exec.errorStage = 'save';
+            exec.error = '保存同步任务失败：' + errorMessage(e);
+            render();
+        }
     }
 
     async function addIgnore(target, kind, inputId) {
@@ -943,7 +1687,7 @@
 
     async function clearIgnores() {
         if (!state.task) return;
-        if (!window.confirm('清空同步任务的全部忽略规则？之后将按空白规则同步。')) return;
+        if (!await confirmInPage('清空忽略规则', '清空同步任务的全部忽略规则？之后将按空白规则同步。')) return;
         state.task.ignoreDirs = [];
         state.task.ignoreFiles = [];
         if (hasBackend) {
@@ -962,7 +1706,7 @@
 
     async function removeTask() {
         if (!state.task) return;
-        if (!window.confirm('解除同步任务只会删除同步配置，不会删除本地或云端文件。继续？')) return;
+        if (!await confirmInPage('解除同步任务', '解除同步任务只会删除同步配置，不会删除本地或云端文件。继续？')) return;
         if (hasBackend) {
             try {
                 await invoke('sync_remove_task');
@@ -983,7 +1727,7 @@
 
     async function rebindTask() {
         if (!state.task || !state.rootPath) return;
-        if (!window.confirm('将系统同步任务重新绑定到当前文档库？原文档库的同步配置会被替换，但不会删除任何文件。')) return;
+        if (!await confirmInPage('重新绑定文档库', '将系统同步任务重新绑定到当前文档库？原文档库的同步配置会被替换，但不会删除任何文件。')) return;
         if (hasBackend) {
             try {
                 await invoke('sync_rebind_task', { rootPath: state.rootPath });
@@ -1002,6 +1746,17 @@
         notify('同步任务已绑定到当前文档库', 'success');
     }
 
+    function startSyncPolling() {
+        // 事件监听不可靠时也能刷新进度和历史：轮询到本轮结束（最多 10 分钟）。
+        let polls = 0;
+        const poll = setInterval(async () => {
+            polls += 1;
+            if (!mounted || polls > 600) { clearInterval(poll); return; }
+            await refreshBackend();
+            if (state.backendStatus !== 'running' && state.backendStatus !== 'cancelling' && polls > 3) clearInterval(poll);
+        }, 1200);
+    }
+
     async function startSync() {
         if (syncStarting) return;
         if (hasBackend && (state.backendStatus === 'running' || state.backendStatus === 'cancelling')) return;
@@ -1018,14 +1773,7 @@
                 await invoke('sync_start');
                 notify('同步已开始', 'success');
                 setTimeout(refreshBackend, 300);
-                // 事件监听不可靠时也能刷新进度和历史：始终轮询到本轮结束。
-                let polls = 0;
-                const poll = setInterval(async () => {
-                    polls += 1;
-                    if (!mounted || polls > 600) { clearInterval(poll); return; }
-                    await refreshBackend();
-                    if (state.backendStatus !== 'running' && state.backendStatus !== 'cancelling' && polls > 3) clearInterval(poll);
-                }, 1200);
+                startSyncPolling();
             } catch (e) {
                 console.error('[云同步] 开始同步失败', e);
                 if (typeof clearSyncOperationRequestedForRecord === 'function') {
@@ -1040,6 +1788,27 @@
             return;
         }
         notify('同步服务尚未接入', 'warning');
+    }
+
+    async function startSyncFromAuth() {
+        if (!hasBackend || !state.task) return;
+        if (state.backendStatus === 'running' || state.backendStatus === 'cancelling') return;
+        try {
+            if (typeof markSyncOperationRequestedForRecord === 'function') {
+                markSyncOperationRequestedForRecord();
+            }
+            await invoke('sync_start');
+            notify('Google 授权成功，已开始同步', 'success');
+            setTimeout(refreshBackend, 300);
+            startSyncPolling();
+        } catch (e) {
+            if (typeof clearSyncOperationRequestedForRecord === 'function') {
+                clearSyncOperationRequestedForRecord();
+            }
+            recordSyncOperation('启动失败 · ' + errorMessage(e));
+            await refreshBackend();
+            notify('Google 授权成功，但开始同步失败：' + errorMessage(e), 'error');
+        }
     }
 
     async function cancelSync() {
@@ -1080,20 +1849,66 @@
     }
 
     async function authGoogle() {
-        if (!state.task || state.task.provider !== 'google') return;
+        const task = state.task;
+        if (!task || task.provider !== 'google') return;
         if (!hasBackend) {
             notify('未检测到 Tauri 桌面端命令：请从 mdgo 桌面应用运行，不要使用浏览器预览页面', 'error');
             return;
         }
-        notify('正在打开 Google 授权页面…', 'info');
+        const active = authForTask(task.id);
+        if (active && active.state === 'pending') {
+            await reopenGoogleAuth();
+            return;
+        }
+        const autoStart = (!state.backendAuthorized || isGoogleAuthFailure()) && !task.paused;
+        await startGoogleAuthForTask(task.id, 'settings', autoStart);
+    }
+
+    async function handleAuthCancel() {
+        if (state.exec && state.auth && state.auth.scope === 'wizard') {
+            abortWizardExecution();
+            return;
+        }
+        await cancelGoogleAuthFlow();
+    }
+
+    async function retryCurrentAuth() {
+        const auth = state.auth;
+        if (!auth) return;
+        if (state.exec && auth.scope === 'wizard') {
+            retryWizardAuth();
+            return;
+        }
+        await startGoogleAuthForTask(auth.taskId, 'settings', auth.autoStart);
+    }
+
+    async function openGoogleDrive() {
+        const task = state.task;
+        if (!task || task.provider !== 'google') return;
+        if (!hasBackend) {
+            notify('未检测到 Tauri 桌面端命令：请从 mdgo 桌面应用运行', 'error');
+            return;
+        }
+        if (!state.backendAuthorized) {
+            notify('请先完成 Google 授权', 'warning');
+            return;
+        }
+        const active = authForTask(task.id);
+        if (active && active.state === 'pending') return;
         try {
-            await invoke('sync_google_auth', { taskId: state.task.id });
-            await refreshBackend();
-            state.tab = 'overview';
-            render();
-            notify('Google 授权成功，请点击“立即同步”开始', 'success');
+            const link = await invoke('sync_google_drive_link');
+            const url = link && link.url;
+            if (!url) throw new Error('未获取到 Google Drive 地址');
+            const ok = await openExternalUrl(url);
+            if (!ok) {
+                notify('无法打开浏览器，请重试', 'error');
+                return;
+            }
+            if (link.exact === false) {
+                notify('尚未首次同步或无法定位云端文件夹，已打开 Google Drive 首页', 'info');
+            }
         } catch (e) {
-            notify('Google 授权失败：' + (e && e.message ? e.message : e), 'error');
+            notify('打开云盘失败：' + errorMessage(e), 'error');
         }
     }
 
@@ -1145,6 +1960,15 @@
             case 'run': startSync(); break;
             case 'cancel': cancelSync(); break;
             case 'google-auth': authGoogle(); break;
+            case 'open-drive': openGoogleDrive(); break;
+            case 'auth-reopen': reopenGoogleAuth(); break;
+            case 'auth-cancel': handleAuthCancel(); break;
+            case 'auth-retry': retryCurrentAuth(); break;
+            case 'exec-retry-auth': retryWizardAuth(); break;
+            case 'exec-back-auth': returnToWizardEdit(2); break;
+            case 'exec-back-save': returnToWizardEdit(4); break;
+            case 'exec-retry-start': retryWizardStart(); break;
+            case 'exec-later': laterAfterWizardError(); break;
             case 'toggle-pause': if (state.task) setPaused(!state.task.paused); break;
             case 'settings': state.tab = 'settings'; render(); break;
             case 'clear-ignores': clearIgnores(); break;
@@ -1225,6 +2049,7 @@
 
     function destroy() {
         mounted = false;
+        resetTransientFlows();
         if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
         if (unlistenState) { try { unlistenState(); } catch (e) {} unlistenState = null; }
         if (unlistenProgress) { try { unlistenProgress(); } catch (e) {} unlistenProgress = null; }

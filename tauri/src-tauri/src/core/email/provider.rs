@@ -147,12 +147,9 @@ impl ImapSmtpProvider {
             .map_err(|e| format!("读取文件夹失败: {}", e))?;
         let mut out = Vec::new();
         for name in names {
-            // RFC 3501 \Noselect（例如 Gmail 的 [Gmail] 容器）不可 SELECT，不能写入本地文件夹列表。
-            if name
-                .attributes()
-                .iter()
-                .any(|attr| matches!(attr, NameAttribute::NoSelect))
-            {
+            // 不可 SELECT 的条目（\Noselect / \NonExistent，例如 Gmail 的 [Gmail] 容器）
+            // 不能写入本地文件夹列表，否则后续同步会反复 SELECT 失败。
+            if name.attributes().iter().any(is_unselectable_attribute) {
                 continue;
             }
             let path = name.name().to_string();
@@ -1472,6 +1469,21 @@ impl ImapIdleWatcher {
     }
 }
 
+/// 该 LIST 属性是否表示邮箱不可被 SELECT。
+///
+/// RFC 5258 的 `\NonExistent` 已隐含 `\NonSelect`；Gmail 的 `[Gmail]` 容器及已删除标签
+/// 会返回该属性。`async-imap` / `imap-proto` 未把它列为独立枚举值，而是保留为
+/// `Extension("\\NonExistent")`，因此需要单独识别（大小写不敏感）。
+fn is_unselectable_attribute(attr: &NameAttribute<'_>) -> bool {
+    match attr {
+        NameAttribute::NoSelect => true,
+        NameAttribute::Extension(name) => name
+            .trim_start_matches('\\')
+            .eq_ignore_ascii_case("NonExistent"),
+        _ => false,
+    }
+}
+
 /// RFC 6154 SPECIAL-USE 属性 → 文件夹角色。
 fn special_use_role(attrs: &[NameAttribute<'_>]) -> Option<&'static str> {
     for attr in attrs {
@@ -1652,5 +1664,28 @@ mod mojibake_tests {
         let broken: String = "你好".as_bytes().iter().map(|&b| b as char).collect();
         assert_eq!(repair_mojibake(&broken), "你好");
         assert_eq!(repair_mojibake("你好"), "你好");
+    }
+}
+
+#[cfg(test)]
+mod list_attribute_tests {
+    use super::is_unselectable_attribute;
+    use async_imap::types::NameAttribute;
+    use std::borrow::Cow;
+
+    #[test]
+    fn skips_noselect_and_gmail_nonexistent_folders() {
+        assert!(is_unselectable_attribute(&NameAttribute::NoSelect));
+        // Gmail 实际返回的是带反斜杠的扩展属性，imap-proto 原样保留为 Extension。
+        assert!(is_unselectable_attribute(&NameAttribute::Extension(
+            Cow::Borrowed("\\NonExistent")
+        )));
+        assert!(is_unselectable_attribute(&NameAttribute::Extension(
+            Cow::Borrowed("Nonexistent")
+        )));
+        assert!(!is_unselectable_attribute(&NameAttribute::Sent));
+        assert!(!is_unselectable_attribute(&NameAttribute::Extension(
+            Cow::Borrowed("\\HasNoChildren")
+        )));
     }
 }
