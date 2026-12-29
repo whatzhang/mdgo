@@ -26,7 +26,7 @@
     height: 30px;
     border: 1px solid #d8dee7;
     border-radius: 8px;
-    background: var(--color-bg);
+    background-color: var(--color-bg);
     font-size: 12.5px;
     color: var(--color-text);
     outline: none;
@@ -1412,10 +1412,6 @@
 .vpn-view .vpn-field .input-modal-input {
     margin-bottom: 0;
     width: 100%;
-}
-
-.vpn-view .vpn-field select.input-modal-input {
-    height: 32px;
 }
 
 .vpn-diag-body {

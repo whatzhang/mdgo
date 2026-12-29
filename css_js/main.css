@@ -28,6 +28,8 @@
     --color-bg-btn: #EFEFEF;
     --color-border: #d0d7de;
     --color-border-light: #eee;
+    /* 自绘 select 箭头（与 .gs-select 保持一致） */
+    --select-arrow: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M0 0l5 6 5-6z' fill='%238b949e'/></svg>");
     --color-text: #1D1D1F;
     --color-black: #000000;
     --color-text-white: #ffffff;
@@ -2999,6 +3001,19 @@ summary:hover .file-item-more-btn {
 .input-modal-input:focus {
     border-color: var(--color-primary, #0879e9);
     box-shadow: 0 0 0 3px rgba(8, 121, 233, 0.1);
+}
+
+/* select 继承 .input-modal-input 的尺寸，去掉原生外观，高度随同组输入框 */
+select.input-modal-input {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 1.75rem;
+    background-color: var(--color-bg);
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 10px 6px;
+    cursor: pointer;
 }
 
 .input-modal-buttons {
@@ -11056,6 +11071,19 @@ table.wikitable {
     box-shadow: 0 0 0 3px rgba(51, 112, 255, 0.1);
 }
 
+/* 与同表单 .todo-form-input 保持相同的行高和高度 */
+select.todo-form-input {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 1.75rem;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 10px 6px;
+    line-height: 1.5 !important;
+    cursor: pointer;
+}
+
 .todo-form-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -15734,6 +15762,18 @@ border: none; position: absolute;top: 9px;left: 10px;display: block; z-index: 10
     border-color: var(--color-primary);
 }
 
+/* select 复用 .setting-text 的盒模型，但去掉系统控件外观并自绘箭头 */
+select.setting-text {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 1.625rem;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 10px 6px;
+    cursor: pointer;
+}
+
 /* RAG 检索参数：两列网格（左列 label 右对齐，右列控件占满单元格） */
 #setting-rag-grid {
     display: grid;
@@ -16432,6 +16472,12 @@ border: none; position: absolute;top: 9px;left: 10px;display: block; z-index: 10
     max-width: 92px;
     font-size: 11px;
     padding: 2px 6px;
+    height: 20px;
+}
+
+/* 紧凑尺寸下仍为自绘箭头留出空间 */
+#doc-qa-overlay .doc-qa-depth {
+    padding-right: 1.25rem;
 }
 
 #doc-qa-overlay .doc-qa-mem-label {
@@ -16584,10 +16630,17 @@ border: none; position: absolute;top: 9px;left: 10px;display: block; z-index: 10
     font-size: 12px;
     border: 1px solid rgba(0, 0, 0, 0.14);
     border-radius: 6px;
-    padding: 3px 6px;
+    padding: 3px 1.375rem 3px 6px;
     background: var(--color-bg, #fff);
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.375rem center;
+    background-size: 10px 6px;
     color: var(--color-text, #1d1d1f);
     max-width: 96px;
+    appearance: none;
+    -webkit-appearance: none;
+    cursor: pointer;
 }
 
 #doc-qa-preview-overlay {
@@ -18160,8 +18213,15 @@ body {
 }
 
 .kbs-stats .kbs-select {
-    padding: 0 0.375rem;
+    padding: 0 1.5rem 0 0.5rem;
     cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 10px 6px;
+    line-height: 1.2 !important;
 }
 
 .kbs-stats .kbs-search:focus,

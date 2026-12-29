@@ -556,15 +556,23 @@ mark.source-highlight,
 .websearch-row select {
     flex: 1;
     min-width: 0;
-    padding: 0.125rem 0.25rem;
+    padding: 0.125rem 1.5rem 0.125rem 0.25rem;
     font-size: 0.75rem;
     height: auto;
-    line-height: 1.5;
+    line-height: 1.5 !important;
     border: 1px solid var(--color-border, #d0d7de);
     border-radius: 0.3125rem;
     outline: none;
     background: var(--color-bg, #fff);
     color: var(--color-text, #333);
+    appearance: none;
+    -webkit-appearance: none;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.375rem center;
+    background-size: 10px 6px;
+    box-sizing: border-box;
+    cursor: pointer;
 }
 
 .websearch-row input[type="password"] {

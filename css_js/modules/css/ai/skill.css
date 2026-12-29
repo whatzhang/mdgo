@@ -659,6 +659,21 @@
     box-shadow: 0 0 0 3px rgba(22, 91, 250, 0.12);
 }
 
+.skill-form-field select {
+    appearance: none;
+    -webkit-appearance: none;
+    padding-right: 1.75rem;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 10px 6px;
+    cursor: pointer;
+}
+
+.skill-form-field select:disabled {
+    cursor: not-allowed;
+}
+
 .skill-form-field input[readonly] {
     background: var(--color-bg-panel);
     color: var(--color-text-tertiary);

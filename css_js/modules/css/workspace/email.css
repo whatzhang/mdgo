@@ -289,6 +289,16 @@
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--todo-primary-light);
 }
+.mail-form select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 28px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 10px 6px;
+  cursor: pointer;
+}
 .mail-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .mail-form-grid > label { min-width: 0; }
 .mail-form-grid input { min-width: 0; }
