@@ -22,8 +22,6 @@ use crate::core::db::utils::IgnoreMatcher;
 pub mod planner;
 /// AI Agent 指标参数集中配置（单一来源）
 pub mod limits;
-pub mod goal;
-pub mod workflow;
 /// Function Tool / 子 Agent 执行指标（持久化到 <dir>/.mdgo/mdgo.db）。
 pub mod exec_metrics;
 /// Agent 后台任务状态中心（切出页面任务继续、切回恢复视图）
@@ -153,8 +151,6 @@ pub const BASE_TOOLS: &[&str] = &[
     "git_status", "git_diff", "git_log", "git_show", "git_refs", "git_commit", "git_checkout", "webfetch", "web_search", "deep_research", "read_subagent_result",
     "remember", "forget", "search_memory", "update_memory", "todo_write", "spawn_subagent", "parallel_research", "self_review",
     "subagent_followup", "subagent_list", "subagent_interrupt",
-    "goal_create", "goal_status", "goal_complete",
-    "workflow_run",
     "doc_agent", "parallel_doc_agent", "ask_user_question",
     "ai_usage",
 ];

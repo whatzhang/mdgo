@@ -97,7 +97,6 @@ pub enum TurnOutcome {
     Completed { content: String, usage: Option<TokenUsage>, turns_used: u32, finish_reason: Option<FinishReason> },
     Cancelled { content: String, usage: Option<TokenUsage>, turns_used: u32 },
     MaxTurns { content: String, usage: Option<TokenUsage>, turns_used: u32 },
-    GoalLimit { content: String, usage: Option<TokenUsage>, turns_used: u32 },
     Failed { content: String, usage: Option<TokenUsage>, turns_used: u32, err: LoopError },
 }
 
@@ -107,7 +106,6 @@ impl TurnOutcome {
             TurnOutcome::Completed { content, .. }
             | TurnOutcome::Cancelled { content, .. }
             | TurnOutcome::MaxTurns { content, .. }
-            | TurnOutcome::GoalLimit { content, .. }
             | TurnOutcome::Failed { content, .. } => content,
         }
     }
@@ -117,7 +115,6 @@ impl TurnOutcome {
             TurnOutcome::Completed { usage, .. }
             | TurnOutcome::Cancelled { usage, .. }
             | TurnOutcome::MaxTurns { usage, .. }
-            | TurnOutcome::GoalLimit { usage, .. }
             | TurnOutcome::Failed { usage, .. } => usage.as_ref(),
         }
     }
@@ -135,7 +132,6 @@ impl TurnOutcome {
             TurnOutcome::Completed { turns_used, .. }
             | TurnOutcome::Cancelled { turns_used, .. }
             | TurnOutcome::MaxTurns { turns_used, .. }
-            | TurnOutcome::GoalLimit { turns_used, .. }
             | TurnOutcome::Failed { turns_used, .. } => *turns_used,
         }
     }
@@ -348,21 +344,6 @@ impl LoopAgent {
     {
         let turn = self.session.current_turn() + 1;
         self.session.append(SessionEvent::TurnStart { turn });
-
-        // P1-9：goal 轮次 cap。到上限直接收口，不再发模型请求。
-        if matches!(
-            crate::core::agent::goal::begin_round(self.session.id()),
-            crate::core::agent::goal::RoundState::Exhausted
-        ) {
-            let content = "（goal 已达到最大轮次预算，任务收口；可新建 goal 或放宽轮次后继续）".to_string();
-            self.session.append(SessionEvent::UserMessage {
-                id: format!("goal_cap_{turn}"),
-                content: content.clone(),
-                source: "goal".into(),
-            });
-            self.finish_turn(turn, TurnEndReason::GoalLimit);
-            return TurnOutcome::GoalLimit { content, usage: None, turns_used: 0 };
-        }
 
         // 本轮易变上下文：时间块 + 命令层注入的检索/记忆/技能目录等。
         // 位置固定在**本轮用户问题之前**，且整个 turn 只插一次 → 多 step 之间字节完全一致，
@@ -1242,24 +1223,6 @@ mod tests {
             events.iter().any(|e| matches!(&e.event, SessionEvent::TurnEnd { reason: TurnEndReason::MaxTurns, .. })),
             "MaxTurns 必须使用专用 TurnEndReason，不能记成 MaxTokens"
         );
-    }
-
-    #[tokio::test]
-    async fn goal_round_cap_returns_goal_limit() {
-        let adapter = Arc::new(MockAdapter::new(vec![
-            vec![StreamEvent::TextDelta("第一轮".into()), StreamEvent::Finish(FinishReason::Stop)],
-            vec![StreamEvent::TextDelta("第二轮".into()), StreamEvent::Finish(FinishReason::Stop)],
-        ]));
-        let sid = format!("goal-loop-test-{}", std::process::id());
-        crate::core::agent::goal::create(&sid, "完成测试", 1);
-        let mut agent = LoopAgent::new(adapter, LoopConfig::new(3, "你是助手"), &sid);
-        let _ = agent
-            .turn("r1", LlmMessage::text(LlmRole::User, "q1"), CancellationToken::new(), &mut |_| {})
-            .await;
-        let outcome = agent
-            .turn("r2", LlmMessage::text(LlmRole::User, "q2"), CancellationToken::new(), &mut |_| {})
-            .await;
-        assert!(matches!(outcome, TurnOutcome::GoalLimit { .. }), "goal cap 应返回 GoalLimit: {outcome:?}");
     }
 
     #[tokio::test]

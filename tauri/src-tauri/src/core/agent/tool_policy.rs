@@ -49,7 +49,6 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_get_current_context",
     "pdf_get_page",
     "pdf_search",
-    "goal_status",
     // 以下只影响当前 Agent 激活态或向用户提问，不修改用户数据。
     "activate_skill",
     "deactivate_skill",
@@ -126,8 +125,6 @@ mod tests {
         for tool in [
             "write",
             "delete",
-            "workflow_run",
-            "goal_create",
             "spawn_subagent",
             "subagent_followup",
             "webfetch",

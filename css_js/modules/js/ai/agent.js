@@ -1309,18 +1309,6 @@ async function AgentInit() {
                     );
                 }
             });
-            // P1-9：goal 轮次预算用尽；与工具 MaxTurns 分开提示，避免误导。
-            listen('agent:goal-limit', (e) => {
-                const p = (e && e.payload) || {};
-                const rounds = p.max_rounds || 0;
-                if (typeof showNotification === 'function') {
-                    showNotification(
-                        `⚠ 目标轮次预算已用尽（${rounds} 轮），任务已收口。可新建 goal 或放宽轮次后继续。`,
-                        'warning',
-                        8000
-                    );
-                }
-            });
             // P1-2：引导消息真正被注入模型时，投影成一条 user 消息并落库（避免刷新后消失）。
             listen('agent:steer-consumed', async (e) => {
                 const p = (e && e.payload) || {};

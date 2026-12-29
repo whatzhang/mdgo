@@ -1,4 +1,4 @@
-pub mod agent_console;
+pub mod agent_eval;
 pub mod agent_metrics;
 pub mod agent_schedule;
 pub mod ai_history;

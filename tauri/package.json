@@ -14,7 +14,7 @@
     "build:release": "npm run build ; cd src-tauri ; cargo build --release",
     "postinstall": "node scripts/patch-office-deps.mjs",
     "test:office-ui": "node tests/office-viewer-ui.mjs",
-    "test:agent-ui": "node tests/agent-interaction-ui.mjs && node tests/agent-plan-entry-ui.mjs && node tests/agent-console-ui.mjs"
+    "test:agent-ui": "node tests/agent-interaction-ui.mjs && node tests/agent-plan-entry-ui.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.1",

@@ -115,7 +115,7 @@ fn is_mandatory_call(tool: &str, args: &Value) -> bool {
 /// - 只读/查询工具走统一只读门禁；
 /// - 外部只读（webfetch/web_search/deep_research）与 Agent 编排类工具，
 ///   其内部副作用仍由各自工具/子代理的审批门约束；
-/// - 会话元数据（todo/goal）与只读状态查询。
+/// - 会话元数据（todo）与只读状态查询。
 /// 不在此集合、且未在策略表中声明的新工具，默认按 Conditional 需要确认（默认安全）。
 const NO_CONFIRM_TOOLS: &[&str] = &[
     "webfetch",
@@ -131,10 +131,6 @@ const NO_CONFIRM_TOOLS: &[&str] = &[
     "self_review",
     "doc_agent",
     "parallel_doc_agent",
-    "workflow_run",
-    "goal_create",
-    "goal_status",
-    "goal_complete",
     "ai_usage",
     "update_memory",
     "pomodoro",

@@ -360,10 +360,6 @@ pub async fn execute_run(
                     error_message = Some("达到模型轮次上限，任务未完整结束".into());
                     content
                 }
-                TurnOutcome::GoalLimit { content, .. } => {
-                    error_message = Some("达到目标轮次上限，任务未完整结束".into());
-                    content
-                }
                 TurnOutcome::Failed { content, err, .. } => {
                     error_message = Some(err.to_string());
                     content

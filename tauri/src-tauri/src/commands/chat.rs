@@ -333,8 +333,7 @@ pub async fn chat_session_delete(
     .await
     .map_err(|e| format!("任务执行失败: {}", e))??;
 
-    // 2. 清理会话级内存状态（goal / todo），再清理对话索引
-    crate::core::agent::goal::clear(&id_for_index);
+    // 2. 清理会话级内存状态（todo），再清理对话索引
     crate::core::agent::tools::clear_session_todo(&id_for_index);
     // 子代理记录/事件/取消令牌：数据库侧由 delete_session 事务清理，运行态在此释放。
     crate::core::subagent::forget_session(&id_for_index);

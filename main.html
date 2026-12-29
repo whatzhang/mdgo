@@ -99,7 +99,6 @@
     <link rel="stylesheet" href="./css_js/main.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/skill.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/agent.css" />
-    <link rel="stylesheet" href="./css_js/modules/css/ai/agent-console-v2.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/agent-schedule.css" />
     <link rel="stylesheet" href="./css_js/modules/css/ai/ai-summay.css" />
     <link rel="stylesheet" href="./css_js/modules/css/documents/global-search.css" />
@@ -2436,18 +2435,6 @@
                                             onclick="setChatMode('rag')" style="display:none;">Agent</button>
                                         <button id="chat-mode-normal" class="btn btn-sm btn-mode active"
                                             onclick="setChatMode('normal')">Chat</button>
-                                        <button id="agent-console-btn" class="rag-settings-btn active"
-                                            onclick="openAgentConsole()" title="Agent 控制台：目标、任务与 Workflow">
-                                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none"
-                                                stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
-                                                stroke-linejoin="round" style="vertical-align:-2px;margin-right:4px;">
-                                                <path
-                                                    d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z">
-                                                </path>
-                                                <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
-                                                <line x1="12" y1="22.08" x2="12" y2="12"></line>
-                                            </svg>
-                                        </button>
                                     </div>
                                 </div>
                                 <div id="chat-header-actions">
@@ -2474,22 +2461,6 @@
                                         title="新建对话">新建对话</button>
                                     <button class="btn btn-primary btn-sm" id="toggle-history-btn"
                                         onclick="toggleChatHistory()" title="展开历史面板">对话历史</button>
-                                </div>
-                            </div>
-                            <div id="agent-goal-bar" class="agent-goal-bar" style="display:none;">
-                                <div class="agent-goal-main">
-                                    <span class="agent-goal-label">目标</span>
-                                    <span class="agent-goal-objective" id="agent-goal-objective"></span>
-                                    <span class="agent-goal-status" id="agent-goal-status"></span>
-                                    <span class="agent-goal-progress" id="agent-goal-progress"></span>
-                                </div>
-                                <div class="agent-goal-track">
-                                    <div class="agent-goal-fill" id="agent-goal-fill"></div>
-                                </div>
-                                <div class="agent-goal-actions">
-                                    <button id="agent-goal-toggle" onclick="agentGoalBarToggle()">暂停</button>
-                                    <button onclick="agentGoalBarEdit()">编辑</button>
-                                    <button onclick="agentGoalBarComplete()">完成</button>
                                 </div>
                             </div>
                             <div class="chat-messages" id="chat-messages"></div>
@@ -3297,7 +3268,6 @@
     <script defer src="./css_js/modules/js/ai/mcp.js"></script>
     <script defer src="./css_js/modules/js/ai/agent.js"></script>
     <script defer src="./css_js/modules/js/ai/agent-schedule.js"></script>
-    <script defer src="./css_js/modules/js/ai/agent_console.js"></script>
     <script defer src="./css_js/modules/js/ai/agent_global.js"></script>
     <script defer src="./css_js/modules/js/core/frontend-bridge.js"></script>
     <script defer src="./css_js/modules/js/workspace/schedule.js"></script>

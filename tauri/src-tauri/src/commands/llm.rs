@@ -2796,16 +2796,6 @@ fn restore_or_seed_session(
                     }) {
                         crate::core::agent::tools::restore_todo_json(sid, &json);
                     }
-                    if let Some(json) = session.events().iter().rev().find_map(|e| match &e.event {
-                        SessionEvent::GoalChanged { goal_json } => Some(goal_json.clone()),
-                        _ => None,
-                    }) {
-                        if json.is_empty() {
-                            crate::core::agent::goal::clear(sid);
-                        } else {
-                            crate::core::agent::goal::restore_json(sid, &json);
-                        }
-                    }
                     log::info!(
                         "[session] restored from append-only log session={} events={}",
                         sid,
@@ -3018,8 +3008,6 @@ async fn kb_llm_query_loop_v2(
         let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
             .unwrap_or_else(|| "[]".to_string());
         agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
-        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
-        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         append_governance_events(agent.session_mut(), &state.agent_tasks, &request_id);
         let events: Vec<(u64, &crate::core::r#loop::SessionEvent)> = agent
             .session()
@@ -3521,8 +3509,6 @@ pub async fn doc_agent_query(
         let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
             .unwrap_or_else(|| "[]".to_string());
         agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
-        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
-        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         append_governance_events(agent.session_mut(), &state.agent_tasks, &request_id);
         let events: Vec<(u64, &SessionEvent)> = agent
             .session()
@@ -3933,8 +3919,6 @@ async fn agent_generate_loop_v2(
         let todo_json = crate::core::agent::tools::todo_snapshot_json(sid)
             .unwrap_or_else(|| "[]".to_string());
         agent.session_mut().append(crate::core::r#loop::SessionEvent::TodoChanged { items_json: todo_json });
-        let goal_json = crate::core::agent::goal::snapshot_json(sid).unwrap_or_default();
-        agent.session_mut().append(crate::core::r#loop::SessionEvent::GoalChanged { goal_json });
         append_governance_events(agent.session_mut(), &state.agent_tasks, &request_id);
         let events: Vec<(u64, &crate::core::r#loop::SessionEvent)> = agent
             .session()
@@ -3986,7 +3970,6 @@ async fn agent_generate_loop_v2(
     // MaxTurns 不是"成功"：内容可能只是半截。收尾按成功处理（保留已生成内容），
     // 但额外发一个事件让前端用既有提示框提醒"轮次用尽、可继续"。
     let hit_max_turns = matches!(&outcome, TurnOutcome::MaxTurns { .. });
-    let hit_goal_limit = matches!(&outcome, TurnOutcome::GoalLimit { .. });
     match &outcome {
         TurnOutcome::Failed { err, .. } if full_content.trim().is_empty() => {
             log::warn!("[agent_query_v3] 流式失败 request_id={} err={}", request_id, err);
@@ -4020,20 +4003,6 @@ async fn agent_generate_loop_v2(
             emit_pending_trace_events(app, &request_id);
             state.agent_tasks.finish(&request_id, AgentTaskStatus::Done);
             record_exec(true, None);
-            if hit_goal_limit {
-                let goal = session_id
-                    .as_deref()
-                    .and_then(crate::core::agent::goal::get);
-                let _ = app.emit(
-                    "agent:goal-limit",
-                    serde_json::json!({
-                        "request_id": request_id,
-                        "max_rounds": goal.as_ref().map(|g| g.max_rounds),
-                        "rounds_used": goal.as_ref().map(|g| g.rounds_used),
-                        "objective": goal.as_ref().map(|g| g.objective.clone()),
-                    }),
-                );
-            }
             if hit_max_turns {
                 // 前端用既有 showNotification 提示"轮次用尽，可回复继续"
                 let _ = app.emit(

@@ -24996,7 +24996,6 @@ async function openAiChat() {
                 resetChatRenderState();
                 chatAttachedSkills = [];
                 await renderSkillChips();
-                if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
                 updateTurnCounter();
             }
         } else if (last && last.sessionId && chatSessions.some(s => s.id === last.sessionId && s.type !== 'rag')) {
@@ -25163,7 +25162,6 @@ async function setChatMode(mode) {
     // 刷新技能 chips（仅 RAG 模式显示）
     chatAttachedSkills = [];
     await renderSkillChips();
-    if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
     // 3. 查找是否有对应类型的最近会话
     const targetType = mode === 'rag' ? 'rag' : 'regular';
     const sessionOfType = chatSessions.find(s => s.type === targetType);
@@ -25749,7 +25747,6 @@ async function forkMessageContent(messageEl) {
         );
         renderChatSessionList();
         await refreshBranchMarks();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
         await switchChatSession(newSession.id);
         showNotification('已创建分支会话（从此处改写重发）', 'success');
     } catch (e) {
@@ -27478,7 +27475,6 @@ async function refreshChatSessionListOnce(sessionId) {
         }
         renderChatSessionList();
         await refreshBranchMarks();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
     } catch (e) {
         console.warn('刷新会话列表失败:', e);
     }
@@ -27607,7 +27603,6 @@ async function createNewChatSession() {
         resetChatRenderState();
         renderChatSessionList();
         await refreshBranchMarks();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
         await rememberLastChatSession();
         document.getElementById('chat-input')?.focus();
     } catch (e) {
@@ -27711,7 +27706,6 @@ async function switchChatSession(sessionId, skipFinalize = false) {
         // 7. 刷新技能 chips（加载当前会话挂载的技能）
         chatAttachedSkills = [];
         await renderSkillChips();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
     } catch (e) {
         console.error('加载会话消息失败:', e);
     } finally {
@@ -27751,7 +27745,6 @@ async function deleteChatSession(sessionId) {
         }
         renderChatSessionList();
         await refreshBranchMarks();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
         await rememberLastChatSession();
     } catch (e) {
         console.error('删除会话失败:', e);
@@ -27802,7 +27795,6 @@ async function saveRename(sessionId, newTitle) {
         if (session) session.title = newTitle.trim();
         renderChatSessionList();
         await refreshBranchMarks();
-        if (typeof refreshAgentGoalBar === 'function') refreshAgentGoalBar();
     } catch (e) {
         console.error('重命名失败:', e);
     }

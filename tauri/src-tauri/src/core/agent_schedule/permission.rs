@@ -190,7 +190,7 @@ mod tests {
         let full = filter_auto_registry_tools(names, true);
         assert!(full.contains(&"write".to_string()));
         assert!(full.contains(&"mail_send".to_string()));
-        assert!(full.contains(&"workflow_run".to_string()));
+        assert!(full.contains(&"deep_research".to_string()));
         assert!(full.contains(&"spawn_subagent".to_string()));
         assert!(full.contains(&"mcp_demo_read".to_string()));
         assert!(!full.contains(&"agent_schedule".to_string()));
@@ -226,13 +226,13 @@ mod tests {
 
     #[test]
     fn custom_union_accepts_unified_dynamic_and_base_tools() {
-        assert!(is_scheduled_tool_allowed("workflow_run"));
+        assert!(is_scheduled_tool_allowed("deep_research"));
         assert!(is_scheduled_tool_allowed("spawn_subagent"));
         assert!(is_scheduled_tool_allowed("mcp_demo_echo"));
         assert!(!is_scheduled_tool_allowed("not_a_real_tool"));
         let full = normalize_tool_union(
             [
-                "workflow_run".to_string(),
+                "deep_research".to_string(),
                 "spawn_subagent".to_string(),
                 "mcp_demo_echo".to_string(),
             ],
@@ -241,14 +241,14 @@ mod tests {
         assert_eq!(
             full,
             vec![
+                "deep_research".to_string(),
                 "mcp_demo_echo".to_string(),
-                "spawn_subagent".to_string(),
-                "workflow_run".to_string()
+                "spawn_subagent".to_string()
             ]
         );
         let readonly = normalize_tool_union(
             [
-                "workflow_run".to_string(),
+                "deep_research".to_string(),
                 "mcp_demo_echo".to_string(),
                 "read".to_string(),
             ],

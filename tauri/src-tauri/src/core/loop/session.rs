@@ -110,6 +110,7 @@ pub enum TurnEndReason {
     Error,
     MaxTokens,
     MaxTurns,
+    /// 历史兼容：旧会话事件可能包含 GoalLimit；目标功能已移除，不再产生该值。
     GoalLimit,
     ContentFilter,
     Interrupted,
@@ -138,7 +139,8 @@ pub enum SessionEvent {
     ToolResult { call_id: String, content: String, is_error: bool },
     /// 会话级任务清单快照（P1-4：跨轮恢复；内容为 JSON `[[done,text]]`）
     TodoChanged { items_json: String },
-    /// 会话级 goal 快照（P1-9：跨轮/重启恢复）
+    /// 历史兼容：旧会话事件可能包含 goal 快照；目标功能已移除，不再写入，
+    /// 仅保留反序列化以兼容既有会话日志。
     GoalChanged { goal_json: String },
     /// 已批准的计划快照（P1-4：随会话恢复；内容为 Plan JSON）
     PlanChanged { plan_json: String },
