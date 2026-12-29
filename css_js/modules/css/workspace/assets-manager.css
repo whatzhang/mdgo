@@ -3255,6 +3255,15 @@ button.am-ext {
     color: #344154;
 }
 
+/* 无输入框的对话框会把焦点放到容器上；使用柔和光环替代系统默认黑色 outline。 */
+.am-modal:focus {
+    outline: none;
+}
+.am-modal:focus-visible {
+    outline: none;
+    box-shadow: 0 24px 64px rgba(15, 29, 52, .25), 0 0 0 3px rgba(22, 91, 250, .16);
+}
+
 .am-modal.am-modal-sm {
     width: min(450px, calc(100vw - 32px));
 }

@@ -166,7 +166,12 @@ async fn send_email_notifications(app: &AppHandle, run: &AgentScheduleRun) {
             }
             Err(e) => {
                 log::warn!("[agent_schedule] 邮件发送失败 run={} to={}: {e}", run.id, recipient);
-                let _ = store.finish_notification(&rec.id, "failed", None, Some(&e));
+                let status = if e.contains("发送结果未知") || e.to_lowercase().contains("unknown") {
+                    "unknown"
+                } else {
+                    "failed"
+                };
+                let _ = store.finish_notification(&rec.id, status, None, Some(&e));
             }
         }
     }

@@ -26,6 +26,27 @@ pub async fn question_respond(
         .unwrap_or(0);
     let reply = answers.map(|answers| UserQuestionAnswerBatch { answers });
     let interaction = state.interactions.get(&question_id);
+    // R-20：按注册的问题定义校验整组答案（选项范围/单选数量/未知或重复 id/空答案），
+    // 校验失败不结算交互，用户可在模态框内修正后重新提交。
+    if let (Some(batch), Some(ix)) = (&reply, &interaction) {
+        if let Some(questions) = ix.payload.get("questions").and_then(|v| v.as_array()) {
+            if !questions.is_empty() {
+                crate::core::agent::loop_tools::validate_question_answers(questions, batch)?;
+            }
+        }
+    }
+    // 与 approval_respond 相同：先结算注册表，再取发送通道，消除并发重复提交
+    // 在“移除 sender”与“resolve”之间被误报为未知的窗口。
+    let resolved_decision = if audit_cancelled {
+        "cancelled"
+    } else if audit_total > 0 && audit_skipped == audit_total {
+        "skipped"
+    } else {
+        "answered"
+    };
+    state
+        .interactions
+        .resolve_with(&question_id, resolved_decision);
     let sender = state
         .user_question_pending
         .lock()
@@ -33,7 +54,6 @@ pub async fn question_respond(
         .remove(&question_id);
     match sender {
         Some(tx) => {
-            state.interactions.resolve(&question_id);
             if let Some(ix) = interaction {
                 let decision = if audit_cancelled {
                     "cancelled"

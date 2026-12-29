@@ -731,6 +731,7 @@
         <div class="as-recipients-wrap" data-as-field="email-wrap" style="${notifyEmail ? '' : 'display:none;'}">
           <input class="todo-form-input" data-as-field="email_recipients" placeholder="收件人邮箱，多个用逗号分隔" value="${esc(recipients)}" autocomplete="off">
           <div class="as-form-note">${state.emailAccounts.length ? '将使用系统中唯一的邮箱账号发送。' : '当前还没有配置邮箱账号，发送时会失败；请先在邮件页添加账号。'}</div>
+          <div class="as-form-note" data-as-email-note>邮件发送用于发送本次任务的执行结果通知。只读模式下该结果通知仍会外发到上述收件人（不受「允许工具写入与外发」限制），请确认收件人可信。</div>
         </div>
       </div>
       <div class="as-form-actions">
@@ -917,7 +918,7 @@
       if (permDesc) {
         permDesc.textContent = allowWrites
           ? '⚠ 无人值守允许外发邮件：在授权范围内允许写入、删除、发送等操作；后台运行不会再次弹窗确认（包括 mail_send）。'
-          : '只允许读取和查询；写入、删除、发送、联网检索和子代理调用不可用。';
+          : '只允许读取和查询；写入、删除、mail_send 等发送工具、联网检索和子代理调用不可用。另：已勾选的「邮件发送」仍会发送本次任务的结果通知，不受只读限制。';
       }
       const permNote = q('[data-as-perm-note]');
       if (permNote) {
@@ -1207,7 +1208,7 @@
       const trace = Array.isArray(run.tool_trace) ? run.tool_trace : [];
       const notifyText = (notifications || []).map((n) => {
         const target = n.channel === 'email' ? `邮件 → ${n.target}` : '消息提示';
-        return `${target}: ${({ sent: '已发送', failed: '失败', pending: '处理中', skipped: '跳过' })[n.status] || n.status}${n.error ? '（' + n.error + '）' : ''}`;
+        return `${target}: ${({ sent: '已发送', failed: '失败', pending: '处理中', skipped: '跳过', unknown: '结果未知/待核实' })[n.status] || n.status}${n.error ? '（' + n.error + '）' : ''}`;
       }).join('\n');
       if (body) {
         body.innerHTML = `

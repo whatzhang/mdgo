@@ -5361,17 +5361,12 @@ pub(crate) async fn followup_subagent_impl(
             }
         }
     });
-    let task = if prior_events.is_some() {
-        format!(
-            "【继续之前的子代理任务】\n新增指令：{}\n请基于已有上下文继续推进，不要重复已完成的工作。",
-            message
-        )
-    } else {
-        format!(
-            "【继续之前的子代理任务】\n原任务：{}\n上一轮摘要：{}\n\n新增指令：{}\n请基于已完成部分继续推进，不要重复已完成的工作。",
-            record.task, record.summary, message
-        )
-    };
+    // 即使完整事件快照仍在，也要把原任务/上一轮摘要/新增指令写入新的
+    // task_prompt：事件快照可能被后续上限或重启截断，摘要降级时不能丢上下文。
+    let task = format!(
+        "【继续之前的子代理任务】\n原任务：{}\n上一轮摘要：{}\n\n新增指令：{}\n请基于已完成部分继续推进，不要重复已完成的工作。",
+        record.task, record.summary, message
+    );
     let mode = if record.mode == "write" {
         SubagentMode::Write
     } else {

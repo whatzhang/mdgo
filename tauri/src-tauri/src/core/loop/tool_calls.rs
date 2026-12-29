@@ -77,11 +77,25 @@ pub async fn execute_tool_calls(
 
     // ── Phase 1：ordered pre（Hook 裁决，模型序短路）──
     let mut decisions: Vec<ToolDecision> = Vec::with_capacity(n);
+    let mut cancelled_during_hooks = false;
     for (idx, call) in calls.iter().enumerate() {
+        if cancelled_during_hooks {
+            decisions.push(ToolDecision::Skip("任务已取消".into()));
+            continue;
+        }
         let args = &parsed_args[idx];
         let mut decision = ToolDecision::Run;
         for h in hooks {
-            match h.on_tool_call(hook_ctx, &call.id, &call.name, args).await {
+            // 审批等待可能持续到用户停止任务；必须让取消信号打断 Hook 等待，
+            // 由 ApprovalTransport 的 RAII 清理挂起表，而不是等到用户响应。
+            let hook_decision = tokio::select! {
+                _ = cancel.cancelled() => {
+                    cancelled_during_hooks = true;
+                    ToolDecision::Skip("任务已取消".into())
+                }
+                d = h.on_tool_call(hook_ctx, &call.id, &call.name, args) => d,
+            };
+            match hook_decision {
                 ToolDecision::Skip(reason) => {
                     decision = ToolDecision::Skip(reason);
                     break;
@@ -95,14 +109,7 @@ pub async fn execute_tool_calls(
     // ── Phase 2a：Skip 调用立即回填（模型序）──
     for (i, call) in calls.iter().enumerate() {
         if let ToolDecision::Skip(reason) = &decisions[i] {
-            let result = ToolResult {
-                call_id: call.id.clone(),
-                content: format!("（被拦截）{reason}"),
-                is_error: true,
-            };
-            sink.on_result(&call.id, &call.name, false, &result.content, Some(&result.content));
-            sink.on_metric(&call.id, &call.name, false, 0, Some("blocked"));
-            out[i] = Some(ToolExecution { call: call.clone(), result });
+            out[i] = Some(blocked_execution(call, reason, &sink));
         }
     }
 
@@ -127,6 +134,13 @@ pub async fn execute_tool_calls(
         if !safe_group {
             // exclusive 屏障：写工具逐个执行，绝不与其它工具重叠。
             for &i in &group {
+                // 执行点复核：此前 Phase 1 可能为后续调用等待过审批，权限/目标文件
+                // 可能已经变化；必须在紧邻 tool.execute 前再次让 Hook 裁决。
+                let pre = before_execute_hooks(hooks, hook_ctx, &calls[i], &parsed_args[i]).await;
+                if let ToolDecision::Skip(reason) = pre {
+                    out[i] = Some(blocked_execution(&calls[i], &reason, &sink));
+                    continue;
+                }
                 let call_cancel = cancel.child_token();
                 let _call_guard = CancelOnDrop(call_cancel.clone());
                 let result = run_one(
@@ -151,6 +165,7 @@ pub async fn execute_tool_calls(
         let semaphore = Arc::new(Semaphore::new(limit));
         let mut pending = FuturesUnordered::new();
         let mut abort_guard = AbortOnDrop(Vec::new());
+        let hooks_owned: Vec<Arc<dyn LoopHook>> = hooks.iter().cloned().collect();
         for i in group {
                 let call = calls[i].clone();
                 let args = parsed_args[i].clone();
@@ -160,12 +175,19 @@ pub async fn execute_tool_calls(
             let run_cancel = task_cancel.clone();
             let task_request_id = request_id.to_string();
             let task_semaphore = semaphore.clone();
+            let task_hooks = hooks_owned.clone();
+            let task_hook_ctx = hook_ctx.clone();
                 let handle = tokio::spawn(async move {
                 let _permit = task_semaphore
                     .acquire_owned()
                     .await
                     .expect("工具并行信号量不会关闭");
-                    run_one(task_tools, call, args, task_request_id, run_cancel, task_sink).await
+                    let pre = before_execute_hooks(&task_hooks, &task_hook_ctx, &call, &args).await;
+                    if let ToolDecision::Skip(reason) = pre {
+                        blocked_execution(&call, &reason, &task_sink)
+                    } else {
+                        run_one(task_tools, call, args, task_request_id, run_cancel, task_sink).await
+                    }
             });
             abort_guard.0.push((task_cancel, handle.abort_handle()));
             pending.push(async move { (i, handle.await) });
@@ -192,6 +214,38 @@ pub async fn execute_tool_calls(
     }
 
     out.into_iter().map(|o| o.expect("每个调用必已填充")).collect()
+}
+
+/// 工具被 Hook 在执行点拦截时的统一结果（模型可见错误 + 轨迹/指标）。
+fn blocked_execution(call: &ToolCall, reason: &str, sink: &Arc<dyn ToolEventSink>) -> ToolExecution {
+    let content = format!("（被拦截）{reason}");
+    sink.on_result(&call.id, &call.name, false, &content, Some(&content));
+    sink.on_metric(&call.id, &call.name, false, 0, Some("blocked"));
+    ToolExecution {
+        call: call.clone(),
+        result: ToolResult {
+            call_id: call.id.clone(),
+            content,
+            is_error: true,
+        },
+    }
+}
+
+/// 执行点二次裁决：全部 `on_tool_call` 完成后、真正 `tool.execute` 前依次运行 Hook。
+async fn before_execute_hooks(
+    hooks: &[Arc<dyn LoopHook>],
+    hook_ctx: &HookCtx,
+    call: &ToolCall,
+    args: &Value,
+) -> ToolDecision {
+    for h in hooks {
+        if let ToolDecision::Skip(reason) =
+            h.before_execute(hook_ctx, &call.id, &call.name, args).await
+        {
+            return ToolDecision::Skip(reason);
+        }
+    }
+    ToolDecision::Run
 }
 
 /// 执行单个调用（Hook 已裁决为 Run）。

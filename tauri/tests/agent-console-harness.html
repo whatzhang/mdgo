@@ -120,6 +120,7 @@
                 workflowRun: null,
                 workflowSeq: 0,
                 goalSeq: 0,
+                sessionSwitches: [],
             };
 
             const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -139,8 +140,33 @@
                 }
             };
 
+            // 与 notify.js 一致：Notify.show 支持 options.onClick，showNotification 仅保留旧签名。
+            window.Notify = {
+                show: function (text, type, duration, options) {
+                    const entry = {
+                        text: String(text),
+                        type: type || 'info',
+                        duration: duration || 0,
+                        sourceSessionId: options && options.sourceSessionId ? String(options.sourceSessionId) : '',
+                        sourceSessionTitle: options && options.sourceSessionTitle ? String(options.sourceSessionTitle) : '',
+                    };
+                    if (options && typeof options.onClick === 'function') entry.onClick = options.onClick;
+                    st.notifications.push(entry);
+                    return { dismiss: function () {} };
+                },
+            };
             window.showNotification = function (text, type, duration) {
-                st.notifications.push({ text: String(text), type: type || 'info', duration: duration || 0 });
+                return window.Notify.show(text, type, duration);
+            };
+
+            window.switchChatSession = async function (sid) {
+                if (!sid) return;
+                const dir = sid === 's1' ? DIR_A : (sid === 's2' ? DIR_B : currentRootPath);
+                setSession(sid, dir);
+                st.sessionSwitches.push(sid);
+                if (typeof window.refreshAgentGoalBar === 'function') {
+                    try { await window.refreshAgentGoalBar(); } catch (_) { /* ignore */ }
+                }
             };
 
             window.showInputModal = function (title, defaultValue, confirmCb, cancelCb) {

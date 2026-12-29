@@ -134,6 +134,17 @@ impl ApprovalTransport for IpcApprovalTransport {
         };
 
         // 通过 IPC 事件把审批请求推给前端
+        let preview = preview::build(&req.tool, &req.args);
+        let preview_hash = preview
+            .as_ref()
+            .map(crate::core::interaction::args_digest);
+        let resource_versions = crate::core::agent::loop_hooks::resource_versions(
+            &req.tool,
+            &req.args,
+        )
+        .into_iter()
+        .map(|(path, version)| crate::core::interaction::ResourceVersion { path, version })
+        .collect::<Vec<_>>();
         let payload = serde_json::json!({
             "request_id": approval_id,
             "tool": req.tool,
@@ -144,7 +155,7 @@ impl ApprovalTransport for IpcApprovalTransport {
             "task_request_id": request_id,
             "high_risk": high_risk,
             "allow_session": allow_session,
-            "preview": preview::build(&req.tool, &req.args),
+            "preview": preview,
         });
         let args_hash = args_digest(&req.args);
         self.interactions.register(
@@ -157,6 +168,8 @@ impl ApprovalTransport for IpcApprovalTransport {
             high_risk,
             payload.clone(),
             Some(args_hash.clone()),
+            preview_hash,
+            resource_versions,
         );
         self.tasks.record_governance(
             request_id,

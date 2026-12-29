@@ -10,16 +10,6 @@ use tauri::State;
 
 use crate::AppState;
 
-static WORKFLOW_CANCELS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
-> = std::sync::OnceLock::new();
-
-fn workflow_cancels(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>
-{
-    WORKFLOW_CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
 #[derive(Debug, Serialize)]
 pub struct EvalRunDto {
     pub session_id: String,
@@ -175,11 +165,8 @@ pub fn plan_get(
     session_id: String,
 ) -> Result<Option<serde_json::Value>, String> {
     let store = state.get_chat_store(&dir_path)?;
-    let events = store.load_session_events(&session_id)?;
-    let latest = events.iter().rev().find_map(|(_, e)| match e {
-        crate::core::r#loop::SessionEvent::PlanChanged { plan_json } => Some(plan_json.clone()),
-        _ => None,
-    });
+    // R-26：只查询最近一条 plan_changed，避免每 2s 轮询全量读取会话事件日志。
+    let latest = store.latest_plan_json(&session_id)?;
     Ok(latest.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
@@ -326,17 +313,12 @@ pub async fn workflow_run_console(
     validate_console_workflow_spec(&spec)?;
     let parsed = crate::core::agent::workflow::WorkflowSpec::parse(&spec)?;
     let run_id = run_id.unwrap_or_else(|| format!("wf-{}", uuid::Uuid::new_v4()));
-    let cfg = build_console_config(&app, &state, dir_path, session_id);
-    let cancel = tokio_util::sync::CancellationToken::new();
-    {
-        let mut map = workflow_cancels()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.insert(run_id.clone(), cancel.clone());
-    }
-
     let phase_count = parsed.phases.len();
     let total_tasks = parsed.task_count();
+    // R-22：后端权威单活跃锁（跨窗口/刷新/Agent 工具共用）；Drop 自动释放。
+    let lease = crate::core::agent::workflow::acquire_workflow(&run_id, total_tasks, "console")?;
+    let cancel = lease.token();
+    let cfg = build_console_config(&app, &state, dir_path, session_id);
     let completed_counter = Arc::new(AtomicUsize::new(0));
     let failed_counter = Arc::new(AtomicUsize::new(0));
     let mut out = format!("workflow 完成：{}（{} phases）\n", parsed.name, phase_count);
@@ -477,11 +459,8 @@ pub async fn workflow_run_console(
         );
     }
 
-    let cancelled = cancel.is_cancelled();
-    if cancelled {
-        out.push_str("\n[workflow 已取消]\n");
-    }
-    // 未被执行的阶段/任务明确返回 cancelled（取消）或 pending（异常中断时由前端按失败收敛）。
+    // 未被执行的阶段/任务：D-11 取消/中断的子任务按失败计数；
+    // 若所有任务都已实际完成，则取消令牌只是收尾时序残留，不能把整体标成已取消。
     let mut tasks = Vec::with_capacity(total_tasks);
     for (phase_index, phase) in parsed.phases.iter().enumerate() {
         for task_index in 0..phase.tasks.len() {
@@ -491,14 +470,26 @@ pub async fn workflow_run_console(
                 tasks.push(WorkflowTaskResult {
                     phase_index,
                     task_index,
-                    status: if cancelled { "cancelled" } else { "pending" }.to_string(),
-                    summary: String::new(),
+                    status: "failed".to_string(),
+                    summary: if cancel.is_cancelled() {
+                        "已取消，任务未执行".to_string()
+                    } else {
+                        "工作流中断，任务未完成".to_string()
+                    },
                     subagent_id: None,
                 });
             }
         }
     }
-    let failed_tasks = tasks.iter().filter(|t| t.status == "failed").count();
+    let all_completed = tasks.iter().all(|t| t.status == "completed");
+    let cancelled = cancel.is_cancelled() && !all_completed;
+    let failed_tasks = tasks
+        .iter()
+        .filter(|t| t.status == "failed" || t.status == "cancelled" || t.status == "pending")
+        .count();
+    if cancelled {
+        out.push_str("\n[workflow 已取消]\n");
+    }
     let _ = app.emit(
         "workflow:done",
         serde_json::json!({
@@ -508,9 +499,7 @@ pub async fn workflow_run_console(
             "failed_tasks": failed_tasks,
         }),
     );
-    if let Ok(mut map) = workflow_cancels().lock() {
-        map.remove(&run_id);
-    }
+    drop(lease);
     Ok(WorkflowRunResult {
         run_id,
         output: out,
@@ -523,15 +512,13 @@ pub async fn workflow_run_console(
 
 #[tauri::command]
 pub fn workflow_cancel(run_id: String) -> bool {
-    let Some(token) = workflow_cancels()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&run_id).cloned())
-    else {
-        return false;
-    };
-    token.cancel();
-    true
+    crate::core::agent::workflow::cancel_workflow(&run_id)
+}
+
+/// 查询当前全局活跃的 Workflow（R-22：页面刷新/多窗口/跨入口锁定显示）。
+#[tauri::command]
+pub fn workflow_active() -> Option<crate::core::agent::workflow::ActiveWorkflowInfo> {
+    crate::core::agent::workflow::active_workflow()
 }
 
 fn build_console_config(
@@ -571,6 +558,8 @@ fn build_console_config(
         app_handle: app.clone(),
         cancel: None,
         memory_enabled: true,
+        allow_interactive_approval: true,
+        scheduled_allow_writes: false,
     }
 }
 

@@ -168,6 +168,9 @@ pub struct AgentScheduleRun {
     pub result_text: Option<String>,
     #[serde(default)]
     pub tool_trace: Vec<serde_json::Value>,
+    /// 本次 headless 运行的外部操作/审批治理审计（mail_send 幂等、结果未知等）。
+    #[serde(default)]
+    pub governance_events: Vec<serde_json::Value>,
     #[serde(default)]
     pub prompt_tokens: i64,
     #[serde(default)]

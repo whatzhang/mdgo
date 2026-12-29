@@ -16,7 +16,7 @@ use super::{
 };
 
 const TASK_COLS: &str = "id, dir_path, name, prompt, cron, skills_json, tools_json, notify_in_app, notify_email, email_recipients_json, enabled, next_run_at, created_at, updated_at, deleted_at, allow_writes";
-const RUN_COLS: &str = "id, task_id, dir_path, task_title, scheduled_for, trigger, status, started_at, finished_at, duration_ms, error_code, error_message, result_summary, result_text, tool_trace_json, prompt_tokens, completion_tokens, turns_used, tool_calls, config_snapshot_json, created_at";
+const RUN_COLS: &str = "id, task_id, dir_path, task_title, scheduled_for, trigger, status, started_at, finished_at, duration_ms, error_code, error_message, result_summary, result_text, tool_trace_json, prompt_tokens, completion_tokens, turns_used, tool_calls, config_snapshot_json, created_at, governance_json";
 const MAX_OCCURRENCES_PER_SCAN: usize = 2000;
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
@@ -100,7 +100,8 @@ impl AgentScheduleStore {
                 turns_used INTEGER NOT NULL DEFAULT 0,
                 tool_calls INTEGER NOT NULL DEFAULT 0,
                 config_snapshot_json TEXT NOT NULL DEFAULT '{}',
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                governance_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_agent_run_dir ON agent_schedule_runs(dir_path, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_run_task ON agent_schedule_runs(task_id, scheduled_for);
@@ -143,6 +144,24 @@ impl AgentScheduleStore {
                 [],
             )
             .map_err(|e| format!("升级任务表权限字段失败: {e}"))?;
+        }
+        let has_governance_json = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(agent_schedule_runs)")
+                .map_err(|e| format!("检查运行表字段失败: {e}"))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取运行表字段失败: {e}"))?;
+            names
+                .filter_map(Result::ok)
+                .any(|name| name == "governance_json")
+        };
+        if !has_governance_json {
+            conn.execute(
+                "ALTER TABLE agent_schedule_runs ADD COLUMN governance_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("升级运行表治理字段失败: {e}"))?;
         }
         Ok(())
     }
@@ -187,6 +206,7 @@ impl AgentScheduleStore {
             .unwrap_or_default()
             .to_string();
         let allow_writes = snapshot_task.as_ref().is_some_and(|task| task.allow_writes);
+        let governance_json: String = row.get(21)?;
         Ok(AgentScheduleRun {
             id: row.get(0)?,
             task_id: row.get(1)?,
@@ -205,6 +225,7 @@ impl AgentScheduleStore {
             result_summary: row.get(12)?,
             result_text: row.get(13)?,
             tool_trace: serde_json::from_str(&trace_json).unwrap_or_default(),
+            governance_events: serde_json::from_str(&governance_json).unwrap_or_default(),
             prompt_tokens: row.get(15)?,
             completion_tokens: row.get(16)?,
             turns_used: row.get(17)?,
@@ -287,6 +308,7 @@ impl AgentScheduleStore {
             result_summary: None,
             result_text: None,
             tool_trace: Vec::new(),
+            governance_events: Vec::new(),
             prompt_tokens: 0,
             completion_tokens: 0,
             turns_used: 0,
@@ -859,6 +881,15 @@ impl AgentScheduleStore {
             params![now],
         )
         .map_err(|e| format!("恢复中断运行失败: {e}"))?;
+        // 通知占位行如果仍停在 pending，发送/未发送无法确定（尤其邮件），
+        // 恢复为 unknown 而不是继续悬挂或误报 failed；待用户核实后再处理。
+        conn.execute(
+            "UPDATE agent_schedule_notifications SET status='unknown',
+             error='应用退出或重启导致通知投递状态未知，请核实'
+             WHERE status='pending'",
+            [],
+        )
+        .map_err(|e| format!("恢复未决通知失败: {e}"))?;
         Ok(())
     }
 
@@ -867,8 +898,9 @@ impl AgentScheduleStore {
         conn.execute(
             "UPDATE agent_schedule_runs SET status=?1, finished_at=?2, duration_ms=?3,
              error_code=?4, error_message=?5, result_summary=?6, result_text=?7,
-             tool_trace_json=?8, prompt_tokens=?9, completion_tokens=?10, turns_used=?11, tool_calls=?12
-             WHERE id=?13",
+             tool_trace_json=?8, prompt_tokens=?9, completion_tokens=?10, turns_used=?11, tool_calls=?12,
+             governance_json=?13
+             WHERE id=?14",
             params![
                 run.status,
                 run.finished_at,
@@ -882,6 +914,7 @@ impl AgentScheduleStore {
                 run.completion_tokens,
                 run.turns_used,
                 run.tool_calls,
+                serde_json::to_string(&run.governance_events).unwrap_or_else(|_| "[]".into()),
                 run.id
             ],
         )

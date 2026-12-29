@@ -951,14 +951,17 @@ impl Tool for MailSendTool {
         let provider = crate::core::email::ImapSmtpProvider::new(account, password, data_dir);
         let cc = args.get("cc").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         // 固定操作 ID / Message-ID：同一任务内同内容重试复用同一 Message-ID，避免重复投递。
-        let digest = crate::core::interaction::args_digest(&json!({
-            "request_id": ctx.request_id,
-            "account_id": account_id,
-            "to": to,
-            "cc": cc,
-            "subject": subject,
-            "body": body,
-        }));
+        let digest = crate::core::interaction::stable_id_digest(
+            &json!({
+                "request_id": ctx.request_id,
+                "account_id": account_id,
+                "to": to,
+                "cc": cc,
+                "subject": subject,
+                "body": body,
+            })
+            .to_string(),
+        );
         let operation_id = format!("mail-{digest}");
         let message_id_header = format!("<{digest}@mdgo.local>");
         let tasks = self
@@ -966,6 +969,39 @@ impl Tool for MailSendTool {
             .as_ref()
             .map(|c| c.app_handle.state::<crate::AppState>().agent_tasks.clone());
         if let Some(tasks) = &tasks {
+            let events = tasks.governance_events(ctx.request_id);
+            // 当前调用是否已经获得用户的显式批准（mail_send 始终是 Mandatory 审批）。
+            // 审批弹窗会带上“本任务存在未决外发”的警告；用户明确批准即视为确认继续。
+            let approved_current = events.iter().any(|ev| {
+                ev.kind == "interaction_decided"
+                    && ev.payload.get("call_id").and_then(|v| v.as_str()) == Some(ctx.call_id)
+                    && ev.payload.get("tool").and_then(|v| v.as_str()) == Some("mail_send")
+                    && ev.payload.get("decision").and_then(|v| v.as_str()) == Some("approved")
+            });
+            // D-09：同一任务出现 unknown/running 后禁止任何新的外发（不只是相同参数），
+            // 直到用户明确确认或服务器核实。无人值守/未弹审批的调用没有批准事件，会被拒绝。
+            if let Some(prior) = events.iter().rev().find(|ev| {
+                ev.kind == "external_operation"
+                    && ev.payload.get("tool").and_then(|v| v.as_str()) == Some("mail_send")
+                    && matches!(
+                        ev.payload
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        "unknown" | "running"
+                    )
+            }) {
+                if !approved_current {
+                    return Err(ToolError::Failed(format!(
+                        "本任务存在结果未知或未完成的邮件外发（可能已送达，Message-ID: {}）。在用户明确确认或服务器核实前，禁止同一任务内任何新的外发；本次未发送。",
+                        prior
+                            .payload
+                            .get("message_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("?")
+                    )));
+                }
+            }
             if let Some(prior) = tasks
                 .governance_events(ctx.request_id)
                 .into_iter()
@@ -983,9 +1019,9 @@ impl Tool for MailSendTool {
                             message_id_header
                         )));
                     }
-                    "running" | "unknown" => {
+                    "running" | "unknown" if !approved_current => {
                         return Err(ToolError::Failed(format!(
-                            "上一次发送的结果未知（可能已送达，Message-ID: {}）。禁止自动重试；请先通过已发送/服务器确认，或让用户决定是否重试。",
+                            "上一次发送的结果未知（可能已送达，Message-ID: {}）。本轮禁止自动重试；请先通过已发送/服务器确认，或由用户明确决定是否重试。若用户在后续消息中明确确认重试，必须重新调用 mail_send 发起新的审批（复用原 operationId/Message-ID），不能仅凭历史失败记录作答。",
                             message_id_header
                         )));
                     }
@@ -1057,7 +1093,7 @@ impl Tool for MailSendTool {
                 }
                 if e.uncertain {
                     Err(ToolError::Failed(format!(
-                        "发送结果未知：{}。邮件可能已发出，禁止自动重试；请先通过已发送/服务器确认，或让用户决定是否重试（Message-ID: {}）。",
+                        "发送结果未知：{}。邮件可能已发出，本轮禁止自动重试；请先通过已发送/服务器确认，或由用户明确决定是否重试（Message-ID: {}）。若用户在后续消息中明确确认重试，必须重新调用 mail_send 发起新的审批并复用原 operationId/Message-ID。",
                         e.message, message_id_header
                     )))
                 } else {
@@ -2900,19 +2936,143 @@ fn normalize_question_items(args: &Value) -> Result<Vec<Value>, ToolError> {
     Ok(questions)
 }
 
+/// 校验 submit 的整组答案是否符合问题定义（R-20）：
+/// - 禁止重复 id / 未知 id；
+/// - selected 必须来自 options；
+/// - 单选题最多 1 项；
+/// - 未跳过但既无选择也无自由输入的“空答案”拒绝提交。
+pub fn validate_question_answers(
+    questions: &[Value],
+    batch: &UserQuestionAnswerBatch,
+) -> Result<(), String> {
+    let mut seen_ids = std::collections::HashSet::new();
+    for a in &batch.answers {
+        if !seen_ids.insert(a.id.as_str()) {
+            return Err(format!("答案包含重复的问题 id: {}", a.id));
+        }
+        let Some(q) = questions
+            .iter()
+            .find(|q| q.get("id").and_then(|v| v.as_str()) == Some(a.id.as_str()))
+        else {
+            return Err(format!("答案包含未知的问题 id: {}", a.id));
+        };
+        if a.skipped {
+            continue;
+        }
+        let options: Vec<&str> = q
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        for sel in &a.selected {
+            if !options.iter().any(|o| *o == sel.as_str()) {
+                return Err(format!(
+                    "问题 {} 的选项「{}」不在可选范围内",
+                    a.id, sel
+                ));
+            }
+        }
+        let multi = q
+            .get("multi_select")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !multi && a.selected.len() > 1 {
+            return Err(format!("问题 {} 是单选题，最多选择 1 项", a.id));
+        }
+        let has_custom = a
+            .custom
+            .as_deref()
+            .map(str::trim)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if a.selected.is_empty() && !has_custom {
+            return Err(format!(
+                "问题 {} 尚未回答（请选择选项、填写内容或标记跳过）",
+                a.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_question_answers(questions: &[Value], batch: UserQuestionAnswerBatch) -> UserQuestionAnswerBatch {
     let mut answers = Vec::with_capacity(questions.len());
     for q in questions {
         let id = q.get("id").and_then(|v| v.as_str()).unwrap_or("q1");
-        let found = batch.answers.iter().find(|a| a.id == id).cloned();
-        answers.push(found.unwrap_or_else(|| UserQuestionAnswerItem {
+        let mut a = batch.answers.iter().find(|a| a.id == id).cloned().unwrap_or_else(|| UserQuestionAnswerItem {
             id: id.to_string(),
             selected: Vec::new(),
             custom: None,
             skipped: true,
-        }));
+        });
+        if a.skipped {
+            a.selected.clear();
+            a.custom = None;
+        } else {
+            let options: Vec<String> = q
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi = q
+                .get("multi_select")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut seen = std::collections::HashSet::new();
+            a.selected = a
+                .selected
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    !s.is_empty() && options.iter().any(|o| o == s) && seen.insert(s.clone())
+                })
+                .collect();
+            if !multi && a.selected.len() > 1 {
+                a.selected.truncate(1);
+            }
+            a.custom = a
+                .custom
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if a.selected.is_empty() && a.custom.is_none() {
+                a.skipped = true;
+            }
+        }
+        answers.push(a);
     }
     UserQuestionAnswerBatch { answers }
+}
+
+/// 单问题文本分支：多选 + 自由输入时选项与补充说明都要保留（R-20）。
+fn single_question_answer_text(a: &UserQuestionAnswerItem) -> String {
+    if a.skipped {
+        return "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !a.selected.is_empty() {
+        parts.push(a.selected.join("、"));
+    }
+    if let Some(custom) = a
+        .custom
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if parts.is_empty() {
+            parts.push(custom.to_string());
+        } else {
+            parts.push(format!("补充：{custom}"));
+        }
+    }
+    if parts.is_empty() {
+        "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string()
+    } else {
+        format!("用户回答：{}", parts.join("；"))
+    }
 }
 
 /// ask_user_question：任务信息不足时向用户提出澄清问题（对齐 DSH `ask_user_question` seam）。
@@ -2932,12 +3092,53 @@ impl AskUserQuestionTool {
     }
 }
 
+/// `ask_user_question` 挂起状态的 RAII 清理。
+///
+/// 交互工具不再受 300s 工具超时约束；但任务取消/调度 future 被 drop 时仍可能直接
+/// 丢弃等待 future。Drop 清理挂起表、交互注册表和任务等待状态，避免刷新后恢复出
+/// 已经无人等待的僵尸提问。
+struct QuestionWaitGuard {
+    pending: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                tokio::sync::oneshot::Sender<Option<UserQuestionAnswerBatch>>,
+            >,
+        >,
+    >,
+    interactions: Arc<crate::core::interaction::InteractionRegistry>,
+    tasks: Arc<crate::core::agent::task_store::AgentTaskStore>,
+    request_id: String,
+    question_id: String,
+}
+
+impl QuestionWaitGuard {
+    fn cleanup(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.question_id);
+        self.interactions.resolve(&self.question_id);
+        crate::core::interaction::refresh_waiting_on(
+            &self.interactions,
+            &self.tasks,
+            &self.request_id,
+        );
+    }
+}
+
+impl Drop for QuestionWaitGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 #[async_trait]
 impl Tool for AskUserQuestionTool {
     fn spec(&self) -> &ToolSpec {
         static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         SPEC.get_or_init(|| {
-            ToolSpec::new(
+            let mut spec = ToolSpec::new(
                 "ask_user_question",
                 "向用户提出 1-4 个澄清问题（当任务需求含糊、存在多选一决策、或缺少关键参数时使用，不要猜测）。相关的问题请放在同一次调用里一起提交，前端会在同一个模态框中一次收集整组答案。问题应具体、可回答；每题可给候选选项（可选/多选）和自由输入。用户回答后返回答案文本（多问题为紧凑 JSON）。",
                 json!({
@@ -2986,7 +3187,10 @@ impl Tool for AskUserQuestionTool {
                     },
                     "required": []
                 }),
-            )
+            );
+            // 交互等待由用户/任务取消决定；不能被普通工具 300s 超时截断。
+            spec.timeout_ms = None;
+            spec
         })
     }
 
@@ -3035,7 +3239,16 @@ impl Tool for AskUserQuestionTool {
             false,
             payload.clone(),
             Some(crate::core::interaction::args_digest(&args)),
+            Some(crate::core::interaction::args_digest(&payload)),
+            Vec::new(),
         );
+        let question_guard = QuestionWaitGuard {
+            pending: state.user_question_pending.clone(),
+            interactions: state.interactions.clone(),
+            tasks: state.agent_tasks.clone(),
+            request_id: self.cfg.request_id.clone(),
+            question_id: question_id.clone(),
+        };
         state
             .agent_tasks
             .set_waiting_on(&self.cfg.request_id, Some("question"));
@@ -3050,26 +3263,14 @@ impl Tool for AskUserQuestionTool {
             }),
         );
         if let Err(e) = app.emit("question:request", payload) {
-            let _ = state
-                .user_question_pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&question_id);
-            state.interactions.resolve(&question_id);
-            crate::core::interaction::refresh_waiting_on(
-                &state.interactions,
-                &state.agent_tasks,
-                &self.cfg.request_id,
-            );
+            question_guard.cleanup();
             let msg = format!("无法向前端发送提问请求: {e}");
             ctx.sink.on_result(ctx.call_id, "ask_user_question", false, &msg, Some(&msg));
             return Err(ToolError::Failed(msg));
         }
-        let pending = state.user_question_pending.clone();
         let mut cancel_fut = Box::pin(ctx.cancel.cancelled());
         let answer: Option<UserQuestionAnswerBatch> = tokio::select! {
             _ = &mut cancel_fut => {
-                let _ = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&question_id);
                 None
             }
             res = rx => match res {
@@ -3077,27 +3278,13 @@ impl Tool for AskUserQuestionTool {
                 Err(_) => None, // 通道关闭（异常路径）
             },
         };
-        state.interactions.resolve(&question_id);
-        crate::core::interaction::refresh_waiting_on(
-            &state.interactions,
-            &state.agent_tasks,
-            &self.cfg.request_id,
-        );
+        question_guard.cleanup();
         match answer {
             Some(batch) => {
-                let normalized = normalize_question_answers(&questions, batch);
-                let text = if questions.len() == 1 {
-                    let a = &normalized.answers[0];
-                    if a.skipped {
-                        "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string()
-                    } else if let Some(custom) = a.custom.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        format!("用户回答：{custom}")
-                    } else if !a.selected.is_empty() {
-                        format!("用户回答：{}", a.selected.join("、"))
-                    } else {
-                        "用户跳过了此问题，请基于已有信息继续，或如实告知用户信息不足".to_string()
-                    }
-                } else {
+            let normalized = normalize_question_answers(&questions, batch);
+            let text = if questions.len() == 1 {
+                single_question_answer_text(&normalized.answers[0])
+            } else {
                     serde_json::to_string(&normalized).unwrap_or_else(|_| "{\"answers\":[]}".to_string())
                 };
                 ctx.sink.on_result(ctx.call_id, "ask_user_question", true, &truncate_text(&text, 400), Some(&text));
@@ -4851,12 +5038,23 @@ struct UpdateMemoryArgs {
     expires_in_days: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct MemoryUpdateConfirmation {
+    title: String,
+    body: String,
+    keywords: String,
+    scope: String,
+    kind: String,
+    pinned: bool,
+    expires_at: Option<u64>,
+}
+
 #[async_trait]
 impl Tool for UpdateMemoryTool {
     fn spec(&self) -> &ToolSpec {
         static SPEC: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         SPEC.get_or_init(|| {
-            ToolSpec::new(
+            let mut spec = ToolSpec::new(
                 "update_memory",
                 "更新已有长期记忆（需要 id 与 expected_revision；可先用 search_memory 获取）。只修改传入的字段，revision 会递增；不会覆盖原 source_ref。",
                 json!({
@@ -4875,7 +5073,10 @@ impl Tool for UpdateMemoryTool {
                     },
                     "required": ["id", "expected_revision"]
                 }),
-            )
+            );
+            // 敏感记忆的系统确认等待用户决定，不能被普通工具 300s 超时截断。
+            spec.timeout_ms = None;
+            spec
         })
     }
 
@@ -4936,7 +5137,11 @@ impl Tool for UpdateMemoryTool {
             let title_opt = title_opt.clone();
             let body_opt = body_opt.clone();
             let keywords_opt = keywords_opt.clone();
-            tokio::task::spawn_blocking(move || -> Result<Option<(String, String, String)>, String> {
+            let scope_opt = scope_opt.clone();
+            let kind_opt = kind_opt.clone();
+            let pinned_opt = pinned_opt;
+            let expires_in_days = expires_in_days;
+            tokio::task::spawn_blocking(move || -> Result<Option<MemoryUpdateConfirmation>, String> {
                 if !store.is_visible(&id, &dir_path)? {
                     return Err("记忆不存在或不在当前知识库的可见域内".into());
                 }
@@ -4968,59 +5173,113 @@ impl Tool for UpdateMemoryTool {
                 if body.chars().count() > 2000 {
                     return Err("记忆内容最多 2000 个字符".into());
                 }
-                let content_changed = title != existing.title
-                    || body != existing.body
-                    || keywords != existing.keywords;
-                let sensitive = crate::core::memory::sensitive::detect_sensitive_fields(
+                let kind = kind_opt.unwrap_or_else(|| existing.kind.clone());
+                let kind = if kind.trim().is_empty() {
+                    "fact".to_string()
+                } else {
+                    kind
+                };
+                if !matches!(kind.as_str(), "fact" | "preference" | "reference") {
+                    return Err(format!("非法记忆类型: {kind}"));
+                }
+                let scope = scope_opt.unwrap_or_else(|| existing.scope.clone());
+                let scope = if scope.trim().is_empty() {
+                    "project".to_string()
+                } else {
+                    scope
+                };
+                if !matches!(scope.as_str(), "project" | "global") {
+                    return Err(format!("非法作用域: {scope}"));
+                }
+                let pinned = pinned_opt.unwrap_or(existing.pinned);
+                let expires_at = match expires_in_days {
+                    Some(0) => None,
+                    Some(days) => Some(
+                        now_ms.saturating_add(days.saturating_mul(24 * 60 * 60 * 1000)),
+                    ),
+                    None => existing.expires_at,
+                };
+                // 敏感判断同时看原记录与最终记录：任何字段变更（包括只改
+                // scope/pinned/expires/kind 等元数据）都必须让用户看到最终字段。
+                let sensitive_existing = crate::core::memory::sensitive::detect_sensitive_fields(
+                    &existing.title,
+                    &existing.body,
+                    &existing.keywords,
+                );
+                let sensitive_final = crate::core::memory::sensitive::detect_sensitive_fields(
                     &title, &body, &keywords,
                 );
-                if content_changed && !sensitive.is_empty() {
-                    Ok(Some((title, body, keywords)))
-                } else {
+                if sensitive_existing.is_empty() && sensitive_final.is_empty() {
                     Ok(None)
+                } else {
+                    Ok(Some(MemoryUpdateConfirmation {
+                        title,
+                        body,
+                        keywords,
+                        scope,
+                        kind,
+                        pinned,
+                        expires_at,
+                    }))
                 }
             })
             .await
         };
         match preflight {
-            Ok(Ok(Some((title, body, keywords)))) => {
-                let gate = self
-                    .cfg
-                    .app_handle
-                    .state::<crate::AppState>()
-                    .approval_gate
-                    .clone();
-                let Some(gate) = gate else {
-                    let msg = "审批通道不可用，无法确认敏感记忆更新，已取消写入".to_string();
-                    ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
-                    return Err(ToolError::Failed(msg));
-                };
-                let req = crate::core::approval::ApprovalRequest {
-                    tool: "update_memory".to_string(),
-                    args: json!({
-                        "id": id,
-                        "title": title,
-                        "body": body,
-                        "keywords": keywords,
-                    }),
-                    summary: format!(
-                        "更新敏感长期记忆「{}」（系统检测到敏感内容）",
-                        title.chars().take(30).collect::<String>()
-                    ),
-                    detail: "请核对合并后的最终标题、正文与关键词；内容变化后需要重新确认。".to_string(),
-                };
-                if let Err(denial) = gate
-                    .request_system_confirmation(
-                        req,
-                        &ctx.request_id,
-                        ctx.call_id,
-                        &self.cfg.session_id,
-                    )
-                    .await
-                {
-                    let msg = format!("敏感记忆更新未获确认：{}", denial.reason);
-                    ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
-                    return Err(ToolError::Failed(msg));
+            Ok(Ok(Some(plan))) => {
+                if !self.cfg.allow_interactive_approval {
+                    // 定时任务无人值守：D-05 按任务“允许工具写入与外发”配置决定，
+                    // allow_writes=true 时静默允许，禁止弹审批/挂起；只读时直接拒绝。
+                    if !self.cfg.scheduled_allow_writes {
+                        let msg = "只读定时任务禁止更新敏感记忆".to_string();
+                        ctx.sink
+                            .on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                        return Err(ToolError::Failed(msg));
+                    }
+                } else {
+                    let gate = self
+                        .cfg
+                        .app_handle
+                        .state::<crate::AppState>()
+                        .approval_gate
+                        .clone();
+                    let Some(gate) = gate else {
+                        let msg = "审批通道不可用，无法确认敏感记忆更新，已取消写入".to_string();
+                        ctx.sink.on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                        return Err(ToolError::Failed(msg));
+                    };
+                    let req = crate::core::approval::ApprovalRequest {
+                        tool: "update_memory".to_string(),
+                        args: json!({
+                            "id": id,
+                            "title": plan.title.clone(),
+                            "body": plan.body,
+                            "keywords": plan.keywords,
+                            "scope": plan.scope,
+                            "kind": plan.kind,
+                            "pinned": plan.pinned,
+                            "expires_at": plan.expires_at,
+                        }),
+                        summary: format!(
+                            "更新敏感长期记忆「{}」（系统检测到敏感内容）",
+                            plan.title.chars().take(30).collect::<String>()
+                        ),
+                        detail: "请核对合并后的最终标题、正文、关键词、作用域、类型、钉住与过期时间；确认后上述全部字段将按此写入。".to_string(),
+                    };
+                    if let Err(denial) = gate
+                        .request_system_confirmation(
+                            req,
+                            &ctx.request_id,
+                            ctx.call_id,
+                            &self.cfg.session_id,
+                        )
+                        .await
+                    {
+                        let msg = format!("敏感记忆更新未获确认：{}", denial.reason);
+                        ctx.sink
+                            .on_result(ctx.call_id, "update_memory", false, &msg, Some(&msg));
+                        return Err(ToolError::Failed(msg));
+                    }
                 }
             }
             Ok(Ok(None)) => {}
@@ -5339,6 +5598,36 @@ impl Tool for WorkflowRunTool {
     async fn execute(&self, args: Value, ctx: &ToolRunContext<'_>) -> Result<Value, ToolError> {
         let spec = crate::core::agent::workflow::WorkflowSpec::parse(&args)
             .map_err(ToolError::InvalidArgs)?;
+        let run_id = format!("wf-tool-{}", uuid::Uuid::new_v4());
+        // R-22：与控制台手动运行共用后端权威全局锁；并发调用明确失败而不是各自运行。
+        let lease = crate::core::agent::workflow::acquire_workflow(
+            &run_id,
+            spec.task_count(),
+            "agent_tool",
+        )
+        .map_err(|e| {
+            ctx.sink
+                .on_result(ctx.call_id, "workflow_run", false, &e, Some(&e));
+            ToolError::Failed(e)
+        })?;
+        let lease_token = lease.token();
+        let combined = tokio_util::sync::CancellationToken::new();
+        // 把父任务取消与 workflow_cancel(run_id) 合流到子代理的取消令牌。
+        let parent_token = self.cfg.cancel.clone();
+        let bridge_token = combined.clone();
+        let bridge = tokio::spawn(async move {
+            let parent_fut = async {
+                match parent_token {
+                    Some(t) => t.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                _ = parent_fut => {}
+                _ = lease_token.cancelled() => {}
+            }
+            bridge_token.cancel();
+        });
         ctx.sink.on_call(
             ctx.call_id,
             "workflow_run",
@@ -5347,7 +5636,11 @@ impl Tool for WorkflowRunTool {
         );
         let mut out = format!("workflow 完成：{}（{} phases）\n", spec.name, spec.phases.len());
         for phase in &spec.phases {
-            let cfg = self.cfg.clone();
+            if combined.is_cancelled() {
+                break;
+            }
+            let mut cfg = self.cfg.clone();
+            cfg.cancel = Some(combined.clone());
             let futs = phase.tasks.iter().map(|task| {
                 let cfg = cfg.clone();
                 let task = task.clone();
@@ -5378,6 +5671,17 @@ impl Tool for WorkflowRunTool {
                     Err(e) => out.push_str(&format!("- task 失败: {e}\n")),
                 }
             }
+        }
+        let cancelled = combined.is_cancelled();
+        if cancelled {
+            out.push_str("\n[workflow 已取消]\n");
+        }
+        bridge.abort();
+        drop(lease);
+        if cancelled {
+            ctx.sink
+                .on_result(ctx.call_id, "workflow_run", false, "已取消", Some(&out));
+            return Err(ToolError::Cancelled);
         }
         ctx.sink.on_result(ctx.call_id, "workflow_run", true, &format!("{} phases", spec.phases.len()), Some(&out));
         Ok(Value::String(out))
@@ -5488,6 +5792,8 @@ pub fn filter_registry(
 /// 同一调用只落一对 call/result，且结果继承真实 call_id 供前端精确配对。
 pub struct BusToolEventSink {
     cfg: KbSearchConfig,
+    /// 治理审计归属的任务 ID；子代理工具事件仍用独立 request_id，但审计挂到父任务。
+    governance_request_id: Option<String>,
     /// 已上报过 call 的调用 ID
     seen_calls: std::sync::Mutex<std::collections::HashSet<String>>,
     /// 已上报过 result 的调用 ID
@@ -5498,9 +5804,16 @@ impl BusToolEventSink {
     pub fn new(cfg: KbSearchConfig) -> Self {
         Self {
             cfg,
+            governance_request_id: None,
             seen_calls: std::sync::Mutex::new(std::collections::HashSet::new()),
             seen_results: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// 子代理：工具事件/轨迹隔离在子 request_id 下，治理审计归属父任务（R-12）。
+    pub fn with_governance_request_id(mut self, request_id: String) -> Self {
+        self.governance_request_id = (!request_id.trim().is_empty()).then_some(request_id);
+        self
     }
 }
 
@@ -5570,7 +5883,9 @@ impl crate::core::r#loop::ToolEventSink for BusToolEventSink {
                 .agent_tasks
                 .clone();
             tasks.record_governance(
-                &self.cfg.request_id,
+                self.governance_request_id
+                    .as_deref()
+                    .unwrap_or(&self.cfg.request_id),
                 "tool_execution_finished",
                 json!({
                     "call_id": call_id,
@@ -5578,6 +5893,7 @@ impl crate::core::r#loop::ToolEventSink for BusToolEventSink {
                     "status": status,
                     "result_hash": crate::core::interaction::args_digest(&json!(summary)),
                     "result_len": summary.chars().count(),
+                    "child_request_id": self.cfg.request_id,
                 }),
             );
         }
@@ -6982,6 +7298,73 @@ mod tests {
         assert!(batch.answers[0].skipped, "缺失的 q1 应补为跳过");
         assert_eq!(batch.answers[1].id, "fmt");
         assert_eq!(batch.answers[1].custom.as_deref(), Some("纯文本"));
+    }
+
+    #[test]
+    fn question_validation_rejects_invalid_and_text_keeps_multi_with_custom() {
+        let questions = normalize_question_items(&json!({
+            "questions": [
+                {"id": "q1", "question": "选颜色", "options": ["红", "蓝"], "multi_select": true},
+                {"id": "q2", "question": "单选", "options": ["A", "B"], "multi_select": false}
+            ]
+        }))
+        .unwrap();
+        // 合法：多选 + 补充说明
+        let ok = UserQuestionAnswerBatch {
+            answers: vec![
+                UserQuestionAnswerItem {
+                    id: "q1".into(),
+                    selected: vec!["红".into(), "蓝".into()],
+                    custom: Some("偏深色".into()),
+                    skipped: false,
+                },
+                UserQuestionAnswerItem {
+                    id: "q2".into(),
+                    selected: vec!["A".into()],
+                    custom: None,
+                    skipped: false,
+                },
+            ],
+        };
+        assert!(validate_question_answers(&questions, &ok).is_ok());
+        let normalized = normalize_question_answers(&questions, ok);
+        assert_eq!(normalized.answers[0].selected, vec!["红", "蓝"]);
+        assert_eq!(normalized.answers[0].custom.as_deref(), Some("偏深色"));
+        let text = single_question_answer_text(&normalized.answers[0]);
+        assert!(text.contains("红、蓝"), "text: {text}");
+        assert!(text.contains("偏深色"), "text: {text}");
+
+        let mut bad_option = normalized.clone();
+        bad_option.answers[0].selected = vec!["绿".into()];
+        assert!(validate_question_answers(&questions, &bad_option).is_err());
+
+        let mut two_single = normalized.clone();
+        two_single.answers[1].selected = vec!["A".into(), "B".into()];
+        assert!(validate_question_answers(&questions, &two_single).is_err());
+
+        let mut empty_answer = normalized.clone();
+        empty_answer.answers[1].selected.clear();
+        empty_answer.answers[1].custom = Some("   ".into());
+        assert!(validate_question_answers(&questions, &empty_answer).is_err());
+
+        let mut unknown_id = normalized.clone();
+        unknown_id.answers[0].id = "nope".into();
+        assert!(validate_question_answers(&questions, &unknown_id).is_err());
+
+        // 空答案在归一化时标记为 skipped
+        let normalized_empty = normalize_question_answers(
+            &questions,
+            UserQuestionAnswerBatch {
+                answers: vec![UserQuestionAnswerItem {
+                    id: "q1".into(),
+                    selected: vec![],
+                    custom: None,
+                    skipped: false,
+                }],
+            },
+        );
+        assert!(normalized_empty.answers[0].skipped);
+        assert!(normalized_empty.answers[1].skipped);
     }
 
     /// `read_document` 的**模型可见契约**：工具名、必填参数、只读并行标记。

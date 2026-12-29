@@ -1063,7 +1063,7 @@ pub async fn email_send(
     {
         Some(op) => format!(
             "<{}@mdgo.local>",
-            crate::core::interaction::args_digest(&serde_json::json!(op))
+            crate::core::interaction::stable_id_digest(op)
         ),
         None => format!("<{}@mdgo.local>", uuid::Uuid::new_v4()),
     };
@@ -1099,10 +1099,15 @@ pub async fn email_send(
     // 3) 服务器 Sent 归档
     // Gmail 在 SMTP 发送后会自动写入「已发送」，再 APPEND 会产生重复副本；本地记录仍然保留，
     // 后续同步会用 Message-ID 与服务器副本合并。
-    let gmail = local
-        .account(&req.account_id)?
-        .map(|a| is_gmail_account(&a.email))
-        .unwrap_or(false);
+    // 此处已经在 SMTP 成功之后：本地账号读取失败只能降级为“无法判断是否 Gmail”，
+    // 绝不能把错误向上传播而让调用方误以为邮件未发送。
+    let gmail = match local.account(&req.account_id) {
+        Ok(account) => account.map(|a| is_gmail_account(&a.email)).unwrap_or(false),
+        Err(e) => {
+            log::warn!("[email] 发送成功但读取本地账号失败（按非 Gmail 处理）: {}", e);
+            false
+        }
+    };
     let (archived, archive_error) = if gmail {
         log::info!("[email] Gmail 账号跳过 APPEND，已发送由服务器自动保存");
         (true, None)

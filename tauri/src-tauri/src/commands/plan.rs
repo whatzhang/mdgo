@@ -44,6 +44,11 @@ pub async fn plan_respond(
         }
     };
     let interaction = state.interactions.get(&plan_id);
+    // 先结算注册表再取 sender；与 approval/question 统一，避免并发重复提交
+    // 在移除 sender 与 resolve 之间返回“未知请求”。
+    state
+        .interactions
+        .resolve_with(&plan_id, audit["decision"].as_str().unwrap_or("resolved"));
     let sender = state
         .plan_pending
         .lock()
@@ -51,7 +56,6 @@ pub async fn plan_respond(
         .remove(&plan_id);
     match sender {
         Some(tx) => {
-            state.interactions.resolve(&plan_id);
             if let Some(ix) = interaction {
                 state.agent_tasks.record_governance(
                     &ix.request_id,

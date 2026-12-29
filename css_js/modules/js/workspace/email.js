@@ -39,10 +39,14 @@
     markerFilter: '',
     markerCounts: [],
     composeMounted: false,
+    pendingSends: [],
+    pendingRetrying: false,
+    pendingPersistError: '',
     indexTimer: null,
   };
 
   const IMG_ALLOW_KEY = 'mdgo.mail.allowRemoteImages';
+  const PENDING_SENDS_KEY = 'mdgo.mail.pendingSends.v1';
 
   const $ = (sel, root) => (root || document).querySelector(sel);
 
@@ -271,6 +275,334 @@
     });
   }
 
+  /* ───────── 发送结果未知（待核实）持久化 ───────── */
+  function newOperationId() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    } catch (e) { /* fall through */ }
+    return 'mail-' + Date.now() + '-' + Math.random().toString(16).slice(2, 10);
+  }
+
+  function mailErrorText(e) {
+    if (e == null) return '未知错误';
+    if (typeof e === 'string') return e;
+    if (e && e.message) return String(e.message);
+    try { return JSON.stringify(e); } catch (_) { return String(e); }
+  }
+
+  function isUnknownSendError(e) {
+    return mailErrorText(e).includes('发送结果未知');
+  }
+
+  function snapshotPayload(payload) {
+    const src = payload || {};
+    return {
+      accountId: String(src.accountId || ''),
+      to: String(src.to || ''),
+      cc: String(src.cc || ''),
+      subject: String(src.subject || ''),
+      body: String(src.body || ''),
+      bodyHtml: String(src.bodyHtml || ''),
+      attachments: (Array.isArray(src.attachments) ? src.attachments : []).map((a) => ({
+        filename: String((a && a.filename) || ''),
+        mime: String((a && a.mime) || 'application/octet-stream'),
+        dataBase64: String((a && a.dataBase64) || ''),
+        size: Number(a && a.size) || 0,
+      })),
+    };
+  }
+
+  function payloadFingerprint(payload) {
+    const text = JSON.stringify(snapshotPayload(payload));
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return text.length + ':' + (h >>> 0).toString(16);
+  }
+
+  function composePayload(c) {
+    const value = (id, fallback) => {
+      const el = $('#' + id);
+      return el ? el.value : fallback;
+    };
+    return snapshotPayload({
+      accountId: state.accountId,
+      to: String(value('compose-to', c && c.to) || '').trim(),
+      cc: String(value('compose-cc', c && c.cc) || '').trim(),
+      subject: String(value('compose-subject', c && c.subject) || '').trim(),
+      body: value('compose-body', c && c.body) || '',
+      bodyHtml: '',
+      attachments: (c && c.attachments) || [],
+    });
+  }
+
+  function normalizePendingRecord(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const operationId = raw.operationId ? String(raw.operationId) : '';
+    if (!operationId) return null;
+    const payload = snapshotPayload(raw.payload || {});
+    if (!payload.to && !payload.subject && !payload.body) return null;
+    return {
+      operationId,
+      createdAt: Number(raw.createdAt) || Date.now(),
+      updatedAt: Number(raw.updatedAt) || Date.now(),
+      lastError: raw.lastError ? String(raw.lastError) : '',
+      subjectForRecord: raw.subjectForRecord ? String(raw.subjectForRecord) : (payload.subject || payload.to || '邮件'),
+      draftId: raw.draftId ? String(raw.draftId) : null,
+      fingerprint: raw.fingerprint ? String(raw.fingerprint) : payloadFingerprint(payload),
+      payload,
+    };
+  }
+
+  function readPendingSends() {
+    try {
+      const raw = window.localStorage.getItem(PENDING_SENDS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const list = [];
+      const seen = new Set();
+      parsed.forEach((item) => {
+        const rec = normalizePendingRecord(item);
+        if (!rec || seen.has(rec.operationId)) return;
+        seen.add(rec.operationId);
+        list.push(rec);
+      });
+      return list;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function persistPendingSends() {
+    try {
+      window.localStorage.setItem(PENDING_SENDS_KEY, JSON.stringify(state.pendingSends || []));
+      state.pendingPersistError = '';
+      return { ok: true };
+    } catch (e) {
+      const message = mailErrorText(e);
+      state.pendingPersistError = message;
+      return { ok: false, error: message };
+    }
+  }
+
+  function findPendingSend(operationId) {
+    if (!operationId) return null;
+    return (state.pendingSends || []).find((r) => r.operationId === operationId) || null;
+  }
+
+  function updatePendingSend(record, options) {
+    const opts = options || {};
+    const list = (state.pendingSends || []).filter((r) => r.operationId !== record.operationId);
+    list.push(record);
+    state.pendingSends = list;
+    const saved = persistPendingSends();
+    renderPendingSends();
+    if (!saved.ok && !opts.silentStorageWarning) {
+      toast('待确认发送记录无法写入本地存储（' + saved.error + '），仅本次会话有效；请勿重复发送，重启前请先到已发送/服务器核实。', 'warning');
+    }
+    return saved;
+  }
+
+  function removePendingSend(operationId, options) {
+    const opts = options || {};
+    const before = state.pendingSends || [];
+    const list = before.filter((r) => r.operationId !== operationId);
+    if (list.length === before.length) return { removed: false, stored: true };
+    state.pendingSends = list;
+    const saved = persistPendingSends();
+    renderPendingSends();
+    if (!saved.ok && !opts.silentStorageWarning) {
+      toast('待确认记录已处理，但本地存储写入失败（' + saved.error + '），重启后提示可能再次出现；请勿重复发送。', 'warning');
+    }
+    return { removed: true, stored: saved.ok, error: saved.error };
+  }
+
+  function pendingSendCardHtml(rec, retrying) {
+    const p = rec.payload || {};
+    const attachments = Array.isArray(p.attachments) ? p.attachments.length : 0;
+    const time = new Date(rec.createdAt || rec.updatedAt || Date.now());
+    const timeText = typeof time.toLocaleString === 'function' ? time.toLocaleString() : '';
+    const opAttr = esc(rec.operationId);
+    return `<div style="background:#fff7e6;border:1px solid #f2c97d;border-radius:10px;padding:10px 12px;margin-bottom:8px;box-shadow:0 6px 18px rgba(15,23,42,.12);color:#7a4a00;font-size:12px;line-height:1.6;" data-pending-card="${opAttr}">
+      <div style="font-weight:700;font-size:13px;color:#8a4b00;">⚠ 发送结果未知，可能已送达</div>
+      <div style="margin-top:4px;color:#6b4a1b;">收件人：${esc(p.to || '')}${p.cc ? '；抄送：' + esc(p.cc) : ''}${attachments ? '；附件 ' + attachments + ' 个' : ''}</div>
+      <div style="color:#6b4a1b;">主题：${esc(p.subject || '(无主题)')}${timeText ? ' · ' + esc(timeText) : ''}</div>
+      <div style="margin-top:4px;color:#6b4a1b;">请先到「已发送」或邮箱服务器核实是否已送达。重试会复用同一 Message-ID，但若邮件其实已发出仍可能造成重复投递；系统不会自动重发。</div>
+      ${rec.lastError ? `<div style="margin-top:4px;color:#8b5e34;word-break:break-word;">${esc(String(rec.lastError).slice(0, 300))}</div>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+        <button type="button" class="btn btn-sm btn-primary" data-pending-retry="${opAttr}" ${retrying ? 'disabled' : ''}>已核实，重试原邮件（复用同一 Message-ID）</button>
+        <button type="button" class="btn btn-sm" data-pending-ignore="${opAttr}" ${retrying ? 'disabled' : ''}>已核实已发送/忽略</button>
+      </div>
+    </div>`;
+  }
+
+  function renderPendingSends() {
+    const host = $('#mail-pending-sends');
+    if (!host) return;
+    const list = state.pendingSends || [];
+    if (!list.length) {
+      host.style.display = 'none';
+      host.innerHTML = '';
+      return;
+    }
+    host.style.display = 'block';
+    const warning = state.pendingPersistError
+      ? `<div style="background:#fff0f0;border:1px solid #f0b4b4;border-radius:8px;padding:7px 10px;margin-bottom:8px;color:#9f2d35;font-size:11.5px;">待确认记录写入本地存储失败（${esc(state.pendingPersistError)}），重启后可能丢失；请勿重复发送，并先到已发送/服务器核实。</div>`
+      : '';
+    host.innerHTML = `<div style="max-height:50vh;overflow:auto;">${warning}${list.map((rec) => pendingSendCardHtml(rec, !!state.pendingRetrying)).join('')}</div>`;
+    host.querySelectorAll('[data-pending-retry]').forEach((btn) => {
+      btn.addEventListener('click', () => { retryPendingSend(btn.getAttribute('data-pending-retry')); });
+    });
+    host.querySelectorAll('[data-pending-ignore]').forEach((btn) => {
+      btn.addEventListener('click', () => { ignorePendingSend(btn.getAttribute('data-pending-ignore')); });
+    });
+  }
+
+  function composeSendButtons() {
+    return ['#compose-send', '#compose-send-2'].map((id) => $(id)).filter(Boolean);
+  }
+
+  function markComposePendingOperation(c, operationId) {
+    if (!c) return;
+    c.pendingOperationId = operationId;
+    c.operationId = operationId;
+    composeSendButtons().forEach((b) => { b.disabled = true; b.textContent = '待核实'; });
+    setComposeStatus('发送结果未知，待核实；请使用页面顶部提示处理');
+  }
+
+  function restoreComposeSendButtons(c) {
+    if (!c || state.compose !== c) return;
+    composeSendButtons().forEach((b) => { b.disabled = false; b.textContent = '发送'; });
+  }
+
+  // 待确认记录被处理（重试成功/明确失败/人工忽略）后，同步当前撰写区状态。
+  function settleComposeAfterPending(rec, outcome) {
+    const c = state.compose;
+    if (!c || c.pendingOperationId !== rec.operationId) return false;
+    if (outcome === 'success') {
+      const currentFp = payloadFingerprint(composePayload(c));
+      if (currentFp === rec.fingerprint) {
+        if (c.timer) clearTimeout(c.timer);
+        state.compose = null;
+        state.composeMounted = false;
+        renderReader();
+        return true;
+      }
+      c.pendingOperationId = null;
+      c.operationId = newOperationId();
+      c.operationFingerprint = null;
+      restoreComposeSendButtons(c);
+      setComposeStatus('原邮件已重试发送；当前编辑内容已变更，将作为新邮件发送');
+      return false;
+    }
+    if (outcome === 'ignore') {
+      c.pendingOperationId = null;
+      c.operationId = newOperationId();
+      c.operationFingerprint = null;
+      restoreComposeSendButtons(c);
+      setComposeStatus('待确认发送记录已清除');
+      return false;
+    }
+    if (outcome === 'ordinary-failure') {
+      c.pendingOperationId = null;
+      restoreComposeSendButtons(c);
+      setComposeStatus('');
+      return false;
+    }
+    return false;
+  }
+
+  async function retryPendingSend(operationId) {
+    const rec = findPendingSend(operationId);
+    if (!rec || state.pendingRetrying) return;
+    const payload = snapshotPayload(rec.payload);
+    if (!payload.accountId) {
+      toast('待重试邮件缺少账号信息，无法安全重试，请到已发送/服务器核实处理', 'error');
+      return;
+    }
+    const ok = await confirmDialog(
+      '请确认已到邮箱「已发送」或服务器核实过这封邮件尚未送达。\n\n重试将使用保存的原邮件内容，并复用同一 operation ID / Message-ID；如果邮件其实已经送达，仍可能造成重复投递。',
+      { title: '重试发送结果未知的邮件', okText: '确认重试', cancelText: '取消' }
+    );
+    if (!ok) return;
+    state.pendingRetrying = true;
+    renderPendingSends();
+    try {
+      const outcome = await invoke('email_send', {
+        req: Object.assign({}, payload, { operationId: rec.operationId }),
+      });
+      removePendingSend(rec.operationId);
+      recordEmailOperation(rec.subjectForRecord || payload.subject || payload.to || '邮件', '发送成功（已核实后重试）');
+      await applyPendingRetrySuccess(rec, outcome);
+    } catch (e) {
+      const err = mailErrorText(e);
+      if (isUnknownSendError(e)) {
+        updatePendingSend(Object.assign({}, rec, {
+          updatedAt: Date.now(),
+          lastError: err,
+          payload: snapshotPayload(rec.payload),
+        }));
+        toast('重试后发送结果仍未知：邮件可能已发出，请再次到已发送/服务器核实，不会自动重发。', 'warning');
+      } else {
+        removePendingSend(rec.operationId);
+        settleComposeAfterPending(rec, 'ordinary-failure');
+        recordEmailOperation(rec.subjectForRecord || payload.subject || payload.to || '邮件', '发送失败 · ' + err);
+        toast('重试发送失败：' + err, 'error');
+      }
+    } finally {
+      state.pendingRetrying = false;
+      renderPendingSends();
+    }
+  }
+
+  async function applyPendingRetrySuccess(rec, outcome) {
+    settleComposeAfterPending(rec, 'success');
+    const composeUsesDraft = !!(state.compose && rec.draftId && state.compose.draftId === rec.draftId);
+    if (rec.draftId && !composeUsesDraft) {
+      invoke('email_draft_discard', { messageId: rec.draftId }).catch(() => {});
+      if (state.detail && state.detail.summary && state.detail.summary.id === rec.draftId) {
+        state.detail = null;
+        state.selectedId = null;
+      }
+    }
+    await loadAccount();
+    toast(outcome && outcome.localSaved === false
+      ? '邮件已发送（本地记录失败，可在服务器「已发送」查看）'
+      : '邮件已发送');
+    if (outcome && outcome.archived === false && outcome.messageId) {
+      const accountId = rec.payload.accountId || state.accountId;
+      const retry = await confirmDialog(
+        '邮件已发送，但未归档到服务器「已发送」。\n' + (outcome.archiveError || '') +
+        '\n\n是否重试归档？（只重试归档，不会重新发送邮件）',
+        { title: '归档失败', okText: '重试归档', cancelText: '稍后再说' }
+      );
+      if (retry && outcome.messageId) {
+        invoke('email_archive_sent', { accountId, messageId: outcome.messageId })
+          .then(() => toast('已归档到服务器'))
+          .catch((e) => toast('归档失败：' + e, 'error'));
+      }
+    }
+  }
+
+  async function ignorePendingSend(operationId) {
+    const rec = findPendingSend(operationId);
+    if (!rec || state.pendingRetrying) return;
+    const ok = await confirmDialog(
+      '请确认已到已发送/服务器核实过这封邮件，或决定不再重试。\n\n清除后将删除待确认记录，不会发送邮件；当前编辑区内容保持不变（若未改动，后续发送将视为新邮件）。',
+      { title: '清除待确认发送', okText: '确认已核实/忽略', cancelText: '取消' }
+    );
+    if (!ok) return;
+    const res = removePendingSend(rec.operationId, { silentStorageWarning: true });
+    recordEmailOperation(rec.subjectForRecord || rec.payload.subject || rec.payload.to || '邮件', '发送结果未知 · 已人工核实/忽略');
+    settleComposeAfterPending(rec, 'ignore');
+    toast(res.stored
+      ? '已清除待确认发送记录'
+      : '已清除待确认发送，但本地存储写入失败，重启后提示可能再次出现；请勿重复发送', res.stored ? 'info' : 'warning');
+  }
+
   /* ───────── DOM ───────── */
   function ensureDom() {
     if ($('#mail-app')) return;
@@ -419,9 +751,11 @@
         </div>
       </div>
 
+      <div id="mail-pending-sends" style="position:fixed;left:50%;top:50px;transform:translateX(-50%);z-index:3090;width:min(760px,calc(100vw - 32px));display:none;"></div>
       <div class="mail-toast" id="mail-toast"></div>
     `;
     document.body.appendChild(app);
+    renderPendingSends();
 
     $('#mail-back').addEventListener('click', close);
     $('#mail-assistant').addEventListener('click', () => toggleAssistant());
@@ -693,7 +1027,11 @@
   /* ───────── 账号 ───────── */
   async function open() {
     ensureDom();
+    renderPendingSends();
     $('#mail-app').classList.add('show');
+    if ((state.pendingSends || []).length) {
+      toast('有 ' + state.pendingSends.length + ' 封邮件发送结果未知，请查看页面顶部提示并核实处理', 'warning');
+    }
     await reloadAccounts();
     requestSync();
     // 进入邮箱后自动打开收件箱第一封
@@ -1836,6 +2174,9 @@
       }
     }
 
+    const pendingForDraft = draftId
+      ? (state.pendingSends || []).find((r) => r && r.draftId === draftId)
+      : null;
     state.compose = {
       kind: kind || 'new',
       to,
@@ -1846,6 +2187,9 @@
       attachments,
       sending: false,
       dirty: false,
+      operationId: pendingForDraft ? pendingForDraft.operationId : newOperationId(),
+      operationFingerprint: pendingForDraft ? pendingForDraft.fingerprint : null,
+      pendingOperationId: pendingForDraft ? pendingForDraft.operationId : null,
       timer: null,
     };
     closeAssistant();
@@ -1854,6 +2198,7 @@
     $('#mail-app').classList.add('reading');
     state.composeMounted = false;
     renderReader();
+    if (pendingForDraft) setComposeStatus('发送结果未知，待核实；请使用页面顶部提示处理');
     setTimeout(() => { const el = $('#compose-to'); if (el) el.focus(); }, 40);
   }
 
@@ -1875,6 +2220,7 @@
         : c.kind === 'draft'
           ? '草稿'
           : '新邮件';
+    const pending = !!c.pendingOperationId;
     return `
       <div class="mail-compose-pane">
         <div class="mail-compose-toolbar">
@@ -1903,7 +2249,7 @@
           <span style="flex:1"></span>
           <button class="btn btn-sm btn-primary" id="compose-draft-2">存草稿</button>
           <button class="btn btn-sm btn-primary" id="compose-cancel-2">取消</button>
-          <button class="btn btn-sm btn-primary" id="compose-send-2">发送</button>
+          <button class="btn btn-sm btn-primary" id="compose-send-2" ${pending ? 'disabled' : ''}>${pending ? '待核实' : '发送'}</button>
         </div>
       </div>`;
   }
@@ -1943,27 +2289,53 @@
     if (!state.accountId) { toast('请先添加邮箱账号', 'error'); return; }
     const to = $('#compose-to').value.trim();
     if (!to) { toast('请填写收件人', 'error'); return; }
-    const subjectInput = $('#compose-subject');
-    const subjectForRecord = String(c.subject || (subjectInput ? subjectInput.value : '') || '').trim() || to;
+    const payload = composePayload(c);
+    payload.to = to;
+    const subjectForRecord = payload.subject || payload.to;
+    const fingerprint = payloadFingerprint(payload);
+
+    // 已有待核实的发送记录：必须先由用户显式确认，不能直接重发或换 operationId。
+    if (c.pendingOperationId) {
+      const pendingRec = findPendingSend(c.pendingOperationId);
+      if (pendingRec) {
+        markComposePendingOperation(c, pendingRec.operationId);
+        toast('发送结果未知，可能已送达：请先到已发送/服务器核实，再通过页面顶部提示重试或忽略，不能直接重发', 'warning');
+        return;
+      }
+      c.pendingOperationId = null;
+    }
+    const samePending = (state.pendingSends || []).find((r) => r.operationId === c.operationId
+      || r.fingerprint === fingerprint);
+    if (samePending) {
+      c.operationId = samePending.operationId;
+      c.operationFingerprint = samePending.fingerprint || fingerprint;
+      markComposePendingOperation(c, samePending.operationId);
+      toast('存在发送结果未知的相同邮件，请先到已发送/服务器核实，并通过页面顶部提示处理，避免重复发送', 'warning');
+      return;
+    }
+    // 同一封邮件（内容未变）重试复用同一个 operationId；编辑内容后换新 ID，
+    // 避免用旧 Message-ID 发送不同内容。
+    let operationId = c.operationId;
+    if (!operationId || (c.operationFingerprint && c.operationFingerprint !== fingerprint)) {
+      operationId = newOperationId();
+      c.operationId = operationId;
+      c.operationFingerprint = fingerprint;
+    } else if (!c.operationFingerprint) {
+      c.operationFingerprint = fingerprint;
+    }
     let mailSent = false;
     c.sending = true;
     if (c.timer) { clearTimeout(c.timer); c.timer = null; }
     setComposeStatus('发送中…');
-    const buttons = ['#compose-send', '#compose-send-2'].map((id) => $(id)).filter(Boolean);
+    const buttons = composeSendButtons();
     buttons.forEach((b) => { b.disabled = true; b.textContent = '发送中…'; });
     try {
       const outcome = await invoke('email_send', {
-        req: {
-          accountId: state.accountId,
-          to,
-          cc: $('#compose-cc').value.trim(),
-          subject: $('#compose-subject').value.trim(),
-          body: $('#compose-body').value,
-          bodyHtml: '',
-          attachments: c.attachments,
-        },
+        req: Object.assign({}, payload, { operationId }),
       });
       mailSent = true;
+      removePendingSend(operationId);
+      c.pendingOperationId = null;
       recordEmailOperation(subjectForRecord, '发送成功');
       const draftId = c.draftId;
       state.compose = null;
@@ -1986,20 +2358,44 @@
         );
         if (retry && outcome.messageId) {
           invoke('email_archive_sent', {
-            accountId: state.accountId,
+            accountId: payload.accountId,
             messageId: outcome.messageId,
           }).then(() => toast('已归档到服务器')).catch((e) => toast('归档失败：' + e, 'error'));
         }
       }
     } catch (e) {
-      if (!mailSent) {
-        recordEmailOperation(subjectForRecord, '发送失败 · ' + String((e && (e.message || e)) || e || '未知错误'));
+      const err = mailErrorText(e);
+      if (isUnknownSendError(e)) {
+        // SMTP 结果未知：持久化 operationId + 完整原 payload，交由用户核实后显式重试。
+        // 不自动重试，也不把 unknown 记成普通失败。
+        updatePendingSend({
+          operationId,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          lastError: err,
+          subjectForRecord,
+          draftId: c.draftId ? String(c.draftId) : null,
+          fingerprint,
+          payload: snapshotPayload(payload),
+        });
+        c.pendingOperationId = operationId;
+        c.sending = false;
+        setComposeStatus('发送结果未知，待核实；请使用页面顶部提示处理');
+        recordEmailOperation(subjectForRecord, '发送结果未知 · 待核实');
+        toast('发送结果未知：邮件可能已发出。请先到已发送/服务器核实，再通过页面顶部提示重试或忽略；系统不会自动重发。', 'warning');
+      } else {
+        removePendingSend(operationId);
+        c.pendingOperationId = null;
+        if (!mailSent) {
+          recordEmailOperation(subjectForRecord, '发送失败 · ' + err);
+        }
+        c.sending = false;
+        setComposeStatus('');
+        toast('发送失败：' + err, 'error');
       }
-      c.sending = false;
-      setComposeStatus('');
-      toast('发送失败：' + e, 'error');
     } finally {
-      buttons.forEach((b) => { b.disabled = false; b.textContent = '发送'; });
+      const pending = !!c.pendingOperationId;
+      buttons.forEach((b) => { b.disabled = pending; b.textContent = pending ? '待核实' : '发送'; });
     }
   }
 
@@ -2670,6 +3066,7 @@
   }
 
   // 模块随主页面加载即监听 Rust 后台同步事件，保证不在邮件页面时也能更新状态/缓存。
+  state.pendingSends = readPendingSends();
   setupMailSyncEvents();
   window.MdEmail = { open, close, openMessage: openMessageById, renderDocRelations };
 })();

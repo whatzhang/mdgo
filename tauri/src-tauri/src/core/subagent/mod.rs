@@ -425,6 +425,10 @@ impl SubagentRunner {
     ) -> SubagentOutcome {
         // 独立上下文：新的 request_id、空技能激活态、独立检索命中收集器
         let mut sub_cfg = search_config;
+        // 子代理的工具事件用独立 request_id，但审批/交互/审计必须归属父任务与
+        // 真实会话，否则“本会话允许”、停止联动、waiting_on 与治理事件都会挂到伪 ID。
+        let parent_request_id = sub_cfg.request_id.clone();
+        let parent_session_id = sub_cfg.session_id.clone();
         sub_cfg.request_id = spec.request_id.clone();
         sub_cfg.skill_state = Arc::new(ActiveSkillState::new());
         sub_cfg.search_sink = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -504,14 +508,18 @@ impl SubagentRunner {
             ));
         }
         agent.set_tools(Arc::new(registry));
-        agent.set_sink(Arc::new(crate::core::agent::loop_tools::BusToolEventSink::new(
-            sub_cfg.clone(),
-        )));
+        agent.set_sink(Arc::new(
+            crate::core::agent::loop_tools::BusToolEventSink::new(sub_cfg.clone())
+                .with_governance_request_id(parent_request_id.clone()),
+        ));
         if let Some(gate) = approval_gate {
-            agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook {
-                gate,
-                dir_path: sub_cfg.dir_path.clone(),
-            }));
+            agent.add_hook(Arc::new(
+                crate::core::agent::loop_hooks::ApprovalHook::new(gate, sub_cfg.dir_path.clone())
+                    .with_ledger(
+                        Some(parent_request_id.clone()),
+                        Some(parent_session_id.clone()),
+                    ),
+            ));
         }
 
         log::info!(

@@ -181,6 +181,8 @@ pub async fn execute_run(
         app_handle: app.clone(),
         cancel: Some(cancel.clone()),
         memory_enabled: true,
+        allow_interactive_approval: false,
+        scheduled_allow_writes: task.allow_writes,
     };
 
     let mut full_registry = loop_tools::build_loop_tool_registry(search_config.clone());
@@ -414,6 +416,15 @@ pub async fn execute_run(
     run.turns_used = i64::from(turns_used);
     run.tool_calls = tool_trace.len() as i64;
     run.tool_trace = tool_trace;
+    // 定时运行没有可见 AgentTaskStore 快照，但 MailSendTool 等仍通过治理账本
+    // 记录幂等/外发事件；运行结束时把账本带回 run 记录并清理内存条目。
+    run.governance_events = state
+        .agent_tasks
+        .governance_events(&run.id)
+        .into_iter()
+        .filter_map(|ev| serde_json::to_value(ev).ok())
+        .collect();
+    state.agent_tasks.remove(&run.id);
     run
 }
 

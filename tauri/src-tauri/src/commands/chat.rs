@@ -243,6 +243,12 @@ pub async fn chat_session_create(
 
     // 4. 清理被自动删除会话的向量+BM25 索引
     if !deleted_ids.is_empty() {
+        // D-06：自动删除会话同样结束会话生命周期，必须撤销其会话级审批授权。
+        if let Some(gate) = &state.approval_gate {
+            for sid in &deleted_ids {
+                gate.revoke_all_session(sid);
+            }
+        }
         for sid in &deleted_ids {
             let indexer = indexer.clone();
             let dp = dir_path.clone();
@@ -282,12 +288,43 @@ pub async fn chat_fork(
 #[tauri::command]
 pub async fn chat_session_delete(
     state: tauri::State<'_, AppState>,
+    task_registry: tauri::State<'_, crate::commands::llm::TaskRegistry>,
+    app: AppHandle,
     dir_path: String,
     id: String,
 ) -> Result<(), String> {
     let store = state.get_chat_store(&dir_path)?;
     let indexer = state.indexer.clone();
     let id_for_index = id.clone();
+
+    // 会话结束时取消该会话中仍在运行的任务及其待处理审批/计划/提问，
+    // 防止删除后旧任务继续写 DB 或刷新恢复出已删除会话的交互。
+    let mut request_ids: HashSet<String> = state
+        .agent_tasks
+        .list()
+        .into_iter()
+        .filter(|t| {
+            t.session_id.as_deref() == Some(id.as_str())
+                && t.status == crate::core::agent::task_store::AgentTaskStatus::Running
+        })
+        .map(|t| t.request_id)
+        .collect();
+    for ix in state.interactions.list_pending() {
+        if ix.session_id == id {
+            request_ids.insert(ix.request_id);
+        }
+    }
+    for rid in request_ids {
+        task_registry.cancel(&rid).await;
+        let _ = crate::commands::interaction::cancel_pending_for_request(&state, &rid);
+        let _ = app.emit(
+            "interaction:cancelled",
+            serde_json::json!({ "request_id": rid.clone() }),
+        );
+        state
+            .agent_tasks
+            .finish(&rid, crate::core::agent::task_store::AgentTaskStatus::Cancelled);
+    }
 
     // 1. 从 SQLite 删除会话（CASCADE 删除消息 + sources）
     tokio::task::spawn_blocking(move || {

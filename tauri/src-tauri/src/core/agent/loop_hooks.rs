@@ -7,8 +7,8 @@
 //!
 //! 挂载顺序（与 rig 一致）：先技能门禁、后审批——避免对"本就不该调用的工具"弹窗打扰用户。
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -158,6 +158,81 @@ pub struct ApprovalHook {
     pub gate: Arc<ApprovalGate>,
     /// 当前 Agent 的知识库根目录（空则跳过文件版本复检；测试/非文件场景可为空）
     pub dir_path: String,
+    /// 路径绑定工具（doc_edit）的真实目标文件；模型参数无法提供路径。
+    bound_file: Option<String>,
+    /// 子代理归属：审批/等待状态/审计归属父任务，而不是子请求的伪任务。
+    ledger_request_id: Option<String>,
+    /// 子代理归属的真实会话（会话级授权与交互展示使用）。
+    ledger_session_id: Option<String>,
+    /// 审批通过时的授权快照，供执行点复核后清理。
+    auth_snapshots: Mutex<HashMap<String, AuthSnapshot>>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthSnapshot {
+    tool: String,
+    args_hash: String,
+    policy_revision: u64,
+    files: Vec<(String, String)>,
+}
+
+impl ApprovalHook {
+    pub fn new(gate: Arc<ApprovalGate>, dir_path: impl Into<String>) -> Self {
+        Self {
+            gate,
+            dir_path: dir_path.into(),
+            bound_file: None,
+            ledger_request_id: None,
+            ledger_session_id: None,
+            auth_snapshots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 为路径绑定工具（如 DocAgent 的 doc_edit）注入真实目标，供审批预览、
+    /// 策略摘要与执行前文件指纹复核使用。
+    pub fn with_bound_file(mut self, path: Option<String>) -> Self {
+        self.bound_file = path.and_then(|p| {
+            let p = p.trim().to_string();
+            (!p.is_empty()).then_some(p)
+        });
+        self
+    }
+
+    /// 为子代理指定父任务与真实会话：交互等待、会话授权与治理审计都归属父任务，
+    /// 但工具事件仍使用子请求 ID，保持事件隔离。
+    pub fn with_ledger(
+        mut self,
+        request_id: Option<String>,
+        session_id: Option<String>,
+    ) -> Self {
+        self.ledger_request_id = request_id.filter(|s| !s.trim().is_empty());
+        self.ledger_session_id = session_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    fn auth_key(ctx: &HookCtx, call_id: &str) -> String {
+        format!("{}:{}", ctx.request_id, call_id)
+    }
+
+    /// 审批/预览看到的是“授权时的有效参数”：附加可读根目录，并为 doc_edit
+    /// 注入真实绑定的相对路径。执行器仍使用模型原始参数。
+    fn effective_args(&self, name: &str, args: &Value) -> Value {
+        let mut effective = args.clone();
+        if let Some(obj) = effective.as_object_mut() {
+            if !self.dir_path.trim().is_empty() {
+                obj.insert(
+                    "_mdgo_dir".to_string(),
+                    Value::String(self.dir_path.clone()),
+                );
+            }
+            if name == "doc_edit" {
+                if let Some(bound) = &self.bound_file {
+                    obj.insert("rel_path".to_string(), Value::String(bound.clone()));
+                }
+            }
+        }
+        effective
+    }
 }
 
 /// 提取本次工具调用会触碰的知识库相对文件路径（仅用于审批等待期间的版本复检）。
@@ -176,6 +251,31 @@ fn touched_files(tool: &str, args: &Value) -> Vec<String> {
         "write" | "edit" | "delete" | "doc_edit" => {
             add(s("rel_path"));
             add(s("path"));
+        }
+        "git_checkout" => {
+            if let Some(paths) = args.get("paths").and_then(|v| v.as_array()) {
+                for p in paths {
+                    add(p.as_str());
+                }
+            }
+        }
+        "git_commit" => add(Some(".git/index")),
+        "mail_save_to_kb" => {
+            let target_dir = s("target_dir").unwrap_or("").trim().trim_matches(['/', '\\']);
+            let target_dir = if target_dir.is_empty() {
+                "邮件沉淀"
+            } else {
+                target_dir
+            };
+            let file_name = s("file_name").unwrap_or("").trim();
+            if !file_name.is_empty() {
+                let name = if file_name.to_ascii_lowercase().ends_with(".md") {
+                    file_name.to_string()
+                } else {
+                    format!("{file_name}.md")
+                };
+                add(Some(&format!("{target_dir}/{name}")));
+            }
         }
         "replace_section" | "insert_after_heading" => add(s("path")),
         "move" | "copy" => {
@@ -251,6 +351,21 @@ fn snapshot_files(root: &str, files: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 对外暴露审批时的目标文件版本快照（交互审计复检用）。
+/// 与 ApprovalHook 使用同一份 touched_files/file_fingerprint 逻辑，保证口径一致。
+pub(crate) fn resource_versions(tool: &str, args: &Value) -> Vec<(String, String)> {
+    let root = args
+        .get("_mdgo_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let files = touched_files(tool, args);
+    snapshot_files(root, &files)
+}
+
 #[async_trait]
 impl LoopHook for ApprovalHook {
     async fn on_tool_call(
@@ -261,11 +376,20 @@ impl LoopHook for ApprovalHook {
         args: &Value,
     ) -> ToolDecision {
         // 审批前记录目标文件版本；批准后执行前复检，覆盖“审批期间文件被外部修改”。
-        let files = touched_files(name, args);
+        let effective = self.effective_args(name, args);
+        let files = touched_files(name, &effective);
         let before = snapshot_files(&self.dir_path, &files);
+        let ledger_request_id = self
+            .ledger_request_id
+            .as_deref()
+            .unwrap_or(&ctx.request_id);
+        let ledger_session_id = self
+            .ledger_session_id
+            .as_deref()
+            .unwrap_or(&ctx.session_id);
         match self
             .gate
-            .check(&ctx.request_id, &ctx.session_id, call_id, name, args)
+            .check(ledger_request_id, ledger_session_id, call_id, name, &effective)
             .await
         {
             Ok(()) => {
@@ -277,7 +401,7 @@ impl LoopHook for ApprovalHook {
                             name, files
                         );
                         self.gate.record_invalidation(
-                            &ctx.request_id,
+                            ledger_request_id,
                             call_id,
                             name,
                             "resource_changed",
@@ -287,6 +411,33 @@ impl LoopHook for ApprovalHook {
                             name
                         ));
                     }
+                    // A 的审批通过后，同一 step 的 B 可能还要等待用户审批；
+                    // 保存批准快照，在执行点 before_execute 再次复核。
+                    self.auth_snapshots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            Self::auth_key(ctx, call_id),
+                            AuthSnapshot {
+                                tool: name.to_string(),
+                                args_hash: crate::core::interaction::args_digest(&effective),
+                                policy_revision: self.gate.policy_revision(),
+                                files: after,
+                            },
+                        );
+                } else {
+                    self.auth_snapshots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            Self::auth_key(ctx, call_id),
+                            AuthSnapshot {
+                                tool: name.to_string(),
+                                args_hash: crate::core::interaction::args_digest(&effective),
+                                policy_revision: self.gate.policy_revision(),
+                                files: Vec::new(),
+                            },
+                        );
                 }
                 ToolDecision::Run
             }
@@ -300,6 +451,62 @@ impl LoopHook for ApprovalHook {
                 ToolDecision::Skip(skip_message(name, &denial))
             }
         }
+    }
+
+    async fn before_execute(
+        &self,
+        ctx: &HookCtx,
+        call_id: &str,
+        name: &str,
+        args: &Value,
+    ) -> ToolDecision {
+        let effective = self.effective_args(name, args);
+        let ledger_request_id = self
+            .ledger_request_id
+            .as_deref()
+            .unwrap_or(&ctx.request_id);
+        let key = Self::auth_key(ctx, call_id);
+        let snapshot = self
+            .auth_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        let Some(snapshot) = snapshot else {
+            return ToolDecision::Run;
+        };
+        let stale_message = |reason: &str| {
+            format!(
+                "本次 {} 操作的授权在执行前已失效（{}），已取消执行（未写入）。请重新核对目标；本轮不要自动重试，若用户在后续消息中再次明确要求该操作，必须重新调用工具发起新的审批。",
+                name, reason
+            )
+        };
+        if snapshot.tool != name
+            || snapshot.args_hash != crate::core::interaction::args_digest(&effective)
+        {
+            self.gate
+                .record_invalidation(ledger_request_id, call_id, name, "args_changed");
+            return ToolDecision::Skip(stale_message("调用参数发生变化"));
+        }
+        if snapshot.policy_revision != self.gate.policy_revision() {
+            self.gate
+                .record_invalidation(ledger_request_id, call_id, name, "policy_changed");
+            return ToolDecision::Skip(stale_message("权限策略已变更"));
+        }
+        if let Some(reason) = self.gate.hard_deny_reason(name, &effective) {
+            self.gate
+                .record_invalidation(ledger_request_id, call_id, name, "policy_changed");
+            return ToolDecision::Skip(stale_message(&reason));
+        }
+        let files = touched_files(name, &effective);
+        if !files.is_empty() {
+            let now = snapshot_files(&self.dir_path, &files);
+            if now != snapshot.files {
+                self.gate
+                    .record_invalidation(ledger_request_id, call_id, name, "resource_changed");
+                return ToolDecision::Skip(stale_message("目标文件在审批后发生变化"));
+            }
+        }
+        ToolDecision::Run
     }
 }
 
@@ -340,16 +547,16 @@ fn skip_message(tool: &str, denial: &ApprovalDenial) -> String {
     };
     match denial.category {
         DenialCategory::UserRejected => format!(
-            "用户拒绝了{op}操作({reason})。请勿重试相同操作;如需继续,请向用户说明理由或提供替代方案。",
+            "用户拒绝了本次{op}操作({reason})。本轮请勿重试相同操作或换工具绕过;如需继续,请向用户说明理由或提供替代方案。该拒绝只代表当次工具调用;若用户在后续消息中再次明确要求该操作,你必须重新调用工具发起新的审批,不能仅凭历史拒绝记录作答或声称无法执行。",
             op = op,
             reason = denial.reason
         ),
         DenialCategory::ChannelUnavailable => format!(
-            "{op}操作需要在桌面应用中通过系统确认弹窗完成,当前系统弹窗不可用,该操作无法自动执行。请告知用户:请在桌面应用中使用本功能。注意:不要请求用户输入'确认'或'取消'等文字,审批由系统弹窗处理,不在对话中进行。",
+            "本次{op}操作需要在桌面应用中通过系统确认弹窗完成,但本次确认弹窗暂时不可用,该操作未执行。请如实告知用户:本次未能弹出确认窗口,可稍后重试;不要据此声称系统永久不支持该功能。该结果只代表当次工具调用,若用户在后续消息中再次明确要求该操作,必须重新调用工具发起新的审批。注意:不要请求用户输入'确认'或'取消'等文字,审批由系统弹窗处理,不在对话中进行。",
             op = op
         ),
         DenialCategory::Timeout => format!(
-            "{op}操作的确认已超时,系统已按拒绝处理。请勿重试相同操作;如需执行,请让用户重新发起请求。注意:不要请求用户输入'确认'或'取消'等文字,审批由系统弹窗处理,不在对话中进行。",
+            "本次{op}操作的确认已超时,系统已按拒绝处理。本轮请勿重试相同操作;如需执行,请让用户重新发起请求。该超时只代表当次工具调用,若用户在后续消息中再次明确要求该操作,必须重新调用工具发起新的审批。注意:不要请求用户输入'确认'或'取消'等文字,审批由系统弹窗处理,不在对话中进行。",
             op = op
         ),
         DenialCategory::PolicyDenied => format!(
@@ -434,18 +641,73 @@ mod tests {
             Box::new(DenyTransport),
             Duration::from_secs(60),
         ));
-        let hook = ApprovalHook { gate, dir_path: String::new() };
+        let hook = ApprovalHook::new(gate, String::new());
         match hook
             .on_tool_call(&ctx(), "call-del", "delete", &serde_json::json!({"rel_path": "a.md"}))
             .await
         {
             ToolDecision::Skip(reason) => {
-                assert!(reason.contains("用户拒绝了删除文件操作"), "reason: {reason}");
+                assert!(reason.contains("用户拒绝了本次删除文件操作"), "reason: {reason}");
                 // UserRejected 分支：明确不可重试 + 提供替代方案（与 rig 版文案一致）
                 assert!(reason.contains("请勿重试相同操作"), "reason: {reason}");
+                assert!(reason.contains("本轮"), "拒绝仅限当前轮次，reason: {reason}");
+                assert!(reason.contains("重新调用工具"), "后续用户再次要求时必须重新调用工具，reason: {reason}");
             }
             other => panic!("expected Skip, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn denial_feedback_is_scoped_to_current_call_and_allows_fresh_approval_later() {
+        // 实际复现阶段：上一轮弹窗不可用/拒绝后，用户再次明确要求编辑，
+        // 模型却引用历史拒绝/通道不可用结论，未调用 edit。反馈文案必须只约束当次调用，
+        // 并明确后续请求需重新调用工具发起新的审批。
+        let user_rejected = skip_message(
+            "edit",
+            &ApprovalDenial {
+                category: DenialCategory::UserRejected,
+                reason: "用户点击了拒绝".into(),
+            },
+        );
+        assert!(user_rejected.contains("本轮请勿重试相同操作"));
+        assert!(user_rejected.contains("后续消息"));
+        assert!(user_rejected.contains("重新调用工具"));
+        assert!(!user_rejected.contains("永久"));
+
+        let channel = skip_message(
+            "edit",
+            &ApprovalDenial {
+                category: DenialCategory::ChannelUnavailable,
+                reason: "前端事件发送失败".into(),
+            },
+        );
+        assert!(channel.contains("本次确认弹窗暂时不可用"));
+        assert!(channel.contains("该操作未执行"));
+        assert!(channel.contains("后续消息"));
+        assert!(channel.contains("重新调用工具"));
+        assert!(!channel.contains("当前系统弹窗不可用"));
+        assert!(!channel.contains("无法自动执行"));
+
+        let timeout = skip_message(
+            "edit",
+            &ApprovalDenial {
+                category: DenialCategory::Timeout,
+                reason: "timeout".into(),
+            },
+        );
+        assert!(timeout.contains("本轮请勿重试相同操作"));
+        assert!(timeout.contains("重新调用工具"));
+
+        // 策略级拒绝仍是系统级限制，不引导重试。
+        let policy = skip_message(
+            "edit",
+            &ApprovalDenial {
+                category: DenialCategory::PolicyDenied,
+                reason: "deny".into(),
+            },
+        );
+        assert!(policy.contains("审批策略禁止"));
+        assert!(!policy.contains("重新调用工具"));
     }
 
     #[test]
@@ -516,10 +778,7 @@ mod tests {
             Box::new(MutatingTransport { path: file.clone() }),
             Duration::from_secs(60),
         ));
-        let hook = ApprovalHook {
-            gate,
-            dir_path: dir.to_string_lossy().to_string(),
-        };
+        let hook = ApprovalHook::new(gate, dir.to_string_lossy().to_string());
         let decision = hook
             .on_tool_call(
                 &ctx(),
@@ -534,6 +793,102 @@ mod tests {
             .await;
         match decision {
             ToolDecision::Skip(reason) => assert!(reason.contains("已被修改"), "reason: {reason}"),
+            other => panic!("expected Skip, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn before_execute_invalidates_when_file_changes_after_approval() {
+        use crate::core::approval::{
+            ApprovalOutcome, ApprovalPolicy, ApprovalRequest, ApprovalTransport,
+        };
+        struct AskAll;
+        impl ApprovalPolicy for AskAll {
+            fn evaluate(&self, tool: &str, _args: &Value) -> Option<ApprovalRequest> {
+                Some(ApprovalRequest {
+                    tool: tool.to_string(),
+                    args: Value::Null,
+                    summary: "确认".into(),
+                    detail: String::new(),
+                })
+            }
+        }
+        struct Approve;
+        #[async_trait]
+        impl ApprovalTransport for Approve {
+            async fn request_approval(
+                &self,
+                _req: &ApprovalRequest,
+                _timeout: Duration,
+                _request_id: &str,
+                _call_id: &str,
+                _session_id: &str,
+                _high_risk: bool,
+                _allow_session: bool,
+            ) -> ApprovalOutcome {
+                ApprovalOutcome::Approved
+            }
+        }
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("mdgo_before_exec_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.md");
+        std::fs::write(&file, "original").unwrap();
+        let gate = Arc::new(ApprovalGate::new(
+            vec![Box::new(AskAll)],
+            Box::new(Approve),
+            Duration::from_secs(60),
+        ));
+        let hook = ApprovalHook::new(gate, dir.to_string_lossy().to_string());
+        let args = serde_json::json!({
+            "rel_path": "a.md",
+            "old_string": "original",
+            "new_string": "new"
+        });
+        // 审批通过且文件尚未变化 → 允许执行
+        assert_eq!(
+            hook.on_tool_call(&ctx(), "call-ok", "edit", &args).await,
+            ToolDecision::Run
+        );
+        assert_eq!(
+            hook.before_execute(&ctx(), "call-ok", "edit", &args).await,
+            ToolDecision::Run
+        );
+
+        // 审批通过后参数被替换 → 执行点复核失效
+        assert_eq!(
+            hook.on_tool_call(&ctx(), "call-args", "edit", &args).await,
+            ToolDecision::Run
+        );
+        let changed_args = serde_json::json!({
+            "rel_path": "a.md",
+            "old_string": "original",
+            "new_string": "different"
+        });
+        match hook
+            .before_execute(&ctx(), "call-args", "edit", &changed_args)
+            .await
+        {
+            ToolDecision::Skip(reason) => {
+                assert!(reason.contains("已失效"), "reason: {reason}");
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
+
+        // 审批通过后文件被外部修改 → 执行点复核失效
+        assert_eq!(
+            hook.on_tool_call(&ctx(), "call-file", "edit", &args).await,
+            ToolDecision::Run
+        );
+        std::fs::write(&file, "changed by other writer").unwrap();
+        match hook
+            .before_execute(&ctx(), "call-file", "edit", &args)
+            .await
+        {
+            ToolDecision::Skip(reason) => {
+                assert!(reason.contains("已失效"), "reason: {reason}");
+            }
             other => panic!("expected Skip, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);

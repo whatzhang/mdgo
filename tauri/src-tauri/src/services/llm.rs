@@ -507,13 +507,19 @@ impl LLMClient {
 
     /// 轻量任务规划：对复杂任务产出结构化计划 JSON 文本。
     ///
-    /// 失败/取消返回 `None`，由调用方降级为"不规划"继续原流程（fail-open）；
+    /// 失败/取消返回 `None`；显式规划由调用方 fail-closed 中止（不再无计划执行）。
     /// 规划是一次独立非流式调用，不占用 Agent 的 `DEFAULT_MAX_TURNS` 执行预算。
+    ///
+    /// `previous_plan_json` 与 `revision_feedback` 分离于 `correction`：
+    /// 前者是用户修改意见的上下文，后者只用于“格式校验失败后修正重试”，
+    /// 修正提示不会覆盖用户反馈。
     pub async fn generate_plan_json(
         &self,
         query: &str,
         history: &[ChatMessage],
         cancel: CancellationToken,
+        previous_plan_json: Option<&str>,
+        revision_feedback: Option<&str>,
         correction: Option<&str>,
     ) -> Option<String> {
         // 指令部分放 preamble（system role，提高弱模型遵守度——review 修复 A1）。
@@ -555,7 +561,20 @@ impl LLMClient {
         user_msg.push_str("用户任务：");
         user_msg.push_str(query);
 
-        // P0-3 结构化输出：上一次输出校验失败时，追加修正指令引导模型重发
+        // 用户修改意见：携带上一版完整计划，要求局部修改而非从零重写。
+        if let Some(prev) = previous_plan_json.map(str::trim).filter(|s| !s.is_empty()) {
+            user_msg.push_str("\n\n上一版计划（JSON）：\n");
+            user_msg.push_str(prev);
+        }
+        if let Some(fb) = revision_feedback.map(str::trim).filter(|s| !s.is_empty()) {
+            user_msg.push_str(
+                "\n\n用户对上一版计划的修改意见（必须基于上一版计划做局部修改；未要求变更的步骤与验收标准保持原样；不要把格式修正提示当成需求）：\n",
+            );
+            user_msg.push_str(fb);
+        }
+
+        // P0-3 结构化输出：上一次输出校验失败时，追加修正指令引导模型重发。
+        // 此段只处理格式/结构问题，与用户需求修订分层，互不覆盖。
         if let Some(c) = correction {
             let c = c.trim();
             if !c.is_empty() {

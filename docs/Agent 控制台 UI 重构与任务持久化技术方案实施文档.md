@@ -419,7 +419,7 @@ pub fn subagent_interrupt(
 - `workflow_run_console`：**参数不变**；实施中将返回值从纯字符串升级为结构化 `WorkflowRunResult`（`run_id / output / cancelled / failed_tasks / total_tasks / tasks[]`），用于前端终态收敛兜底。`workflow:progress / workflow:done` 实时事件同时保留。
   - 在 `workflow_run_console` 的命令入口增加严格校验：任一 task 为空直接返回错误（控制台前端也会先校验）；`WorkflowSpec::parse` 原用于 Agent 工具的宽容过滤语义可暂不动，避免扩大回归面。
   - 事件计数 B5 已按“原子计数”修复；新 UI 无论如何以任务状态映射进度，不直接信任 `task_completed` 里的 `completed_tasks / failed_tasks`。
-  - `workflow:done` 中的 `cancelled / failed_tasks / output` 继续作为实时终态事件；结构化返回值中的逐任务终态是事件丢失时的兜底。被取消时前端把未完成的任务映射为 `cancelled`。
+- `workflow:done` 中的 `cancelled / failed_tasks / output` 继续作为实时终态事件；结构化返回值中的逐任务终态是事件丢失时的兜底。2026-12-29 起后端按 D-11 把取消/中断未执行的任务返回为 `failed`（附“已取消/工作流中断”摘要）并计入 `failed_tasks`；若所有任务均已完成，即使取消令牌在收尾时到达也不再标 `cancelled`。
 
 ### 4.4 异步续跑的控制流
 
@@ -456,7 +456,7 @@ pub fn subagent_interrupt(
 - 进度条与“已完成 n/m”使用 `statuses` 中的 `completed/failed` 计算，不用事件里的累计字段。
 - `task_failed` 的摘要回填对应任务；`task_completed` 同理。
 - `workflow:done`：
-  - `cancelled = true`：运行结束、剩余 pending/running 在 UI 中展示为取消；徽标“已取消”；
+- `cancelled = true`：运行结束且存在未完成任务；后端已把未执行任务标为 failed 并按 D-11 计入失败数，前端徽标显示“已取消”，阶段/任务保留后端终态；
   - `failed_tasks > 0`：徽标“有失败”；
   - 正常：徽标“已运行”；
   - 保存 output，用于结果面板。
@@ -817,7 +817,7 @@ agentGoalBarComplete()
 - 新增 `css_js/modules/css/ai/agent-console-v2.css` 并在 `main.html` 的 `agent.css` 之后引入，全部规则限定在 `.ac-console-v2 / .ac-submodal`；补齐输入框/可复制文本的 `user-select:text !important` 覆盖。
 - 目标：加载 `goal_get / plan_get / todo_get`，目标操作经真实命令；已有目标时「新建目标」两步确认后调用 `goal_create`，确认前重新读取目标避免误替换；替换仅重置目标与轮次，不清空计划/待办；编辑使用控制台子弹窗。
 - 任务：列表/详情、状态筛选、搜索、复制 ID、中断、详内联续跑；所有列表参数都带当前作用域。轮询只局部更新列表/详情/徽标，不重建搜索框和续跑输入框；续跑提交后先等待轮询发现 `parent_id` 对应的新记录，再选中并更新状态，不做乐观插行。
-- Workflow：真实运行/取消与事件回填；取消后先进入“取消中”直到终态；进度由任务状态派生；任何有效草稿修改立即清空旧运行结果并回写既有 `localStorage['mdgo_workflow_draft_v1']`；运行中全局锁定（单活跃 run），跨会话不展示旧会话的结果，只显示全局锁提示。
+- Workflow：真实运行/取消与事件回填；取消后先进入“取消中”直到终态；进度由任务状态派生；任何有效草稿修改立即清空旧运行结果并回写既有 `localStorage['mdgo_workflow_draft_v1']`；运行中全局锁定（2026-12-29 起由后端进程内权威锁强制，控制台 `workflow_run_console` 与 Agent 工具 `workflow_run` 共用，并提供 `workflow_active` 查询），跨会话不展示旧会话的结果，只显示全局锁提示。
 - 异步一致性与防陈旧：所有请求带 generation / scope / 请求序号校验，关闭重开、切换项目/会话、延迟返回的旧响应不会写入新界面。续跑完成通知、状态刷新与发现新记录的所有回调都做了当前令牌校验。
 
 ### 11.2 实施中确认的细节与相对方案的调整

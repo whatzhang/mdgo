@@ -111,11 +111,11 @@
         if (err.message) return String(err.message);
         try { return JSON.stringify(err); } catch (_) { return String(err); }
     }
-    function notify(text, type, duration) {
+    function notify(text, type, duration, options) {
         const t = type || 'info';
         try {
             if (window.Notify && typeof window.Notify.show === 'function') {
-                window.Notify.show(text, t, duration || 3500);
+                window.Notify.show(text, t, duration || 3500, options || {});
                 return;
             }
             if (typeof window.showNotification === 'function') {
@@ -188,7 +188,6 @@
             pending: new Set(),
             token: 0,
             waitingAfterResult: false,
-            resultFailed: null,
             resultNotified: false,
             listFailures: 0,
         };
@@ -197,6 +196,7 @@
     const state = {
         view: 'goal',
         modalOpen: false,
+        returnFocusEl: null,
         generation: 0,
         reqSeq: { goal: 0, tasks: 0 },
         // 目标
@@ -306,6 +306,39 @@
         } catch (_) { /* ignore */ }
         return '';
     }
+    function sessionDisplayName(sid) {
+        if (!sid) return '原会话';
+        return sessionTitleById(sid) || ('会话 ' + shortId(String(sid)));
+    }
+    function switchToSourceSession(sid) {
+        if (!sid) return;
+        try {
+            if (typeof window.switchChatSession === 'function') {
+                const result = window.switchChatSession(sid);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+                return;
+            }
+        } catch (_) { /* 回落到宿主入口 */ }
+        try {
+            if (window.__mdgoHost && typeof window.__mdgoHost.openChatSession === 'function') {
+                const result = window.__mdgoHost.openChatSession(sid);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+            }
+        } catch (_) { /* 通知点击失败不影响业务 */ }
+    }
+    // 后台结果通知：当前会话直接显示；切到其它会话或关闭控制台后必须标明来源会话，
+    // 并允许点击通知切回发起任务的会话，避免把旧会话结果误报成当前会话任务。
+    function notifySessionResult(sid, text, type) {
+        const sameContext = !!sid && state.modalOpen && currentSid() === sid;
+        const label = sessionDisplayName(sid);
+        const finalText = sameContext ? text : `来源会话「${label}」：${text}`;
+        const options = sid ? {
+            sourceSessionId: sid,
+            sourceSessionTitle: label,
+            onClick: () => switchToSourceSession(sid),
+        } : null;
+        notify(finalText, type, sameContext ? undefined : 6000, options || undefined);
+    }
 
     function beginRequest(kind) {
         state.reqSeq[kind] = (state.reqSeq[kind] || 0) + 1;
@@ -337,7 +370,7 @@
             root.className = 'agent-console-mask';
             root.style.display = 'none';
             root.innerHTML = `
-                <div class="agent-console ac-console-v2" role="dialog" aria-modal="true" aria-label="Agent 控制台">
+                <div class="agent-console ac-console-v2" role="dialog" aria-modal="true" aria-label="Agent 控制台" tabindex="-1">
                     <div class="agent-console-head ac-console-head-v2">
                         <div class="ac-console-title">
                             <strong>Agent 控制台</strong>
@@ -373,6 +406,7 @@
                 sub.addEventListener('keydown', onSubmodalKeydown);
             }
             document.addEventListener('keydown', onDocumentKeydown);
+            document.addEventListener('visibilitychange', onDocumentVisibilityChange);
         }
         return root;
     }
@@ -527,7 +561,7 @@
                         <button type="button" class="ac-btn primary" data-action="create-goal" ${busy ? 'disabled' : ''}>${busy ? '<span class="ac-spinner"></span>正在创建…' : icon('plus') + '创建目标'}</button>
                     </div>
                 </div>
-            </div>`;
+            </div>` + buildGoalCardsHTML();
         }
         const total = Math.max(1, g.max_rounds || 1);
         const segmentCount = Math.min(total, 20);
@@ -568,8 +602,11 @@
             </div>
             ${actionHtml ? `<div class="ac-goal-actions">${actionHtml}</div>` : ''}
         </div>`;
-        html += `<div class="ac-goal-grid">${buildPlanCard()}${buildTodoCard()}</div>`;
+        html += buildGoalCardsHTML();
         return html;
+    }
+    function buildGoalCardsHTML() {
+        return `<div class="ac-goal-grid" id="acGoalGrid">${buildPlanCard()}${buildTodoCard()}</div>`;
     }
     function buildPlanCard() {
         const plan = state.plan;
@@ -629,6 +666,17 @@
         const html = buildGoalViewHTML();
         if (!force && html === state.goalViewSig) return;
         state.goalViewSig = html;
+        if (!force && state.goal === null) {
+            // 空目标表单输入期间轮询不得重建 textarea/input（否则焦点、光标与后续按键丢失）。
+            // 只局部刷新表单之外的执行计划/会话待办区域，签名仍更新以避免重复重绘。
+            const active = document.activeElement;
+            const form = el.querySelector('.ac-goal-create-form');
+            if (form && active && form.contains(active)) {
+                const grid = el.querySelector('#acGoalGrid');
+                if (grid) grid.outerHTML = buildGoalCardsHTML();
+                return;
+            }
+        }
         el.innerHTML = html;
     }
 
@@ -736,6 +784,8 @@
             goalId: g.id,
             objective: g.objective,
             maxRounds: String(g.max_rounds),
+            baseObjective: g.objective,
+            baseMaxRounds: String(g.max_rounds),
             roundsUsed: g.rounds_used || 0,
             busy: false,
             error: '',
@@ -993,6 +1043,44 @@
         draft.busy = true;
         renderSubmodal();
         try {
+            // 保存前重新读取目标并与打开弹窗时的快照比较；同一目标被其它入口改了
+            // objective/max_rounds 时不得静默 last-write-wins，先提示并让用户再次确认。
+            let latest;
+            try {
+                latest = await invoke('goal_get', { sessionId: op.sid });
+            } catch (e) {
+                throw new Error('无法确认当前目标状态：' + errText(e));
+            }
+            if (!isCurrentOp(op)) return;
+            if (!latest || latest.id !== draft.goalId) {
+                draft.busy = false;
+                draft.error = '目标已被替换或删除，本次编辑未保存；请关闭后重新编辑当前目标。';
+                state.goal = latest || null;
+                state.goalLoaded = true;
+                renderSubmodal();
+                renderGoalView(true);
+                renderTabs();
+                refreshAgentGoalBar();
+                notify('目标已被替换或删除，本次编辑未保存', 'warning');
+                return;
+            }
+            const latestObjective = latest.objective == null ? '' : String(latest.objective);
+            const latestMaxRounds = String(latest.max_rounds);
+            if (latestObjective !== draft.baseObjective || latestMaxRounds !== draft.baseMaxRounds) {
+                draft.busy = false;
+                draft.baseObjective = latestObjective;
+                draft.baseMaxRounds = latestMaxRounds;
+                draft.error = `目标在编辑期间已被其它入口修改，本次未保存。最新目标：「${latestObjective}」（最大轮次 ${latestMaxRounds} 轮）。请确认最新内容后再次保存，或取消后重新编辑。`;
+                state.goal = latest;
+                state.goalLoaded = true;
+                state.goalError = '';
+                renderSubmodal();
+                renderGoalView(true);
+                renderTabs();
+                refreshAgentGoalBar();
+                notify('目标已被其它入口修改，请确认最新内容后再保存', 'warning');
+                return;
+            }
             const updated = await invoke('goal_update', {
                 sessionId: op.sid,
                 objective,
@@ -1562,7 +1650,6 @@
             pending,
             token,
             waitingAfterResult: false,
-            resultFailed: null,
             resultNotified: false,
             listFailures: 0,
         };
@@ -1616,7 +1703,6 @@
                     } else {
                         // 列表暂时不可用：继续短轮询，列表恢复后再定位新记录。
                         state.followup.waitingAfterResult = true;
-                        state.followup.resultFailed = parsed.failed;
                         renderTaskDetailIfNeeded(true);
                     }
                 }
@@ -1628,11 +1714,11 @@
         // 列表暂时不可用时会继续短轮询；完成通知已经发过，之后记录出现时不再重复“已创建”提示。
         if (current && state.followup.waitingAfterResult) state.followup.resultNotified = true;
         if (parsed.failed === true) {
-            notify('续跑任务已结束，但执行失败；可在任务摘要中查看原因，或再次续跑', 'warning');
+            notifySessionResult(op.sid, '续跑任务已结束，但执行失败；可在任务摘要中查看原因，或再次续跑', 'warning');
         } else if (parsed.failed === false) {
-            notify('续跑任务已完成', 'success');
+            notifySessionResult(op.sid, '续跑任务已完成', 'success');
         } else {
-            notify('续跑任务已结束', 'info');
+            notifySessionResult(op.sid, '续跑任务已结束', 'info');
         }
     }
     async function handleFollowupFailed(token, op, err) {
@@ -1654,7 +1740,7 @@
             }
             if (followupTokenCurrent(token, op)) schedulePoll();
         }
-        notify('续跑失败：' + errText(err), 'error');
+        notifySessionResult(op.sid, '续跑失败：' + errText(err), 'error');
     }
     async function interruptTask(id) {
         if (!scope.sid || !scope.dir || state.interruptingId) return;
@@ -1728,7 +1814,9 @@
         const sts = phase.tasks.map((_, ti) => run.statuses[wfKey(pi, ti)] || 'pending');
         if (sts.length && sts.every((s) => s === 'completed')) return 'completed';
         if (sts.some((s) => s === 'running')) return 'running';
-        if (sts.some((s) => s === 'failed')) return run.running ? 'running' : 'failed';
+        // 阶段内已无运行中任务时，失败/取消必须优先于 run.running，不能一直显示“运行中”。
+        // 仍有运行中任务时上面的 running 分支优先保留。
+        if (sts.some((s) => s === 'failed')) return 'failed';
         if (sts.some((s) => s === 'cancelled')) return 'cancelled';
         if (run.running) return 'pending';
         if (run.error) return 'failed';
@@ -2123,6 +2211,12 @@
         finalizeRunStatuses(run);
     }
     function finalizeRunStatuses(run) {
+        const states = Object.keys(run.statuses || {}).map((key) => run.statuses[key] || 'pending');
+        // 全部任务已完成且没有 failed/cancelled/pending 时，取消令牌只是收尾时序残留，
+        // 不能仅凭 cancelled=true 把已经完成的结果显示成“已取消”。
+        if (run.cancelled && states.length > 0 && states.every((s) => s === 'completed')) {
+            run.cancelled = false;
+        }
         let failed = 0;
         Object.keys(run.statuses).forEach((key) => {
             let s = run.statuses[key] || 'pending';
@@ -2147,10 +2241,10 @@
     function notifyRunDone(run) {
         if (run.notifiedDone) return;
         run.notifiedDone = true;
-        if (run.error) notify('Workflow 运行失败：' + run.error, 'error');
-        else if (run.cancelled) notify('已取消 Workflow', 'warning');
-        else if ((run.failedTasks || 0) > 0) notify(`Workflow 已完成，${run.failedTasks} 个任务失败`, 'warning');
-        else notify('Workflow 已完成', 'success');
+        if (run.error) notifySessionResult(run.sid, 'Workflow 运行失败：' + run.error, 'error');
+        else if (run.cancelled) notifySessionResult(run.sid, '已取消 Workflow', 'warning');
+        else if ((run.failedTasks || 0) > 0) notifySessionResult(run.sid, `Workflow 已完成，${run.failedTasks} 个任务失败`, 'warning');
+        else notifySessionResult(run.sid, 'Workflow 已完成', 'success');
     }
     function refreshRunUI(run) {
         if (!state.modalOpen) return;
@@ -2195,7 +2289,6 @@
             output: '',
             failedTasks: 0,
             totalTasks: spec.phases.reduce((n, p) => n + p.tasks.length, 0),
-            startedAt: Date.now(),
         };
         activeRun = run;
         renderWorkflowView();
@@ -2346,7 +2439,14 @@
         if (scope.sid && scope.dir) fetchTasksData();
     }
     function openAgentConsole() {
+        const wasOpen = state.modalOpen;
         const root = ensureChrome();
+        if (!wasOpen) {
+            const active = document.activeElement;
+            const outside = active && active !== document.body && active !== document.documentElement
+                && !root.contains(active) && typeof active.focus === 'function';
+            state.returnFocusEl = outside ? active : null;
+        }
         state.modalOpen = true;
         root.style.display = 'flex';
         if (!['goal', 'tasks', 'workflow'].includes(state.view)) state.view = 'goal';
@@ -2354,6 +2454,21 @@
         setupWorkflowEvents();
         activateScope();
         schedulePoll();
+        if (!wasOpen) {
+            const dialog = root.querySelector('.ac-console-v2');
+            if (dialog && typeof dialog.focus === 'function') {
+                try { dialog.focus({ preventScroll: true }); } catch (_) { try { dialog.focus(); } catch (_) { /* ignore */ } }
+            }
+        }
+    }
+    function restoreFocusAfterClose(opener) {
+        const target = (opener && opener.isConnected) ? opener : document.getElementById('agent-console-btn');
+        if (!target || typeof target.focus !== 'function') return;
+        try {
+            target.focus({ preventScroll: true });
+        } catch (_) {
+            try { target.focus(); } catch (_) { /* ignore */ }
+        }
     }
     function closeAgentConsole() {
         const root = rootEl();
@@ -2361,6 +2476,8 @@
             if (root) root.style.display = 'none';
             return;
         }
+        const opener = state.returnFocusEl;
+        state.returnFocusEl = null;
         stopPolling();
         state.modalOpen = false;
         state.generation += 1;
@@ -2372,6 +2489,7 @@
         const sub = submodalEl();
         if (sub) sub.innerHTML = '';
         if (root) root.style.display = 'none';
+        restoreFocusAfterClose(opener);
     }
     function switchTab(view) {
         if (!['goal', 'tasks', 'workflow'].includes(view)) return;
@@ -2397,6 +2515,21 @@
             state.pollTimer = null;
         }
     }
+    function isDocumentHidden() {
+        try {
+            return document.hidden === true || document.visibilityState === 'hidden';
+        } catch (_) { return false; }
+    }
+    function onDocumentVisibilityChange() {
+        if (!state.modalOpen) return;
+        if (isDocumentHidden()) {
+            stopPolling();
+            return;
+        }
+        // 恢复可见后立即补一次刷新；首次打开仍由 activateScope 直接加载，不依赖可见性。
+        if (state.polling) state.pollAgain = true;
+        else schedulePoll(0);
+    }
     function schedulePoll(delay) {
         if (!state.modalOpen) return;
         if (state.polling) { state.pollAgain = true; return; }
@@ -2409,6 +2542,10 @@
     async function runPoll() {
         state.pollTimer = null;
         if (!state.modalOpen) return;
+        if (isDocumentHidden()) {
+            // 窗口隐藏/最小化期间暂停轮询请求；visibilitychange 恢复可见后重新调度。
+            return;
+        }
         state.polling = true;
         state.pollAgain = false;
         try {
@@ -2675,7 +2812,48 @@
                 break;
         }
     }
+    function collectFocusable(container) {
+        if (!container) return [];
+        const selector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        return Array.from(container.querySelectorAll(selector)).filter((el) => {
+            if (el.disabled || el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return false;
+            return el.getClientRects().length > 0;
+        });
+    }
+    function activeFocusContainer() {
+        if (state.goalCreateFlow || state.goalEditDraft) {
+            const sub = submodalEl();
+            return sub ? sub.querySelector('.ac-submodal') : null;
+        }
+        const root = rootEl();
+        return root ? root.querySelector('.ac-console-v2') : null;
+    }
     function onDocumentKeydown(ev) {
+        if (ev.key === 'Tab' && state.modalOpen) {
+            const container = activeFocusContainer();
+            if (container) {
+                const items = collectFocusable(container);
+                if (!items.length) {
+                    ev.preventDefault();
+                    if (typeof container.focus === 'function') container.focus();
+                    return;
+                }
+                const first = items[0];
+                const last = items[items.length - 1];
+                const active = document.activeElement;
+                if (!container.contains(active)) {
+                    ev.preventDefault();
+                    (ev.shiftKey ? last : first).focus();
+                } else if (ev.shiftKey && (active === first || active === container)) {
+                    ev.preventDefault();
+                    last.focus();
+                } else if (!ev.shiftKey && active === last) {
+                    ev.preventDefault();
+                    first.focus();
+                }
+            }
+            return;
+        }
         if (ev.key !== 'Escape') return;
         if (state.goalCreateFlow || state.goalEditDraft) {
             const busy = (state.goalCreateFlow && state.goalCreateFlow.busy) || (state.goalEditDraft && state.goalEditDraft.busy);

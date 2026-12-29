@@ -4,6 +4,7 @@
 // 运行：node tests/agent-console-ui.mjs
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
@@ -144,6 +145,41 @@ function ok(label) {
         return !!m && m.style.display === 'none';
     });
     ok('关闭按钮与遮罩点击都能关闭控制台');
+
+    // 打开时焦点进入控制台；Tab/Shift+Tab 在控制台内循环；关闭后焦点归还入口按钮。
+    await page.focus('#agent-console-btn');
+    await openConsole(page);
+    await waitGoalView(page);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--ac-blue').trim()), '', '--ac-* 变量不应泄漏到 :root');
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.ac-console-v2')).getPropertyValue('--ac-blue').trim()), '#165bfa');
+    assert.equal(await page.evaluate(() => {
+        const dialog = document.querySelector('.ac-console-v2');
+        return !!dialog && dialog.contains(document.activeElement);
+    }), true, '打开控制台后焦点应进入对话框');
+    assert.equal(await page.evaluate(() => {
+        const dialog = document.querySelector('.ac-console-v2');
+        return getComputedStyle(dialog).outlineStyle;
+    }), 'none', '控制台容器焦点不得显示浏览器默认黑色边框');
+    await page.evaluate(() => {
+        const dialog = document.querySelector('.ac-console-v2');
+        const selector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+        const items = Array.from(dialog.querySelectorAll(selector))
+            .filter((el) => el.getClientRects().length > 0 && !el.hidden);
+        window.__trapFirst = items[0];
+        window.__trapLast = items[items.length - 1];
+        window.__trapLast.focus();
+    });
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement === window.__trapFirst), true, 'Tab 应从最后一个可聚焦元素回到第一个');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await page.evaluate(() => document.activeElement === window.__trapLast), true, 'Shift+Tab 应从第一个可聚焦元素回到最后一个');
+    await page.click('.agent-console-close');
+    await page.waitForFunction(() => {
+        const m = document.getElementById('agent-console-modal');
+        return !!m && m.style.display === 'none';
+    });
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'agent-console-btn');
+    ok('打开/关闭控制台焦点进出对话框，基础 Tab 焦点陷阱生效');
     await context.close();
 }
 
@@ -186,6 +222,33 @@ function ok(label) {
     assert.match(await page.locator('#acViewGoal').innerText(), /整理客户访谈/, '编辑目标不应清空会话待办');
     assert.match(await page.locator('#acViewGoal').innerText(), /梳理现状与竞品差距/, '编辑目标不应清空计划');
     ok('目标编辑弹窗校验最小轮次；后端失败时保留草稿并提示，重试成功后保留计划/待办');
+
+    // 同一目标在编辑期间被其它入口修改：保存前重新读取比较快照，不得静默覆盖。
+    await page.click('#acViewGoal [data-action="edit-goal"]');
+    await page.waitForSelector('#acGoalEditObjective');
+    await page.fill('#acGoalEditObjective', '本地编辑草稿：保留我的版本。');
+    await page.fill('#acGoalEditRounds', '15');
+    await page.evaluate(() => {
+        window.__mockState.goals.s1.objective = '其它入口同时写入的目标';
+        window.__mockState.goals.s1.max_rounds = 18;
+        window.__mockState.calls.length = 0;
+    });
+    await page.click('[data-action="goal-modal-save"]');
+    await waitText(page, '#agent-console-submodal-root', '已被其它入口修改');
+    assert.match(await page.locator('#agent-console-submodal-root').innerText(), /其它入口同时写入的目标/);
+    assert.match(await page.locator('#agent-console-submodal-root').innerText(), /18 轮/);
+    assert.equal(await page.inputValue('#acGoalEditObjective'), '本地编辑草稿：保留我的版本。', '冲突后应保留用户草稿');
+    assert.equal(await page.inputValue('#acGoalEditRounds'), '15');
+    assert.equal((await page.evaluate(() => window.__mockState.calls.filter((c) => c.cmd === 'goal_update').length)), 0, '冲突时不得提交 goal_update');
+    assert.equal((await page.evaluate(() => window.__mockState.goals.s1.objective)), '其它入口同时写入的目标');
+    assert.equal((await page.evaluate(() => window.__mockState.goals.s1.max_rounds)), 18);
+    assert.ok(await hasNotification(page, '其它入口修改'));
+    // 用户确认最新内容后再次保存才允许覆盖。
+    await page.click('[data-action="goal-modal-save"]');
+    await page.waitForSelector('#agent-console-submodal-root .ac-submodal', { state: 'detached' });
+    assert.equal((await page.evaluate(() => window.__mockState.goals.s1.objective)), '本地编辑草稿：保留我的版本。');
+    assert.equal((await page.evaluate(() => window.__mockState.goals.s1.max_rounds)), 15);
+    ok('目标编辑保存前重读快照；外部修改时提示冲突、保留草稿且不提交，确认后才覆盖');
 
     // 新建目标 → 确认页 → 返回修改 → 外部变化保护 → 确认替换
     await page.click('#acViewGoal [data-action="open-goal-create"]');
@@ -247,6 +310,22 @@ function ok(label) {
     await page.evaluate(() => { delete window.__mockState.goals.s1; });
     await openConsole(page);
     await waitGoalView(page);
+
+    // G-03：空目标创建表单输入期间轮询不得重建表单，焦点/光标/草稿与后续键入都要保持；
+    // 同时表单外的会话待办仍应随轮询刷新。
+    await page.click('#acGoalObjectiveInput');
+    await page.keyboard.type('正在输入一个很长的目标', { delay: 5 });
+    await page.waitForTimeout(2400);
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'acGoalObjectiveInput', '轮询后焦点仍在目标输入框');
+    assert.equal(await page.inputValue('#acGoalObjectiveInput'), '正在输入一个很长的目标');
+    await page.evaluate(() => { window.__mockState.todos.s1 = JSON.stringify([[true, '轮询期间刷新的待办']]); });
+    await page.waitForTimeout(2400);
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'acGoalObjectiveInput', '非表单区域刷新不得重建输入框');
+    assert.match(await page.locator('#acViewGoal').innerText(), /轮询期间刷新的待办/, '目标页非表单区域仍应刷新');
+    await page.keyboard.type('继续输入', { delay: 5 });
+    assert.equal(await page.inputValue('#acGoalObjectiveInput'), '正在输入一个很长的目标继续输入', '后续键入应追加到原输入框');
+    ok('空目标表单输入期间轮询保留焦点/草稿/后续键入，并刷新表单外的待办区域');
+
     assert.match(await page.locator('#acViewGoal').innerText(), /为当前会话设定一个目标/);
     await page.fill('#acGoalObjectiveInput', '空态下新建的目标');
     await page.fill('#acGoalRoundsInput', '0');
@@ -799,6 +878,238 @@ function ok(label) {
     await page.screenshot({ path: process.env.TEMP + '/mdgo_console_workflow_5phase_1280.png' });
     ok('1280×800 下控制台仍完整位于视口内，5 阶段管线内部滚动');
     await context.close();
+}
+
+// ─────────────────────────────────────────────────────────────
+// 11. Workflow 阶段失败状态与“全部完成却已取消”终态
+// ─────────────────────────────────────────────────────────────
+{
+    console.log('11. Workflow 阶段失败与全部完成终态');
+    const { context, page } = await newPage();
+    await openConsole(page);
+    await waitGoalView(page);
+    await clickTab(page, 'workflow');
+    await page.waitForSelector('#acViewWorkflow .ac-phase');
+    await page.click('#acWfRunBtn');
+    await page.waitForFunction(() => !!window.__mockState.workflowRun);
+    await page.evaluate(() => {
+        window.__mockWorkflowEmit({ status: 'phase_started', phase_index: 0, phase_name: '并行收集' });
+        window.__mockWorkflowEmit({ status: 'task_running', phase_index: 0, task_index: 0 });
+        window.__mockWorkflowEmit({ status: 'task_running', phase_index: 0, task_index: 1 });
+        window.__mockWorkflowEmit({ status: 'task_completed', phase_index: 0, task_index: 0, summary: 'done' });
+        window.__mockWorkflowEmit({ status: 'task_failed', phase_index: 0, task_index: 1, summary: 'failed' });
+        window.__mockWorkflowEmit({ status: 'phase_started', phase_index: 1, phase_name: '交叉验证' });
+        window.__mockWorkflowEmit({ status: 'task_running', phase_index: 1, task_index: 0 });
+    });
+    await page.waitForFunction(() => document.querySelectorAll('#acViewWorkflow .ac-wf-task-status.running').length === 1);
+    const phaseStates = await page.evaluate(() => [...document.querySelectorAll('#acViewWorkflow .ac-phase')].map((p) => ({
+        state: p.querySelector('.ac-phase-state')?.textContent || '',
+        cls: p.querySelector('.ac-phase-state')?.className || '',
+    })));
+    assert.equal(phaseStates[0].state, '有失败', '阶段 0 有失败任务且无运行任务时不得显示运行中');
+    assert.match(phaseStates[0].cls, /\bfailed\b/);
+    assert.equal(phaseStates[1].state, '运行中', '仍有运行任务的阶段优先显示运行中');
+    ok('阶段 0 完成+失败且无运行任务时显示失败，阶段 1 运行中优先显示运行中');
+
+    // 构造全部任务 completed 但取消令牌时序残留（cancelled=true）的终态。
+    await page.evaluate(() => {
+        window.__mockWorkflowEmit({ status: 'task_completed', phase_index: 0, task_index: 1, summary: 'retry done' });
+        window.__mockWorkflowEmit({ status: 'task_completed', phase_index: 1, task_index: 0, summary: 'done' });
+        window.__mockWorkflowEmit({ status: 'task_completed', phase_index: 1, task_index: 1, summary: 'done' });
+        window.__mockWorkflowEmit({ status: 'task_completed', phase_index: 2, task_index: 0, summary: 'done' });
+    });
+    await page.waitForFunction(() => document.querySelectorAll('#acViewWorkflow .ac-wf-task-status.completed').length === 5);
+    await page.evaluate(() => {
+        const run = window.__mockState.workflowRun;
+        const statuses = {};
+        run.spec.phases.forEach((p, pi) => p.tasks.forEach((_, ti) => { statuses[pi + ':' + ti] = 'completed'; }));
+        window.__mockFinishWorkflow({ cancelled: true, statuses, failedTasks: 0, output: '全部任务已完成' });
+    });
+    await page.waitForSelector('#acWfResult');
+    await page.waitForFunction(() => {
+        const pill = document.querySelector('#acWfResult .ac-pill');
+        return pill && pill.textContent.includes('已完成') && !document.getElementById('acWfRunBtn').disabled;
+    });
+    assert.equal((await page.locator('#acWfResult .ac-pill').innerText()).trim(), '已完成');
+    assert.equal(await page.locator('#acViewWorkflow .ac-wf-task-status.cancelled').count(), 0);
+    assert.equal(await page.locator('#acViewWorkflow .ac-wf-task-status.completed').count(), 5);
+    assert.match(await page.locator('#acWfMetaBlock').innerText(), /已完成 5\/5/);
+    assert.equal(await page.locator('#acConsoleTabs button[data-view="workflow"] .ac-tab-badge').innerText(), '已运行');
+    assert.ok(await hasNotification(page, 'Workflow 已完成'));
+    assert.equal((await notifications(page)).some((n) => n.text.includes('已取消 Workflow')), false);
+    ok('全部任务 completed 且 cancelled=true 时显示已完成而非已取消，通知同步为完成');
+    await context.close();
+}
+
+// ─────────────────────────────────────────────────────────────
+// 12. 隐藏文档暂停轮询，恢复可见后继续刷新（H-04）
+// ─────────────────────────────────────────────────────────────
+{
+    console.log('12. 隐藏文档暂停轮询');
+    const { context, page } = await newPage();
+    await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    });
+    await openConsole(page);
+    await waitGoalView(page);
+    await page.waitForFunction(() => window.__mockState.calls.some((c) => c.cmd === 'goal_get')
+        && window.__mockState.calls.some((c) => c.cmd === 'subagent_list'));
+    // 让首次打开与脚本启动期的目标条定时器结算后再取基线。
+    await page.waitForTimeout(1200);
+    const before = await page.evaluate(() => ({
+        goalGet: window.__mockState.calls.filter((c) => c.cmd === 'goal_get').length,
+        subagentList: window.__mockState.calls.filter((c) => c.cmd === 'subagent_list').length,
+    }));
+    await page.waitForTimeout(2600);
+    const during = await page.evaluate(() => ({
+        goalGet: window.__mockState.calls.filter((c) => c.cmd === 'goal_get').length,
+        subagentList: window.__mockState.calls.filter((c) => c.cmd === 'subagent_list').length,
+    }));
+    assert.equal(during.subagentList, before.subagentList, '隐藏期间不得新增任务列表轮询请求');
+    assert.equal(during.goalGet, before.goalGet, '隐藏期间不得新增目标轮询请求');
+    await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction((base) => window.__mockState.calls.filter((c) => c.cmd === 'subagent_list').length > base, before.subagentList, { timeout: 4000 });
+    await page.waitForFunction((base) => window.__mockState.calls.filter((c) => c.cmd === 'goal_get').length > base, before.goalGet, { timeout: 4000 });
+    ok('隐藏期间轮询暂停（首次打开仍加载），恢复可见后立即补一次刷新');
+    await context.close();
+}
+
+// ─────────────────────────────────────────────────────────────
+// 13. 后台续跑/Workflow 通知带源会话标识，点击切回源会话（R-24 / G-09）
+// ─────────────────────────────────────────────────────────────
+{
+    console.log('13. 后台通知来源与点击切回');
+    const { context, page } = await newPage();
+    const reopenOnS1 = async () => {
+        await page.evaluate((dir) => {
+            window.__setSession('s1', dir);
+            window.closeAgentConsole();
+            window.openAgentConsole();
+        }, DIR_A);
+        await page.waitForFunction(() => {
+            const m = document.getElementById('agent-console-modal');
+            return !!m && m.style.display === 'flex';
+        });
+        await waitGoalView(page);
+        await clickTab(page, 'tasks');
+        await page.waitForSelector('#acTaskList .ac-task-row');
+    };
+    const startFollowup = async (text) => {
+        await reopenOnS1();
+        await page.click('#acTaskList .ac-task-row[data-id="sub_done_1"]');
+        await page.click('#acTaskDetail [data-action="followup-open"]');
+        await page.waitForSelector('#acFollowupInput');
+        await page.fill('#acFollowupInput', text);
+        await page.click('#acTaskDetail [data-action="followup-submit"]');
+        await page.waitForSelector('#acTaskDetail .ac-followup-pending');
+    };
+    const switchToS2 = async () => {
+        await page.evaluate((dir) => window.__setSession('s2', dir), DIR_B);
+    };
+
+    // 续跑成功：s1 发起，切到 s2 后完成 → 通知带源会话标题，点击切回 s1。
+    await startFollowup('来源测试：成功后切回');
+    await switchToS2();
+    await waitText(page, '#acConsoleContext', '另一个 Agent 会话');
+    await page.evaluate(() => window.__mockFinishFollowup({ failed: false }));
+    await page.waitForFunction(() => window.__mockState.notifications.some((n) => n.text.includes('续跑任务已完成')
+        && n.text.includes('Q4 产品路线图调研')));
+    const successNote = await page.evaluate(() => {
+        const list = window.__mockState.notifications.filter((n) => n.text.includes('续跑任务已完成'));
+        const item = list[list.length - 1];
+        return {
+            text: item.text,
+            sourceSessionId: item.sourceSessionId,
+            sourceSessionTitle: item.sourceSessionTitle,
+            hasClick: typeof item.onClick === 'function',
+        };
+    });
+    assert.match(successNote.text, /来源会话/);
+    assert.equal(successNote.sourceSessionId, 's1');
+    assert.equal(successNote.sourceSessionTitle, 'Q4 产品路线图调研');
+    assert.equal(successNote.hasClick, true, '跨会话完成通知应可点击');
+    await page.evaluate(async () => {
+        const list = window.__mockState.notifications.filter((n) => n.text.includes('续跑任务已完成') && n.onClick);
+        await list[list.length - 1].onClick();
+    });
+    await page.waitForFunction(() => currentSessionId === 's1');
+    assert.ok(await page.evaluate(() => window.__mockState.sessionSwitches.includes('s1')));
+    ok('续跑完成通知在切到 s2 后标明源会话标题，点击通知切回 s1');
+
+    // 续跑以 failed=true 结束：同样带来源。
+    await startFollowup('来源测试：失败结果');
+    await switchToS2();
+    await waitText(page, '#acConsoleContext', '另一个 Agent 会话');
+    await page.evaluate(() => window.__mockFinishFollowup({ failed: true }));
+    await page.waitForFunction(() => window.__mockState.notifications.some((n) => n.text.includes('续跑任务已结束，但执行失败')
+        && n.text.includes('Q4 产品路线图调研')));
+    ok('续跑失败结果通知在其它会话中仍标明来源会话');
+
+    // 续跑 invoke 失败且已关闭控制台：通知仍带来源会话（守卫外路径）。
+    await startFollowup('来源测试：关闭控制台后失败');
+    await switchToS2();
+    await page.evaluate(() => window.closeAgentConsole());
+    await page.evaluate(() => window.__mockRejectFollowup('模拟后台失败'));
+    await page.waitForFunction(() => window.__mockState.notifications.some((n) => n.text.includes('续跑失败：模拟后台失败')
+        && n.text.includes('Q4 产品路线图调研')));
+    ok('关闭控制台后续跑失败通知仍带源会话标题，不再无来源误报');
+
+    // Workflow 成功：s1 运行，切到 s2 后完成 → 通知带来源，点击切回 s1。
+    await reopenOnS1();
+    await clickTab(page, 'workflow');
+    await page.waitForSelector('#acViewWorkflow .ac-phase');
+    await page.click('#acWfRunBtn');
+    await page.waitForFunction(() => !!window.__mockState.workflowRun);
+    await switchToS2();
+    await page.evaluate(() => window.__mockFinishWorkflow({ cancelled: false, emitDone: true, output: '源会话完成输出' }));
+    await page.waitForFunction(() => window.__mockState.notifications.some((n) => n.text.includes('Workflow 已完成')
+        && n.text.includes('Q4 产品路线图调研')));
+    const wfSuccessNote = await page.evaluate(() => {
+        const list = window.__mockState.notifications.filter((n) => n.text.includes('Workflow 已完成'));
+        const item = list[list.length - 1];
+        return { text: item.text, sourceSessionId: item.sourceSessionId, hasClick: typeof item.onClick === 'function' };
+    });
+    assert.match(wfSuccessNote.text, /来源会话/);
+    assert.equal(wfSuccessNote.sourceSessionId, 's1');
+    assert.equal(wfSuccessNote.hasClick, true);
+    await page.evaluate(async () => {
+        const list = window.__mockState.notifications.filter((n) => n.text.includes('Workflow 已完成') && n.onClick);
+        await list[list.length - 1].onClick();
+    });
+    await page.waitForFunction(() => currentSessionId === 's1');
+    ok('Workflow 完成通知在切到 s2 后标明源会话标题，点击通知切回 s1');
+
+    // Workflow 失败：同样带来源。
+    await reopenOnS1();
+    await clickTab(page, 'workflow');
+    await page.waitForSelector('#acViewWorkflow .ac-phase');
+    await page.click('#acWfRunBtn');
+    await page.waitForFunction(() => !!window.__mockState.workflowRun);
+    await switchToS2();
+    await page.evaluate(() => window.__mockFailWorkflow('源会话模拟失败'));
+    await page.waitForFunction(() => window.__mockState.notifications.some((n) => n.text.includes('Workflow 运行失败：源会话模拟失败')
+        && n.text.includes('Q4 产品路线图调研')));
+    ok('Workflow 失败通知在其它会话中仍标明来源会话');
+    await context.close();
+}
+
+// ─────────────────────────────────────────────────────────────
+// 14. 只读定时任务通知文案（F-11 / R-25 前端文案）
+// ─────────────────────────────────────────────────────────────
+{
+    console.log('14. 只读定时任务通知文案');
+    const scheduleSource = fs.readFileSync(
+        path.join(__dirname, '../../css_js/modules/js/ai/agent-schedule.js'), 'utf8');
+    assert.doesNotMatch(scheduleSource, /写入、删除、发送、联网检索和子代理调用不可用/);
+    assert.match(scheduleSource, /mail_send 等发送工具/);
+    assert.match(scheduleSource, /只读模式下该结果通知仍会外发/);
+    assert.match(scheduleSource, /data-as-email-note/);
+    ok('只读定时任务文案不再与允许 notify_email 结果通知相矛盾，并补充收件人风险说明');
 }
 
 await browser.close();

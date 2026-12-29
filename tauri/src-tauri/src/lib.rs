@@ -716,6 +716,7 @@ pub fn run() {
                 Duration::from_secs(60),
             ));
             approval_gate.set_task_store(agent_tasks.clone());
+            approval_gate.set_interaction_registry(interactions.clone());
             // ── 书签知识资产：store 缓存与 Enrichment Worker 共享同一 Arc ──
             let bookmark_stores_shared: Arc<
                 std::sync::Mutex<
@@ -1196,8 +1197,9 @@ pub fn run() {
             commands::agent_console::subagent_list,
             commands::agent_console::subagent_interrupt,
             commands::agent_console::subagent_followup,
-            commands::agent_console::workflow_run_console,
-            commands::agent_console::workflow_cancel,
+        commands::agent_console::workflow_run_console,
+        commands::agent_console::workflow_cancel,
+        commands::agent_console::workflow_active,
             commands::agent_console::agent_eval_history,
             commands::llm::kb_llm_query,
             commands::llm::kb_cancel_task,

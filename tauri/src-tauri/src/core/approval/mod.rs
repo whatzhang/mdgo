@@ -131,6 +131,8 @@ pub struct ApprovalGate {
     policy_revision: AtomicU64,
     /// 任务审计出口（可选；测试环境可不注入）
     tasks: std::sync::OnceLock<std::sync::Arc<crate::core::agent::task_store::AgentTaskStore>>,
+    /// 交互注册表（可选；用于执行点失效时把已批准交互标记为 Stale）
+    interactions: std::sync::OnceLock<std::sync::Arc<crate::core::interaction::InteractionRegistry>>,
 }
 
 impl std::fmt::Debug for ApprovalGate {
@@ -163,6 +165,7 @@ impl ApprovalGate {
             session_grants: Mutex::new(HashSet::new()),
             policy_revision: AtomicU64::new(1),
             tasks: std::sync::OnceLock::new(),
+            interactions: std::sync::OnceLock::new(),
         }
     }
 
@@ -179,8 +182,19 @@ impl ApprovalGate {
         let _ = self.tasks.set(tasks);
     }
 
+    /// 注入交互注册表（组装点调用一次），用于把执行前失效的已批准交互标记 Stale。
+    pub fn set_interaction_registry(
+        &self,
+        interactions: std::sync::Arc<crate::core::interaction::InteractionRegistry>,
+    ) {
+        let _ = self.interactions.set(interactions);
+    }
+
     /// 记录授权失效（策略/资源在审批期间变化），供会话审计关联 request_id/call_id。
     pub fn record_invalidation(&self, request_id: &str, call_id: &str, tool: &str, reason: &str) {
+        if let Some(interactions) = self.interactions.get() {
+            interactions.mark_stale_by_call(request_id, call_id);
+        }
         if let Some(tasks) = self.tasks.get() {
             tasks.record_governance(
                 request_id,
@@ -323,6 +337,17 @@ impl ApprovalGate {
         guard.iter().find_map(|p| p.deny(tool, args))
     }
 
+    /// 当前权限策略版本。审批类 Hook 在批准时记录此版本，执行点复核时比较；
+    /// 模式切换 / 规则重载会递增版本，旧授权随之失效。
+    pub fn policy_revision(&self) -> u64 {
+        self.policy_revision.load(Ordering::SeqCst)
+    }
+
+    /// 执行点复核硬拒绝（read-only / deny 规则）；不重新弹窗，也不走 allow 规则。
+    pub fn hard_deny_reason(&self, tool: &str, args: &Value) -> Option<String> {
+        self.hard_deny(tool, args)
+    }
+
     fn first_mandatory(&self, tool: &str, args: &Value) -> Option<ApprovalRequest> {
         let guard = self.policies.lock().unwrap_or_else(|e| e.into_inner());
         guard.iter().find_map(|p| p.mandatory(tool, args))
@@ -341,7 +366,7 @@ impl ApprovalGate {
     #[allow(clippy::too_many_arguments)]
     async fn await_approval(
         &self,
-        req: ApprovalRequest,
+        mut req: ApprovalRequest,
         request_id: &str,
         tool: &str,
         args: &Value,
@@ -351,6 +376,34 @@ impl ApprovalGate {
         allow_session: bool,
         policy_revision_at_request: u64,
     ) -> Result<(), ApprovalDenial> {
+        // 外部邮件：任务内已有未决外发（unknown/running）时，必须在本次审批中
+        // 明确告知用户，本次“批准”即作为 D-09 要求的用户显式确认；
+        // 未弹审批的无人值守路径不会获得这个确认，MailSendTool 会继续拒绝。
+        if tool == "mail_send" {
+            if let Some(tasks) = self.tasks.get() {
+                if let Some(prior) = tasks.governance_events(request_id).iter().rev().find(|ev| {
+                    ev.kind == "external_operation"
+                        && ev.payload.get("tool").and_then(|v| v.as_str()) == Some("mail_send")
+                        && matches!(
+                            ev.payload
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            "unknown" | "running"
+                        )
+                }) {
+                    let message_id = prior
+                        .payload
+                        .get("message_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    req.detail = format!(
+                        "{} 注意：本任务此前已有结果未知或未完成的邮件外发（可能已送达，Message-ID: {}）。本次审批通过即表示你已核实并明确确认允许继续外发。",
+                        req.detail, message_id
+                    );
+                }
+            }
+        }
         let outcome = self
             .transport
             .request_approval(

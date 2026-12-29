@@ -100,7 +100,7 @@ pub struct BackgroundAgentTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
     /// 治理审计事件（内存累积，任务结束时由会话保存路径落库）
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip)]
     pub governance_events: Vec<GovernanceEvent>,
     /// 内部治理时间戳（不序列化）
     #[serde(skip)]
@@ -115,6 +115,11 @@ pub struct BackgroundAgentTask {
 /// - 终态任务保留 `RETAIN_DONE` 时长后，由写路径惰性清理。
 pub struct AgentTaskStore {
     inner: Mutex<HashMap<String, BackgroundAgentTask>>,
+    /// 无 UI 任务的治理账本（定时任务 headless run 等）：request_id → 事件。
+    ///
+    /// 这些请求不会出现在任务列表/任务条中，但仍需要外发幂等与审计追踪。
+    /// 条目有界（最多 256 个 request_id），任务结束后由使用方读取并清理。
+    governance_only: Mutex<HashMap<String, Vec<GovernanceEvent>>>,
 }
 
 /// 总快照上限
@@ -139,6 +144,7 @@ impl AgentTaskStore {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            governance_only: Mutex::new(HashMap::new()),
         }
     }
 
@@ -322,24 +328,48 @@ impl AgentTaskStore {
 
     /// 追加一条治理审计事件（只保存摘要/哈希；不写敏感正文）。
     pub fn record_governance(&self, request_id: &str, kind: &str, payload: serde_json::Value) {
+        let event = GovernanceEvent {
+            kind: kind.to_string(),
+            request_id: request_id.to_string(),
+            ts: now_ms(),
+            payload,
+        };
         if let Ok(mut map) = self.inner.lock() {
             if let Some(t) = map.get_mut(request_id) {
-                t.governance_events.push(GovernanceEvent {
-                    kind: kind.to_string(),
-                    request_id: request_id.to_string(),
-                    ts: now_ms(),
-                    payload,
-                });
+                t.governance_events.push(event);
                 t.updated_at = now_ms();
                 t.last_active = Instant::now();
+                return;
             }
+        }
+        // headless / 无任务快照的请求仍保留治理账本，避免 mail_send 幂等、外发
+        // 防重与审计因“任务不存在”而静默失效。
+        if let Ok(mut ledger) = self.governance_only.lock() {
+            if ledger.len() >= 256 && !ledger.contains_key(request_id) {
+                if let Some(oldest) = ledger
+                    .iter()
+                    .min_by_key(|(_, evs)| evs.first().map(|e| e.ts).unwrap_or(0))
+                    .map(|(k, _)| k.clone())
+                {
+                    ledger.remove(&oldest);
+                }
+            }
+            ledger
+                .entry(request_id.to_string())
+                .or_default()
+                .push(event);
         }
     }
 
     /// 读取某任务的治理审计事件快照。
     pub fn governance_events(&self, request_id: &str) -> Vec<GovernanceEvent> {
-        self.get(request_id)
-            .map(|t| t.governance_events)
+        if let Some(t) = self.get(request_id) {
+            return t.governance_events;
+        }
+        self.governance_only
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.get(request_id).cloned())
             .unwrap_or_default()
     }
 
@@ -347,6 +377,9 @@ impl AgentTaskStore {
     pub fn remove(&self, request_id: &str) {
         if let Ok(mut map) = self.inner.lock() {
             map.remove(request_id);
+        }
+        if let Ok(mut ledger) = self.governance_only.lock() {
+            ledger.remove(request_id);
         }
     }
 

@@ -1685,6 +1685,41 @@ impl ChatStore {
         })
     }
 
+    /// 仅读取该会话最近一条 “计划已变更” 事件（R-26：控制台轮询不再全量加载事件日志）。
+    pub fn latest_plan_json(&self, session_id: &str) -> Result<Option<String>, String> {
+        self.pool.with_read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload FROM session_events
+                     WHERE session_id = ?1 AND event_type = 'plan_changed'
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .map_err(|e| format!("准备最新计划读取失败: {}", e))?;
+            let mut rows = stmt
+                .query(rusqlite::params![session_id])
+                .map_err(|e| format!("读取最新计划失败: {}", e))?;
+            match rows
+                .next()
+                .map_err(|e| format!("读取最新计划行失败: {}", e))?
+            {
+                Some(row) => {
+                    let payload: String = row
+                        .get(0)
+                        .map_err(|e| format!("读取最新计划负载失败: {}", e))?;
+                    let ev: crate::core::r#loop::SessionEvent = serde_json::from_str(&payload)
+                        .map_err(|e| format!("反序列化最新计划事件失败: {}", e))?;
+                    Ok(match ev {
+                        crate::core::r#loop::SessionEvent::PlanChanged { plan_json } => {
+                            Some(plan_json)
+                        }
+                        _ => None,
+                    })
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
     /// 清空会话事件日志（B4：chat_session_clear_messages 配套；防残留旧轮次事件）。
     pub fn clear_session_events(&self, session_id: &str) -> Result<(), String> {
         self.pool.with_write_txn(|conn| {

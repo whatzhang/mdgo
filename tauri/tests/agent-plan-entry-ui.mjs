@@ -49,9 +49,14 @@ const entry = await page.evaluate(() => ({
     hasToggleFn: typeof togglePlanMode === 'function',
 }));
 assert.deepEqual(entry, { planToggle: true, grantChips: true, taskBar: true, hasToggleFn: true });
+assert.deepEqual(await page.evaluate(() => ({
+    active: document.getElementById('chat-plan-toggle').classList.contains('active'),
+    ariaPressed: document.getElementById('chat-plan-toggle').getAttribute('aria-pressed'),
+})), { active: false, ariaPressed: 'false' }, '页面加载“先规划”应默认关闭');
 await page.evaluate(() => {
     document.querySelectorAll('.modal-overlay').forEach(o => o.remove());
     document.getElementById('chat-container').style.display = 'block';
+    chatMode = 'rag';
 });
 await page.click('#chat-plan-toggle');
 assert.equal(await page.evaluate(() => document.getElementById('chat-plan-toggle').classList.contains('active')), true);
@@ -73,6 +78,8 @@ const sent = await page.evaluate(async () => {
     document.getElementById('chat-input').value = '/plan 重构登录模块，并补充测试';
     await sendChatMessage();
     const prefixAndToggle = window.__sent.slice();
+    const activeAfterFirstSend = document.getElementById('chat-plan-toggle').classList.contains('active');
+    const ariaAfterFirstSend = document.getElementById('chat-plan-toggle').getAttribute('aria-pressed');
     window.__sent = [];
     document.getElementById('chat-plan-toggle').classList.remove('active');
     document.getElementById('chat-input').value = '普通问题';
@@ -82,11 +89,74 @@ const sent = await page.evaluate(async () => {
     document.getElementById('chat-input').value = '/plan 只规划一次';
     await sendChatMessage();
     const prefixOnly = window.__sent.slice();
-    return { prefixAndToggle, normal, prefixOnly };
+    return { prefixAndToggle, normal, prefixOnly, activeAfterFirstSend, ariaAfterFirstSend };
 });
 assert.deepEqual(sent.prefixAndToggle, [{ text: '重构登录模块，并补充测试', planMode: true }]);
 assert.deepEqual(sent.normal, [{ text: '普通问题', planMode: false }]);
 assert.deepEqual(sent.prefixOnly, [{ text: '只规划一次', planMode: true }]);
+assert.equal(sent.activeAfterFirstSend, false, 'D-02：发送后“先规划”开关应复位');
+assert.equal(sent.ariaAfterFirstSend, 'false', 'D-02：发送后 aria-pressed 应复位');
+
+// 2b) D-02 生命周期：发送 / 切换模式 / 切换会话 / 新建会话均复位；Chat 模式不残留 active
+const lifecycle = await page.evaluate(async () => {
+    const btn = document.getElementById('chat-plan-toggle');
+    const activate = () => {
+        btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
+    };
+    const prepare = () => {
+        window.sendRagQuery = async () => {};
+        setRootHandle({ path: 'C:/kb' });
+        chatMode = 'rag';
+        chatStreaming = false;
+        chatSessionLoading = false;
+        currentSessionId = 'session-test';
+        currentRootPath = 'C:/kb';
+        LOCAL_LLM_ENDPOINT = 'http://127.0.0.1:9999';
+        chatMessages = [];
+    };
+
+    prepare();
+    activate();
+    document.getElementById('chat-input').value = '发送一次后复位';
+    await sendChatMessage();
+    const afterSend = !btn.classList.contains('active') && btn.getAttribute('aria-pressed') === 'false';
+
+    prepare();
+    activate();
+    let modeError = null;
+    try { await setChatMode('normal'); } catch (e) { modeError = String(e); }
+    const afterModeSwitch = !btn.classList.contains('active');
+
+    prepare();
+    currentSessionId = 'session-other';
+    activate();
+    let switchError = null;
+    try { await switchChatSession('session-test', true); } catch (e) { switchError = String(e); }
+    const afterSessionSwitch = !btn.classList.contains('active');
+
+    prepare();
+    activate();
+    let newError = null;
+    try { await createNewChatSession(); } catch (e) { newError = String(e); }
+    const afterNewSession = !btn.classList.contains('active');
+
+    prepare();
+    chatMode = 'normal';
+    btn.classList.remove('active');
+    btn.setAttribute('aria-pressed', 'false');
+    togglePlanMode();
+    const chatModeBlocked = !btn.classList.contains('active');
+    return {
+        afterSend, afterModeSwitch, afterSessionSwitch, afterNewSession, chatModeBlocked,
+        modeError, switchError, newError,
+    };
+});
+assert.equal(lifecycle.afterSend, true, '发送后复位');
+assert.equal(lifecycle.afterModeSwitch, true, 'setChatMode 切换模式应复位');
+assert.equal(lifecycle.afterSessionSwitch, true, 'switchChatSession 切换会话应复位');
+assert.equal(lifecycle.afterNewSession, true, 'createNewChatSession 新建会话应复位');
+assert.equal(lifecycle.chatModeBlocked, true, 'Chat 模式不得保留“先规划”active');
 
 // 3) 真实 sendRagQuery → agent_query 参数中 planMode 正确透传
 const args = await page.evaluate(async () => {

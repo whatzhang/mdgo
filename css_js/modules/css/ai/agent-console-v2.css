@@ -5,7 +5,7 @@
  * 所有样式均限定在 .ac-console-v2 / .ac-submodal 作用域，不修改项目页面。
  */
 
-        :root {
+        .ac-console-v2, .ac-submodal {
             --ac-blue: #165bfa;
             --ac-blue-2: #2f8cff;
             --ac-blue-soft: #eaf3ff;
@@ -33,8 +33,7 @@
             --ac-surface-2: #f8fafc;
             --ac-surface-3: #f4f6fa;
         }
-        .ac-console-v2, .ac-console-v2 *,
-        .ac-submodal, .ac-submodal * { box-sizing: border-box; }
+        .ac-console-v2, .ac-console-v2 *, .ac-submodal, .ac-submodal * { box-sizing: border-box; }
         .ac-console-v2, .ac-submodal {
             color: var(--ac-text);
             font-family: var(--font-family, system-ui, -apple-system, "Segoe UI", sans-serif);
@@ -42,470 +41,465 @@
             line-height: 1.5;
         }
         .ac-console-v2 svg, .ac-submodal svg { flex: none; }
-        .ac-console-v2 button, .ac-console-v2 input, .ac-console-v2 textarea, .ac-console-v2 select,
-        .ac-submodal button, .ac-submodal input, .ac-submodal textarea, .ac-submodal select { font-family: inherit; }
+        .ac-console-v2 button, .ac-console-v2 input, .ac-console-v2 textarea, .ac-console-v2 select, .ac-submodal button, .ac-submodal input, .ac-submodal textarea, .ac-submodal select { font-family: inherit; }
         .ac-console-v2 button, .ac-submodal button { cursor: pointer; }
         .ac-console-v2 [hidden], .ac-submodal [hidden] { display: none !important; }
         /* 主页面全局禁用了文本选择；控制台内需要可复制、可编辑的内容单独放开。 */
-        .ac-console-v2 input, .ac-console-v2 textarea, .ac-console-v2 select,
-        .ac-submodal input, .ac-submodal textarea,
-        .ac-console-v2 .ac-goal-objective, .ac-console-v2 .ac-plan-goal,
-        .ac-console-v2 .ac-plan-step, .ac-console-v2 .ac-todo-text,
-        .ac-console-v2 .ac-task-title, .ac-console-v2 .ac-task-snippet,
-        .ac-console-v2 .ac-task-detail-title, .ac-console-v2 .ac-task-id,
-        .ac-console-v2 .ac-summary-box, .ac-console-v2 .ac-wf-task-result,
-        .ac-console-v2 .ac-wf-result-conclusion, .ac-console-v2 .ac-wf-raw pre,
-        .ac-console-v2 .ac-error-text, .ac-console-v2 .ac-warning-box span,
-        .ac-console-v2 .ac-confirm-copy, .ac-console-v2 .ac-confirm-note,
-        .ac-console-v2 .ac-confirm-summary b, .ac-console-v2 .ac-wf-phase-chip,
-        .ac-console-v2 .ac-wf-task-text, .ac-console-v2 .ac-phase-name,
-        .ac-console-v2 .ac-wf-name-input {
+        .ac-console-v2 input, .ac-console-v2 textarea, .ac-console-v2 select, .ac-submodal input, .ac-submodal textarea, .ac-console-v2 .ac-goal-objective, .ac-console-v2 .ac-plan-goal, .ac-console-v2 .ac-plan-step, .ac-console-v2 .ac-todo-text, .ac-console-v2 .ac-task-title, .ac-console-v2 .ac-task-snippet, .ac-console-v2 .ac-task-detail-title, .ac-console-v2 .ac-task-id, .ac-console-v2 .ac-summary-box, .ac-console-v2 .ac-wf-task-result, .ac-console-v2 .ac-wf-result-conclusion, .ac-console-v2 .ac-wf-raw pre, .ac-console-v2 .ac-error-text, .ac-console-v2 .ac-warning-box span, .ac-console-v2 .ac-confirm-copy, .ac-console-v2 .ac-confirm-note, .ac-console-v2 .ac-confirm-summary b, .ac-console-v2 .ac-wf-phase-chip, .ac-console-v2 .ac-wf-task-text, .ac-console-v2 .ac-phase-name, .ac-console-v2 .ac-wf-name-input {
             -webkit-user-select: text !important;
             -moz-user-select: text !important;
             -ms-user-select: text !important;
             user-select: text !important;
         }
-        .ac-console-v2 button:focus-visible, .ac-submodal button:focus-visible,
-        .ac-console-v2 .ac-task-row:focus-visible {
+        .ac-console-v2 button:focus-visible, .ac-submodal button:focus-visible, .ac-console-v2 .ac-task-row:focus-visible {
             outline: 2px solid rgba(22, 91, 250, .45);
             outline-offset: 2px;
         }
-        .ac-error-box {
+        /* 控制台/子弹窗容器由脚本聚焦以建立焦点上下文，避免出现系统默认黑色边框。 */
+        .ac-console-v2:focus,
+        .ac-console-v2:focus-visible,
+        .ac-submodal:focus,
+        .ac-submodal:focus-visible {
+            outline: none;
+        }
+        .ac-console-v2:focus-visible {
+            box-shadow: 0 16px 48px rgba(0, 0, 0, .22), 0 0 0 3px rgba(22, 91, 250, .16);
+        }
+        .ac-submodal:focus-visible {
+            box-shadow: 0 30px 70px rgba(15, 23, 42, .30), 0 0 0 3px rgba(22, 91, 250, .16);
+        }
+        :where(.ac-console-v2, .ac-submodal) .ac-error-box {
             display: flex; align-items: flex-start; gap: 8px; margin-bottom: 13px;
             padding: 10px 11px; border: 1px solid var(--ac-red-line); border-radius: 9px;
             background: var(--ac-red-soft); color: #9f2d35; font-size: 11px; line-height: 1.6;
             text-align: left;
         }
-        .ac-error-icon { display: inline-flex; flex: none; margin-top: 2px; color: var(--ac-red); }
-        .ac-error-icon svg { width: 14px; height: 14px; }
-        .ac-error-text { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-        .ac-error-box .ac-btn { flex: none; align-self: center; margin-left: auto; }
-        .ac-wf-lock {
+        :where(.ac-console-v2, .ac-submodal) .ac-error-icon { display: inline-flex; flex: none; margin-top: 2px; color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-error-icon svg { width: 14px; height: 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-error-text { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-error-box .ac-btn { flex: none; align-self: center; margin-left: auto; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-lock {
             display: flex; align-items: flex-start; gap: 8px; flex: none;
             margin-bottom: 12px; padding: 10px 12px; text-align: left;
             border: 1px solid var(--ac-amber-line); border-radius: 10px;
             background: var(--ac-amber-soft); color: #7a5515; font-size: 11px; line-height: 1.6;
         }
-        .ac-wf-lock svg { width: 14px; height: 14px; margin-top: 2px; flex: none; color: var(--ac-amber); }
-        .ac-wf-lock span { flex: 1; min-width: 0; }
-        .ac-wf-saved.bad, .ac-wf-saved.bad svg { color: var(--ac-red); }
-        .ac-context-pill {
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-lock svg { width: 14px; height: 14px; margin-top: 2px; flex: none; color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-lock span { flex: 1; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-saved.bad, :where(.ac-console-v2, .ac-submodal) .ac-wf-saved.bad svg { color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-context-pill {
             display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
             border-radius: 999px; border: 1px solid #e3e8ef; background: var(--ac-surface-2);
             font-size: 11px; color: #556172; max-width: 230px; white-space: nowrap;
             overflow: hidden; text-overflow: ellipsis;
         }
-        .ac-context-pill svg { width: 13px; height: 13px; }
-        .ac-context-pill.blue { background: #f2f7ff; border-color: #d8e6ff; color: #285fae; }
-        .ac-context-pill span { overflow: hidden; text-overflow: ellipsis; }
-        .ac-close-btn {
+        :where(.ac-console-v2, .ac-submodal) .ac-context-pill svg { width: 13px; height: 13px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-context-pill.blue { background: #f2f7ff; border-color: #d8e6ff; color: #285fae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-context-pill span { overflow: hidden; text-overflow: ellipsis; }
+        :where(.ac-console-v2, .ac-submodal) .ac-close-btn {
             width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent;
             color: #7b8494; display: grid; place-items: center; flex: none;
         }
-        .ac-close-btn:hover { background: #f3f5f8; color: #1f2937; }
-        .ac-close-btn svg { width: 15px; height: 15px; }
-        .ac-content { min-height: 0; background: #fff; display: flex; flex-direction: column; }
-        .ac-view { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 24px 20px; display: flex; flex-direction: column; }
-        .ac-view-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex: none; margin-bottom: 14px; }
-        .ac-view-title h2 { margin: 0; font-size: 18px; font-weight: 750; color: #1f2937; letter-spacing: -.02em; line-height: 1.3; }
-        .ac-view-title p { margin: 5px 0 0; font-size: 11.5px; color: #7b8494; line-height: 1.6; }
-        .ac-view-actions { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
-        .ac-wf-saved { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: #8f959e; white-space: nowrap; }
-        .ac-wf-saved svg { width: 12px; height: 12px; color: #1a7f37; }
+        :where(.ac-console-v2, .ac-submodal) .ac-close-btn:hover { background: #f3f5f8; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-close-btn svg { width: 15px; height: 15px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-view { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 24px 20px; display: flex; flex-direction: column; }
+        :where(.ac-console-v2, .ac-submodal) .ac-view-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex: none; margin-bottom: 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-view-title h2 { margin: 0; font-size: 18px; font-weight: 750; color: #1f2937; letter-spacing: -.02em; line-height: 1.3; }
+        :where(.ac-console-v2, .ac-submodal) .ac-view-title p { margin: 5px 0 0; font-size: 11.5px; color: #7b8494; line-height: 1.6; }
+        :where(.ac-console-v2, .ac-submodal) .ac-view-actions { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-saved { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: #8f959e; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-saved svg { width: 12px; height: 12px; color: #1a7f37; }
 
-        .ac-btn {
+        :where(.ac-console-v2, .ac-submodal) .ac-btn {
             height: 30px; padding: 0 11px; border: 1px solid #d8dee7; border-radius: 8px; background: #fff;
             color: #4b5565; font-size: 11.5px; display: inline-flex; align-items: center; justify-content: center;
             gap: 6px; white-space: nowrap;
         }
-        .ac-btn:hover:not(:disabled) { border-color: #b9c8de; background: #f8fbff; color: #165bfa; }
-        .ac-btn:disabled { opacity: .45; cursor: not-allowed; }
-        .ac-btn svg { width: 13px; height: 13px; }
-        .ac-btn.primary { background: #165bfa; border-color: #165bfa; color: #fff; box-shadow: 0 1px 2px rgba(22, 91, 250, .18); }
-        .ac-btn.primary:hover:not(:disabled) { background: #0b4fe0; border-color: #0b4fe0; color: #fff; }
-        .ac-btn.danger { color: var(--ac-red); border-color: #edc4c1; background: #fffafa; }
-        .ac-btn.danger:hover:not(:disabled) { background: #fff1f0; border-color: #e7a5a1; color: #b61823; }
-        .ac-btn.ghost { border-color: transparent; background: transparent; color: #6b7484; }
-        .ac-btn.ghost:hover:not(:disabled) { background: #f3f6fa; color: #165bfa; }
-        .ac-btn.sm { height: 26px; padding: 0 8px; font-size: 10.5px; border-radius: 7px; }
-        .ac-btn.primary .ac-spinner { border-color: rgba(255, 255, 255, .35); border-top-color: #fff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn:hover:not(:disabled) { border-color: #b9c8de; background: #f8fbff; color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn:disabled { opacity: .45; cursor: not-allowed; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn svg { width: 13px; height: 13px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.primary { background: #165bfa; border-color: #165bfa; color: #fff; box-shadow: 0 1px 2px rgba(22, 91, 250, .18); }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.primary:hover:not(:disabled) { background: #0b4fe0; border-color: #0b4fe0; color: #fff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.danger { color: var(--ac-red); border-color: #edc4c1; background: #fffafa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.danger:hover:not(:disabled) { background: #fff1f0; border-color: #e7a5a1; color: #b61823; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.ghost { border-color: transparent; background: transparent; color: #6b7484; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.ghost:hover:not(:disabled) { background: #f3f6fa; color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.sm { height: 26px; padding: 0 8px; font-size: 10.5px; border-radius: 7px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-btn.primary .ac-spinner { border-color: rgba(255, 255, 255, .35); border-top-color: #fff; }
 
-        /* 通用卡片与状态 */
+        :where(.ac-console-v2, .ac-submodal) /* 通用卡片与状态 */
         .ac-section-label { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 650; color: #7b8494; }
-        .ac-section-label svg { width: 13px; height: 13px; }
-        .ac-status {
+        :where(.ac-console-v2, .ac-submodal) .ac-section-label svg { width: 13px; height: 13px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-status {
             display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 650;
             border-radius: 999px; padding: 3px 8px; white-space: nowrap; border: 1px solid transparent;
         }
-        .ac-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-        .ac-status.active { background: var(--ac-blue-soft); border-color: var(--ac-blue-line); color: #165bfa; }
-        .ac-status.paused { background: var(--ac-amber-soft); border-color: var(--ac-amber-line); color: var(--ac-amber); }
-        .ac-status.blocked { background: var(--ac-red-soft); border-color: var(--ac-red-line); color: var(--ac-red); }
-        .ac-status.completed { background: var(--ac-green-soft); border-color: var(--ac-green-line); color: var(--ac-green); }
-        .ac-status.running { background: var(--ac-blue-soft); border-color: var(--ac-blue-line); color: #165bfa; }
-        .ac-status.failed { background: var(--ac-red-soft); border-color: var(--ac-red-line); color: var(--ac-red); }
-        .ac-status.interrupted { background: var(--ac-amber-soft); border-color: var(--ac-amber-line); color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-status::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.active { background: var(--ac-blue-soft); border-color: var(--ac-blue-line); color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.paused { background: var(--ac-amber-soft); border-color: var(--ac-amber-line); color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.blocked { background: var(--ac-red-soft); border-color: var(--ac-red-line); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.completed { background: var(--ac-green-soft); border-color: var(--ac-green-line); color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.running { background: var(--ac-blue-soft); border-color: var(--ac-blue-line); color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.failed { background: var(--ac-red-soft); border-color: var(--ac-red-line); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-status.interrupted { background: var(--ac-amber-soft); border-color: var(--ac-amber-line); color: var(--ac-amber); }
 
-        .ac-pill {
+        :where(.ac-console-v2, .ac-submodal) .ac-pill {
             display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 600;
             padding: 2px 7px; border-radius: 999px; white-space: nowrap;
             background: #f1f5fb; color: #64748b; border: 1px solid transparent;
         }
-        .ac-pill.completed { background: var(--ac-green-soft); color: var(--ac-green); border-color: var(--ac-green-line); }
-        .ac-pill.running { background: var(--ac-blue-soft); color: #165bfa; border-color: var(--ac-blue-line); }
-        .ac-pill.failed { background: var(--ac-red-soft); color: var(--ac-red); border-color: var(--ac-red-line); }
-        .ac-pill.interrupted { background: var(--ac-amber-soft); color: var(--ac-amber); border-color: var(--ac-amber-line); }
-        .ac-pill.cancelled { background: #f2f4f7; color: #64748b; border-color: #e0e5ec; }
-        .ac-pill.pending { background: #f4f6f9; color: #8f959e; border-color: #e6eaf0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.completed { background: var(--ac-green-soft); color: var(--ac-green); border-color: var(--ac-green-line); }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.running { background: var(--ac-blue-soft); color: #165bfa; border-color: var(--ac-blue-line); }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.failed { background: var(--ac-red-soft); color: var(--ac-red); border-color: var(--ac-red-line); }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.interrupted { background: var(--ac-amber-soft); color: var(--ac-amber); border-color: var(--ac-amber-line); }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.cancelled { background: #f2f4f7; color: #64748b; border-color: #e0e5ec; }
+        :where(.ac-console-v2, .ac-submodal) .ac-pill.pending { background: #f4f6f9; color: #8f959e; border-color: #e6eaf0; }
 
-        /* ── 目标 ── */
+        :where(.ac-console-v2, .ac-submodal) /* ── 目标 ── */
         .ac-goal-card {
             position: relative; flex: none; overflow: hidden;
             border: 1px solid #e3e9f1; border-radius: 14px; background: linear-gradient(180deg, #fff 0%, #fbfdff 100%);
             box-shadow: 0 4px 16px rgba(15, 23, 42, .035); padding: 18px 20px 16px;
         }
-        .ac-goal-card::after {
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-card::after {
             content: ""; position: absolute; right: -40px; top: -50px; width: 180px; height: 180px;
             border-radius: 50%; background: radial-gradient(circle, rgba(22, 91, 250, .07), transparent 65%);
             pointer-events: none;
         }
-        .ac-goal-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-        .ac-goal-objective { font-size: 16px; line-height: 1.55; font-weight: 650; color: #1f2937; letter-spacing: -.01em; max-width: 780px; }
-        .ac-goal-progress { margin-top: 18px; max-width: 570px; }
-        .ac-progress-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #7b8494; margin-bottom: 7px; }
-        .ac-progress-head strong { font-size: 13px; color: #1f2937; font-weight: 700; }
-        .ac-round-bar { display: flex; gap: 4px; height: 8px; }
-        .ac-round-seg { flex: 1; min-width: 4px; border-radius: 999px; background: #e9edf3; }
-        .ac-round-seg.used { background: linear-gradient(90deg, #165bfa, #6aa0ff); }
-        .ac-goal-progress.paused .ac-round-seg.used { background: linear-gradient(90deg, #c47a15, #e0a33e); }
-        .ac-goal-progress.completed .ac-round-seg.used { background: linear-gradient(90deg, #1a7f37, #56b16e); }
-        .ac-goal-progress.blocked .ac-round-seg.used { background: linear-gradient(90deg, #cf222e, #e36a65); }
-        .ac-progress-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 7px; font-size: 10.5px; color: var(--ac-muted); }
-        .ac-goal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-objective { font-size: 16px; line-height: 1.55; font-weight: 650; color: #1f2937; letter-spacing: -.01em; max-width: 780px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-progress { margin-top: 18px; max-width: 570px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-progress-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: #7b8494; margin-bottom: 7px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-progress-head strong { font-size: 13px; color: #1f2937; font-weight: 700; }
+        :where(.ac-console-v2, .ac-submodal) .ac-round-bar { display: flex; gap: 4px; height: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-round-seg { flex: 1; min-width: 4px; border-radius: 999px; background: #e9edf3; }
+        :where(.ac-console-v2, .ac-submodal) .ac-round-seg.used { background: linear-gradient(90deg, #165bfa, #6aa0ff); }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-progress.paused .ac-round-seg.used { background: linear-gradient(90deg, #c47a15, #e0a33e); }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-progress.completed .ac-round-seg.used { background: linear-gradient(90deg, #1a7f37, #56b16e); }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-progress.blocked .ac-round-seg.used { background: linear-gradient(90deg, #cf222e, #e36a65); }
+        :where(.ac-console-v2, .ac-submodal) .ac-progress-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 7px; font-size: 10.5px; color: var(--ac-muted); }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 
-        .ac-goal-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, .88fr); gap: 14px; align-items: start; margin-top: 14px; }
-        .ac-card { border: 1px solid var(--ac-line); border-radius: 12px; background: #fff; box-shadow: 0 2px 10px rgba(15, 23, 42, .025); overflow: hidden; }
-        .ac-card-head { display: flex; align-items: center; gap: 9px; padding: 12px 14px; border-bottom: 1px solid var(--ac-line-2); }
-        .ac-card-head-icon { width: 26px; height: 26px; border-radius: 8px; background: #f0f5fd; color: #165bfa; display: grid; place-items: center; flex: none; }
-        .ac-card-head-icon svg { width: 14px; height: 14px; }
-        .ac-card-title { flex: 1; font-size: 12.5px; font-weight: 700; color: #1f2937; }
-        .ac-card-meta { font-size: 10.5px; color: var(--ac-muted); }
-        .ac-card-body { padding: 12px 14px 14px; }
-        .ac-plan-goal { font-size: 11px; color: #7b8494; padding: 8px 10px; border-radius: 8px; background: var(--ac-surface-2); border: 1px solid var(--ac-line-2); line-height: 1.55; margin-bottom: 12px; }
-        .ac-plan-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
-        .ac-plan-step { position: relative; display: flex; gap: 10px; padding-bottom: 12px; font-size: 12px; line-height: 1.55; color: #3d4656; }
-        .ac-plan-step:last-child { padding-bottom: 0; }
-        .ac-plan-step::before { content: ""; position: absolute; left: 9px; top: 20px; bottom: 0; width: 1px; background: #e7ecf3; }
-        .ac-plan-step:last-child::before { display: none; }
-        .ac-step-num { width: 19px; height: 19px; border-radius: 50%; background: #f0f5fd; color: #165bfa; font-size: 10px; font-weight: 700; display: grid; place-items: center; flex: none; margin-top: 1px; z-index: 1; }
-        .ac-step-text { flex: 1; min-width: 0; }
-        .ac-todo-progress { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
-        .ac-todo-bar { flex: 1; height: 5px; border-radius: 999px; background: #edf1f6; overflow: hidden; }
-        .ac-todo-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #165bfa, #5a9bff); }
-        .ac-todo-count { font-size: 10.5px; color: #7b8494; white-space: nowrap; }
-        .ac-todo-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
-        .ac-todo-item { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; line-height: 1.55; color: #3d4656; }
-        .ac-todo-check { width: 15px; height: 15px; border-radius: 5px; border: 1.5px solid #c8d1dd; flex: none; margin-top: 1px; display: grid; place-items: center; color: #fff; }
-        .ac-todo-check svg { width: 10px; height: 10px; opacity: 0; }
-        .ac-todo-item.done .ac-todo-check { background: #1a7f37; border-color: #1a7f37; }
-        .ac-todo-item.done .ac-todo-check svg { opacity: 1; }
-        .ac-todo-item.done .ac-todo-text { color: #8f959e; }
-        .ac-card-foot { margin-top: 10px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
-        .ac-placeholder { border: 1px dashed #e1e7ef; border-radius: 9px; background: #fbfcfe; padding: 18px 12px; text-align: center; font-size: 11px; color: #9aa1ae; line-height: 1.6; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-grid { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, .88fr); gap: 14px; align-items: start; margin-top: 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card { border: 1px solid var(--ac-line); border-radius: 12px; background: #fff; box-shadow: 0 2px 10px rgba(15, 23, 42, .025); overflow: hidden; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-head { display: flex; align-items: center; gap: 9px; padding: 12px 14px; border-bottom: 1px solid var(--ac-line-2); }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-head-icon { width: 26px; height: 26px; border-radius: 8px; background: #f0f5fd; color: #165bfa; display: grid; place-items: center; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-head-icon svg { width: 14px; height: 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-title { flex: 1; font-size: 12.5px; font-weight: 700; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-meta { font-size: 10.5px; color: var(--ac-muted); }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-body { padding: 12px 14px 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-goal { font-size: 11px; color: #7b8494; padding: 8px 10px; border-radius: 8px; background: var(--ac-surface-2); border: 1px solid var(--ac-line-2); line-height: 1.55; margin-bottom: 12px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-step { position: relative; display: flex; gap: 10px; padding-bottom: 12px; font-size: 12px; line-height: 1.55; color: #3d4656; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-step:last-child { padding-bottom: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-step::before { content: ""; position: absolute; left: 9px; top: 20px; bottom: 0; width: 1px; background: #e7ecf3; }
+        :where(.ac-console-v2, .ac-submodal) .ac-plan-step:last-child::before { display: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-step-num { width: 19px; height: 19px; border-radius: 50%; background: #f0f5fd; color: #165bfa; font-size: 10px; font-weight: 700; display: grid; place-items: center; flex: none; margin-top: 1px; z-index: 1; }
+        :where(.ac-console-v2, .ac-submodal) .ac-step-text { flex: 1; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-progress { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-bar { flex: 1; height: 5px; border-radius: 999px; background: #edf1f6; overflow: hidden; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #165bfa, #5a9bff); }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-count { font-size: 10.5px; color: #7b8494; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-item { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; line-height: 1.55; color: #3d4656; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-check { width: 15px; height: 15px; border-radius: 5px; border: 1.5px solid #c8d1dd; flex: none; margin-top: 1px; display: grid; place-items: center; color: #fff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-check svg { width: 10px; height: 10px; opacity: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-item.done .ac-todo-check { background: #1a7f37; border-color: #1a7f37; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-item.done .ac-todo-check svg { opacity: 1; }
+        :where(.ac-console-v2, .ac-submodal) .ac-todo-item.done .ac-todo-text { color: #8f959e; }
+        :where(.ac-console-v2, .ac-submodal) .ac-card-foot { margin-top: 10px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-placeholder { border: 1px dashed #e1e7ef; border-radius: 9px; background: #fbfcfe; padding: 18px 12px; text-align: center; font-size: 11px; color: #9aa1ae; line-height: 1.6; }
 
-        .ac-goal-empty-card {
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-empty-card {
             border: 1px dashed #cfd9e6; border-radius: 14px; background: #fbfcfe;
             padding: 26px 26px 24px; display: flex; flex-direction: column; align-items: center; text-align: center;
         }
-        .ac-empty-icon { width: 44px; height: 44px; border-radius: 12px; background: #eef4ff; color: #165bfa; display: grid; place-items: center; margin-bottom: 10px; }
-        .ac-empty-icon svg { width: 22px; height: 22px; }
-        .ac-goal-empty-card h3 { margin: 0; font-size: 15px; font-weight: 700; color: #1f2937; }
-        .ac-goal-empty-card p { margin: 6px 0 16px; max-width: 500px; font-size: 11.5px; color: #7b8494; line-height: 1.65; }
-        .ac-goal-create-form { width: min(580px, 100%); text-align: left; background: #fff; border: 1px solid var(--ac-line); border-radius: 11px; padding: 14px; box-shadow: 0 2px 10px rgba(15, 23, 42, .03); }
-        .ac-field-label { display: flex; align-items: center; justify-content: space-between; margin: 0 0 6px; font-size: 10.5px; color: #7b8494; }
-        .ac-goal-create-form textarea, .ac-submodal textarea {
+        :where(.ac-console-v2, .ac-submodal) .ac-empty-icon { width: 44px; height: 44px; border-radius: 12px; background: #eef4ff; color: #165bfa; display: grid; place-items: center; margin-bottom: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-empty-icon svg { width: 22px; height: 22px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-empty-card h3 { margin: 0; font-size: 15px; font-weight: 700; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-empty-card p { margin: 6px 0 16px; max-width: 500px; font-size: 11.5px; color: #7b8494; line-height: 1.65; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-create-form { width: min(580px, 100%); text-align: left; background: #fff; border: 1px solid var(--ac-line); border-radius: 11px; padding: 14px; box-shadow: 0 2px 10px rgba(15, 23, 42, .03); }
+        :where(.ac-console-v2, .ac-submodal) .ac-field-label { display: flex; align-items: center; justify-content: space-between; margin: 0 0 6px; font-size: 10.5px; color: #7b8494; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-create-form textarea, .ac-submodal textarea {
             width: 100%; min-height: 70px; resize: vertical; border: 1px solid #d9e0e9; border-radius: 8px;
             padding: 9px 10px; font-size: 12px; line-height: 1.6; color: var(--ac-text); outline: none; background: #fff;
         }
-        .ac-goal-create-form textarea:focus, .ac-submodal textarea:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
-        .ac-form-row { display: flex; align-items: flex-end; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-        .ac-goal-field { display: flex; flex-direction: column; width: 90px; flex: none; }
-        .ac-goal-form-hint { flex: 1; min-width: 150px; padding-bottom: 7px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
-        .ac-number { text-align: center; }
-        .ac-input {
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-create-form textarea:focus, .ac-submodal textarea:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
+        :where(.ac-console-v2, .ac-submodal) .ac-form-row { display: flex; align-items: flex-end; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-field { display: flex; flex-direction: column; width: 90px; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-goal-form-hint { flex: 1; min-width: 150px; padding-bottom: 7px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-number { text-align: center; }
+        :where(.ac-console-v2, .ac-submodal) .ac-input {
             width: 100%; height: 32px; border: 1px solid #dbe2eb; border-radius: 8px; padding: 0 9px;
             font-size: 12px; outline: none; background: #fff; color: var(--ac-text);
         }
-        .ac-input:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
+        :where(.ac-console-v2, .ac-submodal) .ac-input:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
 
-        /* ── 任务 ── */
+        :where(.ac-console-v2, .ac-submodal) /* ── 任务 ── */
         .ac-task-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; flex: none; }
-        .ac-seg { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: #f1f4f8; border: 1px solid #e8edf3; }
-        .ac-seg button {
+        :where(.ac-console-v2, .ac-submodal) .ac-seg { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: #f1f4f8; border: 1px solid #e8edf3; }
+        :where(.ac-console-v2, .ac-submodal) .ac-seg button {
             height: 26px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent;
             color: #75808f; font-size: 10.5px; display: inline-flex; align-items: center; gap: 5px;
         }
-        .ac-seg button b { font-weight: 600; color: #9aa3b0; }
-        .ac-seg button:hover { color: #2d3645; }
-        .ac-seg button.active { background: #fff; color: #165bfa; box-shadow: 0 1px 2px rgba(15, 23, 42, .08); }
-        .ac-seg button.active b { color: #165bfa; }
-        .ac-search { position: relative; width: 220px; margin-left: auto; }
-        .ac-search > svg { position: absolute; left: 9px; top: 50%; width: 13px; height: 13px; transform: translateY(-50%); color: #98a1ae; }
-        .ac-search input {
+        :where(.ac-console-v2, .ac-submodal) .ac-seg button b { font-weight: 600; color: #9aa3b0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-seg button:hover { color: #2d3645; }
+        :where(.ac-console-v2, .ac-submodal) .ac-seg button.active { background: #fff; color: #165bfa; box-shadow: 0 1px 2px rgba(15, 23, 42, .08); }
+        :where(.ac-console-v2, .ac-submodal) .ac-seg button.active b { color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-search { position: relative; width: 220px; margin-left: auto; }
+        :where(.ac-console-v2, .ac-submodal) .ac-search > svg { position: absolute; left: 9px; top: 50%; width: 13px; height: 13px; transform: translateY(-50%); color: #98a1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-search input {
             width: 100%; height: 30px; border: 1px solid #dfe5ee; border-radius: 8px; padding: 0 9px 0 28px;
             font-size: 11.5px; color: var(--ac-text); outline: none; background: #fff;
         }
-        .ac-search input:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
-        .ac-task-layout { display: grid; grid-template-columns: minmax(0, 1.28fr) minmax(280px, .82fr); gap: 14px; align-items: start; min-height: 0; flex: 1; }
-        .ac-task-list-panel, .ac-task-detail {
+        :where(.ac-console-v2, .ac-submodal) .ac-search input:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-layout { display: grid; grid-template-columns: minmax(0, 1.28fr) minmax(280px, .82fr); gap: 14px; align-items: start; min-height: 0; flex: 1; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-list-panel, :where(.ac-console-v2, .ac-submodal) .ac-task-detail {
             border: 1px solid var(--ac-line); border-radius: 12px; background: #fff; overflow: hidden;
             box-shadow: 0 2px 10px rgba(15, 23, 42, .025);
         }
-        .ac-task-list-panel { display: flex; flex-direction: column; min-height: 0; }
-        .ac-task-list-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--ac-line-2); font-size: 10.5px; color: var(--ac-muted); flex: none; }
-        .ac-task-list-head b { font-size: 11px; color: var(--ac-text); }
-        .ac-task-list { overflow-y: auto; max-height: 470px; }
-        .ac-task-row {
+        :where(.ac-console-v2, .ac-submodal) .ac-task-list-panel { display: flex; flex-direction: column; min-height: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-list-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--ac-line-2); font-size: 10.5px; color: var(--ac-muted); flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-list-head b { font-size: 11px; color: var(--ac-text); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-list { overflow-y: auto; max-height: 470px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row {
             position: relative; display: flex; gap: 10px; padding: 11px 12px; border-bottom: 1px solid #f0f2f6;
             cursor: pointer; background: #fff;
         }
-        .ac-task-row:last-child { border-bottom: 0; }
-        .ac-task-row:hover { background: #f8fbff; }
-        .ac-task-row.selected { background: #f3f8ff; }
-        .ac-task-row.selected::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: #165bfa; }
-        .ac-task-status-icon { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; flex: none; margin-top: 1px; background: #f1f4f8; color: #8f959e; }
-        .ac-task-status-icon svg { width: 12px; height: 12px; }
-        .ac-task-status-icon.completed { background: var(--ac-green-soft); color: var(--ac-green); }
-        .ac-task-status-icon.running { background: var(--ac-blue-soft); color: #165bfa; }
-        .ac-task-status-icon.failed { background: var(--ac-red-soft); color: var(--ac-red); }
-        .ac-task-status-icon.interrupted { background: var(--ac-amber-soft); color: var(--ac-amber); }
-        .ac-task-main { flex: 1; min-width: 0; }
-        .ac-task-title-row { display: flex; align-items: flex-start; gap: 8px; }
-        .ac-task-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--ac-text); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-        .ac-task-snippet { margin-top: 3px; font-size: 10.5px; color: var(--ac-muted); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
-        .ac-task-row-foot { display: flex; align-items: center; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
-        .ac-mode-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; border-radius: 5px; padding: 2px 6px; background: #f1f5fb; color: #5a6b83; white-space: nowrap; }
-        .ac-mode-badge svg { width: 10px; height: 10px; }
-        .ac-mode-badge.write { background: #fff6ea; color: var(--ac-amber); }
-        .ac-task-turns { font-size: 9.5px; color: #9aa1ae; }
-        .ac-task-time { margin-left: auto; font-size: 10px; color: var(--ac-faint); white-space: nowrap; }
-        .ac-list-empty { padding: 30px 14px; text-align: center; color: #9aa1ae; font-size: 11px; line-height: 1.65; }
-        .ac-list-empty b { display: block; color: var(--ac-sub); font-size: 12px; margin-bottom: 4px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row:last-child { border-bottom: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row:hover { background: #f8fbff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row.selected { background: #f3f8ff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row.selected::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; flex: none; margin-top: 1px; background: #f1f4f8; color: #8f959e; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon svg { width: 12px; height: 12px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon.completed { background: var(--ac-green-soft); color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon.running { background: var(--ac-blue-soft); color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon.failed { background: var(--ac-red-soft); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-status-icon.interrupted { background: var(--ac-amber-soft); color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-main { flex: 1; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-title-row { display: flex; align-items: flex-start; gap: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--ac-text); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-snippet { margin-top: 3px; font-size: 10.5px; color: var(--ac-muted); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-row-foot { display: flex; align-items: center; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-mode-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; border-radius: 5px; padding: 2px 6px; background: #f1f5fb; color: #5a6b83; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-mode-badge svg { width: 10px; height: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-mode-badge.write { background: #fff6ea; color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-turns { font-size: 9.5px; color: #9aa1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-time { margin-left: auto; font-size: 10px; color: var(--ac-faint); white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-list-empty { padding: 30px 14px; text-align: center; color: #9aa1ae; font-size: 11px; line-height: 1.65; }
+        :where(.ac-console-v2, .ac-submodal) .ac-list-empty b { display: block; color: var(--ac-sub); font-size: 12px; margin-bottom: 4px; }
 
-        .ac-spinner { width: 11px; height: 11px; border-radius: 50%; border: 2px solid #cfe0ff; border-top-color: #165bfa; animation: ac-spin .8s linear infinite; display: inline-block; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-spinner { width: 11px; height: 11px; border-radius: 50%; border: 2px solid #cfe0ff; border-top-color: #165bfa; animation: ac-spin .8s linear infinite; display: inline-block; flex: none; }
         @keyframes ac-spin { to { transform: rotate(360deg); } }
 
-        .ac-task-detail { display: flex; flex-direction: column; min-height: 0; }
-        .ac-task-detail-head { display: flex; align-items: flex-start; gap: 8px; padding: 13px 14px 0; }
-        .ac-task-detail-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 700; color: #1f2937; line-height: 1.5; }
-        .ac-task-detail-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 9px 14px 0; }
-        .ac-task-id {
+        :where(.ac-console-v2, .ac-submodal) .ac-task-detail { display: flex; flex-direction: column; min-height: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-detail-head { display: flex; align-items: flex-start; gap: 8px; padding: 13px 14px 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-detail-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 700; color: #1f2937; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-detail-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 9px 14px 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-id {
             display: inline-flex; align-items: center; gap: 4px; max-width: 190px; overflow: hidden;
             font-family: var(--font-mono); font-size: 9.5px; color: var(--ac-muted);
             background: #f7f9fc; border: 1px solid #edf0f4; border-radius: 5px; padding: 2px 5px;
             white-space: nowrap; text-overflow: ellipsis;
         }
-        .ac-task-id button { border: 0; background: transparent; color: #98a1ae; padding: 0; display: grid; place-items: center; flex: none; }
-        .ac-task-id button:hover { color: #165bfa; }
-        .ac-task-id svg { width: 10px; height: 10px; }
-        .ac-detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 14px 0; }
-        .ac-detail-field span { display: block; margin-bottom: 3px; font-size: 9.5px; color: #9aa1ae; }
-        .ac-detail-field strong { display: block; font-size: 11.5px; color: #3d4656; font-weight: 600; }
-        .ac-detail-section { padding: 14px 14px 0; }
-        .ac-detail-section-title { display: flex; align-items: center; gap: 5px; margin-bottom: 6px; font-size: 10px; font-weight: 650; color: var(--ac-muted); }
-        .ac-summary-box {
+        :where(.ac-console-v2, .ac-submodal) .ac-task-id button { border: 0; background: transparent; color: #98a1ae; padding: 0; display: grid; place-items: center; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-id button:hover { color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-id svg { width: 10px; height: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 14px 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-field span { display: block; margin-bottom: 3px; font-size: 9.5px; color: #9aa1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-field strong { display: block; font-size: 11.5px; color: #3d4656; font-weight: 600; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-section { padding: 14px 14px 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-section-title { display: flex; align-items: center; gap: 5px; margin-bottom: 6px; font-size: 10px; font-weight: 650; color: var(--ac-muted); }
+        :where(.ac-console-v2, .ac-submodal) .ac-summary-box {
             border: 1px solid #e7ebf1; border-radius: 9px; background: #f9fbfd; padding: 10px 11px;
             font-size: 11.5px; line-height: 1.65; color: #4b5565; white-space: pre-wrap;
             max-height: 170px; overflow-y: auto;
         }
-        .ac-summary-box.running { display: flex; align-items: flex-start; gap: 8px; color: #5a6b83; }
-        .ac-summary-box.failed { background: #fffafa; border-color: #f0d1ce; color: #9f2d35; }
-        .ac-summary-box.interrupted { background: #fffaf2; border-color: #f0dfc2; color: #8b5e34; }
-        .ac-task-detail-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 14px; margin-top: auto; }
-        .ac-detail-hint { font-size: 10px; color: #9aa1ae; line-height: 1.5; }
-        .ac-detail-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px 18px; text-align: center; color: #9aa1ae; font-size: 11px; line-height: 1.65; }
-        .ac-detail-empty .ac-empty-icon { width: 38px; height: 38px; border-radius: 10px; margin-bottom: 8px; }
-        .ac-detail-empty svg { width: 18px; height: 18px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-summary-box.running { display: flex; align-items: flex-start; gap: 8px; color: #5a6b83; }
+        :where(.ac-console-v2, .ac-submodal) .ac-summary-box.failed { background: #fffafa; border-color: #f0d1ce; color: #9f2d35; }
+        :where(.ac-console-v2, .ac-submodal) .ac-summary-box.interrupted { background: #fffaf2; border-color: #f0dfc2; color: #8b5e34; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-detail-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 14px; margin-top: auto; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-hint { font-size: 10px; color: #9aa1ae; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px 18px; text-align: center; color: #9aa1ae; font-size: 11px; line-height: 1.65; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-empty .ac-empty-icon { width: 38px; height: 38px; border-radius: 10px; margin-bottom: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-detail-empty svg { width: 18px; height: 18px; }
 
-        .ac-followup { padding: 0 14px 14px; }
-        .ac-followup-hint { margin-bottom: 6px; font-size: 10px; color: var(--ac-muted); line-height: 1.5; }
-        .ac-followup textarea {
+        :where(.ac-console-v2, .ac-submodal) .ac-followup { padding: 0 14px 14px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup-hint { margin-bottom: 6px; font-size: 10px; color: var(--ac-muted); line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup textarea {
             width: 100%; min-height: 64px; resize: vertical; border: 1px solid #cfdcf5; border-radius: 8px;
             padding: 8px 9px; font-size: 11.5px; line-height: 1.55; color: var(--ac-text); outline: none; background: #fbfdff;
         }
-        .ac-followup textarea:focus { border-color: #7fa7f8; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
-        .ac-followup textarea:disabled { opacity: .65; cursor: not-allowed; }
-        .ac-followup-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
-        .ac-followup-pending { display: flex; align-items: flex-start; gap: 6px; margin-top: 7px; font-size: 10px; color: #7c8798; line-height: 1.5; }
-        .ac-followup-pending .ac-spinner { margin-top: 1px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup textarea:focus { border-color: #7fa7f8; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup textarea:disabled { opacity: .65; cursor: not-allowed; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup-pending { display: flex; align-items: flex-start; gap: 6px; margin-top: 7px; font-size: 10px; color: #7c8798; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-followup-pending .ac-spinner { margin-top: 1px; }
 
-        .ac-task-empty {
+        :where(.ac-console-v2, .ac-submodal) .ac-task-empty {
             border: 1px dashed #cfd9e6; border-radius: 12px; background: #fbfcfe; padding: 38px 20px;
             text-align: center; display: flex; flex-direction: column; align-items: center;
         }
-        .ac-task-empty h3 { margin: 0; font-size: 14px; font-weight: 700; color: #1f2937; }
-        .ac-task-empty p { margin: 6px 0 16px; max-width: 460px; font-size: 11.5px; color: #7b8494; line-height: 1.65; }
-        .ac-task-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-empty h3 { margin: 0; font-size: 14px; font-weight: 700; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-empty p { margin: 6px 0 16px; max-width: 460px; font-size: 11.5px; color: #7b8494; line-height: 1.65; }
+        :where(.ac-console-v2, .ac-submodal) .ac-task-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 
-        /* ── Workflow ── */
+        :where(.ac-console-v2, .ac-submodal) /* ── Workflow ── */
         .ac-wf-config {
             flex: none; border: 1px solid var(--ac-line); border-radius: 12px; background: #fbfcfe;
             padding: 12px 14px; margin-bottom: 14px;
         }
-        .ac-wf-config-top { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
-        .ac-wf-name-wrap { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 240px; }
-        .ac-wf-mark { width: 32px; height: 32px; border-radius: 9px; background: var(--ac-blue-soft); color: #165bfa; display: grid; place-items: center; flex: none; }
-        .ac-wf-mark svg { width: 17px; height: 17px; }
-        .ac-wf-field { flex: 1; min-width: 0; }
-        .ac-wf-field label { display: block; margin-bottom: 4px; font-size: 10px; color: var(--ac-muted); }
-        .ac-wf-name-input {
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-config-top { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-name-wrap { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 240px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-mark { width: 32px; height: 32px; border-radius: 9px; background: var(--ac-blue-soft); color: #165bfa; display: grid; place-items: center; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-mark svg { width: 17px; height: 17px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-field { flex: 1; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-field label { display: block; margin-bottom: 4px; font-size: 10px; color: var(--ac-muted); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-name-input {
             width: 100%; border: 1px solid transparent; border-radius: 7px; background: transparent;
             font-size: 13px; font-weight: 650; color: #1f2937; padding: 4px 6px; margin-left: -6px; outline: none;
         }
-        .ac-wf-name-input:hover { background: #fff; border-color: #e0e7f0; }
-        .ac-wf-name-input:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); margin-left: 0; }
-        .ac-wf-template-wrap { display: flex; flex-direction: column; width: 180px; flex: none; }
-        .ac-wf-select { height: 30px; border: 1px solid #dce3ec; border-radius: 7px; padding: 0 8px; background: #fff; font-size: 11px; color: var(--ac-text); outline: none; }
-        .ac-wf-select:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
-        .ac-wf-progress-block { margin-top: 12px; }
-        .ac-wf-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; font-size: 10.5px; color: #7b8494; }
-        .ac-wf-progress-head strong { color: var(--ac-text); font-weight: 650; }
-        .ac-wf-progress-bar { height: 6px; border-radius: 999px; background: #e8edf4; overflow: hidden; }
-        .ac-wf-progress-bar i { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, #165bfa, #5a9bff); transition: width .25s ease; }
-        .ac-wf-progress-bar.completed i { background: linear-gradient(90deg, #1a7f37, #4caf6a); }
-        .ac-wf-progress-bar.failed i { background: linear-gradient(90deg, #cf222e, #e86a65); }
-        .ac-wf-progress-bar.cancelled i { background: linear-gradient(90deg, #8f959e, #b6bdc8); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-name-input:hover { background: #fff; border-color: #e0e7f0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-name-input:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); margin-left: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-template-wrap { display: flex; flex-direction: column; width: 180px; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-select { height: 30px; border: 1px solid #dce3ec; border-radius: 7px; padding: 0 8px; background: #fff; font-size: 11px; color: var(--ac-text); outline: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-select:focus { border-color: #9db9f5; box-shadow: 0 0 0 3px rgba(22, 91, 250, .07); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-block { margin-top: 12px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; font-size: 10.5px; color: #7b8494; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-head strong { color: var(--ac-text); font-weight: 650; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-bar { height: 6px; border-radius: 999px; background: #e8edf4; overflow: hidden; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-bar i { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, #165bfa, #5a9bff); transition: width .25s ease; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-bar.completed i { background: linear-gradient(90deg, #1a7f37, #4caf6a); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-bar.failed i { background: linear-gradient(90deg, #cf222e, #e86a65); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-progress-bar.cancelled i { background: linear-gradient(90deg, #8f959e, #b6bdc8); }
 
-        .ac-wf-canvas { flex: none; min-height: 0; display: flex; flex-direction: column; min-width: 0; }
-        .ac-phase-flow { display: flex; align-items: stretch; overflow-x: auto; padding: 2px 2px 8px; flex: none; }
-        .ac-phase-flow::-webkit-scrollbar { height: 8px; }
-        .ac-phase {
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-canvas { flex: none; min-height: 0; display: flex; flex-direction: column; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-flow { display: flex; align-items: stretch; overflow-x: auto; padding: 2px 2px 8px; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-flow::-webkit-scrollbar { height: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase {
             flex: 1 0 240px; width: auto; max-width: 320px; display: flex; flex-direction: column; align-self: flex-start;
             background: #fff; border: 1px solid #e4eaf2; border-radius: 12px; padding: 11px;
             box-shadow: 0 2px 8px rgba(15, 23, 42, .025); transition: border-color .2s, box-shadow .2s, background .2s;
             min-height: 180px;
         }
-        .ac-phase.is-running { border-color: #b9d2ff; box-shadow: 0 0 0 3px rgba(22, 91, 250, .05); }
-        .ac-phase.is-completed { border-color: #cfe2d4; }
-        .ac-phase.is-failed { border-color: #efc9c6; }
-        .ac-phase.is-cancelled { background: #fafbfc; opacity: .86; }
-        .ac-phase-arrow { flex: 0 0 30px; display: flex; align-items: flex-start; justify-content: center; padding-top: 56px; color: #c2cbd8; }
-        .ac-phase-arrow svg { width: 16px; height: 16px; }
-        .ac-phase-head { display: flex; align-items: center; gap: 7px; min-height: 26px; }
-        .ac-phase-index { width: 24px; height: 24px; border-radius: 7px; background: #eef4ff; color: #165bfa; font-family: var(--font-mono); font-size: 10px; font-weight: 700; display: grid; place-items: center; flex: none; }
-        .ac-phase.is-completed .ac-phase-index { background: var(--ac-green-soft); color: var(--ac-green); }
-        .ac-phase.is-failed .ac-phase-index { background: var(--ac-red-soft); color: var(--ac-red); }
-        .ac-phase.is-cancelled .ac-phase-index { background: #eef1f5; color: #8f959e; }
-        .ac-phase-name { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; font-size: 12px; font-weight: 650; color: #1f2937; padding: 3px 4px; outline: none; }
-        .ac-phase-name:hover { background: #fff; border-color: #e2e8f0; }
-        .ac-phase-name:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 2px rgba(22, 91, 250, .06); }
-        .ac-phase-name:disabled { opacity: 1; color: #3d4656; }
-        .ac-wf-icon-btn { width: 20px; height: 20px; border: 0; border-radius: 5px; background: transparent; color: #a0a8b4; display: grid; place-items: center; padding: 0; flex: none; }
-        .ac-wf-icon-btn:hover:not(:disabled) { background: #f6e9e8; color: var(--ac-red); }
-        .ac-wf-icon-btn:disabled { opacity: .3; cursor: not-allowed; }
-        .ac-wf-icon-btn svg { width: 11px; height: 11px; }
-        .ac-phase-sub { display: flex; align-items: center; gap: 6px; min-height: 18px; margin: 5px 0 9px; font-size: 9.5px; color: #9aa1ae; }
-        .ac-parallel-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 5px; background: #f1f5fb; color: #64748b; white-space: nowrap; }
-        .ac-parallel-badge svg { width: 10px; height: 10px; }
-        .ac-phase-state { margin-left: auto; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
-        .ac-phase-state.running { color: #165bfa; }
-        .ac-phase-state.completed { color: var(--ac-green); }
-        .ac-phase-state.failed { color: var(--ac-red); }
-        .ac-phase-state.cancelled, .ac-phase-state.pending { color: #8f959e; }
-        .ac-phase-tasks { display: flex; flex-direction: column; gap: 7px; }
-        .ac-wf-task { border: 1px solid #e9edf3; border-radius: 9px; background: #fbfcfe; padding: 8px; transition: border-color .2s, background .2s, opacity .2s; }
-        .ac-wf-task.is-running { border-color: #c7dcff; background: #f8fbff; }
-        .ac-wf-task.is-completed { border-color: #d8e9dc; background: #fbfefb; }
-        .ac-wf-task.is-failed { border-color: #f0cdca; background: #fffbfb; }
-        .ac-wf-task.is-cancelled { opacity: .7; }
-        .ac-wf-task-head { display: flex; align-items: center; gap: 5px; min-height: 18px; margin-bottom: 5px; }
-        .ac-wf-task-no { font-family: var(--font-mono); font-size: 9.5px; color: #9aa1ae; }
-        .ac-wf-task-status { margin-left: auto; font-size: 9px; font-weight: 600; padding: 1px 5px; border-radius: 999px; background: #f1f4f8; color: #8f959e; white-space: nowrap; }
-        .ac-wf-task-status.running { background: var(--ac-blue-soft); color: #165bfa; }
-        .ac-wf-task-status.completed { background: var(--ac-green-soft); color: var(--ac-green); }
-        .ac-wf-task-status.failed { background: var(--ac-red-soft); color: var(--ac-red); }
-        .ac-wf-task-status.cancelled { background: #eef1f5; color: #7b8494; }
-        .ac-wf-task-text {
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-running { border-color: #b9d2ff; box-shadow: 0 0 0 3px rgba(22, 91, 250, .05); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-completed { border-color: #cfe2d4; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-failed { border-color: #efc9c6; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-cancelled { background: #fafbfc; opacity: .86; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-arrow { flex: 0 0 30px; display: flex; align-items: flex-start; justify-content: center; padding-top: 56px; color: #c2cbd8; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-arrow svg { width: 16px; height: 16px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-head { display: flex; align-items: center; gap: 7px; min-height: 26px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-index { width: 24px; height: 24px; border-radius: 7px; background: #eef4ff; color: #165bfa; font-family: var(--font-mono); font-size: 10px; font-weight: 700; display: grid; place-items: center; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-completed .ac-phase-index { background: var(--ac-green-soft); color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-failed .ac-phase-index { background: var(--ac-red-soft); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase.is-cancelled .ac-phase-index { background: #eef1f5; color: #8f959e; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-name { flex: 1; min-width: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; font-size: 12px; font-weight: 650; color: #1f2937; padding: 3px 4px; outline: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-name:hover { background: #fff; border-color: #e2e8f0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-name:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 2px rgba(22, 91, 250, .06); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-name:disabled { opacity: 1; color: #3d4656; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-icon-btn { width: 20px; height: 20px; border: 0; border-radius: 5px; background: transparent; color: #a0a8b4; display: grid; place-items: center; padding: 0; flex: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-icon-btn:hover:not(:disabled) { background: #f6e9e8; color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-icon-btn:disabled { opacity: .3; cursor: not-allowed; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-icon-btn svg { width: 11px; height: 11px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-sub { display: flex; align-items: center; gap: 6px; min-height: 18px; margin: 5px 0 9px; font-size: 9.5px; color: #9aa1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-parallel-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 5px; background: #f1f5fb; color: #64748b; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-parallel-badge svg { width: 10px; height: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-state { margin-left: auto; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-state.running { color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-state.completed { color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-state.failed { color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-state.cancelled, :where(.ac-console-v2, .ac-submodal) .ac-phase-state.pending { color: #8f959e; }
+        :where(.ac-console-v2, .ac-submodal) .ac-phase-tasks { display: flex; flex-direction: column; gap: 7px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task { border: 1px solid #e9edf3; border-radius: 9px; background: #fbfcfe; padding: 8px; transition: border-color .2s, background .2s, opacity .2s; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task.is-running { border-color: #c7dcff; background: #f8fbff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task.is-completed { border-color: #d8e9dc; background: #fbfefb; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task.is-failed { border-color: #f0cdca; background: #fffbfb; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task.is-cancelled { opacity: .7; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-head { display: flex; align-items: center; gap: 5px; min-height: 18px; margin-bottom: 5px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-no { font-family: var(--font-mono); font-size: 9.5px; color: #9aa1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-status { margin-left: auto; font-size: 9px; font-weight: 600; padding: 1px 5px; border-radius: 999px; background: #f1f4f8; color: #8f959e; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-status.running { background: var(--ac-blue-soft); color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-status.completed { background: var(--ac-green-soft); color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-status.failed { background: var(--ac-red-soft); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-status.cancelled { background: #eef1f5; color: #7b8494; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-text {
             width: calc(100% + 8px); margin: 0 -4px; border: 1px solid transparent; border-radius: 6px; background: transparent;
             padding: 3px 4px; font-size: 11px; line-height: 1.55; color: #3d4656; resize: none; outline: none;
             min-height: 38px; max-height: 96px; overflow-y: auto;
         }
-        .ac-wf-task-text:hover { background: #fff; border-color: #e3e9f1; }
-        .ac-wf-task-text:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 2px rgba(22, 91, 250, .06); }
-        .ac-wf-task-text:disabled { opacity: 1; color: #3d4656; -webkit-text-fill-color: #3d4656; }
-        .ac-wf-task-text.invalid { border-color: var(--ac-red); background: #fff7f6; box-shadow: 0 0 0 2px rgba(207, 34, 46, .08); }
-        .ac-wf-task-result { margin-top: 6px; padding: 6px 7px; border-radius: 6px; background: #f3faf5; border: 1px solid #dcecdf; font-size: 9.5px; line-height: 1.5; color: #3f6049; max-height: 56px; overflow-y: auto; white-space: pre-wrap; }
-        .ac-wf-task.is-failed .ac-wf-task-result { background: #fff5f4; border-color: #f0d5d2; color: #9f2d35; }
-        .ac-add-task {
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-text:hover { background: #fff; border-color: #e3e9f1; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-text:focus { background: #fff; border-color: #9db9f5; box-shadow: 0 0 0 2px rgba(22, 91, 250, .06); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-text:disabled { opacity: 1; color: #3d4656; -webkit-text-fill-color: #3d4656; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-text.invalid { border-color: var(--ac-red); background: #fff7f6; box-shadow: 0 0 0 2px rgba(207, 34, 46, .08); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task-result { margin-top: 6px; padding: 6px 7px; border-radius: 6px; background: #f3faf5; border: 1px solid #dcecdf; font-size: 9.5px; line-height: 1.5; color: #3f6049; max-height: 56px; overflow-y: auto; white-space: pre-wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-task.is-failed .ac-wf-task-result { background: #fff5f4; border-color: #f0d5d2; color: #9f2d35; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-task {
             width: 100%; height: 28px; margin-top: 8px; border: 1px dashed #cbd6e5; border-radius: 7px; background: transparent;
             color: #7b8494; font-size: 10px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
         }
-        .ac-add-task:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; background: #f8fbff; }
-        .ac-add-task:disabled, .ac-add-phase:disabled { opacity: .4; cursor: not-allowed; }
-        .ac-add-task svg, .ac-add-phase svg { width: 11px; height: 11px; }
-        .ac-wf-canvas-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; flex: none; font-size: 10px; color: #9aa1ae; }
-        .ac-add-phase { height: 30px; border: 1px dashed #cbd6e5; border-radius: 8px; background: #fff; color: #5a6b83; padding: 0 10px; font-size: 10.5px; display: inline-flex; align-items: center; gap: 5px; }
-        .ac-add-phase:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; background: #f8fbff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-task:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; background: #f8fbff; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-task:disabled, :where(.ac-console-v2, .ac-submodal) .ac-add-phase:disabled { opacity: .4; cursor: not-allowed; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-task svg, :where(.ac-console-v2, .ac-submodal) .ac-add-phase svg { width: 11px; height: 11px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-canvas-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; flex: none; font-size: 10px; color: #9aa1ae; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-phase { height: 30px; border: 1px dashed #cbd6e5; border-radius: 8px; background: #fff; color: #5a6b83; padding: 0 10px; font-size: 10.5px; display: inline-flex; align-items: center; gap: 5px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-add-phase:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; background: #f8fbff; }
 
-        .ac-wf-result { flex: none; margin-top: 14px; border: 1px solid var(--ac-line); border-radius: 12px; background: #fff; padding: 12px 14px; box-shadow: 0 2px 10px rgba(15, 23, 42, .025); }
-        .ac-wf-result-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
-        .ac-wf-result-title { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: #1f2937; }
-        .ac-wf-result-meta { margin-left: auto; font-size: 10.5px; color: var(--ac-muted); }
-        .ac-wf-phase-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-        .ac-wf-phase-chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #e7ebf1; background: var(--ac-surface-2); border-radius: 7px; padding: 4px 7px; font-size: 10px; color: #5a6b83; }
-        .ac-wf-phase-chip svg { width: 11px; height: 11px; }
-        .ac-wf-phase-chip b { color: var(--ac-text); font-weight: 600; }
-        .ac-wf-phase-chip.completed { border-color: var(--ac-green-line); background: #fbfefb; color: #3f6049; }
-        .ac-wf-phase-chip.failed { border-color: #f0cdca; background: #fffbfb; color: #9f2d35; }
-        .ac-wf-phase-chip.cancelled { background: #f6f7f9; color: #7b8494; }
-        .ac-wf-result-conclusion { margin-top: 10px; padding: 9px 10px; border-radius: 8px; background: #f8fbff; border: 1px solid #e1ecff; color: #3d4656; font-size: 11px; line-height: 1.6; }
-        .ac-wf-raw { margin-top: 9px; border-top: 1px dashed #e7ecf3; padding-top: 8px; }
-        .ac-wf-raw summary { cursor: pointer; font-size: 10px; color: #7b8494; list-style: none; }
-        .ac-wf-raw summary::-webkit-details-marker { display: none; }
-        .ac-wf-raw summary::before { content: "▸"; display: inline-block; margin-right: 5px; transition: transform .15s ease; }
-        .ac-wf-raw[open] summary::before { transform: rotate(90deg); }
-        .ac-wf-raw pre { margin: 8px 0 0; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 9.5px; line-height: 1.65; color: #5a6b83; background: var(--ac-surface-2); border: 1px solid #edf0f4; border-radius: 7px; padding: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-result { flex: none; margin-top: 14px; border: 1px solid var(--ac-line); border-radius: 12px; background: #fff; padding: 12px 14px; box-shadow: 0 2px 10px rgba(15, 23, 42, .025); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-result-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-result-title { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-result-meta { margin-left: auto; font-size: 10.5px; color: var(--ac-muted); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #e7ebf1; background: var(--ac-surface-2); border-radius: 7px; padding: 4px 7px; font-size: 10px; color: #5a6b83; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip svg { width: 11px; height: 11px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip b { color: var(--ac-text); font-weight: 600; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip.completed { border-color: var(--ac-green-line); background: #fbfefb; color: #3f6049; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip.failed { border-color: #f0cdca; background: #fffbfb; color: #9f2d35; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-phase-chip.cancelled { background: #f6f7f9; color: #7b8494; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-result-conclusion { margin-top: 10px; padding: 9px 10px; border-radius: 8px; background: #f8fbff; border: 1px solid #e1ecff; color: #3d4656; font-size: 11px; line-height: 1.6; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw { margin-top: 9px; border-top: 1px dashed #e7ecf3; padding-top: 8px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw summary { cursor: pointer; font-size: 10px; color: #7b8494; list-style: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw summary::-webkit-details-marker { display: none; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw summary::before { content: "▸"; display: inline-block; margin-right: 5px; transition: transform .15s ease; }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw[open] summary::before { transform: rotate(90deg); }
+        :where(.ac-console-v2, .ac-submodal) .ac-wf-raw pre { margin: 8px 0 0; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 9.5px; line-height: 1.65; color: #5a6b83; background: var(--ac-surface-2); border: 1px solid #edf0f4; border-radius: 7px; padding: 8px; }
 
         .ac-submodal-backdrop {
             position: fixed; inset: 0; z-index: 22000; display: flex; align-items: center; justify-content: center;
             background: rgba(15, 23, 42, .45); padding: 20px;
         }
         .ac-submodal { width: min(500px, 100%); background: #fff; border-radius: 14px; box-shadow: 0 30px 70px rgba(15, 23, 42, .3); overflow: hidden; border: 1px solid rgba(255, 255, 255, .5); }
-        .ac-submodal-head { display: flex; align-items: center; gap: 10px; padding: 15px 18px; border-bottom: 1px solid var(--ac-line-2); }
-        .ac-submodal-title { flex: 1; font-size: 14px; font-weight: 750; color: #1f2937; }
-        .ac-submodal-body { padding: 16px 18px; }
-        .ac-submodal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--ac-line-2); }
-        .ac-form-hint { margin-top: 6px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
-        .ac-stepper { display: flex; align-items: center; gap: 4px; }
-        .ac-stepper button { width: 28px; height: 32px; border: 1px solid #dbe2eb; background: #fff; border-radius: 7px; color: #5a6b83; display: grid; place-items: center; }
-        .ac-stepper button:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; }
-        .ac-stepper button:disabled { opacity: .4; cursor: not-allowed; }
-        .ac-stepper .ac-input { width: 72px; text-align: center; }
-        .ac-submodal.narrow { width: min(430px, 100%); }
-        .ac-prompt-input { width: 100%; }
-        .ac-modal-field { margin-bottom: 12px; }
-        .ac-warning-box {
+        :where(.ac-console-v2, .ac-submodal) .ac-submodal-head { display: flex; align-items: center; gap: 10px; padding: 15px 18px; border-bottom: 1px solid var(--ac-line-2); }
+        :where(.ac-console-v2, .ac-submodal) .ac-submodal-title { flex: 1; font-size: 14px; font-weight: 750; color: #1f2937; }
+        :where(.ac-console-v2, .ac-submodal) .ac-submodal-body { padding: 16px 18px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-submodal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--ac-line-2); }
+        :where(.ac-console-v2, .ac-submodal) .ac-form-hint { margin-top: 6px; font-size: 10px; color: #9aa1ae; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-stepper { display: flex; align-items: center; gap: 4px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-stepper button { width: 28px; height: 32px; border: 1px solid #dbe2eb; background: #fff; border-radius: 7px; color: #5a6b83; display: grid; place-items: center; }
+        :where(.ac-console-v2, .ac-submodal) .ac-stepper button:hover:not(:disabled) { border-color: #9db9f5; color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-stepper button:disabled { opacity: .4; cursor: not-allowed; }
+        :where(.ac-console-v2, .ac-submodal) .ac-stepper .ac-input { width: 72px; text-align: center; }
+        :where(.ac-console-v2, .ac-submodal) .ac-warning-box {
             display: flex; align-items: flex-start; gap: 8px; margin-bottom: 13px; padding: 10px 11px;
             border: 1px solid var(--ac-amber-line); border-radius: 9px; background: var(--ac-amber-soft);
             color: #7a5515; font-size: 11px; line-height: 1.6;
         }
-        .ac-warning-box svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--ac-amber); }
-        .ac-confirm-center { padding: 2px 0 0; text-align: center; }
-        .ac-confirm-icon {
+        :where(.ac-console-v2, .ac-submodal) .ac-warning-box svg { width: 14px; height: 14px; flex: none; margin-top: 2px; color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-center { padding: 2px 0 0; text-align: center; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-icon {
             width: 44px; height: 44px; margin: 0 auto 11px; border-radius: 50%; display: grid; place-items: center;
             background: var(--ac-amber-soft); border: 1px solid var(--ac-amber-line); color: var(--ac-amber);
         }
-        .ac-confirm-icon svg { width: 20px; height: 20px; }
-        .ac-confirm-copy { margin: 0; font-size: 12px; line-height: 1.7; color: #4b5565; }
-        .ac-confirm-summary {
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-icon svg { width: 20px; height: 20px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-copy { margin: 0; font-size: 12px; line-height: 1.7; color: #4b5565; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-summary {
             margin-top: 13px; padding: 12px; border: 1px solid var(--ac-line); border-radius: 10px;
             background: #fbfcfe; text-align: left;
         }
-        .ac-confirm-summary.current { background: #f8f9fb; border-color: #e8ecf2; }
-        .ac-confirm-summary-label { font-size: 10px; color: #8f98a7; }
-        .ac-confirm-summary b { display: block; margin-top: 4px; font-size: 12.5px; line-height: 1.55; color: #1f2937; overflow-wrap: anywhere; }
-        .ac-confirm-meta { margin-top: 7px; font-size: 10px; color: #8f98a7; line-height: 1.5; }
-        .ac-confirm-note { margin: 10px 0 0; font-size: 10.5px; line-height: 1.6; color: #8e7b5b; text-align: left; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-summary.current { background: #f8f9fb; border-color: #e8ecf2; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-summary-label { font-size: 10px; color: #8f98a7; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-summary b { display: block; margin-top: 4px; font-size: 12.5px; line-height: 1.55; color: #1f2937; overflow-wrap: anywhere; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-meta { margin-top: 7px; font-size: 10px; color: #8f98a7; line-height: 1.5; }
+        :where(.ac-console-v2, .ac-submodal) .ac-confirm-note { margin: 10px 0 0; font-size: 10.5px; line-height: 1.6; color: #8e7b5b; text-align: left; }
         /* ============================================================
            Agent 控制台 v2：沿用现有 .agent-console 模态壳，改为顶部 Tab + 下方内容
            ============================================================ */
@@ -526,17 +520,17 @@
             border-bottom: 1px solid var(--ac-line);
             background: #fff;
         }
-        .ac-console-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-        .ac-console-title strong { font-size: 14px; font-weight: 750; color: #1f2937; white-space: nowrap; }
-        .ac-console-sub { font-size: 10.5px; color: var(--ac-muted); white-space: nowrap; }
-        .ac-console-context { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-title strong { font-size: 14px; font-weight: 750; color: #1f2937; white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-sub { font-size: 10.5px; color: var(--ac-muted); white-space: nowrap; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-context { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
         .ac-console-v2 .agent-console-close {
             width: 30px; height: 30px; flex: none; margin-left: 2px;
             border-radius: 8px; background: transparent; color: #7b8494;
             font-size: 15px; line-height: 1; display: grid; place-items: center;
         }
         .ac-console-v2 .agent-console-close:hover { background: #f3f5f8; color: #1f2937; }
-        .ac-console-tabs-v2 {
+        :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 {
             height: 48px;
             flex: none;
             padding: 0 18px;
@@ -545,7 +539,7 @@
             border-bottom: 1px solid var(--ac-line);
             overflow-x: auto;
         }
-        .ac-console-tabs-v2 button {
+        :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 button {
             height: 34px;
             padding: 0 12px;
             border: 1px solid transparent;
@@ -559,39 +553,39 @@
             gap: 6px;
             white-space: nowrap;
         }
-        .ac-console-tabs-v2 button svg { width: 15px; height: 15px; }
-        .ac-console-tabs-v2 button:hover { color: #2d3645; background: #f4f7fb; }
-        .ac-console-tabs-v2 button.active {
+        :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 button svg { width: 15px; height: 15px; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 button:hover { color: #2d3645; background: #f4f7fb; }
+        :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 button.active {
             color: #165bfa;
             border-color: var(--ac-blue-line);
             background: var(--ac-blue-soft);
         }
-        .ac-tab-badge {
+        :where(.ac-console-v2, .ac-submodal) .ac-tab-badge {
             display: inline-flex; align-items: center; white-space: nowrap;
             padding: 1px 6px; border-radius: 999px;
             background: #f1f5fb; color: #64748b;
             font-size: 9.5px; font-weight: 600;
         }
-        .ac-tab-badge.blue { background: var(--ac-blue-soft); color: #165bfa; }
-        .ac-tab-badge.green { background: var(--ac-green-soft); color: var(--ac-green); }
-        .ac-tab-badge.amber { background: var(--ac-amber-soft); color: var(--ac-amber); }
-        .ac-tab-badge.red { background: var(--ac-red-soft); color: var(--ac-red); }
+        :where(.ac-console-v2, .ac-submodal) .ac-tab-badge.blue { background: var(--ac-blue-soft); color: #165bfa; }
+        :where(.ac-console-v2, .ac-submodal) .ac-tab-badge.green { background: var(--ac-green-soft); color: var(--ac-green); }
+        :where(.ac-console-v2, .ac-submodal) .ac-tab-badge.amber { background: var(--ac-amber-soft); color: var(--ac-amber); }
+        :where(.ac-console-v2, .ac-submodal) .ac-tab-badge.red { background: var(--ac-red-soft); color: var(--ac-red); }
         .ac-console-v2 .agent-console-body {
             flex: 1; min-height: 0; padding: 0; overflow: hidden;
             display: flex; flex-direction: column; font-size: inherit;
         }
         @media (max-width: 1120px) {
             .ac-console-v2 { width: calc(100vw - 32px); height: calc(100vh - 48px); }
-            .ac-view { padding: 18px 18px 16px; }
-            .ac-task-layout { grid-template-columns: minmax(0, 1.15fr) 280px; }
-            .ac-console-tabs-v2 { padding: 0 14px; }
+            :where(.ac-console-v2, .ac-submodal) .ac-view { padding: 18px 18px 16px; }
+            :where(.ac-console-v2, .ac-submodal) .ac-task-layout { grid-template-columns: minmax(0, 1.15fr) 280px; }
+            :where(.ac-console-v2, .ac-submodal) .ac-console-tabs-v2 { padding: 0 14px; }
         }
         @media (max-width: 900px) {
             .ac-console-v2 { width: calc(100vw - 20px); height: calc(100vh - 32px); border-radius: 12px; }
-            .ac-console-sub { display: none; }
-            .ac-console-context .ac-context-pill:not(.blue) { display: none; }
-            .ac-console-context .ac-context-pill { max-width: 150px; }
-            .ac-task-layout { grid-template-columns: 1fr; }
-            .ac-task-detail { min-height: 0; }
-            .ac-phase { max-width: none; }
+            :where(.ac-console-v2, .ac-submodal) .ac-console-sub { display: none; }
+            :where(.ac-console-v2, .ac-submodal) .ac-console-context .ac-context-pill:not(.blue) { display: none; }
+            :where(.ac-console-v2, .ac-submodal) .ac-console-context .ac-context-pill { max-width: 150px; }
+            :where(.ac-console-v2, .ac-submodal) .ac-task-layout { grid-template-columns: 1fr; }
+            :where(.ac-console-v2, .ac-submodal) .ac-task-detail { min-height: 0; }
+            :where(.ac-console-v2, .ac-submodal) .ac-phase { max-width: none; }
         }

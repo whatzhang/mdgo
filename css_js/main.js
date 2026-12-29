@@ -24102,16 +24102,34 @@ const APPROVAL_MODES = [
     { key: 'allow-all', label: '自动执行', desc: '只跳过普通本地操作审批；邮件/MCP/删除/敏感记忆与硬性 deny 仍需确认或拒绝' },
 ];
 
-/** 切换“先规划”显式入口（默认关闭；仅当前输入生效，不自动弹计划） */
+/** 同步“先规划”开关 UI（D-02：默认关闭，一次生效） */
+function setPlanModeUI(active) {
+    const btn = document.getElementById('chat-plan-toggle');
+    if (!btn) return;
+    const on = !!active;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = on
+        ? '先规划已开启：发送后将先生成计划并等待确认；再次点击关闭'
+        : '先规划：先生成计划，确认后再执行（仅 Agent 模式生效）';
+}
+
+/** 复位“先规划”开关（发送后、切换会话/模式、新建会话时调用） */
+function resetPlanMode() {
+    setPlanModeUI(false);
+}
+
+/** 切换“先规划”显式入口（默认关闭；仅当前 Agent 输入生效，不自动弹计划） */
 function togglePlanMode(event) {
     if (event) event.stopPropagation();
     const btn = document.getElementById('chat-plan-toggle');
     if (!btn) return;
-    const active = btn.classList.toggle('active');
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-    btn.title = active
-        ? '先规划已开启：发送后将先生成计划并等待确认；再次点击关闭'
-        : '先规划：先生成计划，确认后再执行（仅 Agent 模式生效）';
+    if (chatMode !== 'rag') {
+        resetPlanMode();
+        showNotification('“先规划”仅适用于 Agent 模式', 'info', 2000);
+        return;
+    }
+    setPlanModeUI(!btn.classList.contains('active'));
 }
 
 /** 更新权限按钮 label（与模型选择器按钮显示当前值一致） */
@@ -24956,6 +24974,8 @@ async function openAiChat() {
         if (runTask && runTask.session_id && !currentSessionId) {
             currentSessionId = runTask.session_id;
             await refreshChatNoRecordState(runTask.session_id);
+            // R-23：刷新后直接进入运行中任务的会话时，同样要刷新会话授权 chip。
+            if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
         }
         syncModeButtonUI('rag');
         renderChatSessionList();
@@ -25129,6 +25149,8 @@ async function setChatMode(mode) {
     // 相同模式不处理
     if (chatMode === mode) return;
     if (!(await confirmInterruptStreaming('切换模式'))) return;
+    // D-02：切换 Agent/Chat 模式复位“先规划”
+    resetPlanMode();
     // 1. 收尾当前会话（保存正在生成的消息）
     await finalizeCurrentSession();
     // 2. 切换模式
@@ -26971,6 +26993,7 @@ async function sendChatMessage() {
     if (planToggle && planToggle.classList.contains('active')) planMode = true;
     if (planMode && chatMode !== 'rag') {
         if (planPrefix) {
+            resetPlanMode();
             showNotification('请先切换到 Agent 模式再使用 /plan', 'warning');
             return;
         }
@@ -26981,6 +27004,8 @@ async function sendChatMessage() {
         showNotification('\u2717 请先在设置中配置 LLM API 端点', 'warning');
         return;
     }
+    // D-02：先规划开关一次生效，发送后复位；下一条普通消息不再进入规划。
+    resetPlanMode();
     // 用户发送新消息时恢复自动滚动
     window._chatAutoScroll = true;
     // 自动创建会话（用户直接输入时），以首条消息命名
@@ -27552,6 +27577,8 @@ document.addEventListener('click', function (e) {
 
 async function createNewChatSession() {
     if (!(await confirmInterruptStreaming('新建会话'))) return;
+    // D-02：新建会话（等价会话切换）复位“先规划”
+    resetPlanMode();
     // 1. 收尾当前会话（保存正在生成的消息）
     await finalizeCurrentSession();
     // 将当前会话异步索引，确保可被搜索召回
@@ -27591,6 +27618,8 @@ async function createNewChatSession() {
 async function switchChatSession(sessionId, skipFinalize = false) {
     if (sessionId === currentSessionId) return;
     if (!skipFinalize && !(await confirmInterruptStreaming('切换会话'))) return;
+    // D-02：切换会话复位“先规划”
+    resetPlanMode();
     // 1. 收尾当前会话（保存正在生成的消息）
     if (!skipFinalize) {
         await finalizeCurrentSession();
@@ -27715,6 +27744,8 @@ async function deleteChatSession(sessionId) {
                 await switchChatSession(chatSessions[0].id, true);
             } else {
                 updateTurnCounter();
+                // R-23：删除最后一个会话后释放残留的会话授权 chip。
+                if (typeof refreshSessionGrants === 'function') refreshSessionGrants();
             }
             renderChatMemoryState();
         }

@@ -421,6 +421,12 @@ pub struct KbSearchConfig {
     /// 本次请求是否允许自动注入长期记忆（会话级开关；全局总开关仍在注入辅助函数内检查）。
     /// 子代理继承父链设置，避免会话关闭记忆后子代理仍自动注入。
     pub memory_enabled: bool,
+    /// 是否允许弹出交互式审批确认。定时任务 headless 运行为 false：
+    /// 敏感记忆更新等工具不能在这里挂起等待用户；按 scheduled_allow_writes 决定静默允许/拒绝。
+    pub allow_interactive_approval: bool,
+    /// 定时任务是否开启“允许工具写入与外发”。仅 headless 上下文使用；
+    /// 交互式会话恒为 false（交互审批走 ApprovalHook / 系统确认）。
+    pub scheduled_allow_writes: bool,
 }
 
 /// 执行一次完整检索：嵌入 → 混合检索 → 文档级聚合 → 生成模型可读文本。

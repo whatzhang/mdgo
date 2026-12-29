@@ -625,8 +625,8 @@ mark.source-highlight,
     position: fixed;
     right: 1rem;
     bottom: 1rem;
-    /* 待处理通知盖在居中模态框之上：收起通知不改变交互状态，点击条目可打开对应模态框。 */
-    z-index: 10100;
+    /* 待处理通知与停止按钮盖在系统交互模态框之上，确保不会被模态框遮挡。 */
+    z-index: 23100;
     display: flex;
     flex-direction: column;
     gap: 0.375rem;
@@ -678,7 +678,8 @@ mark.source-highlight,
 
 /* ── 统一交互模态框（审批 / 计划评审 / 多问题） ── */
 .agent-interaction-overlay {
-    z-index: 10050;
+    /* 系统级交互必须高于控制台遮罩（12000）与控制台子弹窗（22000）。 */
+    z-index: 23000;
 }
 
 .agent-interaction-modal {
@@ -689,6 +690,16 @@ mark.source-highlight,
     display: flex;
     flex-direction: column;
     overflow: hidden;
+}
+
+/* 模态框容器获得初始焦点是为了无障碍与键盘顺序，不是交互控件本身。
+   去掉浏览器默认的黑色 outline，改用与输入框一致的柔和主色光环。 */
+.agent-interaction-modal:focus {
+    outline: none;
+}
+.agent-interaction-modal:focus-visible {
+    outline: none;
+    box-shadow: 0 6px 24px rgba(15, 23, 42, 0.22), 0 0 0 3px rgba(8, 121, 233, 0.16);
 }
 
 .agent-interaction-modal.question-modal {
@@ -825,9 +836,8 @@ mark.source-highlight,
     border: 1px solid #d7dde6;
     border-radius: 7px;
     padding: 0.4rem 0.55rem;
-    font-size: 12.5px;
-    line-height: 1.5;
-    color: #1f2937;
+    font-size: 12px;
+    color: var(--t2);
     background: #fff;
     resize: vertical;
     outline: none;

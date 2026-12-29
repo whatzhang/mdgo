@@ -323,15 +323,19 @@ impl ApprovalPolicy for DestructiveWritePolicy {
                 ),
                 detail: "发送后不可撤回，请确认收件人、主题与正文。".to_string(),
             }),
-            "mail_save_to_kb" => Some(ApprovalRequest {
-                tool: tool.to_string(),
-                args: args.clone(),
-                summary: format!(
-                    "沉淀邮件到知识库（{}）",
-                    args.get("file_name").and_then(|v| v.as_str()).unwrap_or("?")
-                ),
-                detail: "将写入 Markdown 文件并建立邮件关联。".to_string(),
-            }),
+        "mail_save_to_kb" => Some(ApprovalRequest {
+            tool: tool.to_string(),
+            args: args.clone(),
+            summary: format!(
+                "沉淀邮件到知识库（{}/{}）",
+                {
+                    let d = args.get("target_dir").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if d.is_empty() { "邮件沉淀" } else { d }
+                },
+                args.get("file_name").and_then(|v| v.as_str()).unwrap_or("?")
+            ),
+            detail: "将写入 Markdown 文件并建立邮件关联。".to_string(),
+        }),
             "mail_save_draft" => Some(ApprovalRequest {
                 tool: tool.to_string(),
                 args: args.clone(),
@@ -400,18 +404,40 @@ impl ApprovalPolicy for DestructiveWritePolicy {
                     detail: "批量替换多个文件,全部通过校验后一次性写入,请确认".to_string(),
                 })
             }
-            "git_commit" => Some(ApprovalRequest {
-                tool: tool.to_string(),
-                args: args.clone(),
-                summary: "Git 提交（commit）".to_string(),
-                detail: "将暂存区改动提交为一次 commit,会修改仓库历史,请确认".to_string(),
-            }),
-            "git_checkout" => Some(ApprovalRequest {
-                tool: tool.to_string(),
-                args: args.clone(),
-                summary: "Git 恢复文件（checkout）".to_string(),
-                detail: "将工作区文件恢复到 HEAD,未提交的修改会丢失且不可恢复,请确认".to_string(),
-            }),
+        "git_commit" => Some(ApprovalRequest {
+            tool: tool.to_string(),
+            args: args.clone(),
+            summary: format!(
+                "Git 提交（commit）：{}",
+                args.get("message")
+                    .and_then(|v| v.as_str())
+                    .map(|m| m.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+                    .unwrap_or_default()
+            ),
+            detail: "将暂存区改动提交为一次 commit,会修改仓库历史,请确认".to_string(),
+        }),
+        "git_checkout" => Some(ApprovalRequest {
+            tool: tool.to_string(),
+            args: args.clone(),
+            summary: {
+                let paths: Vec<String> = args
+                    .get("paths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let shown = if paths.len() > 5 {
+                    format!("{} 等 {} 个文件", paths[..5].join(", "), paths.len())
+                } else {
+                    paths.join(", ")
+                };
+                format!("Git 恢复文件（checkout）：{shown}")
+            },
+            detail: "将工作区文件恢复到 HEAD,未提交的修改会丢失且不可恢复,请确认".to_string(),
+        }),
             "schedule" => {
                 let (mandatory, verb) = schedule_write_action(args)?;
                 Some(ApprovalRequest {
@@ -586,10 +612,21 @@ impl ConfigApprovalPolicy {
     fn first_match<'a>(&'a self, tool: &str) -> Option<&'a ApprovalRule> {
         self.rules.iter().find(|r| r.tool == "*" || r.tool == tool)
     }
+
+    /// deny 规则在整张规则表中扫描，永远优先于任何 allow / ask / 默认策略，
+    /// 不允许靠调整 YAML 顺序让通配 allow 绕过具体 deny。
+    fn first_deny<'a>(&'a self, tool: &str) -> Option<&'a ApprovalRule> {
+        self.rules
+            .iter()
+            .find(|r| (r.tool == "*" || r.tool == tool) && r.action.eq_ignore_ascii_case("deny"))
+    }
 }
 
 impl ApprovalPolicy for ConfigApprovalPolicy {
     fn evaluate(&self, tool: &str, args: &Value) -> Option<ApprovalRequest> {
+        if self.first_deny(tool).is_some() {
+            return None;
+        }
         match self.first_match(tool) {
             Some(rule) if rule.action == "ask" => Some(ApprovalRequest {
                 tool: tool.to_string(),
@@ -602,6 +639,9 @@ impl ApprovalPolicy for ConfigApprovalPolicy {
     }
 
     fn allow(&self, tool: &str, _args: &Value) -> bool {
+        if self.first_deny(tool).is_some() {
+            return false;
+        }
         matches!(
             self.first_match(tool),
             Some(rule) if rule.action == "allow"
@@ -609,8 +649,8 @@ impl ApprovalPolicy for ConfigApprovalPolicy {
     }
 
     fn deny(&self, tool: &str, _args: &Value) -> Option<String> {
-        match self.first_match(tool) {
-            Some(rule) if rule.action == "deny" => {
+        match self.first_deny(tool) {
+            Some(_rule) => {
                 Some(format!("工具「{tool}」已被审批策略禁止（action=deny）"))
             }
             _ => None,
@@ -670,6 +710,29 @@ mod tests {
         assert!(!policy.allow("read", &args));
         assert!(policy.deny("read", &args).is_none());
         assert!(policy.evaluate("read", &args).is_none());
+    }
+
+    #[test]
+    fn deny_rule_wins_over_earlier_allow_rules() {
+        let rules = vec![
+            ApprovalRule {
+                tool: "*".into(),
+                action: "allow".into(),
+            },
+            ApprovalRule {
+                tool: "write".into(),
+                action: "deny".into(),
+            },
+            ApprovalRule {
+                tool: "write".into(),
+                action: "allow".into(),
+            },
+        ];
+        let policy = ConfigApprovalPolicy::new(rules);
+        let args = json!({"rel_path": "a.md"});
+        assert!(!policy.allow("write", &args));
+        assert!(policy.deny("write", &args).is_some());
+        assert!(policy.evaluate("write", &args).is_none());
     }
 
     #[test]

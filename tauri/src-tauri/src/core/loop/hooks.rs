@@ -101,6 +101,21 @@ pub trait LoopHook: Send + Sync {
         ToolDecision::Run
     }
 
+    /// 工具即将真正执行前再次裁决（位于全部 `on_tool_call` 完成之后、`tool.execute` 之前）。
+    ///
+    /// 批量工具调用时，批准 A 后等待 B 审批期间可能发生权限/资源变化；仅在
+    /// `on_tool_call` 阶段检查一次会产生陈旧授权。审批类 Hook 用本方法复核
+    /// 策略版本、硬拒绝、参数摘要与文件指纹。默认放行，不改变既有 Hook。
+    async fn before_execute(
+        &self,
+        _ctx: &HookCtx,
+        _call_id: &str,
+        _name: &str,
+        _args: &Value,
+    ) -> ToolDecision {
+        ToolDecision::Run
+    }
+
     /// 模型调用了不存在的工具（恢复自纠）。
     fn on_invalid_tool_call(
         &self,

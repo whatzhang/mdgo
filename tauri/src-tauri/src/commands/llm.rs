@@ -909,13 +909,13 @@ pub async fn kb_cancel_task(
     // 统一清理该任务关联的审批 / 计划 / 提问挂起项，避免等待方悬挂、通知残留。
     let cancelled_interactions =
         crate::commands::interaction::cancel_pending_for_request(&state, &request_id);
-    if cancelled_interactions > 0 {
-        // 通知前端关闭该任务关联的模态框/通知（停止任务即取消等待，不是用户拒绝）。
-        let _ = app.emit(
-            "interaction:cancelled",
-            serde_json::json!({ "request_id": request_id }),
-        );
-    }
+    // 始终广播：即使等待方已先被 cancel token 唤醒并自行 resolve 注册表，
+    // 前端仍需收到取消事件关闭关联模态框/通知，不能因取消与清理竞态漏发。
+    let _ = cancelled_interactions;
+    let _ = app.emit(
+        "interaction:cancelled",
+        serde_json::json!({ "request_id": request_id }),
+    );
     // B2：取消即标记任务为 cancelled（生成路径的 rag:done/llm:done 收尾是幂等的；
     // 对早退路径（无终态事件）这里是唯一收尾点，防全局任务条滞留 running）
     if let Some(task) = state.agent_tasks.get(&request_id) {
@@ -957,10 +957,86 @@ fn append_governance_events(
     tasks: &crate::core::agent::task_store::AgentTaskStore,
     request_id: &str,
 ) {
+    let existing: HashSet<String> = session
+        .events()
+        .iter()
+        .filter_map(|e| match &e.event {
+            crate::core::r#loop::SessionEvent::Governance { event_json } => {
+                Some(event_json.clone())
+            }
+            _ => None,
+        })
+        .collect();
     for ev in tasks.governance_events(request_id) {
         if let Ok(event_json) = serde_json::to_string(&ev) {
+            if existing.contains(&event_json) {
+                continue;
+            }
             session.append(crate::core::r#loop::SessionEvent::Governance { event_json });
         }
+    }
+}
+
+/// 计划评审等“尚未进入 Agent 循环就提前结束”的路径：直接把当前任务的治理事件
+/// 追加到会话事件日志。Agent 正常执行路径仍由 [`append_governance_events`] 落库；
+/// 两处都按 event_json 去重，避免计划批准后重复写入。
+fn persist_governance_events_for_request(
+    state: &crate::AppState,
+    dir_path: &str,
+    session_id: Option<&str>,
+    request_id: &str,
+) {
+    let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let store = match state.get_chat_store(dir_path) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("[governance] 无法打开会话存储 request_id={} err={}", request_id, e);
+            return;
+        }
+    };
+    let existing_events = store.load_session_events(sid).unwrap_or_default();
+    let existing_json: HashSet<String> = existing_events
+        .iter()
+        .filter_map(|(_, ev)| match ev {
+            crate::core::r#loop::SessionEvent::Governance { event_json } => {
+                Some(event_json.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut next_seq = existing_events
+        .iter()
+        .map(|(seq, _)| *seq)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut new_events: Vec<(u64, crate::core::r#loop::SessionEvent)> = Vec::new();
+    for ev in state.agent_tasks.governance_events(request_id) {
+        if let Ok(event_json) = serde_json::to_string(&ev) {
+            if existing_json.contains(&event_json) {
+                continue;
+            }
+            new_events.push((
+                next_seq,
+                crate::core::r#loop::SessionEvent::Governance { event_json },
+            ));
+            next_seq = next_seq.saturating_add(1);
+        }
+    }
+    if new_events.is_empty() {
+        return;
+    }
+    let refs: Vec<(u64, &crate::core::r#loop::SessionEvent)> =
+        new_events.iter().map(|(seq, ev)| (*seq, ev)).collect();
+    if let Err(e) = store.append_session_events(sid, &refs) {
+        log::warn!(
+            "[governance] 计划交互审计落库失败 session={} request_id={} err={}",
+            sid,
+            request_id,
+            e
+        );
     }
 }
 
@@ -1290,6 +1366,16 @@ pub async fn agent_query(
                 && t.request_id != request_id
             {
                 task_registry.cancel(&t.request_id).await;
+                // 同会话替换也是取消来源：清理旧任务的审批/计划/提问挂起项并广播，
+                // 让前端及时关闭旧模态框（旧任务不再执行）。
+                let _ = crate::commands::interaction::cancel_pending_for_request(
+                    &state,
+                    &t.request_id,
+                );
+                let _ = app.emit(
+                    "interaction:cancelled",
+                    serde_json::json!({ "request_id": t.request_id.clone() }),
+                );
                 tasks.finish(&t.request_id, AgentTaskStatus::Cancelled);
                 log::info!(
                     "[agent_query] [0]: 同会话新请求替换旧任务 request_id={} old={}",
@@ -1470,7 +1556,7 @@ pub async fn agent_query(
     // 失败/取消降级为"不规划"继续原流程（fail-open）。
     let mut task_plan: Option<crate::core::agent::planner::Plan> = None;
     if plan_mode.unwrap_or(false) {
-        let planning_start = std::time::Instant::now();
+        let mut planning_start;
         let _ = app.emit(
             "rag:status",
             RagStatus {
@@ -1479,8 +1565,6 @@ pub async fn agent_query(
                 message: "正在规划任务...".into(),
             },
         );
-        crate::core::trace::stage_start(&request_id, "planning", &format!("query_len={}", query.len()));
-        emit_pending_trace_events(&app, &request_id);
         // P0-6：规划可用独立轻量模型（planner_model），缺省回退主模型
         let plan_llm = match &llm_cfg.planner_model {
             Some(_) => match state
@@ -1508,18 +1592,33 @@ pub async fn agent_query(
         const PLAN_GENERATION_DEADLINE_SECS: u64 = 90;
         // 用户对上一版计划的修改意见（“修改意见后继续规划”闭环）
         let mut revision_feedback: Option<String> = None;
+        // 上一版计划 JSON；用户提交修改意见时随反馈一起交给规划模型做局部修改。
+        let mut previous_plan_json: Option<String> = None;
         'planning_round: loop {
+        planning_start = std::time::Instant::now();
+        crate::core::trace::stage_start(&request_id, "planning", &format!("query_len={}", query.len()));
+        emit_pending_trace_events(&app, &request_id);
         let mut plan: Option<crate::core::agent::planner::Plan> = None;
-        let mut correction: Option<String> = revision_feedback.take();
+        // 格式修正提示独立于用户修改意见，重试时两者都保留。
+        let mut correction: Option<String> = None;
+        let mut current_plan_json: Option<String> = None;
         let plan_generation = async {
             for attempt in 0..PLAN_JSON_MAX_ATTEMPTS {
                 match plan_llm
-                    .generate_plan_json(&query, &messages, cancel.clone(), correction.as_deref())
+                    .generate_plan_json(
+                        &query,
+                        &messages,
+                        cancel.clone(),
+                        previous_plan_json.as_deref(),
+                        revision_feedback.as_deref(),
+                        correction.as_deref(),
+                    )
                     .await
                 {
                     Some(plan_json) => {
                         if let Some(p) = crate::core::agent::planner::parse_plan(&plan_json) {
                             plan = Some(p);
+                            current_plan_json = Some(plan_json.clone());
                             break;
                         }
                         if attempt + 1 < PLAN_JSON_MAX_ATTEMPTS {
@@ -1572,6 +1671,27 @@ pub async fn agent_query(
             );
             plan = None;
         }
+        // 规划阶段耗时只统计模型生成；之后等待用户评审/修改意见的时间不计入。
+        crate::core::trace::stage_end(
+            &request_id,
+            "planning",
+            if plan.is_some() {
+                "ok"
+            } else if cancel.is_cancelled() {
+                "cancelled"
+            } else {
+                "error"
+            },
+            planning_start.elapsed().as_millis() as u64,
+            if plan.is_some() {
+                "计划生成完成，等待用户评审"
+            } else if cancel.is_cancelled() {
+                "规划阶段取消"
+            } else {
+                "规划生成失败"
+            },
+        );
+        emit_pending_trace_events(&app, &request_id);
         if let Some(plan) = plan {
             log::info!(
                 "[agent_query] [0.5]: 任务已规划，等待用户确认 request_id={} goal_len={} steps={}",
@@ -1610,6 +1730,8 @@ pub async fn agent_query(
                 false,
                 payload.clone(),
                 None,
+                Some(crate::core::interaction::args_digest(&payload)),
+                Vec::new(),
             );
             state
                 .agent_tasks
@@ -1636,14 +1758,13 @@ pub async fn agent_query(
                     &state.agent_tasks,
                     &request_id,
                 );
-                crate::core::trace::stage_end(
-                    &request_id,
-                    "planning",
-                    "error",
-                    planning_start.elapsed().as_millis() as u64,
-                    &format!("计划确认通道不可用: {e}"),
-                );
                 emit_pending_trace_events(&app, &request_id);
+                persist_governance_events_for_request(
+                    &state,
+                    &dir_path,
+                    session_id.as_deref(),
+                    &request_id,
+                );
                 state
                     .agent_tasks
                     .finish(&request_id, crate::core::agent::task_store::AgentTaskStatus::Failed);
@@ -1652,6 +1773,7 @@ pub async fn agent_query(
             }
             // 等待用户确认:同时监听取消信号(点"停止"立即中止,不必等满 60s)
             let decision = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     let _ = state
                         .plan_pending
@@ -1664,18 +1786,17 @@ pub async fn agent_query(
                         &state.agent_tasks,
                         &request_id,
                     );
-                    crate::core::trace::stage_end(
-                        &request_id,
-                        "planning",
-                        "cancelled",
-                        planning_start.elapsed().as_millis() as u64,
-                        "等待确认时取消",
-                    );
                     emit_pending_trace_events(&app, &request_id);
                     crate::core::trace::trace_bus().clear(&request_id);
                     log::info!("[agent_query] [0.5]: 等待计划确认时被取消 request_id={}", request_id);
                     // 问题3修复：等待计划确认时被取消（用户点停止）→ 任务状态中心收尾，
                     // 否则 task_store 停留 running，全局状态条不消失且停止按钮失效
+                    persist_governance_events_for_request(
+                        &state,
+                        &dir_path,
+                        session_id.as_deref(),
+                        &request_id,
+                    );
                     state
                         .agent_tasks
                         .finish(&request_id, crate::core::agent::task_store::AgentTaskStatus::Cancelled);
@@ -1706,13 +1827,6 @@ pub async fn agent_query(
                         &state.agent_tasks,
                         &request_id,
                     );
-                    crate::core::trace::stage_end(
-                        &request_id,
-                        "planning",
-                        "ok",
-                        planning_start.elapsed().as_millis() as u64,
-                        "用户已批准计划",
-                    );
                     emit_pending_trace_events(&app, &request_id);
                     log::info!("[agent_query] [0.5]: 用户已批准计划 request_id={}", request_id);
                     break 'planning_round;
@@ -1738,10 +1852,8 @@ pub async fn agent_query(
                         request_id,
                         feedback.chars().count()
                     );
-                    revision_feedback = Some(format!(
-                        "用户对上一版计划提出了修改意见：{}\n请基于用户任务与这些意见重新输出完整计划；原计划不得直接执行。",
-                        feedback
-                    ));
+                    previous_plan_json = current_plan_json.clone();
+                    revision_feedback = Some(feedback);
                     continue 'planning_round;
                 }
                 outcome => {
@@ -1769,13 +1881,6 @@ pub async fn agent_query(
                         }
                         Err(_) => "确认通道异常".to_string(),
                     };
-                    crate::core::trace::stage_end(
-                        &request_id,
-                        "planning",
-                        "denied",
-                        planning_start.elapsed().as_millis() as u64,
-                        &reason,
-                    );
                     emit_pending_trace_events(&app, &request_id);
                     log::info!(
                         "[agent_query] [0.5]: 计划未获批准，中止执行 request_id={} reason={}",
@@ -1799,6 +1904,12 @@ pub async fn agent_query(
                     // `if (fullContent)` 跳过 push 与落库，避免污染对话历史
                     // 问题3修复：计划被拒绝/超时 → 任务状态中心收尾（cancelled），
                     // 否则 task_store 停留 running，全局状态条不消失、停止按钮失效
+                    persist_governance_events_for_request(
+                        &state,
+                        &dir_path,
+                        session_id.as_deref(),
+                        &request_id,
+                    );
                     state
                         .agent_tasks
                         .finish(&request_id, crate::core::agent::task_store::AgentTaskStatus::Cancelled);
@@ -1820,30 +1931,75 @@ pub async fn agent_query(
                 }
             }
         } else {
-            // review 修复 A3：规划失败不再静默——发 rag:status 提示降级，避免前端无反馈
-            log::warn!("[agent_query] [0.5]: 规划解析失败，降级为不规划 request_id={}", request_id);
+            // 显式规划 fail-closed：生成失败、超时或修改意见后的重规划失败都必须
+            // 中止任务，不能自动无计划执行。用户取消则按取消收尾。
+            if cancel.is_cancelled() {
+                log::info!("[agent_query] [0.5]: 规划阶段被取消 request_id={}", request_id);
+                emit_pending_trace_events(&app, &request_id);
+                crate::core::trace::trace_bus().clear(&request_id);
+                persist_governance_events_for_request(
+                    &state,
+                    &dir_path,
+                    session_id.as_deref(),
+                    &request_id,
+                );
+                state.agent_tasks.finish(
+                    &request_id,
+                    crate::core::agent::task_store::AgentTaskStatus::Cancelled,
+                );
+                let _ = app.emit(
+                    "rag:done",
+                    RagDone {
+                        request_id: request_id.clone(),
+                        content: String::new(),
+                        sources: Vec::new(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        context_tokens: 0,
+                        cached_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                    },
+                );
+                task_registry.unregister(&request_id).await;
+                return Ok(());
+            }
+            let msg = if revision_feedback.is_some() {
+                "修改意见后的重新规划失败，任务已中止，请重试。"
+            } else {
+                "显式规划生成失败或超时，任务已中止，请重试。"
+            };
+            log::warn!(
+                "[agent_query] [0.5]: 显式规划失败，fail-closed 中止 request_id={} msg={}",
+                request_id,
+                msg
+            );
+            emit_pending_trace_events(&app, &request_id);
             let _ = app.emit(
                 "rag:status",
                 RagStatus {
                     request_id: request_id.clone(),
                     stage: "planning".into(),
-                    message: "规划生成失败，已降级为直接执行".into(),
+                    message: msg.to_string(),
                 },
             );
+            persist_governance_events_for_request(
+                &state,
+                &dir_path,
+                session_id.as_deref(),
+                &request_id,
+            );
+            emit_command_error(&app, "rag:error", &request_id, msg.to_string());
+            state.agent_tasks.finish(
+                &request_id,
+                crate::core::agent::task_store::AgentTaskStatus::Failed,
+            );
+            task_registry.unregister(&request_id).await;
+            return Ok(());
         }
-        // 未生成计划 / 规划失败：降级为直接执行，退出评审循环。
-        break 'planning_round;
         }
         // 检查取消（规划阶段同样可取消；补 rag:done 避免前端滞留 planning 状态）
         if cancel.is_cancelled() {
             log::info!("[agent_query] [0.5]: 规划阶段取消 request_id={}", request_id);
-            crate::core::trace::stage_end(
-                &request_id,
-                "planning",
-                "cancelled",
-                planning_start.elapsed().as_millis() as u64,
-                "规划阶段取消",
-            );
             emit_pending_trace_events(&app, &request_id);
             crate::core::trace::trace_bus().clear(&request_id);
             let _ = app.emit(
@@ -2431,6 +2587,8 @@ pub async fn agent_query(
         app_handle: app.clone(),
         cancel: Some(cancel.clone()),
         memory_enabled: include_memory.unwrap_or(true),
+        allow_interactive_approval: true,
+        scheduled_allow_writes: false,
     };
     // Agent 规约（角色/语言/安全边界）从资源目录加载，打包后跟随安装包
     let agent_rules = load_agent_rules(&app, "rag_agent.md");
@@ -3247,10 +3405,10 @@ pub async fn doc_agent_query(
     // 写回审批门：给 DocAgent 的 doc_edit 写工具接入与主 Agent 一致的审批策略
     // （ask=写前弹窗确认；allow-all=直接写；read-only=拒绝写）。
     if let Some(gate) = state.approval_gate.clone() {
-        agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook {
-            gate,
-            dir_path: dir_path.clone(),
-        }));
+        agent.add_hook(Arc::new(
+            crate::core::agent::loop_hooks::ApprovalHook::new(gate, dir_path.clone())
+                .with_bound_file(Some(file_path.clone())),
+        ));
     }
     // 只读取文工具（doc_outline / doc_search / doc_read_section）：
     // 预注入上下文受 token 预算裁剪，长文档只会带 Top 章节；有了这三个工具，
@@ -3665,10 +3823,9 @@ async fn agent_generate_loop_v2(
         allow_extra: Arc::new(allow_extra),
     }));
     if let Some(gate) = state.approval_gate.clone() {
-        agent.add_hook(Arc::new(crate::core::agent::loop_hooks::ApprovalHook {
-            gate,
-            dir_path: dir_path.clone(),
-        }));
+        agent.add_hook(Arc::new(
+            crate::core::agent::loop_hooks::ApprovalHook::new(gate, dir_path.clone()),
+        ));
     }
     // 上下文溢出 → 压缩后重试（避免"溢出即整轮失败"；压缩动作见 config.retry_prepare）
     agent.add_hook(Arc::new(crate::core::agent::loop_hooks::OverflowRetryHook));

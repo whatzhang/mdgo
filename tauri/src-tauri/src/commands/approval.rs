@@ -40,6 +40,12 @@ pub async fn approval_respond(
         })
     };
     let interaction = state.interactions.get(&request_id);
+    // 状态转换必须先结算注册表、再取挂起通道：并发/重复提交如果在
+    // “移除 sender”之后、“resolve”之前进入，旧顺序会误报“未知请求”。
+    // 现在第二个调用会看到 was_resolved=true，稳定返回“已处理”。
+    state
+        .interactions
+        .resolve_with(&request_id, if approved { "approved" } else { "rejected" });
     let pending = state
         .approval_pending
         .lock()
@@ -66,7 +72,6 @@ pub async fn approval_respond(
                     "allow_session": approved && allow_session.unwrap_or(false) && entry.allow_session,
                 }),
             );
-            state.interactions.resolve(&request_id);
             crate::core::interaction::refresh_waiting_on(
                 &state.interactions,
                 &state.agent_tasks,

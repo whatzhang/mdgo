@@ -12,11 +12,15 @@
     window.__agentGlobalInited = true;
 
     let _taskBarTimer = null;
+    let _taskBarInterval = null;
     let _dockCollapsed = false;
     let _activeKey = null;
+    let _dialogsInitState = 0;
+    let _taskObserverInitState = 0;
     const _interactions = new Map();
     const _order = [];
     const _grantCache = new Map();
+    const _inflightDecisions = new Set();
 
     const TOOL_LABELS = {
         delete: '删除文件',
@@ -121,7 +125,7 @@
         _order.push(key);
         _dockCollapsed = false;
         scheduleTaskBarRefresh();
-        if (!opts || opts.autoOpen !== false) {
+        if ((!opts || opts.autoOpen !== false) && (rec.high_risk || isChatPageVisible())) {
             if (!_activeKey) openInteraction(key);
         }
         return key;
@@ -129,6 +133,7 @@
 
     function removeInteraction(key) {
         _interactions.delete(key);
+        _inflightDecisions.delete(key);
         const idx = _order.indexOf(key);
         if (idx >= 0) _order.splice(idx, 1);
     }
@@ -142,13 +147,21 @@
         if (existing) existing.remove();
     }
 
+    function closeOverlayForKey(key) {
+        const existing = document.getElementById('agent-interaction-overlay');
+        if (existing && existing.getAttribute('data-interaction-key') === key) existing.remove();
+    }
+
     function finishInteraction(key) {
+        const wasActive = _activeKey === key;
         removeInteraction(key);
-        if (_activeKey === key) _activeKey = null;
-        closeActiveOverlay();
+        if (wasActive) {
+            _activeKey = null;
+            closeOverlayForKey(key);
+        }
         _dockCollapsed = false;
         scheduleTaskBarRefresh();
-        if (_order.length) {
+        if (wasActive && _order.length) {
             const next = _order[0];
             setTimeout(() => {
                 if (!_activeKey && _interactions.has(next)) openInteraction(next);
@@ -171,7 +184,7 @@
             closeActiveOverlay();
         }
         scheduleTaskBarRefresh();
-        if (!_activeKey && _order.length) {
+        if (activeRemoved && !_activeKey && _order.length) {
             const next = _order[0];
             setTimeout(() => {
                 if (!_activeKey && _interactions.has(next)) openInteraction(next);
@@ -183,6 +196,7 @@
         const rec = _interactions.get(key);
         if (!rec) return;
         if (_activeKey === key && document.getElementById('agent-interaction-overlay')) return;
+        if (_inflightDecisions.has(key)) return;
         closeActiveOverlay();
         _activeKey = key;
         _dockCollapsed = false;
@@ -190,6 +204,7 @@
         const overlay = document.createElement('div');
         overlay.id = 'agent-interaction-overlay';
         overlay.className = 'modal-overlay agent-interaction-overlay';
+        overlay.setAttribute('data-interaction-key', rec.key);
         const modal = document.createElement('div');
         modal.className = 'confirm-modal agent-interaction-modal'
             + (rec.high_risk ? ' high-risk' : '')
@@ -210,6 +225,7 @@
         if (rec.kind === 'approval') mountApprovalModal(rec, overlay, title, body, footer);
         else if (rec.kind === 'plan') mountPlanModal(rec, overlay, title, body, footer);
         else mountQuestionModal(rec, overlay, title, body, footer);
+        mountStopTaskButton(rec, overlay, footer);
     }
 
     function setBusy(overlay, busy) {
@@ -223,11 +239,13 @@
     async function sendDecision(rec, overlay, command, args) {
         if (overlay._busy) return;
         setBusy(overlay, true);
+        _inflightDecisions.add(rec.key);
         try {
             await window.__TAURI__.core.invoke(command, args);
         } catch (err) {
             const msg = String((err && err.message) || err || '');
             setBusy(overlay, false);
+            _inflightDecisions.delete(rec.key);
             // 后端已无此待处理项（已处理/已取消/任务已停止）：本地同步移除，避免界面滞留。
             if (/未知|已(被)?处理|已超时|已取消/.test(msg)) {
                 finishInteraction(rec.key);
@@ -242,6 +260,52 @@
         if (command === 'approval_respond') {
             setTimeout(() => refreshSessionGrants(), 80);
         }
+    }
+
+    // 停止任务（与“拒绝/取消回答”区分）：调用 kb_cancel_task 终止后端任务，
+    // 本地清理该任务的交互并关闭所属模态框，不发送任何 respond 命令。
+    async function stopTaskForInteraction(rec, overlay) {
+        const rid = rec && rec.task_request_id;
+        if (!rid) {
+            if (typeof showNotification === 'function') {
+                showNotification('✗ 无法停止任务：缺少任务标识', 'error');
+            }
+            return;
+        }
+        if (overlay._stopBusy) return;
+        overlay._stopBusy = true;
+        const stopBtn = overlay.querySelector('#agent-btn-stop-task');
+        if (stopBtn) {
+            stopBtn.disabled = true;
+            stopBtn.textContent = '正在停止…';
+        }
+        try {
+            await window.__TAURI__.core.invoke('kb_cancel_task', { requestId: rid });
+        } catch (err) {
+            overlay._stopBusy = false;
+            if (stopBtn) {
+                stopBtn.disabled = false;
+                stopBtn.textContent = '停止任务';
+            }
+            if (typeof showNotification === 'function') {
+                showNotification('✗ 停止任务失败: ' + ((err && err.message) || err), 'error');
+            }
+            return;
+        }
+        // 后端的 interaction:cancelled 广播会再次触发清理；这里先本地同步，重复调用安全。
+        dropInteractionsByRequest(rid);
+        if (_interactions.has(rec.key)) finishInteraction(rec.key);
+    }
+
+    function mountStopTaskButton(rec, overlay, footer) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm agent-interaction-stop';
+        btn.id = 'agent-btn-stop-task';
+        btn.textContent = '停止任务';
+        btn.title = '停止当前任务（不会以拒绝或取消回答的形式回传）';
+        btn.onclick = () => stopTaskForInteraction(rec, overlay);
+        footer.insertBefore(btn, footer.firstChild);
     }
 
     // ── 审批模态框 ─────────────────────────────────────────────────
@@ -300,7 +364,14 @@
                 allowSession: allow,
             });
         };
-        setTimeout(() => { const b = footer.querySelector('#agent-btn-ok'); if (b) b.focus(); }, 30);
+        // 焦点安全：不把初始焦点放在“确认”等危险按钮上，避免 Enter/Space 误批准。
+        setTimeout(() => {
+            const dialog = overlay.querySelector('.agent-interaction-modal');
+            if (dialog) {
+                dialog.tabIndex = -1;
+                dialog.focus({ preventScroll: true });
+            }
+        }, 30);
     }
 
     // ── 计划评审模态框 ─────────────────────────────────────────────
@@ -374,11 +445,9 @@
         const primary = rec.payload.header || 'AI 需要确认';
         title.textContent = primary;
         if (!questions.length) {
-            body.innerHTML = '<div class="agent-interaction-summary">问题内容为空，已通知后端取消本次提问。</div>';
+            body.innerHTML = '<div class="agent-interaction-summary">问题内容为空，可停止当前任务或关闭本次交互。</div>';
             footer.innerHTML = '<button type="button" class="btn btn-sm" id="agent-q-cancel">关闭</button>';
-            footer.querySelector('#agent-q-cancel').onclick = () => sendDecision(rec, overlay, 'question_respond', {
-                questionId: rec.id, answers: null,
-            });
+            footer.querySelector('#agent-q-cancel').onclick = () => stopTaskForInteraction(rec, overlay);
             return;
         }
         body.innerHTML = '';
@@ -516,9 +585,8 @@
             });
         };
         footer.querySelector('#agent-q-cancel').onclick = () => {
-            sendDecision(rec, overlay, 'question_respond', {
-                questionId: rec.id, answers: null,
-            });
+            // D-03：提问“取消”等同停止当前任务，不再回传 answers:null。
+            stopTaskForInteraction(rec, overlay);
         };
         footer.querySelector('#agent-q-skip-all').onclick = () => {
             if (overlay._busy) return;
@@ -540,8 +608,10 @@
         return window.currentSessionId || null;
     }
 
+    let _grantRefreshSeq = 0;
     async function refreshSessionGrants() {
         const box = document.getElementById('chat-session-grant-chips');
+        const seq = ++_grantRefreshSeq;
         if (!box) return;
         if (!isTauriVisit() || !window.__TAURI__?.core?.invoke) { box.innerHTML = ''; return; }
         const sid = currentSession();
@@ -553,6 +623,9 @@
             return;
         }
         _grantCache.set(sid, Array.isArray(tools) ? tools : []);
+        // R-23：await 期间可能已快速切换会话或有更新的刷新请求；
+        // 只允许最新请求且仍处于同一会话时更新 chip，避免旧响应覆盖当前会话的授权。
+        if (seq !== _grantRefreshSeq || currentSession() !== sid) return;
         const list = Array.isArray(tools) ? tools : [];
         if (!list.length) { box.innerHTML = ''; return; }
         box.innerHTML = list.map(tool =>
@@ -616,11 +689,21 @@
         const onChat = isChatPageVisible();
         const docQa = isDocQaOpen();
         const running = tasks.filter(t => t.status === 'running');
-        const showRunning = !onChat && !docQa;
         const pending = pendingRecords();
+        // 主 Agent/Chat 对话页已经直接展示消息流与交互模态框，右下角“待处理”
+        // 与“等待确认”任务条在该页面没有业务意义，且会重复占用视线；
+        // 只在离开对话页（编辑/文件/其它页面）时显示。对话页上的停止入口
+        // 由交互模态框内的“停止任务”按钮承担。
+        const showDock = !onChat && pending.length > 0;
+        const showRunning = !onChat && !docQa;
+        // 若用户从其它页面回到 Agent 对话页时仍有待处理交互，且当前没有模态框，
+        // 自动打开队首交互，避免通知条隐藏后交互失去入口。
+        if (onChat && pending.length && !_activeKey) {
+            openInteraction(pending[0].key);
+        }
 
         const parts = [];
-        if (pending.length) parts.push(renderPendingDockHtml(pending));
+        if (showDock) parts.push(renderPendingDockHtml(pending));
         if (showRunning) {
             const WAIT_LABELS = { approval: '等待确认', plan_review: '等待计划评审', question: '等待回答' };
             parts.push(running.map(t => {
@@ -673,6 +756,8 @@
     // ── 初始化：任务观察者（应用级监听 + 全局状态条 + 通知交互） ──
     async function initAgentTaskObserver() {
         if (!isTauriVisit() || !window.__TAURI__?.event) return;
+        if (_taskObserverInitState) return;
+        _taskObserverInitState = 1;
         const { listen } = window.__TAURI__.event;
         const channels = [
             'rag:status', 'rag:delta', 'rag:done', 'rag:error',
@@ -718,12 +803,14 @@
         });
 
         scheduleTaskBarRefresh();
-        setInterval(scheduleTaskBarRefresh, 30000);
+        if (!_taskBarInterval) _taskBarInterval = setInterval(scheduleTaskBarRefresh, 30000);
     }
 
     // ── 初始化：全局交互队列（approval / plan / question） ──────────
     async function initAgentGlobalDialogs() {
         if (!isTauriVisit() || !window.__TAURI__?.event) return;
+        if (_dialogsInitState) return;
+        _dialogsInitState = 1;
         const { listen } = window.__TAURI__.event;
 
         try {
@@ -767,15 +854,19 @@
             });
         } catch (e) { console.warn('注册 interaction:cancelled 监听失败:', e); }
 
-        // 页面刷新 / 重连恢复：只恢复到待处理通知，不自动连续弹窗；点击条目再打开模态框。
+        // 页面刷新 / 重连恢复：非对话页只恢复到待处理通知、点击条目再打开模态框；
+        // Agent/Chat 对话页不显示通知条，因此恢复后自动打开队首交互。
         try {
             const list = await window.__TAURI__.core.invoke('interaction_list_pending');
             if (Array.isArray(list)) {
+                const onChat = isChatPageVisible();
                 for (const ix of list) {
                     if (!ix || !ix.id || !ix.kind) continue;
                     const kind = ix.kind === 'plan_review' ? 'plan' : ix.kind;
                     if (!['approval', 'plan', 'question'].includes(kind)) continue;
-                    addInteraction(kind, String(ix.id), ix.payload || {}, { autoOpen: false });
+                    // 非对话页只恢复通知列表；在 Agent/Chat 对话页则按正常交互
+                    // 自动打开队首模态框（通知条在该页不显示），避免恢复交互失去入口。
+                    addInteraction(kind, String(ix.id), ix.payload || {}, { autoOpen: onChat });
                 }
                 scheduleTaskBarRefresh();
             }

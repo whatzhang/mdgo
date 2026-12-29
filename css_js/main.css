@@ -1559,12 +1559,13 @@ iframe {
     border: none;
     border-radius: var(--radius-md);
     font-family: inherit;
-    font-weight: bold;
-    font-size: 0.813rem;
+    font-weight: 600;
+    font-size: 0.8125rem;
     line-height: 1;
     text-align: center;
     white-space: nowrap;
     cursor: pointer;
+    outline: none;
     box-shadow: var(--shadow-sm);
     transition: background-color var(--transition-normal), transform var(--transition-normal), box-shadow var(--transition-normal);
 }
@@ -1674,14 +1675,13 @@ iframe {
 .btn-sm {
     height: 1.65rem;
     padding: 0.25rem 0.625rem;
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
 }
 
 .btn-ss {
     height: 1.5rem;
     padding: 0.25rem 0.5rem;
     font-size: 0.75rem;
-    font-weight: 600;
 }
 
 #new-file-btn {
