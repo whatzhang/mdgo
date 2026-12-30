@@ -73,20 +73,21 @@ jobs:
           fi
 
   # ──────────────────────────────────────────────────────────
-  # 子任务：构建应用（Windows x64 + macOS Apple Silicon + macOS Intel x64）
+  # 子任务：构建应用（当前仅 Windows x64；macOS 暂时注释，恢复方式见 matrix 注释）
   # 构建阶段只上传 Actions Artifact，不直接写 GitHub Release；
-  # 由下面的 publish job 在全部平台成功后统一发布，避免残缺 Release。
+  # 由下面的 publish job 在全部已启用平台成功后统一发布，避免残缺 Release。
   # ──────────────────────────────────────────────────────────
   build:
     name: 构建 ${{ matrix.bundle_name }}
     needs: prepare
     timeout-minutes: 180
+    # macOS 暂时停用：恢复 macOS 构建时取消下方 env 注释。
     # ort_sys/onnxruntime 的预编译产物最低 macOS 13.4；job 级环境变量同时约束
     # rustc 最终链接、cc-rs/cmake 编译的 C++ 依赖以及 Xcode 链接器版本校验。
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.4"
+    # env:
+    #   MACOSX_DEPLOYMENT_TARGET: "13.4"
     strategy:
-      # 三个目标独立构建（各自安装包只含自身架构与运行时），任一失败不取消其他目标
+      # 当前只构建 Windows x64；各目标独立构建，任一失败不取消其他目标
       fail-fast: false
       matrix:
         include:
@@ -97,22 +98,26 @@ jobs:
             bundle_name: mdgo-windows-x64
             bundle_glob: tauri/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
 
+          # ── macOS 暂时停用：恢复时取消注释下方两个 include 项 ──
+          # 同时需要恢复：job 级 env.MACOSX_DEPLOYMENT_TARGET、第 8 步 Intel ORT 下载、
+          # 第 11 步 macOS 包架构与 ORT 隔离校验。
+          #
           # ── macOS Apple Silicon（M1/M2/M3/M4，.dmg） ──
           # 在 GitHub Hosted Runner 上 macos-15 是 arm64 镜像；不要用浮动的 macos-latest
-          - os: macos-15
-            target: aarch64-apple-darwin
-            bundle_name: mdgo-macos-arm64
-            bundle_glob: tauri/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-
+          # - os: macos-15
+          #   target: aarch64-apple-darwin
+          #   bundle_name: mdgo-macos-arm64
+          #   bundle_glob: tauri/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          #
           # ── macOS Intel（.dmg）──
           # 在 Apple Silicon runner 上单独交叉编译 x86_64 目标，不依赖已下线的 macos-13。
           # 该目标动态加载官方 ORT 1.23.2 CPU dylib；dylib 只通过 Intel 专用配置
           # 打进本目标的 DMG，不进入 Windows 或 Apple Silicon 安装包，也不构建 universal 包。
-          - os: macos-15
-            target: x86_64-apple-darwin
-            bundle_name: mdgo-macos-intel
-            bundle_glob: tauri/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
-            extra_config: --config tauri.intel-macos.conf.json
+          # - os: macos-15
+          #   target: x86_64-apple-darwin
+          #   bundle_name: mdgo-macos-intel
+          #   bundle_glob: tauri/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+          #   extra_config: --config tauri.intel-macos.conf.json
 
     runs-on: ${{ matrix.os }}
 
@@ -171,10 +176,11 @@ jobs:
         working-directory: tauri
 
       # ── 8. 仅 Intel macOS：下载官方 ORT 1.23.2 CPU 动态库（校验 SHA256）──
-      - name: 准备 Intel macOS ORT CPU 运行时
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: bash tauri/scripts/fetch-ort-intel-macos.sh
+      #     macOS 暂时停用：恢复 Intel macOS 构建时取消注释此步骤。
+      # - name: 准备 Intel macOS ORT CPU 运行时
+      #   if: matrix.target == 'x86_64-apple-darwin'
+      #   shell: bash
+      #   run: bash tauri/scripts/fetch-ort-intel-macos.sh
 
       # ── 9. 校验 Cargo.lock 与 Cargo.toml 一致 ──
       #    在 tauri-action 之前显式校验，避免 Tauri CLI 内部调用 cargo 时先更新锁文件
@@ -188,7 +194,7 @@ jobs:
       #    `-- --locked` 把 --locked 传给 cargo，强制使用仓库里的 Cargo.lock，
       #    避免 CI 静默更新依赖（Cargo.lock 与 Cargo.toml 不一致时直接失败）。
       #    `--config tauri.release.conf.json` 把安装包/应用版本覆盖为 tag 版本。
-      #    最终生成安装包（Windows: .exe / macOS: .dmg）
+      #    当前最终生成 Windows 安装包（.exe）
       - name: 构建 Tauri 应用
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # action-v1.0.0
         env:
@@ -201,31 +207,32 @@ jobs:
           args: --target ${{ matrix.target }} --config tauri.release.conf.json ${{ matrix.extra_config }} -- --locked
 
       # ── 11. 校验 macOS 产物：单架构，且 Intel CPU dylib 只出现在 Intel 包内 ──
-      - name: 校验 macOS 包架构与 ORT 隔离
-        if: startsWith(matrix.os, 'macos')
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          app="tauri/src-tauri/target/${TARGET}/release/bundle/macos/mdgo.app"
-          test -d "$app" || { echo "::error::未找到 .app 产物: $app"; exit 1; }
-          archs="$(lipo -archs "$app/Contents/MacOS/mdgo")"
-          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
-            [[ "$archs" == "arm64" ]] || { echo "::error::Apple Silicon 包架构异常: $archs"; exit 1; }
-            if find "$app" -type f -name 'libonnxruntime*.dylib' -print -quit | grep -q .; then
-              echo "::error::Apple Silicon 包不应包含 Intel ORT 动态库"; exit 1
-            fi
-            echo "OK: arm64 单架构包，未捆绑 Intel ORT 动态库"
-          elif [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
-            [[ "$archs" == "x86_64" ]] || { echo "::error::Intel 包架构异常: $archs"; exit 1; }
-            test -f "$app/Contents/Frameworks/libonnxruntime.dylib" || { echo "::error::Intel 包缺少 Frameworks/libonnxruntime.dylib"; exit 1; }
-            ort_dylibs="$(find "$app" -type f -name 'libonnxruntime*.dylib' -print)"
-            test "$(printf '%s\n' "$ort_dylibs" | grep -c .)" -eq 1 || { echo "::error::Intel 包应且仅应包含一个 libonnxruntime.dylib"; exit 1; }
-            ort_archs="$(lipo -archs "$ort_dylibs")"
-            [[ "$ort_archs" == "x86_64" ]] || { echo "::error::Intel ORT 动态库架构异常: $ort_archs"; exit 1; }
-            echo "OK: x86_64 单架构包，仅在 Frameworks 内嵌 x86_64 官方 CPU ORT 动态库"
-          fi
+      #     macOS 暂时停用：恢复 macOS 构建时取消注释此步骤。
+      # - name: 校验 macOS 包架构与 ORT 隔离
+      #   if: startsWith(matrix.os, 'macos')
+      #   shell: bash
+      #   env:
+      #     TARGET: ${{ matrix.target }}
+      #   run: |
+      #     set -euo pipefail
+      #     app="tauri/src-tauri/target/${TARGET}/release/bundle/macos/mdgo.app"
+      #     test -d "$app" || { echo "::error::未找到 .app 产物: $app"; exit 1; }
+      #     archs="$(lipo -archs "$app/Contents/MacOS/mdgo")"
+      #     if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+      #       [[ "$archs" == "arm64" ]] || { echo "::error::Apple Silicon 包架构异常: $archs"; exit 1; }
+      #       if find "$app" -type f -name 'libonnxruntime*.dylib' -print -quit | grep -q .; then
+      #         echo "::error::Apple Silicon 包不应包含 Intel ORT 动态库"; exit 1
+      #       fi
+      #       echo "OK: arm64 单架构包，未捆绑 Intel ORT 动态库"
+      #     elif [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
+      #       [[ "$archs" == "x86_64" ]] || { echo "::error::Intel 包架构异常: $archs"; exit 1; }
+      #       test -f "$app/Contents/Frameworks/libonnxruntime.dylib" || { echo "::error::Intel 包缺少 Frameworks/libonnxruntime.dylib"; exit 1; }
+      #       ort_dylibs="$(find "$app" -type f -name 'libonnxruntime*.dylib' -print)"
+      #       test "$(printf '%s\n' "$ort_dylibs" | grep -c .)" -eq 1 || { echo "::error::Intel 包应且仅应包含一个 libonnxruntime.dylib"; exit 1; }
+      #       ort_archs="$(lipo -archs "$ort_dylibs")"
+      #       [[ "$ort_archs" == "x86_64" ]] || { echo "::error::Intel ORT 动态库架构异常: $ort_archs"; exit 1; }
+      #       echo "OK: x86_64 单架构包，仅在 Frameworks 内嵌 x86_64 官方 CPU ORT 动态库"
+      #     fi
 
       # ── 12. 上传构建产物作为 Actions Artifact ──
       #    注意：使用 --target 构建时，产物在 target/<target>/release/bundle/ 下
@@ -238,7 +245,7 @@ jobs:
           if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────
-  # 子任务：所有平台构建成功后，统一创建/更新 GitHub Release
+  # 子任务：所有已启用平台（当前仅 Windows x64）构建成功后，统一创建/更新 GitHub Release
   # ──────────────────────────────────────────────────────────
   publish:
     name: 发布 GitHub Release
