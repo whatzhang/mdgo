@@ -5310,7 +5310,7 @@ select.input-modal-input {
 .ai-result-container {
     position: relative;
     width: 70%;
-    height: 70%;
+    max-height: 70%;
     background: var(--color-bg);
     border-radius: 12px;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
@@ -5450,7 +5450,6 @@ select.input-modal-input {
 .ai-result-close {
     width: 1.25rem;
     height: 1.25rem;
-    margin-left: 0.5rem;
     border: none;
     background: transparent;
     font-size: 1rem;
@@ -5473,11 +5472,7 @@ select.input-modal-input {
     overflow: auto;
     flex: 1;
     box-sizing: border-box;
-    height: 100%;
-}
-
-.ai-result-content::-webkit-scrollbar {
-    display: none;
+    height: auto;
 }
 
 .bookmark-header {

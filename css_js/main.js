@@ -16825,7 +16825,23 @@ function showOpenPanel(title, callback) {
     });
 }
 
+let _openLocalDirInFlight = false;
+
 async function openLocalDir() {
+    // 防止用户在原生目录对话框未返回时重复触发切库（两次清理/授权互相覆盖）。
+    if (_openLocalDirInFlight) {
+        showNotification('正在切换知识库，请稍候…', 'info', 2000);
+        return;
+    }
+    _openLocalDirInFlight = true;
+    try {
+        await openLocalDirInner();
+    } finally {
+        _openLocalDirInFlight = false;
+    }
+}
+
+async function openLocalDirInner() {
     if (!window.showDirectoryPicker) {
         const isEdge = navigator.userAgent.includes('Edg');
         const isChrome = navigator.userAgent.includes('Chrome');
@@ -16852,17 +16868,34 @@ async function openLocalDir() {
         }
     }
 
-    await initPageNone();
     if (/^([a-zA-Z]:[\\/]?|\\|\/\/?)$/.test(dirHandle.name)) {
         showNotification('✗ 目录路径不能为盘符路径, 重新选择目录！', 'warning');
         openDir();
         return;
     }
+    const previousHandle = getRootHandle();
     setRootHandle(dirHandle);
     // Tauri 模式：dirHandle.path 包含物理路径，跳过手动输入
     if (dirHandle.path) {
-        // 先停止旧目录的文件监听
+        // 先停止旧目录的文件监听；保留刚由系统选择器签发的新目录授权
         try { await window.__TAURI__.core.invoke('kb_stop_watcher', { keepGrantToken: dirHandle._grantToken || null }); } catch (e) { }
+        showGlobalLoading('正在打开知识库...');
+        // 关键顺序：先让后端确认并记住新目录，再改 localStorage / IndexedDB。
+        // 否则新目录启动失败或应用中途重启，会留下“前端指向新库、后端只授权旧库”的撕裂状态。
+        const started = await startWatcherIfNeeded();
+        if (!started) {
+            // 新目录启动失败：恢复旧目录监听，保持当前知识库仍可用且所有持久化记录不被动过。
+            if (previousHandle) {
+                setRootHandle(previousHandle);
+                await startWatcherIfNeeded();
+            } else {
+                setRootHandle(null);
+            }
+            hideGlobalLoading(true);
+            showNotification('✗ 无法打开该知识库：目录无权访问或文件监听启动失败，请重试', 'error', 4000);
+            return;
+        }
+        await initPageNone();
         showGlobalLoading('正在扫描目录文件...');
         try {
             // 先清理旧目录数据（使用旧的 currentRootPath），再更新路径
@@ -16891,6 +16924,7 @@ async function openLocalDir() {
             window.__TAURI__.core.invoke('kb_set_code_indexing_enabled', { enabled: false, dirPath: null }).catch(() => { });
         }, 800);
     } else {
+        await initPageNone();
         openSetting(true);
     }
 }
@@ -16923,8 +16957,8 @@ async function clearOldData() {
     _cachedLastFile = null;    // createFileItem 预缓存：最后一次打开的文件路径
     _browserRefreshed = false;   // createFileItem 预缓存：是否浏览器刷新场景
     _pendingAutoClickFile = null; // 待自动打开的文件路径
-    // 清理目录句柄数据库
-    idbDeleteDatabase(DIRECTORY_STORE_NAME);
+    // 只清当前目录句柄记录；不删整个数据库，避免 deleteDatabase 被旧连接 blocked 后把后续 open 一起堵死。
+    await idbDeleteKey(DIRECTORY_STORE_NAME, 'handles', 'default');
 }
 
 async function initFromStorage(refresh = false) {
@@ -16947,10 +16981,46 @@ async function initFromStorage(refresh = false) {
     const storedHandle = await idbGet(DIRECTORY_STORE_NAME, 'handles', 'default');
     const isTauriMode = window.__tauriFs && (!!savedPath || (storedHandle && storedHandle.__tauriDirHandle && storedHandle.path));
 
-    let handle;
+    let handle = null;
     if (isTauriMode) {
-        const tauriPath = stripWindowsVerbatimPrefix((storedHandle && storedHandle.__tauriDirHandle) ? storedHandle.path : savedPath);
-        handle = new window.__tauriFs.TauriDirectoryHandle(tauriPath);
+        const normalizeRoot = (p) => stripWindowsVerbatimPrefix(p || '').replace(/[\/\\]+$/, '');
+        const storedPath = storedHandle && storedHandle.__tauriDirHandle ? normalizeRoot(storedHandle.path) : '';
+        const candidates = [];
+        if (savedPath) candidates.push(savedPath);
+        if (storedPath && !candidates.includes(storedPath)) candidates.push(storedPath);
+
+        // 兼容旧版本遗留的“ROOT_DIR 已写新库、IndexedDB 句柄仍是旧库”撕裂状态：
+        // 依次尝试两个候选，采用后端真正授权成功的那个；成功路径写回两份存储，避免下次再漂移。
+        // 必须在扫描/渲染前建立后端工作区边界：重启后的目录依赖后端记住的上一次授权。
+        const previousHandle = getRootHandle();
+        let chosenPath = '';
+        for (const candidate of candidates) {
+            const candidateHandle = new window.__tauriFs.TauriDirectoryHandle(candidate);
+            setRootHandle(candidateHandle);
+            if (await startWatcherIfNeeded()) {
+                chosenPath = candidate;
+                handle = candidateHandle;
+                break;
+            }
+        }
+        if (!chosenPath) {
+            setRootHandle(previousHandle);
+            hideGlobalLoading(true);
+            showNotification('无法恢复上次知识库的访问授权，请重新选择目录', 'warning', 4000);
+            return false;
+        }
+        setRootHandle(handle);
+        if (chosenPath !== savedPath) {
+            safeLocalStorageSet("ROOT_DIR", chosenPath);
+            if (window.__tauriStorageFlush) await window.__tauriStorageFlush();
+        }
+        if (storedPath !== chosenPath) {
+            await idbPut(DIRECTORY_STORE_NAME, 'handles', 'default', { __tauriDirHandle: true, path: chosenPath });
+        }
+        if (!currentRootPath || !isRootHandleAvailable() || currentRootPath !== chosenPath) {
+            setCurrentRootPath(chosenPath);
+            await loadSetting();
+        }
     } else {
         if (!storedHandle) {
             hideGlobalLoading(true);
@@ -16963,20 +17033,10 @@ async function initFromStorage(refresh = false) {
             showNotification('目录权限已过期，请重新选择目录并授予读写权限！', 'info', 3000);
             return false;
         }
-    }
-    if (!currentRootPath || !isRootHandleAvailable() || currentRootPath !== savedPath) {
-        setRootHandle(handle);
-        setCurrentRootPath(savedPath);
-        const setting = await loadSetting();
-    }
-    // 必须在扫描/渲染前建立后端工作区边界：新选目录用刚签发的 grant，重启后的目录用
-    // 后端记住的用户授权。不能只等 500ms 后的后台定时器，否则首屏读取会被拒绝。
-    if (window.__tauriFs) {
-        const started = await startWatcherIfNeeded();
-        if (!started) {
-            hideGlobalLoading(true);
-            showNotification('无法恢复上次知识库的访问授权，请重新选择目录', 'warning', 4000);
-            return false;
+        if (!currentRootPath || !isRootHandleAvailable() || currentRootPath !== savedPath) {
+            setRootHandle(handle);
+            setCurrentRootPath(savedPath);
+            await loadSetting();
         }
     }
     try {
@@ -17557,39 +17617,58 @@ function idbOpen(dbName, storeName) {
 
 // 读 IndexedDB
 async function idbGet(dbName, storeName, key) {
+    let db = null;
     try {
-        const db = await idbOpen(dbName, storeName);
-        return new Promise((resolve, reject) => {
+        db = await idbOpen(dbName, storeName);
+        return await new Promise((resolve, reject) => {
             const tx = db.transaction(storeName, 'readonly');
             const req = tx.objectStore(storeName).get(key);
-            req.onsuccess = () => resolve(req.result ?? null);
-            req.onerror = () => reject(req.error);
+            let value = null;
+            req.onsuccess = () => { value = req.result ?? null; };
+            tx.oncomplete = () => resolve(value);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB read aborted'));
         });
-    } catch { return null; }
+    } catch {
+        return null;
+    } finally {
+        try { db?.close(); } catch (_) { /* ignore */ }
+    }
 }
 
 // 写 IndexedDB
 async function idbPut(dbName, storeName, key, value) {
+    let db = null;
     try {
-        const db = await idbOpen(dbName, storeName);
-        return new Promise((resolve, reject) => {
+        db = await idbOpen(dbName, storeName);
+        await new Promise((resolve, reject) => {
             const tx = db.transaction(storeName, 'readwrite');
             tx.objectStore(storeName).put(value, key);
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB write aborted'));
         });
-    } catch { /* 静默忽略 */ }
+    } catch { /* 静默忽略 */ } finally {
+        try { db?.close(); } catch (_) { /* ignore */ }
+    }
 }
 
-// 删整个 IndexedDB 库
-function idbDeleteDatabase(dbName) {
-    return new Promise((resolve) => {
-        try {
-            const req = indexedDB.deleteDatabase(dbName);
-            req.onsuccess = () => resolve();
-            req.onerror = () => resolve();
-        } catch { resolve(); }
-    });
+// 删除 IndexedDB 中的单个键。
+// 不用 deleteDatabase：在还有旧连接未释放时会进入 blocked，且后续 open 会排队导致切库卡死。
+async function idbDeleteKey(dbName, storeName, key) {
+    let db = null;
+    try {
+        db = await idbOpen(dbName, storeName);
+        await new Promise((resolve) => {
+            const tx = db.transaction(storeName, 'readwrite');
+            tx.objectStore(storeName).delete(key);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+            tx.onabort = () => resolve();
+        });
+    } catch { /* 静默忽略 */ } finally {
+        try { db?.close(); } catch (_) { /* ignore */ }
+    }
 }
 
 // 自然排序：中文拼音 + 数字按数值比较（file2 < file10）+ 大小写不敏感
